@@ -1,0 +1,26 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    addgroup --system --quiet ntd
+    adduser --system --quiet --ingroup ntd --home /var/lib/ntd \
+        --no-create-home --shell /usr/sbin/nologin ntd
+
+    umask 027
+    for directory in /var/lib/ntd /var/lib/ntd/downloads; do
+        (
+            mkdir -p "$directory"
+            cd -P "$directory"
+            if [ "$(pwd -P)" != "$directory" ]; then
+                echo "ntd: expected a directory without symlinks at $directory" >&2
+                exit 1
+            fi
+            # Change the opened directory only. The daemon can write inside its state directory.
+            chown ntd:ntd .
+            # The extra leading zero also clears setuid and setgid bits on GNU chmod.
+            chmod 00750 .
+        )
+    done
+fi
+
+#DEBHELPER#

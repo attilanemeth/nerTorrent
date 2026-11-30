@@ -1,0 +1,24 @@
+[package]
+name = "nt-ops"
+description = "Transport-independent nertorrent UI operations."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "ntops"
+
+[dependencies]
+nt-api.workspace = true
+nt-engine.workspace = true
+serde = { workspace = true, features = ["rc"] }
+tokio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

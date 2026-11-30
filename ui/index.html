@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>nerTorrent</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <header class="toolbar" id="toolbar" role="toolbar" aria-label="Torrent actions"></header>
+
+    <div class="filterbar" id="filterbar" role="search" aria-label="Filter torrents"></div>
+
+    <div class="selbar" id="selbar" role="toolbar" aria-label="Selection" hidden></div>
+
+    <main class="main" id="main">
+      <div class="release-notice" id="release-notice" hidden>
+        <span role="status"></span>
+        <a target="_blank" rel="noopener">View release</a>
+        <button class="btn" type="button" aria-label="Dismiss release notice">Dismiss</button>
+      </div>
+      <section class="update-notice" id="update-notice" aria-label="App update" tabindex="-1" hidden></section>
+      <section class="table-pane" id="table-pane">
+        <div class="viewport" id="viewport" tabindex="0" role="grid" aria-multiselectable="true"
+             aria-label="Torrents">
+          <div class="thead" role="row" id="thead"></div>
+          <div class="tbody" id="tbody" role="rowgroup"></div>
+        </div>
+        <div class="empty" id="empty" hidden>
+          <p id="empty-text">Drop a .torrent file or magnet link here</p>
+          <button class="btn" id="empty-add" type="button">Add File…</button>
+        </div>
+        <div class="dropzone" id="dropzone" hidden><span>Drop .torrent files to add</span></div>
+      </section>
+      <div class="splitter" id="splitter" role="separator" aria-orientation="horizontal"
+           aria-label="Resize details" tabindex="0"></div>
+      <section class="detail" id="detail" aria-label="Torrent details">
+        <div class="detail-head" id="detail-head"></div>
+        <div class="tabs" role="tablist" id="tabs"></div>
+        <div class="tabpanel" id="tabpanel" role="tabpanel"></div>
+      </section>
+    </main>
+
+    <footer class="statusbar" id="statusbar"></footer>
+  </div>
+
+  <div id="sheet-root"></div>
+  <div id="menu-root"></div>
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+  <script type="module" src="main.js"></script>
+</body>
+</html>

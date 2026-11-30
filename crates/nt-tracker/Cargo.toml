@@ -1,0 +1,27 @@
+[package]
+name = "nt-tracker"
+description = "HTTP and UDP (BEP 15) tracker client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nt-bencode.workspace = true
+nt-core.workspace = true
+nt-net = { workspace = true, features = ["http-client"] }
+rand.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,45 @@
+name: Build the release site
+description: Rebuild and sign the APT suites and publish the beta updater feed as a Pages artifact
+inputs:
+  token:
+    description: Token for reading the public releases and verifying their attestations
+    required: true
+  apt-subkey:
+    description: Armored APT secret signing subkey
+    required: true
+  apt-passphrase:
+    description: Passphrase for the APT signing subkey
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Install APT repository tooling
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends apt-utils gnupg
+    - name: Build the site from published releases
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+      run: bash .github/scripts/build-site.sh "$RUNNER_TEMP/site" "$RUNNER_TEMP/site-releases"
+    - name: Sign and verify the APT suites
+      shell: bash
+      env:
+        GNUPGHOME: ${{ runner.temp }}/nertorrent-apt-gnupg
+        APT_GPG_SUBKEY: ${{ inputs.apt-subkey }}
+        APT_GPG_PASSPHRASE: ${{ inputs.apt-passphrase }}
+      run: bash .github/scripts/sign-apt.sh "$RUNNER_TEMP/site/apt"
+    - name: Remove the temporary signing keyring
+      if: always()
+      shell: bash
+      env:
+        GNUPGHOME: ${{ runner.temp }}/nertorrent-apt-gnupg
+      run: |
+        if [[ -d "$GNUPGHOME" ]]; then
+          gpgconf --kill gpg-agent || true
+          rm -rf -- "$GNUPGHOME"
+        fi
+    - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      with:
+        path: ${{ runner.temp }}/site

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+
+#DEBHELPER#
+
+if [ "$1" = purge ]; then
+    case "$(getent -s files passwd ntd || true)" in
+        ntd:*:/var/lib/ntd:/usr/sbin/nologin)
+            if command -v userdel >/dev/null 2>&1; then
+                # Omit -r to keep the state directory and its downloads.
+                userdel ntd
+            else
+                echo 'ntd: userdel is unavailable. Remove the ntd account manually.' >&2
+            fi
+            ;;
+    esac
+    echo 'ntd: State and downloads are retained under /var/lib/ntd (downloads in /var/lib/ntd/downloads).'
+fi

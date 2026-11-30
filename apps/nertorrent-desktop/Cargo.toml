@@ -1,0 +1,56 @@
+[package]
+name = "nertorrent-desktop"
+description = "nertorrent desktop app (Tauri 2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "nertorrent"
+path = "src/main.rs"
+
+[build-dependencies]
+# Generates the Tauri context (config, capabilities, icons) at build time.
+tauri-build = { version = "2.7", features = [] }
+
+[dependencies]
+# Engine data, lifecycle and shared UI operations.
+nt-api.workspace = true
+nt-engine.workspace = true
+nt-ops.workspace = true
+nt-web.workspace = true
+sysinfo = { workspace = true, features = ["network"] }
+tempfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Turns file:// URLs from the OS into paths.
+url.workspace = true
+# The 1 s snapshot push ticker.
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+# App shell: window, commands, events, tray icon.
+tauri = { version = "2.12", features = ["tray-icon", "image-png"] }
+# Native open/save/folder dialogs.
+tauri-plugin-dialog = "2.8"
+# magnet: links handed over by the OS.
+tauri-plugin-deep-link = "2.6"
+# A second launch (magnet link, .torrent file) is forwarded to the running app.
+tauri-plugin-single-instance = { version = "2.5", features = ["deep-link"] }
+# Reveal a download in Finder / Explorer / the file manager.
+tauri-plugin-opener = "2.7"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Checks release manifests and verifies and installs minisign-signed updates. It enables
+# rustls's `ring` feature, so main() installs the engine's aws-lc-rs provider first.
+tauri-plugin-updater = "2.14.1"
+# Provides the Tauri process restart lifecycle.
+tauri-plugin-process = "2.4"
+# Selects the process-wide TLS provider before any HTTPS client exists (see main()).
+rustls.workspace = true
+
+[lints]
+workspace = true

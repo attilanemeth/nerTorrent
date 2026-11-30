@@ -1,0 +1,23 @@
+[package]
+name = "nt-resume"
+description = "Resume data format and checkpointer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nt-bencode.workspace = true
+nt-core.workspace = true
+nt-hash.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,47 @@
+[package]
+name = "nt-session"
+description = "Session actor, torrent actors, peer tasks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+nt-core.workspace = true
+nt-bencode.workspace = true
+nt-dht.workspace = true
+nt-hash.workspace = true
+nt-metainfo.workspace = true
+nt-net.workspace = true
+nt-picker.workspace = true
+nt-portmap.workspace = true
+nt-resume.workspace = true
+nt-storage.workspace = true
+nt-tracker.workspace = true
+nt-utp.workspace = true
+nt-webseed = { workspace = true, features = ["fetch"] }
+nt-wire.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+socket2 = { workspace = true, features = ["all"] }
+rlimit.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+nt-storage = { workspace = true, features = ["test-preallocation"] }
+proptest.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+nix = { workspace = true, features = ["fs"] }
+
+[lints]
+workspace = true

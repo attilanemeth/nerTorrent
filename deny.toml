@@ -1,0 +1,73 @@
+# Supply chain
+# From the workspace root, install and run the dependency checks locally.
+#   cargo install cargo-deny --locked
+#   cargo deny check --warn unmaintained
+# (`--warn unmaintained` keeps unmaintained transitive crates as warnings instead of failing the run.)
+
+[graph]
+# Audit all workspace features and targets, including platform-specific dependencies.
+all-features = true
+
+[advisories]
+version = 2
+# Vulnerabilities are errors under the v2 schema. The unmaintained setting
+# selects the scope. Its severity can be lowered with the command above.
+unmaintained = "all"
+yanked = "warn"
+ignore = [
+    # Unmaintained build-time macro crates that only Tauri's Linux stack pulls in (GTK via
+    # tray-icon; D-Bus via the opener and single-instance plugins). No newer version exists.
+    # Maintainer approved 2026-11-25. Revisit on every Tauri upgrade.
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error via glib-macros (Tauri Linux GTK), build-time only" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant via zbus 5 (Tauri plugins on Linux); merged into zbus 6" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names via zbus 5 (Tauri plugins on Linux); merged into zbus 6" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via zbus 5 (Tauri plugins on Linux), build-time only" },
+]
+
+[licenses]
+version = 2
+include-dev = true
+# ring 0.17.14 declares Apache-2.0 AND ISC. Both are covered here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    # The desktop app's Tauri stack. MPL-2.0 (cssparser, selectors, dtoa-short, option-ext) is
+    # file-level copyleft: fine as long as we do not modify those crates.
+    "MPL-2.0",
+    "Zlib",
+    "CC0-1.0",
+    "Apache-2.0 WITH LLVM-exception",
+]
+
+[[licenses.exceptions]]
+# rustls-platform-verifier pulls in Mozilla's root certificate data for wasm32.
+# Keep the CDLA license text with the data when redistributing it.
+crate = "webpki-root-certs@1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
+[[licenses.exceptions]]
+# Mozilla trust anchors for TLS fallback. Distributions include LICENSE-CDLA-Permissive-2.0.
+crate = "webpki-roots@1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
+[bans]
+multiple-versions = "warn"
+multiple-versions-include-dev = true
+wildcards = "deny"
+allow-wildcard-paths = true
+skip = [
+    # ring 0.17.14 requires getrandom 0.2 while rand uses 0.4.
+    "getrandom@0.2.17",
+    # tracing-attributes and zerocopy-derive still require syn 2.
+    "syn@2.0.119",
+    # ring 0.17.14 requires windows-sys 0.52 while tokio uses 0.61.
+    "windows-sys@0.52.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

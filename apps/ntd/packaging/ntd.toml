@@ -1,0 +1,29 @@
+# ntd configuration. These are the defaults for the Debian package.
+# Based on `ntd --print-default-config`.
+
+# torrents.json, resume data and ntd.json live here. Never share it with the desktop app.
+state_dir = "/var/lib/ntd"
+# Default save directory for torrent-add without a download-dir. Created if missing.
+download_dir = "/var/lib/ntd/downloads"
+
+[rpc]
+enabled = true                    # false returns HTTP 404 on Transmission RPC paths
+bind = "127.0.0.1:9091"            # Transmission's default port
+path = "/transmission/rpc"         # also served: /transmission/rpc/ and /rpc
+username = ""
+password = ""                      # or: password_file = "/run/secrets/ntd"
+# A non-loopback bind without a password is refused unless this is true.
+allow_unauthenticated = false
+# Extra Host names accepted when authentication is off (DNS rebinding guard).
+host_whitelist = []
+
+[web]
+enabled = true                    # serve the web UI and native API on [rpc] bind
+# Web and RPC save paths must be inside one of these directories. Empty uses download_dir above.
+allowed_dirs = []
+secure_cookie = false             # set true behind an HTTPS reverse proxy
+session_idle_days = 7
+
+# nt_engine::EngineSettings; every field is optional.
+[engine]
+listen_port = 6881

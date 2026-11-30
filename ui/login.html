@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Log in · nerTorrent</title>
+  <link rel="icon" type="image/png" href="/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/login.js"></script>
+</head>
+<body class="login-page">
+  <main class="login-panel" aria-labelledby="login-title">
+    <img src="/favicon.ico" width="32" height="32" alt="">
+    <h1 id="login-title">nerTorrent</h1>
+    <form id="login-form" method="post" action="/api/v1/login">
+      <div class="fld">
+        <label for="login-username">Username</label>
+        <input class="field" id="login-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false">
+      </div>
+      <div class="fld">
+        <label for="login-password">Password</label>
+        <input class="field" id="login-password" name="password" type="password" autocomplete="current-password" aria-describedby="login-error" required>
+        <p class="err" id="login-error" role="alert"></p>
+      </div>
+      <button class="btn primary" type="submit" disabled>Log in</button>
+    </form>
+  </main>
+</body>
+</html>

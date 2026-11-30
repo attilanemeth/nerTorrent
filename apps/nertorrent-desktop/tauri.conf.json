@@ -1,0 +1,63 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "nerTorrent",
+  "identifier": "io.github.attilanemeth.nertorrent",
+  "build": {
+    "frontendDist": "../../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "nerTorrent",
+        "width": 1000,
+        "height": 620,
+        "minWidth": 720,
+        "minHeight": 400,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "createUpdaterArtifacts": true,
+    "targets": "all",
+    "resources": {
+      "../../LICENSE-CDLA-Permissive-2.0": "LICENSE-CDLA-Permissive-2.0"
+    },
+    "category": "Utility",
+    "shortDescription": "A fast, simple BitTorrent client",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["torrent"],
+        "name": "BitTorrent file",
+        "mimeType": "application/x-bittorrent",
+        "role": "Viewer"
+      }
+    ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEUwQkVFRTZBNUQ1RTk0NTUKUldSVmxGNWRhdTYrNFBEZHdMR3U3VGhaWUtvWUJLMHlNYnpadmtoc3BCRFladVk4U3hLeVdMai8K",
+      "endpoints": [
+        "https://github.com/attilanemeth/nerTorrent/releases/latest/download/latest.json"
+      ]
+    },
+    "deep-link": {
+      "desktop": {
+        "schemes": ["magnet"]
+      }
+    }
+  }
+}

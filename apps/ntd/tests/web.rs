@@ -1,0 +1,525 @@
+#![allow(clippy::unwrap_used)]
+//! Exercises the mounted web API with a real engine and local metainfo.
+
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::sync::Arc;
+
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::header::{
+    AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, SET_COOKIE,
+};
+use hyper::http::response::Parts;
+use hyper::{Method, Request, StatusCode};
+use nt_engine::create::{CancelToken, CreateFormat, CreateOptions, create_torrent};
+use nt_engine::{Engine, EngineConfig, EngineSettings};
+use ntdaemon::config::{Config, RpcConfig, WebConfig};
+use ntdaemon::http::HttpState;
+use ntdaemon::rpc::{Context, Rpc};
+use ntdaemon::state::{self, LiveSettings};
+use serde_json::{Value, json};
+use url::form_urlencoded;
+
+const LOGIN: &str = "/api/v1/login";
+const SNAPSHOT: &str = "/api/v1/cmd/get_snapshot";
+const RPC: &str = "/transmission/rpc";
+const LOGIN_BODY: &str = r#"{"username":"alice","password":"test-password"}"#;
+
+fn request(method: Method, path: &str) -> hyper::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header("Host", "localhost:9091")
+}
+
+fn post(path: &str) -> hyper::http::request::Builder {
+    request(Method::POST, path).header("X-NT-Request", "1")
+}
+
+async fn send(
+    state: &HttpState,
+    request: hyper::http::request::Builder,
+    body: impl Into<Bytes>,
+) -> (Parts, Bytes) {
+    let request = request.body(Full::new(body.into())).unwrap();
+    let (parts, body) = state
+        .handle(Ipv4Addr::LOCALHOST.into(), request)
+        .await
+        .into_parts();
+    (parts, body.collect().await.unwrap().to_bytes())
+}
+
+async fn command(state: &HttpState, cookie: &str, name: &str, args: Value) -> (StatusCode, Value) {
+    let (parts, body) = send(
+        state,
+        post(&format!("/api/v1/cmd/{name}")).header(COOKIE, cookie),
+        args.to_string(),
+    )
+    .await;
+    (parts.status, serde_json::from_slice(&body).unwrap())
+}
+
+fn upload(path: &Path, cookie: &str) -> hyper::http::request::Builder {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("save_path", path.to_str().unwrap())
+        .append_pair("paused", "true")
+        .append_pair("labels", "Local,Test")
+        .finish();
+    post(&format!("/api/v1/torrents?{query}"))
+        .header(COOKIE, cookie)
+        .header(CONTENT_TYPE, "application/x-bittorrent")
+}
+
+#[tokio::test]
+async fn web_api_round_trip() {
+    let work = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        state_dir: work.path().join("state"),
+        download_dir: work.path().join("downloads with spaces"),
+        rpc: RpcConfig {
+            username: "alice".into(),
+            password: "test-password".into(),
+            ..RpcConfig::default()
+        },
+        engine: EngineSettings {
+            listen_port: 0,
+            enable_portmap: false,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_trackers: false,
+            worker_threads: Some(2),
+            ..EngineSettings::default()
+        },
+        ..Config::default()
+    };
+    config.web.allowed_dirs.push(config.download_dir.clone());
+    config.validate(None).unwrap();
+    config.prepare().unwrap();
+    let engine = Arc::new(
+        Engine::start(EngineConfig {
+            state_dir: config.state_dir.clone(),
+            settings: config.engine.clone(),
+        })
+        .expect("start offline engine"),
+    );
+    let live = LiveSettings::initial(&config.engine);
+    state::apply(&engine, &live, &config.engine).await.unwrap();
+    let ctx = Context::new(
+        Arc::clone(&engine),
+        config.engine.clone(),
+        config.state_dir.clone(),
+        config.download_dir.clone(),
+        config.web.allowed_dirs.clone(),
+        live,
+    );
+    let rpc = Rpc::new(ctx);
+    let web = HttpState::from_config(rpc.clone(), &config);
+
+    assert_eq!(send(&web, post(SNAPSHOT), "{}").await.0.status, 401);
+    let (login, _) = send(&web, post(LOGIN), LOGIN_BODY).await;
+    assert_eq!(login.status, 204);
+    let cookie = login.headers[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert_eq!(
+        send(
+            &web,
+            request(Method::POST, SNAPSHOT).header(COOKIE, cookie),
+            "{}"
+        )
+        .await
+        .0
+        .status,
+        403
+    );
+    assert_eq!(
+        send(&web, post(SNAPSHOT).header(COOKIE, cookie), "{")
+            .await
+            .0
+            .status,
+        400
+    );
+    assert_eq!(
+        command(&web, cookie, "get_snapshot", json!({"extra": true}))
+            .await
+            .0,
+        400
+    );
+    for name in [
+        "unknown",
+        "add_torrent_file",
+        "reveal",
+        "save_torrent",
+        "create_torrent_cmd",
+        "restart_engine",
+        "get_settings",
+        "set_settings",
+        "take_pending",
+        "get_app_info",
+        "GET_SNAPSHOT",
+        "get_snapshot%5F",
+    ] {
+        assert_eq!(
+            command(&web, cookie, name, json!({})).await.0,
+            404,
+            "{name}"
+        );
+    }
+
+    for path in [
+        "/api/v1/cmd/get_snapshot/",
+        "/api/v1/cmd/get_snapshot/x",
+        "/api/v1/cmd/",
+        "/api/v1/cmd//get_snapshot",
+        "/api/v1/cmd/%2e%2e/info",
+    ] {
+        let (parts, _) = send(&web, post(path).header(COOKIE, cookie), "{}").await;
+        assert_eq!(parts.status, 404, "{path}");
+    }
+    // Unauthenticated requests are refused before any body is read or any path is checked.
+    assert_eq!(
+        send(
+            &web,
+            upload(&work.path().join("outside"), "").header(CONTENT_LENGTH, 1),
+            "x"
+        )
+        .await
+        .0
+        .status,
+        401
+    );
+    let dl = config.download_dir.to_str().unwrap().to_owned();
+    let enc = |v: &str| form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+    for query in [
+        format!("save_path={}&paused=maybe", enc(&dl)),
+        format!("save_path={0}&save_path={0}", enc(&dl)),
+        format!("save_path={}&extra=1", enc(&dl)),
+        "paused=true".to_owned(),
+        "save_path=%ff%fe".to_owned(),
+    ] {
+        let (parts, _) = send(
+            &web,
+            post(&format!("/api/v1/torrents?{query}"))
+                .header(COOKIE, cookie)
+                .header(CONTENT_TYPE, "application/x-bittorrent"),
+            "",
+        )
+        .await;
+        assert!(
+            matches!(parts.status.as_u16(), 400 | 403),
+            "{query}: {}",
+            parts.status
+        );
+    }
+    let (parts, _) = send(
+        &web,
+        post(&format!("/api/v1/torrents?save_path={}", enc(&dl))).header(COOKIE, cookie),
+        "",
+    )
+    .await;
+    assert_eq!(parts.status, 415);
+    let (parts, _) = send(
+        &web,
+        request(
+            Method::POST,
+            &format!("/api/v1/torrents?save_path={}", enc(&dl)),
+        )
+        .header(COOKIE, cookie)
+        .header(CONTENT_TYPE, "application/x-bittorrent"),
+        "",
+    )
+    .await;
+    assert_eq!(parts.status, 403, "upload without X-NT-Request");
+    let (parts, _) = send(
+        &web,
+        request(Method::GET, "/api/v1/torrents/1/torrent")
+            .header(COOKIE, cookie)
+            .header("Origin", "http://evil.example"),
+        "",
+    )
+    .await;
+    assert_eq!(parts.status, 403, "cross-origin download");
+    let outside = work.path().join("outside");
+    assert_eq!(send(&web, upload(&outside, cookie), "").await.0.status, 403);
+    for (name, args) in [
+        (
+            "add_magnet",
+            json!({"uri": "magnet:?xt=urn:btih:0000000000000000000000000000000000000001", "savePath": outside, "paused": true}),
+        ),
+        ("move_storage", json!({"id": "1", "savePath": outside})),
+        ("set_session_settings", json!({"download_dir": outside})),
+    ] {
+        let (status, response) = command(&web, cookie, name, args).await;
+        assert_eq!(status, 403, "{name}: {response}");
+        assert!(response["error"].is_string());
+    }
+    assert_eq!(
+        send(
+            &web,
+            upload(&config.download_dir, cookie).header(CONTENT_LENGTH, 32 * 1024 * 1024 + 1),
+            ""
+        )
+        .await
+        .0
+        .status,
+        413
+    );
+
+    let payload = config.download_dir.join("local.bin");
+    std::fs::write(&payload, b"Local W6 payload.").unwrap();
+    let torrent_file = work.path().join("local.torrent");
+    create_torrent(
+        &CreateOptions {
+            source: payload.clone(),
+            output: torrent_file.clone(),
+            format: CreateFormat::V1,
+            piece_size: None,
+            trackers: Vec::new(),
+            web_seeds: Vec::new(),
+            comment: None,
+            private: false,
+            overwrite: false,
+        },
+        &CancelToken::default(),
+        |_| {},
+    )
+    .unwrap();
+    let torrent = Bytes::from(std::fs::read(torrent_file).unwrap());
+
+    let (uploaded, body) = send(&web, upload(&config.download_dir, cookie), torrent.clone()).await;
+    assert_eq!(uploaded.status, 200, "{body:?}");
+    let added: Value = serde_json::from_slice(&body).unwrap();
+    let id = added["id"].as_str().unwrap();
+    let (status, snapshot) = command(&web, cookie, "get_snapshot", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        snapshot["snapshot"]["torrents"][id]["row"]["labels"],
+        json!(["Local", "Test"])
+    );
+    for name in ["pause", "resume"] {
+        assert_eq!(
+            command(&web, cookie, name, json!({"ids": [id]})).await,
+            (StatusCode::OK, Value::Null),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        command(
+            &web,
+            cookie,
+            "set_labels",
+            json!({"ids": [id], "labels": ["Alpha", "Beta"]})
+        )
+        .await,
+        (StatusCode::OK, Value::Null)
+    );
+    let (_, snapshot) = command(&web, cookie, "get_snapshot", json!({})).await;
+    assert_eq!(
+        snapshot["snapshot"]["torrents"][id]["row"]["labels"],
+        json!(["Alpha", "Beta"])
+    );
+    let (status, bad) = command(
+        &web,
+        cookie,
+        "set_labels",
+        json!({"ids": [id], "labels": ["a,b"]}),
+    )
+    .await;
+    assert_eq!(status, 422, "{bad}");
+    assert_eq!(
+        command(&web, cookie, "set_labels", json!({"ids": [id]}))
+            .await
+            .0,
+        400
+    );
+    let (status, detail) = command(
+        &web,
+        cookie,
+        "get_detail",
+        json!({"id": id, "general": true, "parts": {"files": true}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["detail"]["name"], "local.bin");
+
+    interleaved_torrent_settings(&rpc, &web, cookie, id).await;
+
+    let download = format!("/api/v1/torrents/{id}/torrent");
+    assert_eq!(
+        send(&web, request(Method::GET, &download), "")
+            .await
+            .0
+            .status,
+        401
+    );
+    let (downloaded, actual) = send(
+        &web,
+        request(Method::GET, &download).header(COOKIE, cookie),
+        "",
+    )
+    .await;
+    assert_eq!(downloaded.status, 200);
+    assert_eq!(downloaded.headers[CONTENT_TYPE], "application/x-bittorrent");
+    assert!(
+        downloaded.headers[CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    assert_eq!(actual, torrent);
+    assert_eq!(
+        command(
+            &web,
+            cookie,
+            "remove",
+            json!({"ids": [id], "deleteFiles": false})
+        )
+        .await,
+        (StatusCode::OK, Value::Null)
+    );
+    let (status, missing) = command(&web, cookie, "get_torrent_settings", json!({"id": id})).await;
+    assert_eq!(status, 422);
+    assert!(missing["error"].is_string());
+    assert!(payload.exists());
+
+    let new_dir = config.download_dir.join("future");
+    let (status, _) = command(
+        &web,
+        cookie,
+        "set_session_settings",
+        json!({"download_dir": new_dir, "speed_limit_up": 83, "speed_limit_up_enabled": true}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (status, settings) = command(&web, cookie, "get_session_settings", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(settings["download_dir"], json!(new_dir));
+    assert_eq!(settings["speed_limit_up"], 83);
+    assert_eq!(settings["allowed_dirs"], json!(config.web.allowed_dirs));
+    // `allowed_dirs` is read-only: a client round-tripping it neither fails nor changes it.
+    let (status, _) = command(
+        &web,
+        cookie,
+        "set_session_settings",
+        json!({"allowed_dirs": ["/etc"], "speed_limit_up": 83}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let (_, settings) = command(&web, cookie, "get_session_settings", json!({})).await;
+    assert_eq!(settings["allowed_dirs"], json!(config.web.allowed_dirs));
+    let saved = state::load(&state::path(&config.state_dir))
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.download_dir, Some(new_dir));
+    assert_eq!(saved.speed_limit_up, 83);
+    assert!(saved.speed_limit_up_enabled);
+    let rpc_values = rpc.handle(json!({"method":"session-get"})).await;
+    assert_eq!(rpc_values["arguments"]["speed-limit-up"], 83);
+
+    // One failure on RPC and nine on web reach the shared throttle limit.
+    let bad_rpc = request(Method::GET, RPC).header(AUTHORIZATION, "Basic YWxpY2U6d3Jvbmc=");
+    assert_eq!(send(&web, bad_rpc, "").await.0.status, 401);
+    for _ in 0..9 {
+        assert_eq!(
+            send(
+                &web,
+                post(LOGIN),
+                r#"{"username":"alice","password":"wrong"}"#
+            )
+            .await
+            .0
+            .status,
+            401
+        );
+    }
+    assert_eq!(send(&web, post(LOGIN), LOGIN_BODY).await.0.status, 403);
+
+    config.web = WebConfig {
+        enabled: false,
+        ..config.web
+    };
+    let disabled = HttpState::from_config(rpc, &config);
+    for path in ["/", "/login", "/api/v1/info", "/api/v1/torrents/1/torrent"] {
+        assert_eq!(
+            send(&disabled, request(Method::GET, path), "")
+                .await
+                .0
+                .status,
+            404
+        );
+    }
+    assert_eq!(send(&disabled, post(SNAPSHOT), "{}").await.0.status, 404);
+    assert_eq!(
+        send(&disabled, request(Method::GET, RPC), "")
+            .await
+            .0
+            .status,
+        401
+    );
+    engine.shutdown().await;
+}
+
+async fn interleaved_torrent_settings(rpc: &Rpc, web: &HttpState, cookie: &str, id: &str) {
+    let rpc_id: u64 = id.parse().unwrap();
+    let fields = json!(["seedRatioLimit", "seedRatioMode", "seedIdleLimit"]);
+    let get = || {
+        rpc.handle(json!({
+            "method": "torrent-get", "arguments": {"ids": [rpc_id], "fields": fields},
+        }))
+    };
+    assert_eq!(get().await["result"], "success"); // Populate the daemon's RPC entry.
+    assert_eq!(
+        command(
+            web,
+            cookie,
+            "set_torrent_limits",
+            json!({"ids":[id], "setDownload":true, "downloadKib": 7})
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        command(
+            web,
+            cookie,
+            "set_seeding_goals",
+            json!({"ids":[id], "goals":{"ratio_milli":2500, "seed_time_secs":240}})
+        )
+        .await
+        .0,
+        200
+    );
+    let rpc_view = get().await;
+    assert_eq!(rpc_view["arguments"]["torrents"][0]["seedRatioLimit"], 2.5);
+    assert_eq!(rpc_view["arguments"]["torrents"][0]["seedRatioMode"], 1);
+    let edited = rpc
+        .handle(json!({
+            "method": "torrent-set", "arguments": {
+                "ids": [rpc_id], "uploadLimit": 3, "uploadLimited": true,
+                "seedIdleMode": 1, "seedIdleLimit": 11,
+            }
+        }))
+        .await;
+    assert_eq!(edited["result"], "success", "{edited}");
+    let (status, settings) = command(web, cookie, "get_torrent_settings", json!({"id": id})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        settings["limits"],
+        json!({"download": 7168, "upload": 3000})
+    );
+    assert_eq!(settings["seeding_goals"]["ratio_milli"], 2500);
+    assert_eq!(settings["seeding_goals"]["seed_time_secs"], 660);
+    assert_eq!(get().await["arguments"]["torrents"][0]["seedIdleLimit"], 11);
+    assert_eq!(
+        command(web, cookie, "clear_seeding_goals", json!({"ids": [id]}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(get().await["arguments"]["torrents"][0]["seedRatioMode"], 0);
+}

@@ -1,0 +1,72 @@
+//! Test helpers: a real engine on a temp state directory with every network feature off.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nt_engine::{Engine, EngineConfig, EngineSettings};
+
+use crate::rpc::{Context, Rpc};
+use crate::state::LiveSettings;
+
+/// Engine settings that open no outside connection: random loopback-only-capable port, no
+/// DHT, LSD, port mapping or trackers.
+pub(crate) fn offline_settings() -> EngineSettings {
+    EngineSettings {
+        listen_port: 0,
+        enable_portmap: false,
+        enable_dht: false,
+        enable_lsd: false,
+        enable_trackers: false,
+        worker_threads: Some(2),
+        ..EngineSettings::default()
+    }
+}
+
+pub(crate) struct TestDaemon {
+    dir: tempfile::TempDir,
+    ctx: Arc<Context>,
+}
+
+impl TestDaemon {
+    pub(crate) fn start() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let state_dir = dir.path().join("state");
+        let download_dir = dir.path().join("downloads");
+        std::fs::create_dir_all(&download_dir).expect("download dir");
+        let settings = offline_settings();
+        let engine = Engine::start(EngineConfig {
+            state_dir: state_dir.clone(),
+            settings: settings.clone(),
+        })
+        .expect("engine starts");
+        let ctx = Context::new(
+            Arc::new(engine),
+            settings,
+            state_dir,
+            download_dir,
+            Vec::new(),
+            LiveSettings::default(),
+        );
+        Self { dir, ctx }
+    }
+
+    pub(crate) fn rpc(&self) -> Rpc {
+        Rpc::new(Arc::clone(&self.ctx))
+    }
+
+    pub(crate) fn context(&self) -> &Arc<Context> {
+        &self.ctx
+    }
+
+    pub(crate) fn state_dir(&self) -> PathBuf {
+        self.dir.path().join("state")
+    }
+
+    pub(crate) fn download_dir(&self) -> PathBuf {
+        self.dir.path().join("downloads")
+    }
+
+    pub(crate) async fn stop(self) {
+        self.ctx.engine.shutdown().await;
+    }
+}

@@ -1,0 +1,1 @@
+{"method":"torrent-set","arguments":{"ids":["${HASH}"],"seedRatioLimit":1.5,"seedRatioMode":1,"seedIdleLimit":30,"seedIdleMode":1}}

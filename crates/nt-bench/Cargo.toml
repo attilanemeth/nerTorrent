@@ -1,0 +1,190 @@
+[package]
+name = "nt-bench"
+description = "Criterion micro-benchmarks and macro harness."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+storage-bench-counters = ["nt-storage/bench-counters"]
+udp-bench-counters = ["nt-net/bench-counters"]
+
+[dependencies]
+clap.workspace = true
+nt-bencode.workspace = true
+nt-hash.workspace = true
+nt-metainfo.workspace = true
+nt-session.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+nt-api.workspace = true
+nt-storage.workspace = true
+nt-resume.workspace = true
+nt-tracker.workspace = true
+nt-webseed.workspace = true
+nt-dht.workspace = true
+bytes.workspace = true
+criterion.workspace = true
+nt-core.workspace = true
+nt-net.workspace = true
+nt-picker.workspace = true
+nt-utp.workspace = true
+nt-wire.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["resource"] }
+
+[[bin]]
+name = "nt-harness"
+path = "src/main.rs"
+
+[[bench]]
+name = "core"
+harness = false
+
+[[bench]]
+name = "engine"
+harness = false
+
+[[bench]]
+name = "slow_tail"
+harness = false
+
+[[bench]]
+name = "bandwidth"
+harness = false
+
+[[bench]]
+name = "deadline"
+harness = false
+
+[[bench]]
+name = "choker"
+harness = false
+
+
+[[bench]]
+name = "queue"
+harness = false
+
+[[bench]]
+name = "udp"
+harness = false
+
+[[bench]]
+name = "utp"
+path = "benches/utp/benchmark.rs"
+harness = false
+
+[[bench]]
+name = "utp_delayed_ack"
+harness = false
+
+[[bench]]
+name = "utp_loopback"
+harness = false
+required-features = ["udp-bench-counters"]
+
+[[bench]]
+name = "connect"
+harness = false
+
+[[bench]]
+name = "dht_driver"
+harness = false
+
+[[bench]]
+name = "tracker_scheduler"
+harness = false
+
+[[bench]]
+name = "resume"
+harness = false
+
+[[bench]]
+name = "dht"
+harness = false
+
+[[bench]]
+name = "rc4"
+harness = false
+
+[[bench]]
+name = "storage_read"
+harness = false
+
+[[bench]]
+name = "torrent_creation"
+harness = false
+
+[[bench]]
+name = "snapshot_diff"
+harness = false
+
+[[bench]]
+name = "v2_verification"
+harness = false
+
+[[bench]]
+name = "webseed_planner"
+harness = false
+
+[[bench]]
+name = "short_pieces"
+harness = false
+
+[[bench]]
+name = "interest"
+harness = false
+
+
+[[bench]]
+name = "peer_commands"
+harness = false
+
+[[bench]]
+name = "check_reads"
+harness = false
+
+[[bench]]
+name = "peer_delivery"
+harness = false
+
+[[bench]]
+name = "session_throughput"
+harness = false
+
+[[bench]]
+name = "bound_storage"
+harness = false
+
+[[bench]]
+name = "check_storage"
+harness = false
+
+[[bench]]
+name = "check_pipeline"
+harness = false
+
+[[bench]]
+name = "ipfilter"
+harness = false
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "upload_read_ahead"
+harness = false
+
+[[bench]]
+name = "idle_torrents"
+harness = false

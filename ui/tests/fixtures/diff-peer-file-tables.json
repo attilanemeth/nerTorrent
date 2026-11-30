@@ -1,0 +1,327 @@
+{
+  "prev": {
+    "version": "7",
+    "session": {
+      "download_rate": 0,
+      "upload_rate": 0,
+      "downloaded": 0,
+      "uploaded": 0,
+      "torrent_count": 0,
+      "active_torrents": 0,
+      "paused_torrents": 0,
+      "peer_count": 0,
+      "dht_nodes_good": 0,
+      "dht_nodes_questionable": 0,
+      "alerts_dropped": 0,
+      "memory": {
+        "store_reserved_bytes": 0,
+        "store_limit_bytes": 0,
+        "piece_buffer_bytes": 0,
+        "spill_buffer_bytes": 0,
+        "hash_job_bytes": 0,
+        "peer_read_capacity_bytes": 0,
+        "peer_write_pending_bytes": 0,
+        "dht_table_bytes": 0,
+        "pex_queue_bytes": 0,
+        "upload_read_cache_bytes": 0,
+        "udp_receive_slab_bytes": 0,
+        "alert_queue_len": 0,
+        "alert_queue_bytes": 0
+      }
+    },
+    "torrents": {
+      "9007199254740993": {
+        "row": {
+          "id": "9007199254740993",
+          "name": "Details",
+          "save_path": "/downloads",
+          "state": "downloading",
+          "progress": 0,
+          "download_rate": 0,
+          "upload_rate": 0,
+          "downloaded": 0,
+          "uploaded": 0,
+          "peers": 0,
+          "seeds": 0,
+          "pieces_have": 0,
+          "pieces_total": 0,
+          "verified_bytes": 0,
+          "total_bytes": 0,
+          "auto_managed": false,
+          "sequential": false,
+          "info_hash": "",
+          "total_uploaded": 0,
+          "total_downloaded": 0,
+          "active_secs": 0,
+          "seeding_secs": 0,
+          "labels": [],
+          "eta_secs": null,
+          "ratio_milli": null,
+          "error": null,
+          "queue_position": null,
+          "added_at": null,
+          "completed_at": null
+        },
+        "peers": {
+          "1": {
+            "addr": "192.0.2.1:6881",
+            "flags": {
+              "incoming": false,
+              "peer_choking": false,
+              "peer_interested": false,
+              "am_choking": false,
+              "am_interested": false,
+              "snubbed": false,
+              "seed": false,
+              "optimistic": false,
+              "endgame": false,
+              "upload_only": false,
+              "holepunched": false
+            },
+            "download_rate": 8192,
+            "upload_rate": 0,
+            "transport": "tcp",
+            "encryption": "plaintext",
+            "client": "nertorrent",
+            "progress": 1000000
+          },
+          "2": {
+            "addr": "192.0.2.1:6881",
+            "flags": {
+              "incoming": false,
+              "peer_choking": false,
+              "peer_interested": false,
+              "am_choking": false,
+              "am_interested": false,
+              "snubbed": false,
+              "seed": false,
+              "optimistic": false,
+              "endgame": false,
+              "upload_only": false,
+              "holepunched": false
+            },
+            "download_rate": 8192,
+            "upload_rate": 0,
+            "transport": "tcp",
+            "encryption": "plaintext",
+            "client": "nertorrent",
+            "progress": 1000000
+          }
+        },
+        "files": {
+          "0": {
+            "path": "image.iso",
+            "size": 16384,
+            "progress": 0,
+            "priority": "normal"
+          },
+          "1": {
+            "path": "image.iso",
+            "size": 16384,
+            "progress": 0,
+            "priority": "normal"
+          }
+        }
+      }
+    }
+  },
+  "changes": {
+    "base_version": "7",
+    "version": "8",
+    "torrents": {
+      "9007199254740993": {
+        "changed": {
+          "peers": {
+            "1": {
+              "changed": {
+                "flags": {
+                  "incoming": false,
+                  "peer_choking": false,
+                  "peer_interested": false,
+                  "am_choking": false,
+                  "am_interested": false,
+                  "snubbed": false,
+                  "seed": true,
+                  "optimistic": false,
+                  "endgame": false,
+                  "upload_only": false,
+                  "holepunched": false
+                },
+                "download_rate": 0,
+                "client": null
+              }
+            },
+            "2": "removed",
+            "3": {
+              "added": {
+                "addr": "[2001:db8::1]:6881",
+                "flags": {
+                  "incoming": false,
+                  "peer_choking": false,
+                  "peer_interested": false,
+                  "am_choking": false,
+                  "am_interested": false,
+                  "snubbed": false,
+                  "seed": false,
+                  "optimistic": false,
+                  "endgame": false,
+                  "upload_only": false,
+                  "holepunched": false
+                },
+                "download_rate": 8192,
+                "upload_rate": 0,
+                "transport": "tcp",
+                "encryption": "plaintext",
+                "client": "nertorrent",
+                "progress": 1000000
+              }
+            }
+          },
+          "files": {
+            "0": {
+              "changed": {
+                "progress": 1000000,
+                "priority": "high"
+              }
+            },
+            "1": "removed",
+            "2": {
+              "added": {
+                "path": "readme.txt",
+                "size": 16384,
+                "progress": 0,
+                "priority": "normal"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "next": {
+    "version": "8",
+    "session": {
+      "download_rate": 0,
+      "upload_rate": 0,
+      "downloaded": 0,
+      "uploaded": 0,
+      "torrent_count": 0,
+      "active_torrents": 0,
+      "paused_torrents": 0,
+      "peer_count": 0,
+      "dht_nodes_good": 0,
+      "dht_nodes_questionable": 0,
+      "alerts_dropped": 0,
+      "memory": {
+        "store_reserved_bytes": 0,
+        "store_limit_bytes": 0,
+        "piece_buffer_bytes": 0,
+        "spill_buffer_bytes": 0,
+        "hash_job_bytes": 0,
+        "peer_read_capacity_bytes": 0,
+        "peer_write_pending_bytes": 0,
+        "dht_table_bytes": 0,
+        "pex_queue_bytes": 0,
+        "upload_read_cache_bytes": 0,
+        "udp_receive_slab_bytes": 0,
+        "alert_queue_len": 0,
+        "alert_queue_bytes": 0
+      }
+    },
+    "torrents": {
+      "9007199254740993": {
+        "row": {
+          "id": "9007199254740993",
+          "name": "Details",
+          "save_path": "/downloads",
+          "state": "downloading",
+          "progress": 0,
+          "download_rate": 0,
+          "upload_rate": 0,
+          "downloaded": 0,
+          "uploaded": 0,
+          "peers": 0,
+          "seeds": 0,
+          "pieces_have": 0,
+          "pieces_total": 0,
+          "verified_bytes": 0,
+          "total_bytes": 0,
+          "auto_managed": false,
+          "sequential": false,
+          "info_hash": "",
+          "total_uploaded": 0,
+          "total_downloaded": 0,
+          "active_secs": 0,
+          "seeding_secs": 0,
+          "labels": [],
+          "eta_secs": null,
+          "ratio_milli": null,
+          "error": null,
+          "queue_position": null,
+          "added_at": null,
+          "completed_at": null
+        },
+        "peers": {
+          "1": {
+            "addr": "192.0.2.1:6881",
+            "flags": {
+              "incoming": false,
+              "peer_choking": false,
+              "peer_interested": false,
+              "am_choking": false,
+              "am_interested": false,
+              "snubbed": false,
+              "seed": true,
+              "optimistic": false,
+              "endgame": false,
+              "upload_only": false,
+              "holepunched": false
+            },
+            "download_rate": 0,
+            "upload_rate": 0,
+            "transport": "tcp",
+            "encryption": "plaintext",
+            "client": null,
+            "progress": 1000000
+          },
+          "3": {
+            "addr": "[2001:db8::1]:6881",
+            "flags": {
+              "incoming": false,
+              "peer_choking": false,
+              "peer_interested": false,
+              "am_choking": false,
+              "am_interested": false,
+              "snubbed": false,
+              "seed": false,
+              "optimistic": false,
+              "endgame": false,
+              "upload_only": false,
+              "holepunched": false
+            },
+            "download_rate": 8192,
+            "upload_rate": 0,
+            "transport": "tcp",
+            "encryption": "plaintext",
+            "client": "nertorrent",
+            "progress": 1000000
+          }
+        },
+        "files": {
+          "0": {
+            "path": "image.iso",
+            "size": 16384,
+            "progress": 1000000,
+            "priority": "high"
+          },
+          "2": {
+            "path": "readme.txt",
+            "size": 16384,
+            "progress": 0,
+            "priority": "normal"
+          }
+        }
+      }
+    }
+  }
+}

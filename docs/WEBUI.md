@@ -1,0 +1,264 @@
+# Web UI
+
+Status: Web UI implemented (W1–W10, §8). Desktop Remote access backend implemented (R1, §6).
+Binding for implementers once approved; the coordinator amends it when a task finds a problem.
+
+Goal: control nertorrent from a browser (another computer, a phone, a NAS without a screen).
+It is the same app as the desktop UI, not a separate "dashboard": the same table, the same
+detail pane, the same tokens (`apps/nertorrent-desktop/DESIGN.md`).
+
+## 1. Decisions
+
+| # | Decision | Why |
+|---|---|---|
+| D1 | The web UI is served by **`ntd`**, on the same port and with the same credentials as its Transmission RPC (`/transmission/rpc` stays as it is). | `ntd` already runs the engine headless and has the HTTP server, Basic auth, throttle and host guard. One port, one password, one firewall rule. |
+| D2 | The HTTP part lives in a new library crate **`apps/nt-web`** (lib `ntweb`), not inside `ntd`. | The desktop Remote access switch mounts the same web service. Both hosts share the HTTP listener and save-path validation. |
+| D3 | The web UI talks a **native JSON API** (`/api/v1`) built on the `nt-api` serde types, not Transmission RPC. | Transmission RPC has no sampled peer/file tables, peer flags, sequential mode, symlink counts or snapshot diffs; mapping our model into it and back loses data. Remote apps keep using the Transmission RPC. |
+| D4 | The API mirrors the desktop app's Tauri commands **one to one** (same names, same arguments). Their bodies move into a shared crate **`apps/nt-ops`** that both the Tauri commands and the HTTP handlers call. | One implementation of every action; the front end only swaps its transport. |
+| D5 | **One UI source tree** at `ui/` (moved from `apps/nertorrent-desktop/ui`). `ui/api.js` picks the transport at startup (Tauri IPC or HTTP), and `ctx.caps` hides what a browser cannot do. Still vanilla JS + CSS, no bundler, no npm runtime dependency. | No second front end to keep in sync; every UI feature lands in both apps. |
+| D6 | Live updates over **Server-Sent Events**: one full `Snapshot` on connect, then `nt_api::diff::Changes` once a second. The diff is computed once per tick and shared by all clients. | `nt-api` was designed for this (`diff`/`apply`). SSE is plain HTTP, reconnects by itself and needs no extra crate; a full snapshot per second is roughly half a megabyte at 1,000 torrents (estimate), too much for a phone. |
+| D7 | Static files are **embedded in the `ntd` binary** (`include_bytes!`), so a single binary is the whole deployment. | Same as the daemon's "one binary" goal; nothing to install next to it. |
+| D8 | **No TLS in v1.** Use it on a LAN, over Tailscale/WireGuard, or behind a reverse proxy (Caddy, nginx) for TLS. Optional built-in TLS (rustls, user-provided certificate) is phase 2. | The RPC already has the same exposure; built-in TLS needs certificate handling we can add later without changing the API. |
+
+## 2. Crates and files
+
+```
+ui/                         shared front end (moved from apps/nertorrent-desktop/ui)
+├─ index.html, style.css    unchanged layout and tokens
+├─ api.js                   transport: tauri | http; ctx.caps
+├─ transport-http.js        fetch + SSE client, applyChanges (JS port of nt_api::diff::apply)
+├─ login.html, login.js     web only
+└─ …                        main.js, detail.js, sheets.js, menu.js, util.js, icons.js
+apps/nt-ops/                lib: engine operations without a transport (deps: nt-api, nt-engine, serde)
+apps/nt-web/                lib: HTTP API, SSE, sessions, embedded ui/ (deps: nt-ops, hyper, …)
+apps/ntd/                   mounts nt-web next to the Transmission RPC
+apps/nertorrent-desktop/    Tauri commands become thin wrappers over nt-ops; frontendDist = ../../ui
+```
+
+`nt-ops` and `nt-web` depend only on `nt-api` and `nt-engine` among engine crates, like the
+apps. No engine change is planned. If a task needs one, the public-API docs rule in `CONTRIBUTING.md`
+applies (rustdoc, `docs/ENGINE_API.md`, `examples/embed.rs`, `ARCHITECTURE.md`).
+
+New dependencies: none expected (hyper, hyper-util, http-body-util, serde_json, base64, rand,
+tokio are already in the workspace). SSE is written by hand (a `text/event-stream` body).
+
+## 3. HTTP API (`/api/v1`)
+
+All JSON, UTF-8. Errors: HTTP 4xx/5xx with `{"error": "<message>"}`; engine errors become 422
+with the engine's message.
+
+| Method, path | Body / query | Reply |
+|---|---|---|
+| `GET /api/v1/info` | | `{version, platform, caps, auth_required, logged_in, update}` |
+| `POST /api/v1/login` | `{username, password}` | 204 + session cookie; 401 on failure (shares the RPC failure throttle) |
+| `POST /api/v1/logout` | | 204, session dropped |
+| `GET /api/v1/events` | | SSE stream, see §4 |
+| `POST /api/v1/cmd/<name>` | the command's arguments, exactly as the desktop UI passes them to `invoke` | the command's result as JSON (`null` for `()`) |
+| `POST /api/v1/torrents` | raw `.torrent` bytes (`application/x-bittorrent`), query `save_path`, `paused`, `labels` | `{id}`; body limit 32 MiB, checked before reading |
+| `GET /api/v1/torrents/<id>/torrent` | | the `.torrent` file (`Content-Disposition: attachment`), replaces the desktop "Save .torrent…" |
+| `GET /`, `/login`, static files | | embedded `ui/` files |
+
+`<name>` is a fixed allow-list (unknown → 404). v1 list, same names as today's Tauri commands:
+`get_snapshot, get_detail, get_torrent_settings, add_magnet, pause, resume, remove, recheck,
+force_reannounce, move_storage, set_sequential, set_auto_managed, queue_move,
+set_torrent_limits, set_seeding_goals, clear_seeding_goals, set_file_priorities, magnet_uri`,
+`set_labels` (new, added in W8 to both apps) plus web-only `get_session_settings, set_session_settings` (download dir, global
+speed limits, queue sizes, default seeding goals: what `session-set` changes today, persisted
+in `ntd.json` for the daemon and `settings.json` for the desktop host. `get_session_settings` also returns the read-only effective `allowed_dirs`,
+which the UI offers first in its folder suggestions). Desktop-only and not exposed: `reveal, save_torrent, create_torrent_cmd,
+cancel_create, take_pending, restart_engine, get_settings, set_settings, add_torrent_file`
+(a server path), `get_app_info, get_remote_access, set_remote_access`.
+
+`get_detail` returns up to 2,000 rows in `parts.files` when the file table is requested.
+The reply includes `files_total` so clients can report how many additional files the torrent contains.
+
+**Torrent settings.** `set_torrent_limits` changes a direction when `setDownload` or
+`setUpload` is true. The corresponding value uses KiB/s, and null removes that cap.
+`set_seeding_goals` applies the supplied fields from `goals`. Omitted fields keep their
+effective values, and a null threshold disables that threshold. Use `clear_seeding_goals`
+to follow the session defaults again.
+
+**Paths.** Every save path a client sends (`add_magnet`, upload `save_path`, `move_storage`,
+`set_session_settings.download_dir`) must be absolute. The normalized path must match a
+configured allowed directory or its canonical form before the server resolves the requested
+path and checks its longest existing prefix for symlink escapes. The daemon reads
+`[web] allowed_dirs` and the desktop reads `remote_access.allowed_dirs` (default:
+`[download_dir]`). A rejected path returns 403. The same validation applies to Transmission
+RPC save paths. The web UI never lists server directories in v1. The
+folder field is a text input with a datalist of the allowed dirs and recent save paths.
+
+The `update` field contains `{version, url}` when the daemon has found a newer release.
+It is `null` before a check, after a check with no usable result, when checks are
+disabled, and for unauthenticated clients. The desktop Remote access server supplies
+`null`.
+
+## 4. Event stream
+
+```
+event: snapshot   data: {"snapshot": Snapshot, "status": EngineStatus}     on connect / resync
+event: changes    data: {"changes": Changes, "status": EngineStatus}       once a second, only when the version moved
+event: toast      data: {"message": "...", "error": true}                  removal failures, tracker rejections (same rules as desktop)
+event: release-update   data: {"version": "...", "url": "..."} or null     current state on connect and on change (ntd with checks enabled)
+: ping                                                                      every 15 s
+```
+
+- One task in `nt-web` ticks once a second (like the desktop `push_snapshots`), drains alerts,
+  diffs against the previous snapshot and publishes into a `tokio::sync::broadcast` of
+  capacity 8. A client that lags (`RecvError::Lagged`) gets a fresh `snapshot` event: bounded
+  memory per client, never an unbounded queue.
+- The ticker and the alert drain run only while at least one client is connected; `ntd`
+  remains the only alert consumer otherwise (the Transmission RPC does not read alerts).
+- At most 16 event streams per process; more → 503.
+- The release notice uses the daemon's latest result independently of torrent changes.
+  Browser users can open the GitHub release page in a new tab or dismiss the version
+  for the life of the page. The Tauri app has no release notice.
+- Cookie-authenticated streams check the session before sending any update or ping and
+  close after logout, expiry or eviction. Stream traffic does not refresh the idle deadline.
+- The client keeps the last snapshot, applies `changes` with `applyChanges`; if
+  `base_version` does not match it closes and reconnects (gets a full snapshot).
+- `applyChanges` gets golden tests: a Rust test writes `(prev, changes, next)` triples from
+  `nt_api::diff` into `ui/tests/fixtures/`, and a `node --test` script checks the JS result.
+
+## 5. Security
+
+Threat model: `ntd` may listen on the LAN (Attila's Mac does, for Sonarr in Docker). Anyone on
+the network can reach the port; a malicious web page in the user's own browser can try CSRF or
+DNS rebinding.
+
+- **Login.** The daemon shares `[rpc]` credentials. The desktop uses its own username and a
+  salted password verifier. The browser login form supports logout without a Basic-auth popup.
+  Both hosts use constant-time credential checks and the per-IP failure throttle
+  (10 per minute → 403 for a minute).
+- **Session cookie.** `nt_session=<32 random bytes, base64url>`; `HttpOnly; SameSite=Strict;
+  Path=/`; `Secure` when `[web] secure_cookie = true` (set it behind a TLS proxy). Sessions
+  live in a bounded in-memory map (64 entries, oldest evicted), expire after
+  `[web] session_idle_days` (default 7) without use, and all die on restart. Changing the
+  password in the config and restarting logs everyone out.
+- **Scripts.** `/api/v1` also accepts `Authorization: Basic` (curl, Home Assistant).
+- **CSRF.** Every non-GET API request must carry `X-NT-Request: 1` (a custom header cannot be
+  sent cross-origin without a CORS preflight, and we never answer preflights), and if an
+  `Origin` header is present it must match the `Host`. Plus `SameSite=Strict`.
+- **DNS rebinding.** When auth is off (loopback only by the existing rule), the existing host
+  guard applies to every web path, not just the RPC.
+- **Headers on every response:** `Content-Security-Policy: default-src 'none'; script-src
+  'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self';
+  frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Content-Type-Options:
+  nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` on API replies. The UI
+  therefore uses no inline scripts and no `style="…"` attributes (the few in `detail.js` and
+  `sheets.js` move to classes or `element.style`, which CSP allows).
+- **Input.** Command arguments deserialize into typed structs (`deny_unknown_fields`), so a
+  bad body is a 400, never a panic. Magnet and `.torrent` parsing is the engine's (already
+  fuzzed targets). Uploads are limited to 32 MiB and command JSON to 1 MiB. Login bodies are
+  limited to 4 KiB and must arrive within 10 seconds. Native batches accept at most 10,000
+  torrent IDs per request and process each distinct ID in order of first appearance.
+- **No server paths are read for the client.** No URL fetch on the client's behalf, no file
+  listing, no "add from path".
+- **Warning in the log** at start when the bind is not loopback and `secure_cookie` is off:
+  "web UI on <addr> without TLS: use it only on a trusted network or behind a TLS proxy".
+
+Config (`ntd.toml`):
+
+```toml
+[rpc]
+enabled = true              # new: false turns the Transmission RPC off (web UI only)
+
+[web]
+enabled = true              # serve the web UI and /api/v1 on the [rpc] bind
+allowed_dirs = []           # empty = [download_dir]; save paths must be inside one of these
+secure_cookie = false       # true behind an HTTPS reverse proxy
+session_idle_days = 7
+
+[update]
+check = true                # false or NTD_UPDATE_CHECK=0 disables checks
+interval_hours = 24
+```
+
+## 6. v1 feature scope
+
+In v1 (works in both apps unless noted):
+
+- Torrent table: the desktop columns, plus **Labels**; sort, multi-select, keyboard, context
+  menu, empty state. **Filter bar** above the table: state (All, Downloading, Seeding, Paused,
+  Error) + label + name search. Filtering is new for the desktop app too.
+- Toolbar: Add File (web: file picker, upload), Add Magnet, Pause, Resume, Remove (with
+  "delete files"), Settings. Drop `.torrent` files on the page; paste a magnet link.
+- Context menu: Recheck, Reannounce, Queue (top/up/down/bottom), Sequential, Limits…,
+  Seeding Goals…, Move…, Labels…, Copy Magnet Link, Save .torrent (web: download).
+- Detail pane: General, Peers, Trackers, Files (priorities), as on the desktop.
+- Status bar: counts, totals, rates; web: a small "disconnected, retrying" state.
+- Settings (web): download dir, global speed limits, queue sizes, default seeding goals,
+  appearance (System/Light/Dark, stored in `localStorage`), Log out.
+- Phone layout (≤ 640 px wide), see §7.
+
+Not in v1: creating torrents, engine settings that need a restart (port, DHT, …), a server
+folder browser, RSS, streaming / "watch while downloading", multiple users, built-in TLS,
+a PWA manifest.
+
+### Desktop Remote access
+
+The desktop backend serves the embedded UI and native API on the desktop engine. The
+`remote_access` block in `settings.json` defaults to disabled, port `9092`, username `admin`,
+and loopback IPv4 (`127.0.0.1`). Enabling it requires a password. The file stores a salted
+password verifier and is written with mode `0600` on Unix. An empty `allowed_dirs` list uses
+the current download directory. With `allow_lan` enabled, it listens on `0.0.0.0` using plain
+HTTP and logs a warning. Port `0` requests an OS-assigned port.
+
+Tauri `get_remote_access` reports `enabled`, `port`, `allowLan`, `username`, `passwordSet`,
+`allowedDirs`, `running`, `urls`, and `error`. The URLs show the bound port while the server is
+running and include each non-loopback IPv4 address in LAN mode. Tauri `set_remote_access`
+takes a flat object with `enabled`, `port`, `allowLan`, `username`, optional `password`, and
+`allowedDirs`, and returns the same status. Omitted or null passwords keep the current
+verifier. The empty string clears it when disabling remote access. Bind failures are reported
+in `error`, and saving again can retry the bind. Changes to the bind or credentials and engine
+restarts recreate the listener and its browser sessions.
+
+The embedded browser’s session settings use the same persistence and live engine commands as
+desktop Settings. Browser speed limits use kB/s and are rounded to the nearest KiB/s for the
+desktop settings. Seeding time is shown in whole minutes. Saving an unchanged displayed value
+preserves the native setting.
+
+## 7. Look
+
+It must look like the desktop app, which looks like a native utility (Transmission-like), not
+like a SaaS dashboard.
+
+- Same tokens, font stack, sizes and Lucide icons as `DESIGN.md`. Light/dark follow the system,
+  overridable. Favicon: the app icon (`32x32.png`, embedded).
+- In a desktop browser the page **is** the window: toolbar at the top, table, detail pane,
+  status bar; no header bar with a logo, no sidebar navigation, no cards, no gradients, no
+  shadows except on menus and sheets, no emoji, no illustration in the empty state.
+- **Login page:** the canvas colour, a 320 px panel centred near the top: app icon 32 px,
+  "nertorrent" 15 px/600, Username, Password, one accent **Log in** button; an inline error
+  under the field on failure. Nothing else.
+- **Phone (≤ 640 px):** the toolbar keeps Add (one button, menu: File / Magnet), Pause,
+  Resume, and an overflow menu. The table becomes a list: each row 56 px, two lines (name;
+  state dot + state, progress bar, ↓/↑ rates), full-width hairlines, selection by long-press,
+  tap opens the detail as a full-screen page with a back button and the same tabs. Sheets
+  become full-width bottom-aligned panels. Touch targets ≥ 44 px. The status bar stays.
+- Screenshots (light, dark, phone) are reviewed before the UI PRs merge.
+
+## 8. Tasks
+
+The work is split into small pull requests, one per crate or feature (W0 to W10), landed in dependency order. The web UI is complete; see `docs/ROADMAP.md` for current work.
+
+## 9. Phase 2 (not planned yet)
+
+Built-in TLS, a server folder browser restricted to `allowed_dirs`, a PWA manifest,
+Transmission RPC phase 2 fields, and streaming.
+
+## 10. Deviations from the design
+
+Differences between the design above and what shipped:
+
+- `get_session_settings` and `set_session_settings` use flat snake_case fields: `download_dir`,
+  `speed_limit_down`, `speed_limit_down_enabled`, `speed_limit_up`, `speed_limit_up_enabled`,
+  queue sizes with `*_enabled` flags, `seed_ratio_limit`, `seed_ratio_limited`,
+  `idle_seeding_limit`, `idle_seeding_limit_enabled`. Speed limits are in kB/s (1000 bytes per
+  second) and the idle seeding limit is in minutes. `get_session_settings` also returns the
+  read-only `allowed_dirs`.
+- The filter bar also has a Labels filter, next to state and name search.
+- Label edits on a multi-selection are deltas: only the labels the user added or removed change,
+  and a label that only some of the selected torrents have is shown as "label (n of m)".
+- Save .torrent is a plain download link to `GET /api/v1/torrents/<id>/torrent`.
+- The event stream sends at most 4 toasts per tick, followed by one "N more notices not shown."
+  toast when more were pending.

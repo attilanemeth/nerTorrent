@@ -1,0 +1,348 @@
+# cargo-fuzz targets. Separate workspace; run with `cargo +nightly fuzz run <target>`.
+# Every parser of untrusted bytes gets a target here (AGENTS.md).
+[package]
+name = "nt-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+nt-webseed = { path = "../crates/nt-webseed" }
+bytes = "1.12"
+url = "2.5"
+libfuzzer-sys = "0.4"
+nt-portmap = { path = "../crates/nt-portmap" }
+nt-bencode = { path = "../crates/nt-bencode" }
+nt-core = { path = "../crates/nt-core" }
+nt-dht = { path = "../crates/nt-dht" }
+nt-metainfo = { path = "../crates/nt-metainfo" }
+nt-net = { path = "../crates/nt-net" }
+nt-wire = { path = "../crates/nt-wire" }
+nt-tracker = { path = "../crates/nt-tracker" }
+nt-utp = { path = "../crates/nt-utp" }
+nt-resume = { path = "../crates/nt-resume" }
+nt-storage = { path = "../crates/nt-storage" }
+nt-api = { path = "../crates/nt-api" }
+nt-engine = { path = "../crates/nt-engine" }
+nt-session = { path = "../crates/nt-session" }
+nt-web = { path = "../apps/nt-web" }
+ntd = { path = "../apps/ntd" }
+hyper = { version = "1.13", default-features = false }
+http-body-util = "0.1.5"
+tokio = { version = "1.54", features = ["rt", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tempfile = "3"
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "bencode"
+path = "fuzz_targets/bencode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metainfo"
+path = "fuzz_targets/metainfo.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "magnet"
+path = "fuzz_targets/magnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracker_http"
+path = "fuzz_targets/tracker_http.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tracker_udp"
+path = "fuzz_targets/tracker_udp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mse"
+path = "fuzz_targets/mse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dht"
+path = "fuzz_targets/dht.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "utp"
+path = "fuzz_targets/utp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ut_metadata"
+path = "fuzz_targets/ut_metadata.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pex"
+path = "fuzz_targets/pex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "portmap"
+path = "fuzz_targets/portmap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2hash"
+path = "fuzz_targets/v2hash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2hash_server"
+path = "fuzz_targets/v2hash_server.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2hash_fetcher"
+path = "fuzz_targets/v2hash_fetcher.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2hash_roundtrip"
+path = "fuzz_targets/v2hash_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "holepunch"
+path = "fuzz_targets/holepunch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udp_mux"
+path = "fuzz_targets/udp_mux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "resume"
+path = "fuzz_targets/resume.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "storage_owned_links"
+path = "fuzz_targets/storage_owned_links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webseed_response"
+path = "fuzz_targets/webseed_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "httpseed_response"
+path = "fuzz_targets/httpseed_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "webseed_body"
+path = "fuzz_targets/webseed_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dht_state"
+path = "fuzz_targets/dht_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "portmap_http_framer"
+path = "fuzz_targets/portmap_http_framer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lsd"
+path = "fuzz_targets/lsd.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipfilter"
+path = "fuzz_targets/ipfilter.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "socks5"
+path = "fuzz_targets/socks5.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "socks5_udp"
+path = "fuzz_targets/socks5_udp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_proxy"
+path = "fuzz_targets/http_proxy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dht_dual"
+path = "fuzz_targets/dht_dual.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_handshake"
+path = "fuzz_targets/peer_handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_extensions"
+path = "fuzz_targets/peer_extensions.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bitfield"
+path = "fuzz_targets/bitfield.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "metainfo_verified"
+path = "fuzz_targets/metainfo_verified.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "piece_layers"
+path = "fuzz_targets/piece_layers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "queue_state"
+path = "fuzz_targets/queue_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cli_manifest"
+path = "fuzz_targets/cli_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "app_state_json"
+path = "fuzz_targets/app_state_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parts_index"
+path = "fuzz_targets/parts_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ntd_http_input"
+path = "fuzz_targets/ntd_http_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nt_web_http_input"
+path = "fuzz_targets/nt_web_http_input.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ntd_release_response"
+path = "fuzz_targets/ntd_release_response.rs"
+test = false
+doc = false
+bench = false

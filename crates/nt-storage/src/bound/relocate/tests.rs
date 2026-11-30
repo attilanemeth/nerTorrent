@@ -1,0 +1,379 @@
+mod rollback;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use nt_core::PieceIndex;
+
+use super::{HOOK, Hook, Step, TEMP_PREFIX};
+use crate::bound::{BoundFilePool, BoundFileStorage, PreparedLayout, SaveDirectory};
+use crate::{LayoutFile, Storage, StorageLayout};
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    old: PathBuf,
+    new: PathBuf,
+    layout: StorageLayout,
+    pool: Arc<BoundFilePool>,
+}
+
+impl Fixture {
+    fn new(files: Vec<LayoutFile>) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old");
+        let new = temp.path().join("new");
+        fs::create_dir(&old).unwrap();
+        fs::create_dir(&new).unwrap();
+        Self {
+            _temp: temp,
+            old,
+            new,
+            layout: StorageLayout::new(files, 16).unwrap(),
+            pool: Arc::new(BoundFilePool::default()),
+        }
+    }
+
+    fn prepare(&self, path: &Path) -> PreparedLayout {
+        self.layout
+            .clone()
+            .output_path_keys_in(&SaveDirectory::open(path).unwrap())
+            .unwrap()
+    }
+
+    fn source(&self) -> BoundFileStorage {
+        BoundFileStorage::new(self.prepare(&self.old), Arc::clone(&self.pool))
+    }
+
+    fn destination(&self) -> PreparedLayout {
+        self.prepare(&self.new)
+    }
+}
+
+fn payload(path: &str) -> LayoutFile {
+    LayoutFile {
+        path: path.into(),
+        length: 4,
+        pad: false,
+    }
+}
+
+struct TestHook;
+
+impl TestHook {
+    fn install(hook: impl FnMut(Step) -> std::io::Result<()> + 'static) -> Self {
+        HOOK.with_borrow_mut(|slot| {
+            assert!(slot.is_none());
+            *slot = Some(Box::new(hook) as Hook);
+        });
+        Self
+    }
+}
+
+impl Drop for TestHook {
+    fn drop(&mut self) {
+        HOOK.with_borrow_mut(|slot| *slot = None);
+    }
+}
+
+#[test]
+fn rename_nested_files_closes_handles_and_prunes_only_created_empty_directories() {
+    let fixture = Fixture::new(vec![
+        payload("created/deeper/a"),
+        payload("existing/b"),
+        payload("kept/c"),
+        payload("absent/d"),
+        LayoutFile {
+            pad: true,
+            ..payload("padding")
+        },
+    ]);
+    fs::create_dir(fixture.old.join("existing")).unwrap();
+    fs::write(fixture.old.join("padding"), b"skip").unwrap();
+    let storage = fixture.source();
+    storage
+        .write(PieceIndex(0), 0, &[Bytes::from_static(b"aaaabbbbcccc")])
+        .unwrap();
+    fs::write(fixture.old.join("kept/unrelated"), b"keep").unwrap();
+    assert!(fixture.pool.open_files() > 0);
+
+    let source_id = fixture
+        .prepare(&fixture.old)
+        .keys()
+        .next()
+        .unwrap()
+        .file_identity();
+    let destination = fixture.destination();
+    let moved = storage.relocate(&destination.root, &destination).unwrap();
+
+    assert_eq!(fixture.pool.open_files(), 0);
+    assert_eq!(moved.keys().count(), 4);
+    assert_eq!(moved.keys().next().unwrap().file_identity(), source_id);
+    assert_eq!(
+        destination.keys().next().unwrap().file_identity(),
+        source_id
+    );
+    assert!(!fixture.old.join("created").exists());
+    assert!(fixture.old.join("existing").is_dir());
+    assert!(fixture.old.is_dir());
+    assert_eq!(
+        fs::read(fixture.old.join("kept/unrelated")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(fs::read(fixture.old.join("padding")).unwrap(), b"skip");
+    for name in ["created/deeper/a", "existing/b", "kept/c"] {
+        assert!(!fixture.old.join(name).exists());
+    }
+    for name in ["absent", "padding"] {
+        assert!(!fixture.new.join(name).exists());
+    }
+
+    let moved = BoundFileStorage::new(moved, Arc::clone(&fixture.pool));
+    assert_eq!(
+        moved.read(PieceIndex(0), 0, 12).unwrap(),
+        b"aaaabbbbcccc"[..]
+    );
+
+    let third = fixture.new.with_file_name("third");
+    let third_layout = fixture.prepare(&third);
+    moved.relocate(&third_layout.root, &third_layout).unwrap();
+    assert!(fixture.new.is_dir());
+    assert_eq!(fs::read_dir(&fixture.new).unwrap().count(), 0);
+    assert_eq!(fs::read(third.join("created/deeper/a")).unwrap(), b"aaaa");
+}
+
+#[test]
+fn copy_syncs_file_and_directory_before_publish_and_source_removal() {
+    let fixture = Fixture::new(vec![payload("nested/a")]);
+    let storage = fixture.source();
+    storage
+        .write(PieceIndex(0), 0, &[Bytes::from_static(b"data")])
+        .unwrap();
+    let original = fixture.old.join("nested/a");
+    let final_path = fixture.new.join("nested/a");
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&steps);
+    let _hook = TestHook::install(move |step| {
+        recorded.lock().unwrap().push(step);
+        match step {
+            Step::RenamePayload => return Err(std::io::ErrorKind::CrossesDevices.into()),
+            Step::FileSynced | Step::StagingSynced => {
+                assert_eq!(fs::read(&original).unwrap(), b"data");
+                assert!(!final_path.exists());
+                let stage = fs::read_dir(final_path.parent().unwrap())
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .find(|entry| entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX))
+                    .unwrap();
+                assert_eq!(fs::read(stage.path()).unwrap(), b"data");
+            }
+            Step::Published | Step::PublicationSynced => {
+                assert_eq!(fs::read(&original).unwrap(), b"data");
+                assert_eq!(fs::read(&final_path).unwrap(), b"data");
+            }
+            Step::SourceRemoved => {
+                assert!(!original.exists());
+                assert_eq!(fs::read(&final_path).unwrap(), b"data");
+            }
+        }
+        Ok(())
+    });
+
+    let old_identity = fixture
+        .prepare(&fixture.old)
+        .keys()
+        .next()
+        .unwrap()
+        .file_identity();
+    let destination = fixture.destination();
+    let moved = storage.relocate(&destination.root, &destination).unwrap();
+    assert_ne!(moved.keys().next().unwrap().file_identity(), old_identity);
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            Step::RenamePayload,
+            Step::FileSynced,
+            Step::StagingSynced,
+            Step::Published,
+            Step::PublicationSynced,
+            Step::SourceRemoved,
+        ]
+    );
+    assert_eq!(fs::read_dir(fixture.new.join("nested")).unwrap().count(), 1);
+}
+
+#[test]
+fn retry_resumes_after_a_partial_move() {
+    let fixture = Fixture::new(vec![
+        payload("nested/a"),
+        payload("nested/b"),
+        payload("nested/c"),
+    ]);
+    let storage = fixture.source();
+    storage
+        .write(PieceIndex(0), 0, &[Bytes::from_static(b"aaaabbbbcccc")])
+        .unwrap();
+    let destination = fixture.destination();
+    {
+        let mut attempts = 0;
+        let _hook = TestHook::install(move |step| {
+            assert_eq!(step, Step::RenamePayload);
+            attempts += 1;
+            if attempts == 2 {
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(())
+        });
+        let error = storage
+            .relocate(&destination.root, &destination)
+            .unwrap_err();
+        assert!(error.to_string().contains("1 file(s) moved"));
+        assert!(error.to_string().contains("injected"));
+    }
+    assert!(!fixture.old.join("nested/a").exists());
+    assert_eq!(fs::read(fixture.new.join("nested/a")).unwrap(), b"aaaa");
+    assert_eq!(fs::read(fixture.old.join("nested/b")).unwrap(), b"bbbb");
+    assert_eq!(fs::read(fixture.old.join("nested/c")).unwrap(), b"cccc");
+
+    storage.relocate(&destination.root, &destination).unwrap();
+    storage.relocate(&destination.root, &destination).unwrap();
+    assert_eq!(fs::read(fixture.new.join("nested/b")).unwrap(), b"bbbb");
+    assert_eq!(fs::read(fixture.new.join("nested/c")).unwrap(), b"cccc");
+    assert_eq!(fs::read_dir(&fixture.old).unwrap().count(), 0);
+}
+
+#[test]
+fn retry_finishes_a_copy_interrupted_after_publication() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    {
+        let _hook = TestHook::install(|step| match step {
+            Step::RenamePayload => Err(std::io::ErrorKind::CrossesDevices.into()),
+            Step::Published => Err(std::io::Error::other("interrupted")),
+            _ => Ok(()),
+        });
+        let error = storage
+            .relocate(&destination.root, &destination)
+            .unwrap_err();
+        assert!(error.to_string().contains("0 file(s) moved"));
+    }
+    assert_eq!(fs::read(fixture.old.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+
+    storage.relocate(&destination.root, &destination).unwrap();
+    assert!(!fixture.old.join("a").exists());
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+}
+
+#[test]
+fn retry_recognizes_a_short_source_that_was_already_copied() {
+    let fixture = Fixture::new(vec![payload("a"), payload("b")]);
+    fs::write(fixture.old.join("a"), b"ab").unwrap();
+    fs::write(fixture.old.join("b"), b"data").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    {
+        let mut attempts = 0;
+        let _hook = TestHook::install(move |step| {
+            if step == Step::RenamePayload {
+                attempts += 1;
+                if attempts == 2 {
+                    return Err(std::io::Error::other("injected"));
+                }
+                return Err(std::io::ErrorKind::CrossesDevices.into());
+            }
+            Ok(())
+        });
+        assert!(storage.relocate(&destination.root, &destination).is_err());
+    }
+    assert!(!fixture.old.join("a").exists());
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"ab");
+    storage.relocate(&destination.root, &destination).unwrap();
+    assert_eq!(fs::read(fixture.new.join("b")).unwrap(), b"data");
+}
+
+#[test]
+fn copy_refuses_to_remove_a_source_that_changed_length() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    let original = fixture.old.join("a");
+    fs::write(&original, b"data").unwrap();
+    let storage = fixture.source();
+    let source_to_change = original.clone();
+    let _hook = TestHook::install(move |step| match step {
+        Step::RenamePayload => Err(std::io::ErrorKind::CrossesDevices.into()),
+        Step::FileSynced => fs::OpenOptions::new()
+            .write(true)
+            .open(&source_to_change)?
+            .set_len(3),
+        _ => panic!("must stop before {step:?}"),
+    });
+    let destination = fixture.destination();
+    assert_eq!(
+        storage
+            .relocate(&destination.root, &destination)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(original).unwrap(), b"dat");
+    assert_eq!(fs::read_dir(&fixture.new).unwrap().count(), 0);
+}
+
+#[test]
+fn existing_different_file_is_never_overwritten() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    fs::write(fixture.new.join("a"), b"else").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let error = storage
+        .relocate(&destination.root, &destination)
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(fixture.old.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"else");
+}
+
+#[test]
+fn no_replace_rename_refuses_a_file_created_after_the_initial_check() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let new_file = fixture.new.join("a");
+    let _hook = TestHook::install(move |step| {
+        assert_eq!(step, Step::RenamePayload);
+        fs::write(&new_file, b"else")
+    });
+    assert_eq!(
+        storage
+            .relocate(&destination.root, &destination)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(fixture.old.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"else");
+}
+
+#[cfg(unix)]
+#[test]
+fn destination_symlink_is_refused_even_after_reservation() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new(vec![payload("nested/a")]);
+    fs::create_dir(fixture.old.join("nested")).unwrap();
+    fs::write(fixture.old.join("nested/a"), b"data").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let unrelated = fixture.new.with_file_name("unrelated");
+    fs::create_dir(&unrelated).unwrap();
+    symlink(&unrelated, fixture.new.join("nested")).unwrap();
+
+    assert!(storage.relocate(&destination.root, &destination).is_err());
+    assert_eq!(fs::read(fixture.old.join("nested/a")).unwrap(), b"data");
+    assert_eq!(fs::read_dir(unrelated).unwrap().count(), 0);
+}

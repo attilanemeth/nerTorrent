@@ -1,0 +1,18 @@
+[package]
+name = "nt-picker"
+description = "Piece picker and block state (sans-IO)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nt-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

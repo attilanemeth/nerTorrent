@@ -1,0 +1,210 @@
+//! `ntd`: headless nertorrent daemon with a Transmission-compatible RPC.
+//!
+//! Starts the engine, applies the saved live settings, serves the RPC and shuts the engine
+//! down cleanly on SIGINT/SIGTERM (Ctrl-C on Windows). See `docs/DAEMON.md`.
+
+#[cfg(target_os = "macos")]
+#[path = "../../shared/macos_startup.rs"]
+mod macos_startup;
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use nt_engine::{Engine, EngineConfig};
+use ntdaemon::config::{self, Config};
+use ntdaemon::http::{self, HttpState};
+use ntdaemon::rpc::{Context, Rpc};
+use ntdaemon::state::{self, LiveSettings};
+use ntdaemon::update;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
+
+/// Headless nertorrent daemon with a Transmission-compatible RPC.
+#[derive(Debug, Parser)]
+#[command(version, about)]
+struct Args {
+    /// Config file (default: the platform config directory, `ntd/ntd.toml`).
+    #[arg(long, short, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Print a commented default config and exit.
+    #[arg(long)]
+    print_default_config: bool,
+    /// Log filter, for example `info` or `ntd=debug,warn`. Overrides `RUST_LOG`.
+    #[arg(long, value_name = "FILTER")]
+    log_level: Option<String>,
+}
+
+fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    let malloc_reexec = macos_startup::enable_malloc_space_efficient();
+
+    let args = Args::parse();
+    if args.print_default_config {
+        print!("{}", config::DEFAULT_CONFIG_TEMPLATE);
+        return ExitCode::SUCCESS;
+    }
+    init_logging(args.log_level.as_deref());
+    #[cfg(target_os = "macos")]
+    if let Err(error) = malloc_reexec {
+        tracing::debug!(%error, "could not enable MallocSpaceEfficient at startup");
+    }
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ntd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn init_logging(level: Option<&str>) {
+    let filter = level
+        .and_then(|l| EnvFilter::try_new(l).ok())
+        .or_else(|| EnvFilter::try_from_default_env().ok())
+        .unwrap_or_else(|| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+fn run(args: &Args) -> Result<(), Box<dyn Error>> {
+    let home = config::home_dir();
+    let (path, required) = match &args.config {
+        Some(path) => (path.clone(), true),
+        None => (
+            config::default_config_path(home.as_deref())
+                .ok_or("no home directory; use --config")?,
+            false,
+        ),
+    };
+    let config = Config::load(&path, required, home.as_deref())?;
+    config.validate(nt_engine::default_state_dir().as_deref())?;
+    config.prepare()?;
+    let live = state::load(&state::path(&config.state_dir))?
+        .unwrap_or_else(|| LiveSettings::initial(&config.engine));
+
+    let engine = Engine::start(EngineConfig {
+        state_dir: config.state_dir.clone(),
+        settings: config.engine.clone(),
+    })
+    .map_err(|e| format!("cannot start the engine: {e}"))?;
+
+    // The engine has its own runtime; this one serves HTTP and checks for releases.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("ntd-http")
+        .enable_all()
+        .build()?;
+    runtime.block_on(daemon(config, Arc::new(engine), live))
+}
+
+async fn daemon(
+    config: Config,
+    engine: Arc<Engine>,
+    live: LiveSettings,
+) -> Result<(), Box<dyn Error>> {
+    let result = serve(&config, &engine, live).await;
+    // Whatever happened, let every torrent write its resume data.
+    engine.shutdown().await;
+    tracing::info!("stopped");
+    result
+}
+
+async fn serve(
+    config: &Config,
+    engine: &Arc<Engine>,
+    live: LiveSettings,
+) -> Result<(), Box<dyn Error>> {
+    if let Err(e) = state::apply(engine, &live, &config.engine).await {
+        tracing::warn!("cannot apply the saved limits and queue settings: {e}");
+    }
+    let listener = TcpListener::bind(config.rpc.bind)
+        .await
+        .map_err(|e| format!("cannot listen on {}: {e}", config.rpc.bind))?;
+    let addr = listener.local_addr()?;
+    if config.web.enabled && !addr.ip().is_loopback() && !config.web.secure_cookie {
+        tracing::warn!(
+            "web UI on {addr} without TLS: use it only on a trusted network or behind a TLS proxy"
+        );
+    }
+    let ctx = Context::new(
+        Arc::clone(engine),
+        config.engine.clone(),
+        config.state_dir.clone(),
+        config.download_dir.clone(),
+        config.web.allowed_dirs.clone(),
+        live,
+    );
+    if !config.auth_enabled() {
+        tracing::warn!(
+            "authentication is off (rpc.password is empty); only Host names that are IP \
+             addresses, localhost or in rpc.host_whitelist are served"
+        );
+    }
+    let rpc = Rpc::new(ctx);
+    if config.rpc.enabled {
+        rpc.warm_torrent_cache().await;
+    }
+    let (updates, release_info) = if config
+        .update
+        .check_enabled(std::env::var("NTD_UPDATE_CHECK").ok().as_deref())
+    {
+        let (sender, receiver) = watch::channel(None);
+        let period = Duration::from_secs(config.update.interval_hours * 3600);
+        (
+            Some(tokio::spawn(update::run(period, sender))),
+            Some(receiver),
+        )
+    } else {
+        (None, None)
+    };
+    let state = HttpState::with_release_updates(rpc, config, release_info);
+    tracing::info!(
+        "ntd {} listening on http://{}{}",
+        env!("CARGO_PKG_VERSION"),
+        addr,
+        if config.rpc.enabled {
+            config.rpc.path.as_str()
+        } else {
+            " (Transmission RPC disabled)"
+        }
+    );
+    let result = http::serve(listener, state, shutdown_signal()).await;
+    if let Some(updates) = updates {
+        updates.abort();
+    }
+    result?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut int), Ok(mut term)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        tracing::error!("cannot install signal handlers; stop with SIGKILL");
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::select! {
+        _ = int.recv() => tracing::info!("SIGINT received, shutting down"),
+        _ = term.recv() => tracing::info!("SIGTERM received, shutting down"),
+    }
+}
+
+#[cfg(not(unix))]
+async fn shutdown_signal() {
+    if tokio::signal::ctrl_c().await.is_ok() {
+        tracing::info!("Ctrl-C received, shutting down");
+    } else {
+        std::future::pending::<()>().await;
+    }
+}

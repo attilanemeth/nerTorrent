@@ -1,0 +1,32 @@
+[package]
+name = "nt-cli"
+description = "Headless nertorrent command-line client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "nt"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+nt-bencode.workspace = true
+nt-metainfo.workspace = true
+nt-session.workspace = true
+nt-storage.workspace = true
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# Test data and .torrent builder for the in-process batch test.
+nt-bench = { path = "../../crates/nt-bench" }
+tempfile.workspace = true
+proptest.workspace = true

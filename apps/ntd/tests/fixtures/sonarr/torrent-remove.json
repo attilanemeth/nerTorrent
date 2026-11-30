@@ -1,0 +1,1 @@
+{"method":"torrent-remove","arguments":{"ids":["${HASH}"],"delete-local-data":true}}

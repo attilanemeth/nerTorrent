@@ -1,0 +1,35 @@
+[package]
+name = "nt-engine"
+description = "Adapter between the nt-api command/snapshot model and nt-session, for GUI clients."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nt-api.workspace = true
+nt-metainfo.workspace = true
+nt-session.workspace = true
+nt-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# Plain fsync for state files whose durability a later full flush completes (std's
+# sync_all is F_FULLFSYNC on Apple platforms, ~100-300 ms on a USB HDD).
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+# Builds a test .torrent together with its payload.
+nt-bench = { path = "../nt-bench" }
+# Hash a piece and index it when building a BEP 47 test torrent.
+nt-core.workspace = true
+nt-hash.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

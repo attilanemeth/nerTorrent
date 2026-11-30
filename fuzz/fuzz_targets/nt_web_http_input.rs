@@ -1,0 +1,59 @@
+#![no_main]
+#![forbid(unsafe_code)]
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::header::{self, HeaderValue};
+use hyper::{Method, Request};
+use libfuzzer_sys::fuzz_target;
+use ntweb::auth::Credentials;
+use ntweb::{Web, WebConfig};
+use tokio::runtime::{Builder, Runtime};
+
+thread_local! {
+    static RUNTIME: Runtime = Builder::new_current_thread().enable_time().build().unwrap();
+}
+
+fuzz_target!(|input: &[u8]| {
+    let Some((&selector, data)) = input.split_first() else {
+        return;
+    };
+    let mut config = WebConfig::default();
+    let mut request = Request::builder().header("x-nt-request", "1");
+    let mut body = Bytes::new();
+    match selector % 6 {
+        0 => {
+            config.credentials = Some(Credentials::new("user", "pass"));
+            request = request.method(Method::POST).uri("/api/v1/login");
+            body = Bytes::copy_from_slice(data);
+        }
+        mode => {
+            let Ok(value) = HeaderValue::from_bytes(data) else {
+                return;
+            };
+            request = match mode {
+                1 => {
+                    config.credentials = Some(Credentials::new("user", "pass"));
+                    request.uri("/api/v1/info").header(header::COOKIE, value)
+                }
+                2 => request.uri("/api/v1/info").header(header::HOST, value),
+                3 => request.uri("/").header(header::IF_NONE_MATCH, value),
+                4 => request
+                    .uri("/api/v1/info")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, value),
+                _ => request
+                    .method(Method::POST)
+                    .uri("/api/v1/login")
+                    .header(header::CONTENT_LENGTH, value),
+            };
+        }
+    }
+    let request = request.body(Full::new(body)).unwrap();
+    let web = Web::new(config);
+    RUNTIME.with(|runtime| {
+        let _ = runtime.block_on(web.handle(IpAddr::V4(Ipv4Addr::LOCALHOST), request));
+    });
+});

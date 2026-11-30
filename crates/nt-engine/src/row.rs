@@ -1,0 +1,374 @@
+//! Mapping from engine stats to `nt-api` rows.
+
+use std::path::Path;
+
+use nt_api::TorrentId;
+use nt_api::snapshot::{Progress, TorrentRow, TorrentState};
+use nt_session::{TorrentState as EngineState, TorrentStats};
+
+use crate::store::StoredTotals;
+
+/// The numbers a row needs, from live stats or (for a stopped torrent) remembered values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sample<'a> {
+    pub state: TorrentState,
+    pub pieces_have: u32,
+    pub pieces_total: u32,
+    pub verified_bytes: u64,
+    pub total_bytes: u64,
+    pub downloaded: u64,
+    pub uploaded: u64,
+    pub download_rate: u64,
+    pub upload_rate: u64,
+    pub peers: u64,
+    pub seeds: u64,
+    /// The session's queue holds the torrent back (no free slot).
+    pub queued: bool,
+    pub error: Option<&'a str>,
+    pub moving: bool,
+    pub sequential: bool,
+    /// All-time counters and times (run-scoped `downloaded`/`uploaded` stay separate).
+    pub totals: StoredTotals,
+}
+
+impl<'a> Sample<'a> {
+    pub(crate) fn from_stats(s: &'a TorrentStats) -> Self {
+        Self {
+            state: match s.state {
+                EngineState::FetchingMetadata => TorrentState::FetchingMetadata,
+                EngineState::Checking => TorrentState::Checking,
+                EngineState::Paused => TorrentState::Paused,
+                EngineState::Downloading => TorrentState::Downloading,
+                // A torrent that finished its selected files uploads what it has: the API
+                // has no separate state for it (the file rows show what is skipped).
+                EngineState::Seeding | EngineState::Finished => TorrentState::Seeding,
+                EngineState::Error => TorrentState::Error,
+            },
+            pieces_have: s.pieces_have,
+            pieces_total: s.pieces_total,
+            verified_bytes: s.verified_bytes,
+            total_bytes: s.total_bytes,
+            downloaded: s.downloaded,
+            uploaded: s.uploaded,
+            download_rate: s.download_rate,
+            upload_rate: s.upload_rate,
+            peers: s.peers as u64,
+            seeds: s.seeds as u64,
+            queued: s.queued,
+            error: s.error.as_deref(),
+            moving: s.moving,
+            sequential: s.sequential,
+            totals: display_totals(StoredTotals::from_stats(s)),
+        }
+    }
+
+    /// A torrent that has not reported yet. `pieces_total` 0 means the metadata is unknown.
+    pub(crate) fn idle(
+        pieces_total: u32,
+        total_bytes: u64,
+        verified_bytes: u64,
+        totals: StoredTotals,
+    ) -> Self {
+        let verified_bytes = verified_bytes.min(total_bytes);
+        let pieces_have = if total_bytes == 0 {
+            0
+        } else {
+            u32::try_from(
+                u128::from(pieces_total) * u128::from(verified_bytes) / u128::from(total_bytes),
+            )
+            .unwrap_or(pieces_total)
+        };
+        Self {
+            state: if pieces_total == 0 {
+                TorrentState::FetchingMetadata
+            } else {
+                TorrentState::Checking
+            },
+            pieces_have,
+            pieces_total,
+            verified_bytes,
+            total_bytes,
+            downloaded: 0,
+            uploaded: 0,
+            download_rate: 0,
+            upload_rate: 0,
+            peers: 0,
+            seeds: 0,
+            queued: false,
+            error: None,
+            moving: false,
+            sequential: false,
+            totals: display_totals(totals),
+        }
+    }
+}
+
+/// Rounds a duration down to whole minutes, so a row only changes once a minute.
+fn whole_minutes(secs: u64) -> u64 {
+    secs / 60 * 60
+}
+
+fn display_totals(mut totals: StoredTotals) -> StoredTotals {
+    totals.active_secs = whole_minutes(totals.active_secs);
+    totals.seeding_secs = whole_minutes(totals.seeding_secs);
+    totals
+}
+
+fn progress(s: &Sample<'_>) -> Progress {
+    let ppm = if s.state == TorrentState::FetchingMetadata {
+        0
+    } else if s.total_bytes == 0 {
+        1_000_000
+    } else {
+        (u128::from(s.verified_bytes.min(s.total_bytes)) * 1_000_000 / u128::from(s.total_bytes))
+            as u32
+    };
+    Progress::try_from(ppm).unwrap_or(Progress::ZERO)
+}
+
+/// Builds a list row. `paused` and `local_error` override the engine's state.
+pub(crate) fn torrent_row(
+    id: TorrentId,
+    name: String,
+    save_path: &Path,
+    paused: bool,
+    local_error: Option<&str>,
+    s: &Sample<'_>,
+) -> TorrentRow {
+    let state = if let Some(_e) = local_error {
+        TorrentState::Error
+    } else if s.moving {
+        TorrentState::Moving
+    } else if paused {
+        TorrentState::Paused
+    } else if s.queued
+        && matches!(
+            s.state,
+            TorrentState::Checking | TorrentState::Downloading | TorrentState::Seeding
+        )
+    {
+        TorrentState::Queued
+    } else {
+        s.state
+    };
+    let live = !paused && local_error.is_none() && state != TorrentState::Queued;
+    let mut row = TorrentRow::new(id, name, save_path.to_path_buf(), state);
+    row.progress = progress(s);
+    row.download_rate = if live { s.download_rate } else { 0 };
+    row.upload_rate = if live { s.upload_rate } else { 0 };
+    row.downloaded = s.downloaded;
+    row.uploaded = s.uploaded;
+    row.peers = if live { s.peers } else { 0 };
+    row.seeds = if live { s.seeds } else { 0 };
+    row.pieces_have = s.pieces_have;
+    row.pieces_total = s.pieces_total;
+    row.verified_bytes = s.verified_bytes;
+    row.total_bytes = s.total_bytes;
+    row.eta_secs = (state == TorrentState::Downloading && s.download_rate > 0)
+        .then(|| s.total_bytes.saturating_sub(s.verified_bytes) / s.download_rate);
+    row.ratio_milli = (s.downloaded > 0).then(|| {
+        u64::try_from(u128::from(s.uploaded) * 1000 / u128::from(s.downloaded)).unwrap_or(u64::MAX)
+    });
+    row.sequential = s.sequential;
+    row.total_uploaded = s.totals.uploaded;
+    row.total_downloaded = s.totals.downloaded;
+    row.active_secs = s.totals.active_secs;
+    row.seeding_secs = s.totals.seeding_secs;
+    row.added_at = s.totals.added_at;
+    row.completed_at = s.totals.completed_at;
+    row.error = local_error.or(s.error).map(str::to_owned);
+    row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Sample<'static> {
+        Sample {
+            state: TorrentState::Downloading,
+            pieces_have: 5,
+            pieces_total: 10,
+            verified_bytes: 500,
+            total_bytes: 1000,
+            downloaded: 600,
+            uploaded: 300,
+            download_rate: 50,
+            upload_rate: 10,
+            peers: 4,
+            seeds: 2,
+            queued: false,
+            error: None,
+            moving: false,
+            sequential: false,
+            totals: display_totals(StoredTotals {
+                uploaded: 9_000,
+                downloaded: 4_000,
+                active_secs: 3_725,
+                seeding_secs: 119,
+                added_at: Some(1_700_000_000),
+                completed_at: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn totals_and_times_map_with_minute_rounding() {
+        let r = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            false,
+            None,
+            &sample(),
+        );
+        assert_eq!((r.total_uploaded, r.total_downloaded), (9_000, 4_000));
+        // Run-scoped counters are untouched.
+        assert_eq!((r.uploaded, r.downloaded), (300, 600));
+        assert_eq!((r.active_secs, r.seeding_secs), (3_720, 60));
+        assert_eq!((r.added_at, r.completed_at), (Some(1_700_000_000), None));
+        assert_eq!(whole_minutes(59), 0);
+        assert_eq!(whole_minutes(60), 60);
+        assert_eq!(whole_minutes(u64::MAX) % 60, 0);
+    }
+
+    #[test]
+    fn idle_row_reports_remembered_totals() {
+        let totals = sample().totals;
+        let s = Sample::idle(10, 1000, 1000, totals);
+        let r = torrent_row(TorrentId(1), "n".into(), Path::new("/d"), true, None, &s);
+        assert_eq!(r.state, TorrentState::Paused);
+        assert_eq!((r.uploaded, r.downloaded), (0, 0));
+        assert_eq!((r.total_uploaded, r.total_downloaded), (9_000, 4_000));
+        assert_eq!(r.seeding_secs, 60);
+        assert_eq!(r.added_at, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn moving_row() {
+        let s = Sample {
+            moving: true,
+            ..sample()
+        };
+        let r = torrent_row(TorrentId(1), "n".into(), Path::new("/d"), false, None, &s);
+        assert_eq!(r.state, TorrentState::Moving);
+        let r = torrent_row(TorrentId(1), "n".into(), Path::new("/d"), true, None, &s);
+        assert_eq!(r.state, TorrentState::Moving);
+        let r = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            false,
+            Some("x"),
+            &s,
+        );
+        assert_eq!(r.state, TorrentState::Error);
+    }
+
+    #[test]
+    fn live_row() {
+        let r = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            false,
+            None,
+            &sample(),
+        );
+        assert_eq!(r.state, TorrentState::Downloading);
+        assert_eq!(r.progress.as_ppm(), 500_000);
+        assert_eq!(r.eta_secs, Some(10));
+        assert_eq!(r.ratio_milli, Some(500));
+        assert_eq!(r.peers, 4);
+        assert_eq!(r.seeds, 2);
+    }
+
+    #[test]
+    fn paused_row_keeps_progress_and_zeroes_rates() {
+        let r = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            true,
+            None,
+            &sample(),
+        );
+        assert_eq!(r.state, TorrentState::Paused);
+        assert_eq!(r.progress.as_ppm(), 500_000);
+        assert_eq!((r.download_rate, r.upload_rate, r.peers), (0, 0, 0));
+        assert_eq!(r.seeds, 0);
+        assert_eq!(r.eta_secs, None);
+    }
+
+    #[test]
+    fn queued_row_is_idle_and_shows_queued() {
+        let queued = Sample {
+            queued: true,
+            peers: 0,
+            ..sample()
+        };
+        let r = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            false,
+            None,
+            &queued,
+        );
+        assert_eq!(r.state, TorrentState::Queued);
+        assert_eq!((r.download_rate, r.upload_rate, r.peers), (0, 0, 0));
+        // The user's pause wins over the queue.
+        let r = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            true,
+            None,
+            &queued,
+        );
+        assert_eq!(r.state, TorrentState::Paused);
+    }
+
+    #[test]
+    fn local_error_and_metadata() {
+        let r = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            false,
+            Some("boom"),
+            &sample(),
+        );
+        assert_eq!(
+            (r.state, r.error.as_deref()),
+            (TorrentState::Error, Some("boom"))
+        );
+        let m = Sample::idle(0, 0, 0, StoredTotals::default());
+        let r = torrent_row(TorrentId(2), "n".into(), Path::new("/d"), false, None, &m);
+        assert_eq!(r.state, TorrentState::FetchingMetadata);
+        assert_eq!(r.progress, Progress::ZERO);
+        let done = Sample {
+            state: TorrentState::Seeding,
+            verified_bytes: 1000,
+            ..sample()
+        };
+        assert_eq!(
+            torrent_row(
+                TorrentId(3),
+                "n".into(),
+                Path::new("/d"),
+                false,
+                None,
+                &done
+            )
+            .progress,
+            Progress::COMPLETE
+        );
+    }
+
+    #[test]
+    fn idle_clamps_verified() {
+        let s = Sample::idle(10, 1000, 5000, StoredTotals::default());
+        assert_eq!((s.verified_bytes, s.pieces_have), (1000, 10));
+    }
+}

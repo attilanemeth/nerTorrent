@@ -1,0 +1,36 @@
+name: Bug report
+description: Report a reproducible problem in nertorrent.
+title: "[Bug] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: nertorrent version
+      placeholder: "Release tag or commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Platform and installation method
+      placeholder: "Ubuntu 22.04 arm64, AppImage"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Remove credentials and private URLs, IP addresses, and file paths before sharing.
+      render: text

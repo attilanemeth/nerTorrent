@@ -1,0 +1,25 @@
+[package]
+name = "nt-metainfo"
+description = "Torrent metainfo and magnet links: v1, v2 and hybrid (sans-IO)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+nt-bencode.workspace = true
+nt-core.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+caseless.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

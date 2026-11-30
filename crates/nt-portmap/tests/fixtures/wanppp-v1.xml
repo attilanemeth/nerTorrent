@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<d:root xmlns:d="urn:schemas-upnp-org:device-1-0">
+  <d:specVersion><d:major>1</d:major><d:minor>0</d:minor></d:specVersion>
+  <d:URLBase>http://192.168.1.1:49000/links/</d:URLBase>
+  <d:device>
+    <d:deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</d:deviceType>
+    <d:friendlyName>ADSL Home Gateway</d:friendlyName>
+    <d:deviceList>
+      <d:device>
+        <d:deviceType>urn:schemas-upnp-org:device:WANDevice:1</d:deviceType>
+        <d:deviceList>
+          <d:device>
+            <d:deviceType>urn:schemas-upnp-org:device:WANConnectionDevice:1</d:deviceType>
+            <d:serviceList>
+              <d:service>
+                <d:serviceType>urn:schemas-upnp-org:service:WANPPPConnection:1</d:serviceType>
+                <d:serviceId>urn:upnp-org:serviceId:WANPPPConn1</d:serviceId>
+                <d:SCPDURL>/igddesc/WANPPPConn1.xml</d:SCPDURL>
+                <d:controlURL><![CDATA[pppoe/WANPPPConn1]]></d:controlURL>
+                <d:eventSubURL>/igdevt/WANPPPConn1</d:eventSubURL>
+              </d:service>
+            </d:serviceList>
+          </d:device>
+        </d:deviceList>
+      </d:device>
+    </d:deviceList>
+  </d:device>
+</d:root>

@@ -1,0 +1,12 @@
+/target
+/dist/
+/fuzz/target
+/fuzz/corpus/**
+!/fuzz/corpus/*/
+!/fuzz/corpus/*/seed-*
+/fuzz/artifacts
+*.profraw
+.DS_Store
+/fuzz/Cargo.lock
+/.claude/worktrees
+/.claude/settings.local.json

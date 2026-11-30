@@ -1,0 +1,696 @@
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+
+use nt_api::alert::{Alert, AlertQueue, DEFAULT_ALERT_CAPACITY};
+use nt_api::command::{
+    Command, CommandError, CommandErrorCode, CommandOutcome, CommandResult, DetailParts,
+    FilePriority, LimitScope, Limits, MetainfoSource, Preallocation, QueueMove, SeedingGoalAction,
+    SeedingGoals, SessionSettings, StreamingRange,
+};
+use nt_api::snapshot::{
+    FileSnapshot, PeerFlags, PeerRow, PeerSnapshot, PeerSource, PeerTransport, Progress,
+    SeedingGoalsSource, SeedingGoalsView, Snapshot, SymlinkCounts, TorrentDetail, TorrentRow,
+    TorrentSnapshot, TorrentState, TrackerSnapshot, TrackerStatus,
+};
+use nt_api::{FileIndex, PeerId, TorrentId};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::json;
+
+fn round_trip<T: Serialize + DeserializeOwned + Debug + PartialEq>(value: &T) {
+    let bytes = serde_json::to_vec(value).expect("serializable value");
+    let decoded: T = serde_json::from_slice(&bytes).expect("valid JSON");
+    assert_eq!(value, &decoded);
+}
+
+#[test]
+fn commands_and_results_round_trip() {
+    let id = TorrentId(u64::MAX);
+    let file = "example.torrent";
+    for command in [
+        Command::AddTorrent {
+            source: MetainfoSource::Bytes(vec![0, 255]),
+            save_path: "downloads".into(),
+            paused: true,
+            preallocation: None,
+            labels: Vec::new(),
+        },
+        Command::AddTorrent {
+            source: MetainfoSource::Path(file.into()),
+            save_path: "downloads".into(),
+            paused: false,
+            preallocation: None,
+            labels: Vec::new(),
+        },
+        Command::AddMagnet {
+            uri: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into(),
+            save_path: "downloads".into(),
+            paused: true,
+            preallocation: None,
+            labels: Vec::new(),
+        },
+        Command::AddMagnet {
+            uri: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into(),
+            save_path: "downloads".into(),
+            paused: false,
+            preallocation: None,
+            labels: vec!["tv".into(), "Ünï".into()],
+        },
+        Command::SetLabels {
+            id,
+            labels: vec!["a".into()],
+        },
+        Command::SetLabels {
+            id,
+            labels: Vec::new(),
+        },
+        Command::Pause { id },
+        Command::Resume { id },
+        Command::Remove {
+            id,
+            delete_files: true,
+        },
+        Command::SetFilePriority {
+            id,
+            file_index: FileIndex(0),
+            priority: FilePriority::High,
+        },
+        Command::Recheck { id },
+        Command::MoveStorage {
+            id,
+            save_path: "new location".into(),
+        },
+        Command::ForceReannounce { id },
+    ] {
+        round_trip(&command);
+    }
+    for scope in [
+        LimitScope::Global,
+        LimitScope::Torrent { id },
+        LimitScope::Peer {
+            id,
+            peer_id: PeerId(u64::MAX),
+        },
+    ] {
+        round_trip(&Command::SetLimits {
+            scope,
+            limits: Limits {
+                upload: Some(0),
+                download: None,
+            },
+        });
+    }
+    let added: CommandResult = Ok(CommandOutcome::Added { id });
+    let accepted: CommandResult = Ok(CommandOutcome::Accepted);
+    let failed: CommandResult = Err(CommandError {
+        code: CommandErrorCode::Duplicate,
+        message: "torrent already added".into(),
+    });
+    round_trip(&added);
+    round_trip(&accepted);
+    round_trip(&failed);
+}
+
+#[test]
+fn command_defaults_do_not_delete_data_or_start_paused() {
+    let remove: Command =
+        serde_json::from_value(json!({"remove": {"id": "42"}})).expect("valid removal command");
+    assert_eq!(
+        remove,
+        Command::Remove {
+            id: TorrentId(42),
+            delete_files: false
+        }
+    );
+    let magnet: Command = serde_json::from_value(json!({
+        "add_magnet": {"uri": "magnet:?", "save_path": "downloads"}
+    }))
+    .expect("valid command shape");
+    assert_eq!(
+        magnet,
+        Command::AddMagnet {
+            uri: "magnet:?".into(),
+            save_path: "downloads".into(),
+            paused: false,
+            preallocation: None,
+            labels: Vec::new(),
+        }
+    );
+}
+
+#[test]
+fn add_commands_round_trip_all_preallocation_modes() {
+    for (mode, field) in [
+        (Some(Preallocation::Sparse), json!("sparse")),
+        (Some(Preallocation::Full), json!("full")),
+        (Some(Preallocation::None), json!("none")),
+        (None, serde_json::Value::Null),
+    ] {
+        for (name, command) in [
+            (
+                "add_torrent",
+                Command::AddTorrent {
+                    source: MetainfoSource::Bytes(vec![0, 255]),
+                    save_path: "downloads".into(),
+                    paused: false,
+                    preallocation: mode,
+                    labels: Vec::new(),
+                },
+            ),
+            (
+                "add_magnet",
+                Command::AddMagnet {
+                    uri: "magnet:?".into(),
+                    save_path: "downloads".into(),
+                    paused: false,
+                    preallocation: mode,
+                    labels: Vec::new(),
+                },
+            ),
+        ] {
+            round_trip(&command);
+            let wire = serde_json::to_value(&command).expect("valid JSON");
+            assert_eq!(wire[name].get("preallocation"), mode.map(|_| &field));
+        }
+    }
+}
+
+#[test]
+fn torrent_control_commands_round_trip() {
+    let id = TorrentId(u64::MAX);
+    for (to, wire) in [
+        (QueueMove::Up, "up"),
+        (QueueMove::Down, "down"),
+        (QueueMove::Top, "top"),
+        (QueueMove::Bottom, "bottom"),
+    ] {
+        let command = Command::QueueMove { id, to };
+        round_trip(&command);
+        assert_eq!(
+            serde_json::to_value(command).unwrap(),
+            json!({"queue_move": {"id": id.0.to_string(), "to": wire}})
+        );
+    }
+    for enabled in [false, true] {
+        round_trip(&Command::SetAutoManaged { id, enabled });
+        round_trip(&Command::SetSequential { id, enabled });
+    }
+    for (range, playback_bytes_per_sec) in [
+        (
+            StreamingRange {
+                offset: 0,
+                len: u64::MAX,
+            },
+            u64::MAX,
+        ),
+        (
+            StreamingRange {
+                offset: u64::MAX - 1,
+                len: 1,
+            },
+            1,
+        ),
+    ] {
+        let command = Command::SetStreamingRange {
+            id,
+            file: FileIndex(u64::MAX),
+            range,
+            playback_bytes_per_sec,
+        };
+        round_trip(&command);
+        assert_eq!(
+            serde_json::to_value(command).unwrap(),
+            json!({"set_streaming_range": {
+                "id": id.0.to_string(),
+                "file": u64::MAX.to_string(),
+                "range": {"offset": range.offset, "len": range.len},
+                "playback_bytes_per_sec": playback_bytes_per_sec
+            }})
+        );
+    }
+    round_trip(&Command::ClearStreaming { id });
+}
+
+#[test]
+fn seeding_goals_and_session_settings_round_trip() {
+    let id = TorrentId(0);
+    let clear = Command::ClearSeedingGoals { id };
+    round_trip(&clear);
+    assert_eq!(
+        serde_json::to_value(clear).unwrap(),
+        json!({"clear_seeding_goals": {"id": "0"}})
+    );
+    let old = json!({"set_seeding_goals": {"id": "0", "goals": {"ratio_milli": 1500}}});
+    assert_eq!(
+        serde_json::from_value::<Command>(old).unwrap(),
+        Command::SetSeedingGoals {
+            id,
+            goals: SeedingGoals {
+                ratio_milli: Some(1500),
+                ..SeedingGoals::default()
+            },
+        }
+    );
+    for goals in [
+        SeedingGoals::default(),
+        SeedingGoals {
+            ratio_milli: Some(0),
+            seed_time_secs: None,
+            action_on_reach: SeedingGoalAction::Pause,
+        },
+        SeedingGoals {
+            ratio_milli: Some(u32::MAX),
+            seed_time_secs: Some(u64::MAX),
+            action_on_reach: SeedingGoalAction::Pause,
+        },
+    ] {
+        round_trip(&Command::SetSeedingGoals { id, goals });
+        round_trip(&Command::SetSessionSettings {
+            settings: SessionSettings {
+                active_downloads: Some(u32::MAX),
+                active_seeds: Some(0),
+                active_checking: Some(1),
+                active_limit: Some(u32::MAX),
+                seeding_goals: Some(goals),
+            },
+        });
+    }
+
+    let sparse = json!({"set_session_settings": {"settings": {"active_checking": 0}}});
+    let command: Command = serde_json::from_value(sparse.clone()).unwrap();
+    assert_eq!(
+        command,
+        Command::SetSessionSettings {
+            settings: SessionSettings {
+                active_checking: Some(0),
+                ..SessionSettings::default()
+            },
+        }
+    );
+    assert_eq!(serde_json::to_value(command).unwrap(), sparse);
+    assert_eq!(
+        serde_json::from_value::<SeedingGoals>(json!({})).unwrap(),
+        SeedingGoals::default()
+    );
+    assert_eq!(
+        serde_json::to_value(SeedingGoalAction::Pause).unwrap(),
+        json!("pause")
+    );
+}
+
+#[test]
+fn detail_commands_round_trip() {
+    let id = TorrentId(u64::MAX);
+    let include = DetailParts {
+        peers: true,
+        trackers: false,
+        files: true,
+    };
+    round_trip(&include);
+    round_trip(&DetailParts::default());
+    let request = Command::GetTorrentDetail { id, include };
+    round_trip(&request);
+    assert_eq!(
+        serde_json::from_value::<Command>(json!({
+            "get_torrent_detail": {"id": u64::MAX.to_string(), "include": {"peers": true, "files": true}}
+        }))
+        .unwrap(),
+        request
+    );
+
+    let batch = Command::SetFilePriorities {
+        id,
+        files: vec![
+            (FileIndex(0), FilePriority::Skip),
+            (FileIndex(1), FilePriority::Low),
+            (FileIndex(2), FilePriority::Normal),
+            (FileIndex(u64::MAX), FilePriority::High),
+        ],
+    };
+    round_trip(&batch);
+    assert_eq!(
+        serde_json::to_value(batch).unwrap(),
+        json!({"set_file_priorities": {"id": u64::MAX.to_string(), "files": [
+            ["0", "skip"], ["1", "low"], ["2", "normal"], [u64::MAX.to_string(), "high"]
+        ]}})
+    );
+    round_trip(&Command::SetFilePriorities { id, files: vec![] });
+}
+
+#[test]
+fn detail_rows_and_result_round_trip() {
+    let flags = PeerFlags {
+        am_interested: true,
+        peer_choking: true,
+        seed: true,
+        optimistic: true,
+        endgame: true,
+        upload_only: true,
+        holepunched: true,
+        ..PeerFlags::default()
+    };
+    round_trip(&flags);
+    let peers = vec![
+        PeerSnapshot {
+            addr: "[2001:db8::1]:65535".parse().unwrap(),
+            client: Some("Minta kliens α".into()),
+            flags,
+            up_rate: u64::MAX,
+            down_rate: 0,
+            progress: Some(Progress::COMPLETE),
+            transport: PeerTransport::Utp,
+            encrypted: true,
+            source: PeerSource::Holepunch,
+        },
+        PeerSnapshot {
+            addr: "192.0.2.1:1".parse().unwrap(),
+            client: None,
+            flags: PeerFlags::default(),
+            up_rate: 0,
+            down_rate: u64::MAX,
+            progress: None,
+            transport: PeerTransport::Tcp,
+            encrypted: false,
+            source: PeerSource::Tracker,
+        },
+    ];
+    let trackers = vec![
+        TrackerSnapshot {
+            url: "udp://tracker.example:80/announce".into(),
+            tier: u32::MAX,
+            status: TrackerStatus::Error,
+            last_error: Some("announce timed out".into()),
+            seeders: Some(u32::MAX),
+            leechers: Some(0),
+            downloaded: Some(u32::MAX),
+            next_announce_secs: Some(0),
+            last_announce_secs: Some(u64::MAX),
+        },
+        TrackerSnapshot {
+            url: "https://tracker.example/announce".into(),
+            tier: 0,
+            status: TrackerStatus::NotContacted,
+            last_error: None,
+            seeders: None,
+            leechers: None,
+            downloaded: None,
+            next_announce_secs: None,
+            last_announce_secs: None,
+        },
+    ];
+    let files = vec![
+        FileSnapshot {
+            index: FileIndex(u64::MAX),
+            path: "példa/minta.bin".into(),
+            size: u64::MAX,
+            downloaded: 1,
+            progress: Progress::ZERO,
+            priority: FilePriority::Skip,
+        },
+        FileSnapshot {
+            index: FileIndex(0),
+            path: "empty.txt".into(),
+            size: 0,
+            downloaded: 0,
+            progress: Progress::COMPLETE,
+            priority: FilePriority::Normal,
+        },
+    ];
+    for peer in &peers {
+        round_trip(peer);
+    }
+    for tracker in &trackers {
+        round_trip(tracker);
+    }
+    for file in &files {
+        round_trip(file);
+    }
+
+    let detail = TorrentDetail {
+        id: TorrentId(u64::MAX),
+        limits: Limits {
+            upload: Some(0),
+            download: Some(2048),
+        },
+        seeding_goals: SeedingGoalsView {
+            source: SeedingGoalsSource::Custom,
+            ratio_milli: Some(1234),
+            seed_time_secs: None,
+            action_on_reach: SeedingGoalAction::Pause,
+        },
+        symlinks: SymlinkCounts {
+            created: 1,
+            skipped: 2,
+            errors: 3,
+        },
+        peers,
+        trackers,
+        files,
+    };
+    round_trip(&detail);
+    let result: CommandResult = Ok(CommandOutcome::TorrentDetail(detail));
+    round_trip(&result);
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["Ok"]["torrent_detail"]["id"],
+        u64::MAX.to_string()
+    );
+    let empty = TorrentDetail {
+        id: TorrentId(0),
+        limits: Limits::default(),
+        seeding_goals: SeedingGoalsView::default(),
+        symlinks: SymlinkCounts::default(),
+        peers: vec![],
+        trackers: vec![],
+        files: vec![],
+    };
+    assert_eq!(
+        serde_json::from_value::<TorrentDetail>(json!({"id": "0"})).unwrap(),
+        empty
+    );
+    round_trip(&empty);
+    assert_eq!(
+        serde_json::from_value::<TorrentDetail>(json!({"id": "0", "peers": []})).unwrap(),
+        empty
+    );
+}
+
+#[test]
+fn limits_deserialize_with_missing_fields_defaulted() {
+    assert_eq!(
+        serde_json::from_value::<Limits>(json!({})).unwrap(),
+        Limits::default()
+    );
+    assert_eq!(
+        serde_json::from_value::<Limits>(json!({"upload": 5})).unwrap(),
+        Limits {
+            upload: Some(5),
+            download: None,
+        }
+    );
+}
+
+#[test]
+fn peer_sources_and_tracker_statuses_round_trip() {
+    for (source, wire) in [
+        (PeerSource::Tracker, "tracker"),
+        (PeerSource::Dht, "dht"),
+        (PeerSource::Pex, "pex"),
+        (PeerSource::Lsd, "lsd"),
+        (PeerSource::Incoming, "incoming"),
+        (PeerSource::Manual, "manual"),
+        (PeerSource::Holepunch, "holepunch"),
+    ] {
+        round_trip(&source);
+        assert_eq!(serde_json::to_value(source).unwrap(), json!(wire));
+    }
+    for (status, wire) in [
+        (TrackerStatus::NotContacted, "not_contacted"),
+        (TrackerStatus::Updating, "updating"),
+        (TrackerStatus::Working, "working"),
+        (TrackerStatus::Error, "error"),
+        (TrackerStatus::Disabled, "disabled"),
+    ] {
+        round_trip(&status);
+        assert_eq!(serde_json::to_value(status).unwrap(), json!(wire));
+    }
+}
+
+#[test]
+fn legacy_peer_rows_and_single_file_priority_deserialize() {
+    let peer: PeerRow = serde_json::from_value(json!({
+        "addr": "192.0.2.1:6881",
+        "flags": {"incoming": true, "peer_choking": false, "peer_interested": false,
+                  "am_choking": true, "am_interested": false, "snubbed": false},
+        "download_rate": 0, "upload_rate": 1, "transport": "tcp", "encryption": "plaintext",
+        "client": null, "progress": 0
+    }))
+    .unwrap();
+    assert_eq!(
+        peer.flags,
+        PeerFlags {
+            incoming: true,
+            am_choking: true,
+            ..PeerFlags::default()
+        }
+    );
+    assert_eq!(peer.progress, Some(Progress::ZERO));
+
+    let legacy = json!({"set_file_priority": {"id": "42", "file_index": "0", "priority": "high"}});
+    let command: Command = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(
+        command,
+        Command::SetFilePriority {
+            id: TorrentId(42),
+            file_index: FileIndex(0),
+            priority: FilePriority::High,
+        }
+    );
+    assert_eq!(serde_json::to_value(command).unwrap(), legacy);
+}
+
+#[test]
+fn snapshots_and_full_width_ids_round_trip() {
+    let id = TorrentId(u64::MAX);
+    let mut row = TorrentRow::new(
+        id,
+        "árvíztűrő".into(),
+        "downloads".into(),
+        TorrentState::Moving,
+    );
+    row.auto_managed = true;
+    row.sequential = true;
+    row.queue_position = Some(u32::MAX);
+    row.info_hash = "0123456789abcdef0123456789abcdef01234567".into();
+    row.total_uploaded = u64::MAX;
+    row.total_downloaded = u64::MAX - 1;
+    row.active_secs = 120;
+    row.seeding_secs = 60;
+    row.added_at = Some(1_700_000_000);
+    row.completed_at = Some(-1);
+    row.labels = vec!["tv".into(), "Ünï".into()];
+    let snapshot = Snapshot {
+        version: u64::MAX,
+        torrents: BTreeMap::from([(id, TorrentSnapshot::new(row))]),
+        ..Snapshot::default()
+    };
+
+    let wire = serde_json::to_value(&snapshot).expect("serializable snapshot");
+    assert_eq!(wire["version"], u64::MAX.to_string());
+    assert_eq!(
+        wire["torrents"][u64::MAX.to_string()]["row"]["id"],
+        u64::MAX.to_string()
+    );
+    assert_eq!(
+        wire["torrents"][u64::MAX.to_string()]["row"]["state"],
+        "moving"
+    );
+    round_trip(&snapshot);
+    assert!(serde_json::from_value::<TorrentId>(json!("01")).is_err());
+    assert!(serde_json::from_value::<TorrentId>(json!("18446744073709551616")).is_err());
+    assert!(serde_json::from_value::<Progress>(json!(1_000_001)).is_err());
+}
+
+#[test]
+fn legacy_snapshot_defaults_torrent_controls() {
+    let snapshot: Snapshot = serde_json::from_value(json!({
+        "version": "1",
+        "session": Snapshot::default().session,
+        "torrents": {
+            "42": {
+                "row": {
+                    "id": "42", "name": "example", "save_path": "downloads", "state": "paused",
+                    "progress": 0, "download_rate": 0, "upload_rate": 0, "downloaded": 0,
+                    "uploaded": 0, "peers": 0, "seeds": 0, "pieces_have": 0,
+                    "pieces_total": 0, "verified_bytes": 0, "total_bytes": 0
+                },
+                "peers": {}, "files": {}
+            }
+        }
+    }))
+    .unwrap();
+    let row = &snapshot.torrents[&TorrentId(42)].row;
+    assert!(!row.auto_managed);
+    assert!(!row.sequential);
+    assert_eq!(row.queue_position, None);
+    assert!(row.info_hash.is_empty());
+    assert_eq!((row.total_uploaded, row.total_downloaded), (0, 0));
+    assert_eq!((row.active_secs, row.seeding_secs), (0, 0));
+    assert_eq!((row.added_at, row.completed_at), (None, None));
+    assert!(row.labels.is_empty());
+}
+
+#[test]
+fn alert_fifo_drops_new_alerts_when_full() {
+    let first = Alert::TorrentFinished { id: TorrentId(1) };
+    let second = Alert::TorrentRemoved { id: TorrentId(1) };
+    let mut queue = AlertQueue::with_capacity(2);
+    assert!(queue.push(first));
+    assert!(queue.push(second));
+    assert!(!queue.push(first));
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue.dropped(), 1);
+    round_trip(&queue);
+    assert_eq!(queue.pop(), Some(first));
+    assert_eq!(queue.pop(), Some(second));
+    assert_eq!(queue.pop(), None);
+    assert!(queue.is_empty());
+    assert_eq!(queue.dropped(), 1);
+}
+
+#[test]
+fn alert_queue_default_capacity_and_drop_counter_saturation() {
+    let alert = Alert::SessionError {
+        code: CommandErrorCode::Io,
+    };
+    let mut queue = AlertQueue::default();
+    for _ in 0..DEFAULT_ALERT_CAPACITY {
+        assert!(queue.push(alert));
+    }
+    assert_eq!(queue.len(), 2_000);
+    assert!(!queue.push(alert));
+    assert_eq!(queue.dropped(), 1);
+
+    let mut saturated: AlertQueue = serde_json::from_value(json!({
+        "capacity": 0, "dropped": u64::MAX, "alerts": []
+    }))
+    .expect("valid zero-capacity queue");
+    assert!(!saturated.push(alert));
+    assert_eq!(saturated.dropped(), u64::MAX);
+    assert!(
+        serde_json::from_value::<AlertQueue>(json!({
+            "capacity": 0, "dropped": 0, "alerts": [alert]
+        }))
+        .is_err()
+    );
+}
+
+#[test]
+fn labels_are_omitted_when_empty_and_default_when_absent() {
+    let add = Command::AddMagnet {
+        uri: "magnet:?".into(),
+        save_path: "downloads".into(),
+        paused: false,
+        preallocation: None,
+        labels: Vec::new(),
+    };
+    let wire = serde_json::to_value(&add).unwrap();
+    assert!(wire["add_magnet"].get("labels").is_none());
+    let labelled: Command = serde_json::from_value(json!({
+        "add_magnet": {"uri": "magnet:?", "save_path": "d", "labels": ["x", "y"]}
+    }))
+    .unwrap();
+    let Command::AddMagnet { labels, .. } = labelled else {
+        panic!("expected AddMagnet");
+    };
+    assert_eq!(labels, ["x", "y"]);
+    let set: Command = serde_json::from_value(json!({
+        "set_labels": {"id": "7", "labels": ["x"]}
+    }))
+    .unwrap();
+    assert_eq!(
+        set,
+        Command::SetLabels {
+            id: TorrentId(7),
+            labels: vec!["x".into()]
+        }
+    );
+}

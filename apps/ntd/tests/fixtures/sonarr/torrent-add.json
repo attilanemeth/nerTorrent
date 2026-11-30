@@ -1,0 +1,1 @@
+{"method":"torrent-add","arguments":{"metainfo":"${METAINFO}","paused":false,"labels":["sonarr"]}}

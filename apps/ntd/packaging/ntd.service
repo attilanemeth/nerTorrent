@@ -1,0 +1,30 @@
+[Unit]
+Description=nertorrent daemon
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/ntd --config /etc/ntd/ntd.toml
+User=ntd
+Group=ntd
+StateDirectory=ntd
+StateDirectoryMode=0750
+Restart=on-failure
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ntd
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+[package]
+name = "nt-utp"
+description = "uTP / LEDBAT state machine, BEP 29 (sans-IO)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rand.workspace = true
+
+[lints]
+workspace = true

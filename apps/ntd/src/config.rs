@@ -1,0 +1,618 @@
+//! The TOML configuration file: parsing, `~` expansion, validation and the default template.
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use nt_engine::EngineSettings;
+use serde::Deserialize;
+
+/// The path Sonarr, Radarr and Transmission remotes use.
+pub const DEFAULT_RPC_PATH: &str = "/transmission/rpc";
+
+/// A commented template for `ntd --print-default-config`.
+pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# ntd configuration. Every key is optional; the values below are the defaults.
+
+# torrents.json, resume data and ntd.json live here. Never share it with the desktop app.
+# The platform default is shown for Linux; macOS uses ~/Library/Application Support/ntd,
+# Windows %APPDATA%\ntd.
+state_dir = "~/.local/share/ntd"
+# Default save directory for torrent-add without a download-dir. Created if missing.
+download_dir = "~/Downloads"
+
+[rpc]
+enabled = true                    # false returns HTTP 404 on Transmission RPC paths
+bind = "127.0.0.1:9091"            # Transmission's default port
+path = "/transmission/rpc"         # also served: /transmission/rpc/ and /rpc
+username = ""
+password = ""                      # or: password_file = "/run/secrets/ntd"
+# A non-loopback bind without a password is refused unless this is true.
+allow_unauthenticated = false
+# Extra Host names accepted when authentication is off (DNS rebinding guard).
+host_whitelist = []
+
+[web]
+enabled = true                    # serve the web UI and native API on [rpc] bind
+# Web and RPC save paths must be inside one of these directories. Empty uses download_dir above.
+allowed_dirs = []
+secure_cookie = false             # set true behind an HTTPS reverse proxy
+session_idle_days = 7
+
+[update]
+check = true                      # contact GitHub for release notifications; NTD_UPDATE_CHECK=0 disables
+interval_hours = 24               # 1 to 168 hours between checks
+
+# nt_engine::EngineSettings; every field is optional.
+[engine]
+listen_port = 6881
+"#;
+
+/// A configuration problem. The message says what to change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError(msg.into()))
+}
+
+/// The whole configuration file.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Torrent list, resume data and `ntd.json`.
+    pub state_dir: PathBuf,
+    /// Default save directory.
+    pub download_dir: PathBuf,
+    /// The RPC server.
+    pub rpc: RpcConfig,
+    /// Web UI and restrictions shared by remote interfaces.
+    pub web: WebConfig,
+    /// Release notifications.
+    pub update: UpdateConfig,
+    /// Startup settings of the engine.
+    pub engine: EngineSettings,
+}
+
+/// The `[rpc]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RpcConfig {
+    /// Serve the Transmission RPC paths.
+    pub enabled: bool,
+    /// Listen address.
+    pub bind: SocketAddr,
+    /// RPC path.
+    pub path: String,
+    /// Basic auth user name.
+    pub username: String,
+    /// Basic auth password; empty switches authentication off.
+    pub password: String,
+    /// Read the password from this file instead (trailing newline removed).
+    pub password_file: Option<PathBuf>,
+    /// Allow a non-loopback bind without a password.
+    pub allow_unauthenticated: bool,
+    /// Extra `Host` names accepted when authentication is off.
+    pub host_whitelist: Vec<String>,
+}
+
+/// The `[web]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebConfig {
+    /// Serve the web UI and native HTTP API.
+    pub enabled: bool,
+    /// Allowed save roots. An empty list uses the configured `download_dir`.
+    pub allowed_dirs: Vec<PathBuf>,
+    /// Require HTTPS for the web session cookie.
+    pub secure_cookie: bool,
+    /// Expire web sessions after this many days without use.
+    pub session_idle_days: u32,
+}
+
+/// The `[update]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdateConfig {
+    /// Check GitHub for new releases.
+    pub check: bool,
+    /// Hours between checks.
+    pub interval_hours: u64,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self {
+            check: true,
+            interval_hours: 24,
+        }
+    }
+}
+
+impl UpdateConfig {
+    /// Whether to check after applying the `NTD_UPDATE_CHECK` override.
+    #[must_use]
+    pub fn check_enabled(&self, env: Option<&str>) -> bool {
+        self.check
+            && !env.is_some_and(|value| {
+                ["0", "false", "no", "off"]
+                    .iter()
+                    .any(|disabled| value.trim().eq_ignore_ascii_case(disabled))
+            })
+    }
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        let defaults = ntweb::WebConfig::default();
+        Self {
+            enabled: true,
+            allowed_dirs: Vec::new(),
+            secure_cookie: defaults.secure_cookie,
+            session_idle_days: defaults.session_idle_days,
+        }
+    }
+}
+
+impl Default for RpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bind: SocketAddr::from(([127, 0, 0, 1], 9091)),
+            path: DEFAULT_RPC_PATH.to_owned(),
+            username: String::new(),
+            password: String::new(),
+            password_file: None,
+            allow_unauthenticated: false,
+            host_whitelist: Vec::new(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let home = home_dir();
+        Self {
+            state_dir: default_state_dir(home.as_deref()),
+            download_dir: home
+                .as_deref()
+                .map_or_else(|| PathBuf::from("Downloads"), |h| h.join("Downloads")),
+            rpc: RpcConfig::default(),
+            web: WebConfig::default(),
+            update: UpdateConfig::default(),
+            engine: EngineSettings::default(),
+        }
+    }
+}
+
+/// The user's home directory from the environment.
+#[must_use]
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn env_dir(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The default `state_dir`: next to, but never the same as, the desktop app's.
+#[must_use]
+pub fn default_state_dir(home: Option<&Path>) -> PathBuf {
+    let base = if cfg!(windows) {
+        env_dir("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        home.map(|h| h.join("Library/Application Support"))
+    } else {
+        env_dir("XDG_DATA_HOME").or_else(|| home.map(|h| h.join(".local/share")))
+    };
+    base.map_or_else(|| PathBuf::from("ntd-state"), |b| b.join("ntd"))
+}
+
+/// The default config file: `$XDG_CONFIG_HOME/ntd/ntd.toml` on Linux, the platform config
+/// directory elsewhere. `None` when there is no home directory.
+#[must_use]
+pub fn default_config_path(home: Option<&Path>) -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        env_dir("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        home.map(|h| h.join("Library/Application Support"))
+    } else {
+        env_dir("XDG_CONFIG_HOME").or_else(|| home.map(|h| h.join(".config")))
+    };
+    base.map(|b| b.join("ntd/ntd.toml"))
+}
+
+/// Replaces a leading `~` with the home directory (left alone when there is none, so the
+/// absolute-path check reports it).
+#[must_use]
+pub fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
+    let mut parts = path.components();
+    match (parts.next(), home) {
+        (Some(std::path::Component::Normal(first)), Some(home)) if first == "~" => {
+            home.join(parts.as_path())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+impl Config {
+    /// Parses `text`, expands `~` and reads `password_file`.
+    ///
+    /// # Errors
+    /// Invalid TOML or values, an unreadable password file, or both `password` and
+    /// `password_file` set.
+    pub fn parse(text: &str, home: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut cfg: Self = toml::from_str(text).map_err(|e| ConfigError(e.to_string()))?;
+        cfg.state_dir = expand_tilde(&cfg.state_dir, home);
+        cfg.download_dir = expand_tilde(&cfg.download_dir, home);
+        for dir in &mut cfg.web.allowed_dirs {
+            *dir = expand_tilde(dir, home);
+        }
+        if let Some(file) = cfg.rpc.password_file.take() {
+            if !cfg.rpc.password.is_empty() {
+                return err("rpc.password and rpc.password_file are both set; use one");
+            }
+            let file = expand_tilde(&file, home);
+            let secret = std::fs::read_to_string(&file).map_err(|e| {
+                ConfigError(format!(
+                    "cannot read rpc.password_file {}: {e}",
+                    file.display()
+                ))
+            })?;
+            cfg.rpc.password = secret.trim_end_matches(['\n', '\r']).to_owned();
+            cfg.rpc.password_file = Some(file);
+        }
+        Ok(cfg)
+    }
+
+    /// Loads the file at `path`. A missing file gives the defaults unless `required` (the
+    /// path came from `--config`, so a typo should not silently run with defaults).
+    ///
+    /// # Errors
+    /// The file cannot be read or parsed.
+    pub fn load(path: &Path, required: bool, home: Option<&Path>) -> Result<Self, ConfigError> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::parse(&text, home)
+                .map_err(|e| ConfigError(format!("{}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
+                Self::parse("", home)
+            }
+            Err(e) => err(format!("cannot read {}: {e}", path.display())),
+        }
+    }
+
+    /// Whether Basic authentication is on (a password is set).
+    #[must_use]
+    pub fn auth_enabled(&self) -> bool {
+        !self.rpc.password.is_empty()
+    }
+
+    /// Checks the rules from `docs/DAEMON.md` §3. `app_state_dir` is the desktop app's
+    /// `nt_engine::default_state_dir()`, which `state_dir` must not be.
+    ///
+    /// # Errors
+    /// The first rule that is broken, with a message that says what to change.
+    pub fn validate(&self, app_state_dir: Option<&Path>) -> Result<(), ConfigError> {
+        if !(1..=168).contains(&self.update.interval_hours) {
+            return err("update.interval_hours must be between 1 and 168");
+        }
+        if !self.auth_enabled()
+            && !self.rpc.bind.ip().is_loopback()
+            && !self.rpc.allow_unauthenticated
+        {
+            return err(format!(
+                "rpc.bind {} is not a loopback address and no rpc.password is set; set a \
+                 password or set rpc.allow_unauthenticated = true",
+                self.rpc.bind
+            ));
+        }
+        if !self.rpc.path.starts_with('/') || self.rpc.path.chars().any(char::is_whitespace) {
+            return err(format!(
+                "rpc.path must start with '/' and contain no spaces (got {:?})",
+                self.rpc.path
+            ));
+        }
+        if !self.download_dir.is_absolute() {
+            return err(format!(
+                "download_dir must be an absolute path (got {}); '~' needs a home directory",
+                self.download_dir.display()
+            ));
+        }
+        for dir in &self.web.allowed_dirs {
+            if !dir.is_absolute() {
+                return err(format!(
+                    "web.allowed_dirs entries must be absolute paths (got {}); '~' needs a home directory",
+                    dir.display()
+                ));
+            }
+        }
+        if !self.state_dir.is_absolute() {
+            return err(format!(
+                "state_dir must be an absolute path (got {}); '~' needs a home directory",
+                self.state_dir.display()
+            ));
+        }
+        if let Some(app) = app_state_dir
+            && same_dir(&self.state_dir, app)
+        {
+            return err(format!(
+                "state_dir {} is the desktop app's state directory; ntd needs its own",
+                self.state_dir.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Creates `download_dir` and `state_dir` if they are missing.
+    ///
+    /// # Errors
+    /// A directory cannot be created.
+    pub fn prepare(&self) -> Result<(), ConfigError> {
+        for dir in [&self.download_dir, &self.state_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                ConfigError(format!("cannot create directory {}: {e}", dir.display()))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_home() -> &'static Path {
+        Path::new(if cfg!(windows) {
+            r"C:\Users\u"
+        } else {
+            "/home/u"
+        })
+    }
+
+    fn parse(text: &str) -> Config {
+        Config::parse(text, Some(test_home())).expect("parses")
+    }
+
+    #[test]
+    fn template_parses_and_matches_the_defaults() {
+        let cfg = parse(DEFAULT_CONFIG_TEMPLATE);
+        assert_eq!(cfg.rpc.bind, RpcConfig::default().bind);
+        assert!(cfg.rpc.enabled);
+        assert!(cfg.web.enabled);
+        assert!(cfg.web.allowed_dirs.is_empty());
+        assert!(!cfg.web.secure_cookie);
+        assert_eq!(cfg.web.session_idle_days, 7);
+        assert!(cfg.update.check);
+        assert_eq!(cfg.update.interval_hours, 24);
+        assert_eq!(cfg.rpc.path, DEFAULT_RPC_PATH);
+        assert_eq!(cfg.download_dir, test_home().join("Downloads"));
+        assert_eq!(cfg.state_dir, test_home().join(".local/share/ntd"));
+        assert_eq!(cfg.engine.listen_port, 6881);
+        assert!(!cfg.auth_enabled());
+        cfg.validate(None).expect("loopback defaults are valid");
+    }
+
+    #[test]
+    fn debian_config_uses_service_paths_and_loopback_rpc() {
+        let cfg = parse(include_str!("../packaging/ntd.toml"));
+        assert_eq!(cfg.state_dir, Path::new("/var/lib/ntd"));
+        assert_eq!(cfg.download_dir, Path::new("/var/lib/ntd/downloads"));
+        assert_eq!(cfg.rpc.bind, SocketAddr::from(([127, 0, 0, 1], 9091)));
+        assert!(cfg.rpc.enabled);
+        // The packaged paths are absolute on Unix, where the service runs.
+        #[cfg(unix)]
+        cfg.validate(None).expect("Debian defaults are valid");
+    }
+
+    #[test]
+    fn empty_file_is_all_defaults() {
+        let cfg = parse("");
+        assert_eq!(cfg.rpc.bind.port(), 9091);
+        assert!(cfg.rpc.enabled);
+        assert!(cfg.web.allowed_dirs.is_empty());
+        assert!(cfg.rpc.host_whitelist.is_empty());
+        assert!(cfg.update.check);
+        assert_eq!(cfg.update.interval_hours, 24);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(Config::parse("bogus = 1", None).is_err());
+        assert!(Config::parse("[rpc]\nbogus = 1", None).is_err());
+        assert!(Config::parse("[web]\nbogus = 1", None).is_err());
+        assert!(Config::parse("[update]\nbogus = 1", None).is_err());
+    }
+
+    #[test]
+    fn update_interval_is_validated_even_when_disabled() {
+        for hours in [0, 1, 24, 168, 169] {
+            let cfg = parse(&format!(
+                "[update]\ncheck = false\ninterval_hours = {hours}"
+            ));
+            assert!(!cfg.update.check);
+            assert_eq!(cfg.update.interval_hours, hours);
+            if (1..=168).contains(&hours) {
+                cfg.validate(None).expect("valid interval");
+            } else {
+                let error = cfg.validate(None).expect_err("invalid interval");
+                assert!(error.0.contains("update.interval_hours"));
+            }
+        }
+        assert!(Config::parse("[update]\ninterval_hours = -1", None).is_err());
+    }
+
+    #[test]
+    fn environment_can_only_disable_update_checks() {
+        let defaults = parse("").update;
+        for value in ["0", "false", "no", "off", " FALSE "] {
+            assert!(!defaults.check_enabled(Some(value)), "{value}");
+        }
+        assert!(defaults.check_enabled(None));
+        assert!(defaults.check_enabled(Some("other")));
+        assert!(
+            !parse("[update]\ncheck = false")
+                .update
+                .check_enabled(Some("true"))
+        );
+    }
+
+    #[test]
+    fn web_allowed_dirs_support_tilde_and_require_absolute_paths() {
+        let home = std::env::temp_dir();
+        let mut cfg = Config::parse(
+            "[rpc]\nenabled = false\n[web]\nallowed_dirs = [\"~/media\"]",
+            Some(&home),
+        )
+        .expect("config parses");
+        cfg.download_dir = home.join("downloads");
+        cfg.state_dir = home.join("state");
+        assert!(!cfg.rpc.enabled);
+        assert_eq!(cfg.web.allowed_dirs, [home.join("media")]);
+        cfg.validate(None).expect("absolute paths");
+
+        cfg.web.allowed_dirs.push(PathBuf::from("relative"));
+        let error = cfg.validate(None).expect_err("relative paths are invalid");
+        assert!(error.0.contains("web.allowed_dirs"));
+    }
+
+    #[test]
+    fn tilde_expansion() {
+        let home = Some(Path::new("/home/u"));
+        assert_eq!(
+            expand_tilde(Path::new("~/a/b"), home),
+            Path::new("/home/u/a/b")
+        );
+        assert_eq!(expand_tilde(Path::new("~"), home), Path::new("/home/u"));
+        assert_eq!(expand_tilde(Path::new("/x/~/y"), home), Path::new("/x/~/y"));
+        assert_eq!(expand_tilde(Path::new("~x/y"), home), Path::new("~x/y"));
+        assert_eq!(expand_tilde(Path::new("~/a"), None), Path::new("~/a"));
+    }
+
+    #[test]
+    fn non_loopback_needs_a_password_or_the_opt_out() {
+        let mut cfg = parse("[rpc]\nbind = \"0.0.0.0:9091\"");
+        let msg = cfg.validate(None).unwrap_err().0;
+        assert!(msg.contains("allow_unauthenticated"), "{msg}");
+        cfg.rpc.allow_unauthenticated = true;
+        cfg.validate(None).expect("opt-out accepted");
+        cfg.rpc.allow_unauthenticated = false;
+        cfg.rpc.password = "secret".into();
+        cfg.validate(None).expect("password accepted");
+        let v6 = parse("[rpc]\nbind = \"[::1]:9091\"");
+        v6.validate(None).expect("IPv6 loopback is loopback");
+    }
+
+    #[test]
+    fn directories_must_be_absolute() {
+        let mut cfg = parse("");
+        cfg.download_dir = PathBuf::from("Downloads");
+        assert!(cfg.validate(None).unwrap_err().0.contains("download_dir"));
+        let mut cfg = parse("");
+        cfg.state_dir = PathBuf::from("state");
+        assert!(cfg.validate(None).unwrap_err().0.contains("state_dir"));
+        // Without a home directory a `~` path stays relative and is reported.
+        let cfg = Config::parse("download_dir = \"~/d\"", None).unwrap();
+        assert!(cfg.validate(None).is_err());
+    }
+
+    #[test]
+    fn state_dir_must_not_be_the_desktop_apps() {
+        let cfg = parse("state_dir = \"~/nertorrent\"");
+        let err = cfg
+            .validate(Some(&test_home().join("nertorrent")))
+            .unwrap_err();
+        assert!(err.0.contains("desktop app"), "{err}");
+        cfg.validate(Some(&test_home().join("other")))
+            .expect("different");
+    }
+
+    #[test]
+    fn state_dir_equality_follows_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(same_dir(&real, &link));
+        }
+        assert!(!same_dir(&real, &dir.path().join("none")));
+    }
+
+    #[test]
+    fn rpc_path_must_be_a_path() {
+        let mut cfg = parse("");
+        cfg.rpc.path = "rpc".into();
+        assert!(cfg.validate(None).is_err());
+        cfg.rpc.path = "/a b".into();
+        assert!(cfg.validate(None).is_err());
+    }
+
+    #[test]
+    fn password_file_is_read_and_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pw");
+        std::fs::write(&file, "hunter2\n").unwrap();
+        let text = format!("[rpc]\npassword_file = {:?}", file.to_str().unwrap());
+        let cfg = Config::parse(&text, None).unwrap();
+        assert_eq!(cfg.rpc.password, "hunter2");
+        assert!(cfg.auth_enabled());
+
+        let both = format!(
+            "[rpc]\npassword = \"x\"\npassword_file = {:?}",
+            file.to_str().unwrap()
+        );
+        assert!(Config::parse(&both, None).is_err());
+        let missing = format!(
+            "[rpc]\npassword_file = {:?}",
+            dir.path().join("none").to_str().unwrap()
+        );
+        assert!(Config::parse(&missing, None).is_err());
+    }
+
+    #[test]
+    fn missing_file_defaults_unless_required() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("none.toml");
+        assert!(Config::load(&path, false, None).is_ok());
+        assert!(Config::load(&path, true, None).is_err());
+    }
+
+    #[test]
+    fn prepare_creates_the_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = parse("");
+        cfg.download_dir = dir.path().join("a/dl");
+        cfg.state_dir = dir.path().join("b/state");
+        cfg.prepare().unwrap();
+        assert!(cfg.download_dir.is_dir() && cfg.state_dir.is_dir());
+    }
+
+    #[test]
+    fn engine_table_overrides_settings() {
+        let cfg = parse("[engine]\nlisten_port = 51413\nenable_dht = false");
+        assert_eq!(cfg.engine.listen_port, 51413);
+        assert!(!cfg.engine.enable_dht);
+    }
+}

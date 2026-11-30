@@ -1,0 +1,555 @@
+//! Handle-bound filesystem storage for session-level output reservations.
+//!
+//! On a disk worker, open a [`SaveDirectory`] and prepare a validated layout with
+//! [`StorageLayout::output_path_keys_in`]. The session should compare and reserve all
+//! [`PreparedLayout::keys`] atomically before constructing [`BoundFileStorage`],
+//! for both added torrents and resolved magnets. A reservation must outlive every
+//! queued or running storage job. Use [`OutputPathKey::conflicts_with`] for pairwise
+//! comparisons or [`OutputPathKey::ordered`] for indexed lookups.
+//! Reservation only inspects existing entries. A missing payload is created
+//! exclusively on its first write, so a newly assigned alias cannot be adopted.
+//!
+//! A local actor with write access to the save directory is outside the threat
+//! model. In particular, moving an open payload elsewhere on the same filesystem
+//! leaves its descriptor writable. Flush checks that changed files still resolve
+//! to their reserved identities, but cannot undo writes made before that check.
+//! Use this API for every filesystem-backed torrent sharing the reservation table,
+//! and flush on a disk worker before releasing the reservation.
+
+mod create;
+mod directory;
+mod link;
+mod ordered;
+mod owned_links;
+mod platform;
+mod pool;
+mod preallocation;
+mod relocate;
+pub(crate) mod root;
+#[cfg(unix)]
+mod shared;
+mod storage;
+mod symlinks;
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::hash::{Hash, Hasher};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
+
+use nt_metainfo::path::component_key;
+
+use crate::StorageLayout;
+
+pub use crate::layout::SymlinkPolicy;
+pub use ordered::OrderedPathKey;
+pub use owned_links::{OwnedLinks, OwnedLinksError};
+pub use pool::BoundFilePool;
+pub use preallocation::Preallocation;
+pub use relocate::{RelocateError, RelocateJournal};
+pub use storage::BoundFileStorage;
+pub use symlinks::{SymlinkCreation, SymlinkRemoval};
+
+/// A filesystem object identifier obtained from an open handle.
+///
+/// On Unix this is the device and inode. On Windows it is the volume serial and
+/// file index. Use it for live reservations, since filesystems can recycle IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileIdentity {
+    volume: u64,
+    index: u64,
+}
+
+/// Metadata from a payload file opened relative to the bound save directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    /// File length in bytes.
+    pub len: u64,
+    /// Last modification time, if available.
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Debug)]
+struct FileInfo {
+    identity: FileIdentity,
+    links: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// An open save root. Cloning keeps the same directory bound even if its pathname
+/// or a parent pathname is subsequently renamed.
+#[derive(Debug, Clone)]
+pub struct SaveDirectory {
+    handle: Arc<File>,
+    identity: FileIdentity,
+    confined_path: Option<PathBuf>,
+    #[cfg(windows)]
+    path: PathBuf,
+    #[cfg(windows)]
+    sparse_fs: bool,
+    // Number of ancestor entries to sync if binding created the root.
+    new_root_depth: usize,
+}
+
+impl SaveDirectory {
+    /// Whether both handles are bound to the same directory (however its path is spelled).
+    #[must_use]
+    pub fn same_directory(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+
+    /// Bind a caller-selected directory, creating it if needed. Call on a disk
+    /// worker. An empty path selects the current directory.
+    ///
+    /// # Errors
+    /// Returns filesystem errors, including a final component that is a symlink
+    /// or Windows reparse point.
+    pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::open_within(path.as_ref(), None, true)
+    }
+
+    /// Binds a path for storage use. A recorded allowed root requires both paths
+    /// to use their canonical absolute spelling, with a suffix for missing directories.
+    /// Set `create` to false for removals, where a missing root must stay missing.
+    ///
+    /// # Errors
+    /// Returns an error for an escaped path, a symlink or reparse point in the
+    /// confined chain, or a filesystem failure.
+    pub fn open_within(path: &Path, allowed_root: Option<&Path>, create: bool) -> io::Result<Self> {
+        let path = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        let path = std::path::absolute(path.components().collect::<PathBuf>())?;
+        let (handle, new_root_depth) = match allowed_root {
+            Some(allowed) => root::open_confined(&path, allowed, create)?,
+            None => root::open_local(&path, create)?,
+        };
+        let identity = platform::directory_identity(&handle)?;
+        // Windows has no per-process descriptor limit to save, so handles stay per bind.
+        #[cfg(unix)]
+        let handle = shared::root_handle(handle, identity, &path);
+        #[cfg(not(unix))]
+        let handle = Arc::new(handle);
+        #[cfg(windows)]
+        let sparse_fs = platform::sparse_files_supported(&path);
+        Ok(Self {
+            handle,
+            identity,
+            confined_path: allowed_root.map(|_| path.clone()),
+            #[cfg(windows)]
+            path,
+            #[cfg(windows)]
+            sparse_fs,
+            new_root_depth,
+        })
+    }
+
+    /// Inspect a relative file through this directory handle without creating
+    /// anything. Returns `None` if the file or a parent is missing. Call on a disk
+    /// worker.
+    ///
+    /// # Errors
+    /// Returns `InvalidInput` for paths without a file name or with a parent,
+    /// root or prefix component. Symlinks and Windows reparse points are refused.
+    pub fn stat(&self, rel_path: &Path) -> io::Result<Option<FileStat>> {
+        let path = rel_path.strip_prefix(".").unwrap_or(rel_path);
+        if path.as_os_str().is_empty()
+            || path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        optional_file_stat(
+            self.open_file(path, Access::Inspect)
+                .and_then(|file| platform::file_info(&file)),
+        )
+    }
+
+    fn existing_parent(&self, path: &Path) -> io::Result<(Option<File>, usize)> {
+        let parents = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut directory = None;
+        let mut depth = 0;
+        for component in parents.components() {
+            let parent = directory.as_ref().unwrap_or(self.handle.as_ref());
+            match platform::open_dir(parent, component.as_os_str()) {
+                Ok(child) => directory = Some(child),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error),
+            }
+            depth += 1;
+        }
+        Ok((directory, depth))
+    }
+
+    fn prepare_entry(&self, path: &Path, payload: bool) -> io::Result<OutputPathKey> {
+        let (parent, depth) = self.existing_parent(path)?;
+        let parent = parent.as_ref().unwrap_or(self.handle.as_ref());
+        let components: Vec<_> = path
+            .components()
+            .map(|part| component_key(&part.as_os_str().to_string_lossy()))
+            .collect();
+        // Only payloads are accessed through these identity keys. Links reserve
+        // their names and keep a separate record of owned link identities.
+        let identity = if payload && depth + 1 == components.len() {
+            let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+            self.check_payload_parent(path.parent().ok_or(io::ErrorKind::InvalidInput)?, parent)?;
+            match platform::open_file(parent, name, Access::Inspect) {
+                Ok(file) => Some(platform::file_info(&file)?.identity),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        Ok(OutputPathKey {
+            location: OutputLocation {
+                root: self.identity,
+                anchor: platform::directory_identity(parent)?,
+                depth,
+                components,
+            },
+            identity: Arc::new(IdentityCell::new(identity)),
+        })
+    }
+
+    fn check_payload_parent(&self, relative: &Path, parent: &File) -> io::Result<()> {
+        let Some(root) = &self.confined_path else {
+            // Local storage uses the caller's bound directory as its save root.
+            return Ok(());
+        };
+        root::verify_directory(&root.join(relative), root, parent)
+    }
+
+    fn open_file(&self, path: &Path, access: Access) -> io::Result<File> {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let directory = self.open_parent(path)?;
+        platform::open_file(
+            directory.as_ref().unwrap_or(self.handle.as_ref()),
+            name,
+            access,
+        )
+    }
+
+    fn open_parent(&self, path: &Path) -> io::Result<Option<File>> {
+        let parents = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut directory = None;
+        for component in parents.components() {
+            let parent = directory.as_ref().unwrap_or(self.handle.as_ref());
+            directory = Some(platform::open_dir(parent, component.as_os_str())?);
+        }
+        let parent = directory.as_ref().unwrap_or(self.handle.as_ref());
+        self.check_payload_parent(parents, parent)?;
+        Ok(directory)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Inspect,
+    Read,
+    Write,
+    Create,
+}
+
+/// Reservation key for a payload path, including empty and absent files.
+/// Equality, ordering and hashing use the location captured at reservation time.
+#[derive(Debug, Clone)]
+pub struct OutputPathKey {
+    location: OutputLocation,
+    identity: Arc<IdentityCell>,
+}
+
+/// The identity of a reserved payload: unknown until the file exists, then set once, except
+/// that [`Self::refresh`] may replace it where the filesystem changes a file's inode number
+/// (see `platform::stable_file_index`).
+#[derive(Debug, Default)]
+pub(crate) struct IdentityCell(Mutex<Option<FileIdentity>>);
+
+impl IdentityCell {
+    pub(crate) fn new(identity: Option<FileIdentity>) -> Self {
+        Self(Mutex::new(identity))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<FileIdentity>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn get(&self) -> Option<FileIdentity> {
+        *self.lock()
+    }
+
+    /// The identity, set to `init()` first if it is still unknown.
+    pub(crate) fn get_or_init(&self, init: impl FnOnce() -> FileIdentity) -> FileIdentity {
+        *self.lock().get_or_insert_with(init)
+    }
+
+    /// Replaces the identity of a file whose inode number changed under the filesystem.
+    fn refresh(&self, identity: FileIdentity) {
+        *self.lock() = Some(identity);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone)]
+struct OutputLocation {
+    root: FileIdentity,
+    anchor: FileIdentity,
+    depth: usize,
+    components: Vec<String>,
+}
+
+impl OutputLocation {
+    fn tail(&self) -> &[String] {
+        &self.components[self.depth..]
+    }
+}
+
+impl OutputPathKey {
+    /// The identity of an existing payload, or of the file created once storage
+    /// starts. Clones of a reservation key observe the same identity. For indexed
+    /// alias detection, see [`Self::ordered`].
+    #[must_use]
+    pub fn file_identity(&self) -> Option<FileIdentity> {
+        self.identity.get()
+    }
+
+    /// True for an aliased file, the same destination, or overlapping file and
+    /// directory paths.
+    #[must_use]
+    pub fn conflicts_with(&self, other: &Self) -> bool {
+        self.file_identity()
+            .is_some_and(|identity| Some(identity) == other.file_identity())
+            || (self.location.anchor == other.location.anchor
+                && paths_overlap(self.location.tail(), other.location.tail()))
+            || (self.location.root == other.location.root
+                && paths_overlap(&self.location.components, &other.location.components))
+    }
+}
+
+impl PartialEq for OutputPathKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.location == other.location
+    }
+}
+
+impl Eq for OutputPathKey {}
+
+impl PartialOrd for OutputPathKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OutputPathKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.location.cmp(&other.location)
+    }
+}
+
+impl Hash for OutputPathKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.location.hash(state);
+    }
+}
+
+fn paths_overlap(a: &[String], b: &[String]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// A layout bound to its root and the reservations for its payloads.
+#[derive(Debug)]
+pub struct PreparedLayout {
+    root: SaveDirectory,
+    layout: StorageLayout,
+    keys: Vec<Option<OutputPathKey>>,
+    creation: Mutex<CreationState>,
+}
+
+type CreatedDirectories = BTreeMap<PathBuf, FileIdentity>;
+
+#[derive(Debug, Default)]
+struct CreationState {
+    directories: CreatedDirectories,
+    symlinks: BTreeMap<usize, FileIdentity>,
+    // Normally a retry can use the layout length. Keep the actual identity
+    // and length for partial or overlong files copied during this relocation.
+    off_length_copies: HashMap<usize, (FileIdentity, u64)>,
+}
+
+impl PreparedLayout {
+    /// Reservations for real payload files and enabled link paths, in layout order.
+    pub fn keys(&self) -> impl Iterator<Item = &OutputPathKey> {
+        self.keys.iter().flatten()
+    }
+
+    fn open_file(&self, index: usize, access: Access) -> io::Result<(File, FileInfo)> {
+        let key = self
+            .keys
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let path = &self.layout.files()[index].path;
+        let open = || {
+            let file = self.root.open_file(path, access)?;
+            let info = platform::file_info(&file)?;
+            #[cfg(feature = "bench-counters")]
+            crate::bench_counters::record(|c| &mut c.identity_checks);
+            if Some(info.identity) != key.file_identity() {
+                // On a filesystem whose inode numbers are not stable (macOS exFAT and FAT: an
+                // empty file gets a new placeholder number on every look and a real one with
+                // its first data) only the volume can be checked. These filesystems have no
+                // hard or symbolic links, and the bound directory handles still pin the path.
+                let same_volume = key
+                    .file_identity()
+                    .is_some_and(|id| id.volume == info.identity.volume);
+                if !(same_volume && !platform::stable_file_index(&file)) {
+                    return Err(reservation_changed());
+                }
+                key.identity.refresh(info.identity);
+            }
+            Ok((file, info))
+        };
+        let result = if key.file_identity().is_some() {
+            open()
+        } else {
+            // Publish lazy identities before another worker can open the new file.
+            let mut creation = self.creation.lock().unwrap_or_else(PoisonError::into_inner);
+            if key.file_identity().is_none() && access == Access::Write {
+                self.root
+                    .create_file(path, &mut creation.directories)
+                    .map(|(file, info)| {
+                        key.identity.get_or_init(|| info.identity);
+                        (file, info)
+                    })
+            } else {
+                open()
+            }
+        };
+        result.map_err(|error| output_error(path, error))
+    }
+}
+
+fn reservation_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "output no longer matches its reservation",
+    )
+}
+
+fn optional_file_stat(info: io::Result<FileInfo>) -> io::Result<Option<FileStat>> {
+    match info {
+        Ok(info) => Ok(Some(FileStat {
+            len: info.len,
+            modified: info.modified,
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+impl FileInfo {
+    fn check_write(&self) -> io::Result<()> {
+        if self.links != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "payload writes require exactly one hard link",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl StorageLayout {
+    /// Prepare this layout and obtain its reservations from the same directory
+    /// handle that will serve I/O. Call on a disk worker.
+    ///
+    /// Existing files are checked for aliases. Missing payloads and their parent
+    /// directories are created lazily during writes or explicit empty-file creation.
+    ///
+    /// # Errors
+    /// Returns filesystem errors or `InvalidData` if two entries name the same
+    /// filesystem object. Only payloads and enabled link paths are reserved.
+    pub fn output_path_keys_in(self, root: &SaveDirectory) -> io::Result<PreparedLayout> {
+        let is_output = |(index, file): &(usize, &crate::LayoutFile)| {
+            !file.pad || self.symlinks.reserves(*index)
+        };
+        if self
+            .files()
+            .iter()
+            .enumerate()
+            .filter(is_output)
+            .any(|(_, file)| {
+                file.path
+                    .components()
+                    .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            })
+            && let Some(home) = std::env::home_dir()
+            && let Ok(home) = platform::open_root(&home)
+            && platform::directory_identity(&home).is_ok_and(|id| id == root.identity)
+        {
+            tracing::warn!("Torrent output includes a dot-prefixed path under the home directory");
+        }
+        let mut keys = Vec::with_capacity(self.files().len());
+        let mut seen = HashMap::new();
+        for (index, file) in self.files().iter().enumerate() {
+            if !is_output(&(index, file)) {
+                keys.push(None);
+                continue;
+            }
+            let prepared = root
+                .prepare_entry(&file.path, !file.pad)
+                .map_err(|error| output_error(&file.path, error))?;
+            if let Some(identity) = prepared.file_identity()
+                && let Some(first) = seen.insert(identity, &file.path)
+            {
+                return Err(conflicting_outputs(first, &file.path));
+            }
+            keys.push(Some(prepared));
+        }
+
+        // Different spellings of an existing directory can lead to the same
+        // missing destination. Layout validation already checks the root-relative spelling.
+        let mut anchored: Vec<_> = keys
+            .iter()
+            .zip(self.files())
+            .filter_map(|(prepared, file)| Some((&prepared.as_ref()?.location, &file.path)))
+            .collect();
+        anchored.sort_unstable_by_key(|(key, _)| (key.anchor, key.tail()));
+        for ((first, first_path), (second, second_path)) in
+            anchored.iter().zip(anchored.iter().skip(1))
+        {
+            if first.anchor == second.anchor && second.tail().starts_with(first.tail()) {
+                return Err(conflicting_outputs(first_path, second_path));
+            }
+        }
+
+        Ok(PreparedLayout {
+            root: root.clone(),
+            layout: self,
+            keys,
+            creation: Mutex::default(),
+        })
+    }
+}
+
+fn conflicting_outputs(first: &Path, second: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("output entries {first:?} and {second:?} conflict"),
+    )
+}
+
+fn output_error(path: &Path, error: io::Error) -> io::Error {
+    if error.raw_os_error().is_some() {
+        return error;
+    }
+    io::Error::new(error.kind(), format!("output {path:?}: {error}"))
+}
+
+#[cfg(test)]
+mod tests;

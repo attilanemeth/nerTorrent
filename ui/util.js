@@ -1,0 +1,117 @@
+// Formatting and small DOM helpers.
+
+const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+
+export function trackerIssueMessages(row, previous) {
+  if (!row.tracker_issues?.length) return [];
+  const shown = new Set(previous?.tracker_issues?.map(({ key }) => key));
+  return row.tracker_issues.filter(({ key }) => !shown.has(key))
+    .map(({ origin, reason }) => `${row.name} — ${origin}: ${reason}`);
+}
+
+export function fmtBytes(n) {
+  if (n == null) return '—';
+  let v = Number(n);
+  let u = 0;
+  while (v >= 1024 && u < UNITS.length - 1) { v /= 1024; u++; }
+  if (u === 0) return `${v} B`;
+  return `${v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v)} ${UNITS[u]}`;
+}
+
+/** Bytes per second; null for zero, so the table shows an em dash. */
+export function fmtRate(n) {
+  return n > 0 ? `${fmtBytes(n)}/s` : null;
+}
+
+export function fmtEta(s) {
+  if (s == null) return null;
+  s = Number(s);
+  if (s >= 100 * 86400) return '∞';
+  const p2 = (x) => String(x).padStart(2, '0');
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${p2(s % 60)}s`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${p2(Math.floor((s % 3600) / 60))}m`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+}
+
+export function fmtDate(secs) {
+  if (secs == null) return null;
+  return new Date(Number(secs) * 1000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+export function fmtInt(n) {
+  return n == null ? '—' : Number(n).toLocaleString();
+}
+
+const GOAL_UNITS = [['minutes', 'minute', 60], ['hours', 'hour', 3600], ['days', 'day', 86400]];
+
+/** A seeding time in the largest unit that divides it evenly: [count, plural, singular, seconds]. */
+export function seedTimeParts(secs) {
+  if (secs === 0) return [0, 'minutes', 'minute', 60];
+  // Not a whole number of minutes: show the minutes rounded up (the exact value stays unless edited).
+  if (secs % 60 !== 0) return [Math.ceil(secs / 60), 'minutes', 'minute', 60];
+  const [plural, singular, m] = [...GOAL_UNITS].reverse().find(([, , m2]) => secs % m2 === 0) ?? GOAL_UNITS[0];
+  return [secs / m, plural, singular, m];
+}
+
+/** Seeding goals as text: "Ratio 2.00 · 7 days", or null when neither goal is set. */
+export function fmtGoals(g) {
+  const parts = [];
+  if (g.ratio_milli != null) parts.push(`Ratio ${(g.ratio_milli / 1000).toFixed(2)}`);
+  if (g.seed_time_secs != null) {
+    const [n, plural, singular] = seedTimeParts(g.seed_time_secs);
+    parts.push(`${n} ${n === 1 ? singular : plural}`);
+  }
+  return parts.length ? parts.join(' · ') : null;
+}
+
+export const STATES = {
+  downloading: { label: 'Downloading', color: 'var(--downloading)', order: 0 },
+  seeding: { label: 'Seeding', color: 'var(--seeding)', order: 1 },
+  paused: { label: 'Paused', color: 'var(--paused)', order: 2 },
+  checking: { label: 'Checking', color: 'var(--checking)', order: 3 },
+  queued: { label: 'Queued', color: 'var(--paused)', order: 4 },
+  error: { label: 'Error', color: 'var(--error)', order: 5 },
+  fetching_metadata: { label: 'Fetching metadata', color: 'var(--metadata)', order: 6 },
+  moving: { label: 'Moving', color: 'var(--checking)', order: 7 },
+};
+
+export function basename(p) {
+  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+}
+
+export function dirname(p) {
+  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+  return i > 0 ? p.slice(0, i) : p.slice(0, i + 1) || '.';
+}
+
+/** Tiny element builder: h('div', {class: 'x', onclick}, child, ...). */
+export function h(tag, attrs = {}, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs ?? {})) {
+    if (v == null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else if (k === 'html') el.innerHTML = v;
+    else if (k in el && k !== 'list') { try { el[k] = v; } catch { el.setAttribute(k, v); } }
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+/** Sets textContent only when it changed, so text selection survives updates. */
+export function setText(el, text) {
+  const t = text ?? '';
+  if (el._t !== t) { el._t = t; el.textContent = t; }
+}
+
+export function toast(message, error = false) {
+  const root = document.getElementById('toasts');
+  const el = h('div', { class: `toast${error ? ' error' : ''}` }, message);
+  root.append(el);
+  setTimeout(() => el.remove(), error ? 6000 : 3500);
+}

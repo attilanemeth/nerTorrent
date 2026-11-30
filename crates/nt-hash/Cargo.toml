@@ -1,0 +1,25 @@
+[package]
+name = "nt-hash"
+description = "Hasher trait, SHA-1/SHA-256 backends and the hasher thread pool."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+nt-core.workspace = true
+nt-metainfo.workspace = true
+nt-wire.workspace = true
+bytes.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

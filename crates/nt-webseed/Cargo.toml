@@ -1,0 +1,29 @@
+[package]
+name = "nt-webseed"
+description = "BEP 17 and BEP 19 web seed requests, validation and optional HTTP fetching."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+fetch = ["dep:bytes", "dep:nt-net", "dep:reqwest", "dep:tokio"]
+
+[dependencies]
+nt-bencode.workspace = true
+nt-core.workspace = true
+nt-metainfo.workspace = true
+nt-net = { workspace = true, optional = true, features = ["http-client"] }
+thiserror.workspace = true
+url.workspace = true
+bytes = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

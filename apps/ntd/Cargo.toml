@@ -1,0 +1,81 @@
+[package]
+name = "ntd"
+description = "Headless nertorrent daemon with a Transmission-compatible RPC."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[package.metadata.deb]
+name = "ntd"
+maintainer = "Attila Nemeth <47851441+attilanemeth@users.noreply.github.com>"
+copyright = "2026, The nertorrent contributors"
+section = "net"
+priority = "optional"
+extended-description = """\
+ntd runs the nertorrent BitTorrent engine as a background service. It serves a
+web UI and a Transmission-compatible RPC subset for Sonarr, Radarr and
+Transmission remote apps. The package includes the nt command-line client.
+The service is installed but not enabled; start it with
+"systemctl enable --now ntd"."""
+# HTTPS trackers and web seeds use rustls with bundled Mozilla roots as a fallback.
+depends = "$auto, adduser"
+maintainer-scripts = "packaging/debian"
+conf-files = ["/etc/ntd/ntd.toml"]
+# The release workflow passes --deb-version X.Y.Z~rc.N-1 for X.Y.Z-rc.N tags,
+# and --deb-version X.Y.Z-1 for final tags. The tilde sorts RCs before the final release.
+# cargo-deb resolves target/release/ using the selected profile, target and target directory.
+assets = [
+    ["target/release/ntd", "usr/bin/ntd", "755"],
+    # The release workflow builds nt-cli separately for the same profile and target
+    # before running cargo deb --no-build.
+    ["target/release/nt", "usr/bin/nt", "755"],
+    ["packaging/ntd.toml", "etc/ntd/ntd.toml", "644"],
+    ["README.md", "usr/share/doc/ntd/README.md", "644"],
+    ["../../LICENSE-MIT", "usr/share/doc/ntd/LICENSE-MIT", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/ntd/LICENSE-APACHE", "644"],
+    ["../../LICENSE-CDLA-Permissive-2.0", "usr/share/doc/ntd/LICENSE-CDLA-Permissive-2.0", "644"],
+]
+
+[package.metadata.deb.systemd-units]
+unit-scripts = "packaging"
+enable = false
+start = false
+
+# The library is named differently from the binary so `cargo doc` has no filename clash.
+[lib]
+name = "ntdaemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ntd"
+path = "src/main.rs"
+
+[dependencies]
+# The only engine-facing dependencies: the data model and the adapter.
+nt-api.workspace = true
+nt-engine.workspace = true
+nt-web.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Second small runtime for HTTP, plus SIGINT/SIGTERM.
+tokio = { workspace = true, features = ["signal"] }
+# Async HTTPS client for GitHub release metadata.
+reqwest.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+base64.workspace = true
+toml.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+url.workspace = true

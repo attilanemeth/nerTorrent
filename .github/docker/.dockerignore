@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!entrypoint.sh
+!context/
+!context/*/
+!context/*/nt
+!context/*/ntd
+!context/*/LICENSE-*
