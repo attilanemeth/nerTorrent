@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-11-30
+
+### Fixed
+
+- Release builds: the `ntd` Debian packages of release candidates failed to build because of their version string.
+
 ## [0.1.0-rc.1] - 2026-11-30
 
 First release candidate of 0.1.0, to test the release pipeline, the installers and the

@@ -301,7 +301,8 @@ jobs:
           deb="ntd_${VERSION}_$ARCH.deb"
           archive="ntd_${VERSION}_linux_$ARCH.tar.gz"
           # Debian sorts ~rc.N before the corresponding stable release.
-          deb_version="${VERSION/-/~}-1"
+          tilde='~' # a literal ~ in the replacement would be tilde-expanded
+          deb_version="${VERSION/-/$tilde}-1"
           cargo deb -p ntd --no-build --profile dist --target "$TARGET" --deb-version "$deb_version" \
             --output "$PWD/dist/ntd/$deb"
           [[ "$(dpkg-deb -f "dist/ntd/$deb" Version)" == "$deb_version" ]]
