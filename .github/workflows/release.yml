@@ -96,7 +96,7 @@ jobs:
           app="$bundle/macos/nerTorrent.app"
           binary="$app/Contents/MacOS/nertorrent"
           lipo -info "$binary"
-          lipo -verify_arch arm64 x86_64 "$binary"
+          lipo "$binary" -verify_arch arm64 x86_64
           codesign -dv "$app"
           codesign --verify --deep --strict "$app"
 
@@ -199,50 +199,9 @@ jobs:
           tool: cargo-binstall
       - name: Install Tauri CLI
         run: cargo binstall --no-confirm --locked "tauri-cli@$TAURI_CLI_VERSION"
-      - name: Build the AppImage and desktop deb
-        working-directory: apps/nertorrent-desktop
+      - name: Build, check and smoke-test the AppImage and desktop deb
         run: |
-          override="$RUNNER_TEMP/tauri-release.json"
-          if [[ "$IS_PRERELEASE" == true ]]; then
-            printf '{"bundle":{"createUpdaterArtifacts":false},"plugins":{"updater":{"endpoints":["%s"]}}}\n' \
-              "$BETA_UPDATER_ENDPOINT" > "$override"
-          else
-            printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$override"
-          fi
-          cargo tauri build --target "$TARGET" --bundles appimage,deb --config "$override" -- --profile dist --locked
-      - name: Check GLIBC compatibility and collect desktop bundles
-        run: |
-          out="target/$TARGET/dist"
-          glibc="$(objdump -T "$out/nertorrent" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -V | tail -1)"
-          printf 'nertorrent requires up to %s\n' "$glibc"
-          if dpkg --compare-versions "${glibc#GLIBC_}" gt 2.35; then
-            echo "::error::nertorrent requires a newer GLIBC than 2.35"
-            exit 1
-          fi
-
-          mkdir -p dist/desktop
-          cp "$out"/bundle/appimage/*.AppImage "dist/desktop/nertorrent_${VERSION}_$ARCH.AppImage"
-          deb="dist/desktop/nertorrent_${VERSION}_$ARCH.deb"
-          cp "$out"/bundle/deb/*.deb "$deb"
-          deb_version="$(dpkg-deb -f "$deb" Version)"
-          printf 'Desktop deb Version: %s\n' "$deb_version"
-          # APT publication will exclude prerelease desktop debs. Keep the original package for the draft release.
-          if [[ "$IS_PRERELEASE" == true ]] && ! dpkg --compare-versions "$deb_version" lt "${VERSION%%-*}"; then
-            echo "::warning::Desktop deb version $deb_version does not sort before ${VERSION%%-*}"
-          fi
-      - name: Smoke-test the AppImage and record digests
-        working-directory: dist/desktop
-        env:
-          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
-        run: |
-          appimage="nertorrent_${VERSION}_$ARCH.AppImage"
-          status=0
-          xvfb-run -a timeout --kill-after=5s 20s "./$appimage" || status=$?
-          if [[ "$status" != 124 ]]; then
-            echo "::error::AppImage smoke test expected timeout (124), got $status"
-            exit 1
-          fi
-          sha256sum "$appimage" "nertorrent_${VERSION}_$ARCH.deb" > "SHA256SUMS.part-linux-desktop-$ARCH"
+          bash .github/scripts/build-linux-desktop.sh "$TARGET" "$ARCH" "$VERSION" "$IS_PRERELEASE" dist/desktop
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-desktop-${{ matrix.arch }}
@@ -283,39 +242,8 @@ jobs:
           tool: cargo-binstall
       - name: Install cargo-deb
         run: cargo binstall --no-confirm --locked "cargo-deb@$CARGO_DEB_VERSION"
-      - name: Build the daemon and CLI
-        run: cargo build --locked --profile dist -p ntd --bin ntd -p nt-cli --bin nt --target "$TARGET"
-      - name: Check GLIBC compatibility and package the daemon and CLI
-        run: |
-          out="target/$TARGET/dist"
-          for binary in ntd nt; do
-            glibc="$(objdump -T "$out/$binary" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -V | tail -1)"
-            printf '%s requires up to %s\n' "$binary" "$glibc"
-            if dpkg --compare-versions "${glibc#GLIBC_}" gt 2.35; then
-              echo "::error::$binary requires a newer GLIBC than 2.35"
-              exit 1
-            fi
-          done
-
-          mkdir -p dist/ntd
-          deb="ntd_${VERSION}_$ARCH.deb"
-          archive="ntd_${VERSION}_linux_$ARCH.tar.gz"
-          # Debian sorts ~rc.N before the corresponding stable release.
-          tilde='~' # a literal ~ in the replacement would be tilde-expanded
-          deb_version="${VERSION/-/$tilde}-1"
-          cargo deb -p ntd --no-build --profile dist --target "$TARGET" --deb-version "$deb_version" \
-            --output "$PWD/dist/ntd/$deb"
-          [[ "$(dpkg-deb -f "dist/ntd/$deb" Version)" == "$deb_version" ]]
-
-          files=(README.md LICENSE-APACHE LICENSE-MIT LICENSE-CDLA-Permissive-2.0)
-          for file in apps/ntd/packaging/{ntd.toml,ntd.service}; do
-            if [[ -f "$file" ]]; then
-              files+=("$file")
-            fi
-          done
-          tar -czf "dist/ntd/$archive" -C "$out" ntd nt -C "$GITHUB_WORKSPACE" "${files[@]}"
-          cd dist/ntd
-          sha256sum "$deb" "$archive" > "SHA256SUMS.part-linux-ntd-$ARCH"
+      - name: Build, check and package the daemon and CLI
+        run: bash .github/scripts/build-linux-ntd.sh "$TARGET" "$ARCH" "$VERSION" dist/ntd
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-ntd-${{ matrix.arch }}

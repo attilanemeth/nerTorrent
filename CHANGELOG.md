@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.0-rc.3] - 2026-11-30
+
+### Fixed
+
+- Release builds: the macOS universal binary check called `lipo` with its arguments in the wrong order.
+
 ## [0.1.0-rc.2] - 2026-11-30
 
 ### Fixed

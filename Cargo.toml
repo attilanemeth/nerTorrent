@@ -7,7 +7,7 @@ members = ["crates/*", "apps/nt-cli", "apps/nt-ops", "apps/nt-web", "apps/ntd", 
 default-members = ["crates/*", "apps/nt-cli", "apps/nt-ops", "apps/nt-web", "apps/ntd"]
 
 [workspace.package]
-version = "0.1.0-rc.2"
+version = "0.1.0-rc.3"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/attilanemeth/nerTorrent"
@@ -32,7 +32,6 @@ nt-session = { path = "crates/nt-session" }
 nt-api = { path = "crates/nt-api" }
 nt-engine = { path = "crates/nt-engine" }
 nt-ops = { path = "apps/nt-ops" }
-nt-sim = { path = "crates/nt-sim" }
 nt-web = { path = "apps/nt-web" }
 
 # Third-party. Add new ones here with a one-line reason in the PR.
