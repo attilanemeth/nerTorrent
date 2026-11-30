@@ -6,7 +6,7 @@ Status: the engine (v1, v2 and hybrid torrents, DHT, uTP, encryption, IPv6, resu
 
 ## Install
 
-This section applies from v0.1.0, the first release. Builds for Windows come later.
+This section applies from v0.1.0, the first release.
 
 ### macOS (Homebrew)
 
@@ -58,6 +58,13 @@ sudo apt install ntd          # daemon and the `nt` CLI
 The `ntd` package does not start the service. Start it with `sudo systemctl enable --now ntd`. A `.tar.gz` of the daemon is also on the Releases page.
 
 Set `Suites: testing` to opt into eligible prereleases.
+
+### Windows
+
+Download `nertorrent_<version>_x64-setup.exe` (or the `.msi`) from the GitHub Releases page and run it.
+The installer is not code-signed yet, so Windows SmartScreen shows "Windows protected your PC" on
+the first run: click **More info**, then **Run anyway**. The app updates itself like on macOS (Settings: check for updates). The `nt` command-line client is in
+`nt_<version>_windows_x64.zip`.
 
 ### Docker (ntd)
 

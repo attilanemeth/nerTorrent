@@ -11,7 +11,7 @@ mod macos_startup;
 mod remote;
 mod settings;
 mod settings_store;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod updates;
 
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ struct AppState {
     pending: Mutex<Vec<OpenRequest>>,
     create_cancel: Mutex<Option<CancelToken>>,
     log_file: Option<logging::LogFile>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     updates: updates::Updates,
 }
 
@@ -106,7 +106,7 @@ struct AppInfo {
     state_dir: String,
     error: Option<String>,
     platform: &'static str,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     updater_enabled: bool,
 }
 
@@ -116,7 +116,7 @@ fn get_app_info(state: State<'_, AppState>) -> AppInfo {
         state_dir: state.state_dir.display().to_string(),
         error: lock(&state.startup_error).clone(),
         platform: std::env::consts::OS,
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         updater_enabled: state.updates.enabled(),
     }
 }
@@ -730,7 +730,7 @@ fn main() {
 
     // Both rustls providers are compiled in (the updater enables `ring`); pick the engine's
     // aws-lc-rs before the engine or the updater builds an HTTPS client.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let builder = tauri::Builder::default()
@@ -746,7 +746,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_opener::init());
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init());
@@ -784,13 +784,13 @@ fn main() {
             create_torrent_cmd,
             cancel_create,
             take_pending,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             updates::update_status,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             updates::update_check,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             updates::update_install,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             updates::update_dismiss,
         ])
         .setup(move |app| {
@@ -837,7 +837,7 @@ fn main() {
                 pending: Mutex::new(Vec::new()),
                 create_cancel: Mutex::new(None),
                 log_file,
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 updates: updates::Updates::new(app.config()),
             });
             setup_tray(app.handle())?;
@@ -855,7 +855,7 @@ fn main() {
                     .await;
             });
             push_snapshots(app.handle().clone());
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             updates::schedule(app.handle());
 
             let handle = app.handle().clone();
@@ -892,7 +892,7 @@ fn main() {
         }
     };
     app.run(|app, event| match event {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         RunEvent::ExitRequested { code, api, .. } if code != Some(tauri::RESTART_EXIT_CODE) => {
             if !app.state::<AppState>().updates.can_quit() {
                 api.prevent_exit();

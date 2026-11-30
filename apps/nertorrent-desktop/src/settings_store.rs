@@ -39,7 +39,7 @@ impl SettingsStore {
         lock(&self.current).app.preallocation
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn auto_check_updates(&self) -> bool {
         lock(&self.current).app.auto_check_updates
     }

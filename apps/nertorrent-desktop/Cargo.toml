@@ -43,7 +43,7 @@ tauri-plugin-single-instance = { version = "2.5", features = ["deep-link"] }
 # Reveal a download in Finder / Explorer / the file manager.
 tauri-plugin-opener = "2.7"
 
-[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 # Checks release manifests and verifies and installs minisign-signed updates. It enables
 # rustls's `ring` feature, so main() installs the engine's aws-lc-rs provider first.
 tauri-plugin-updater = "2.14.1"

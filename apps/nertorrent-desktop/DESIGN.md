@@ -169,7 +169,7 @@ The desktop process reads the saved setting at 30 seconds after launch and every
 afterward. **Check now** works independently of the automatic setting and reports the result.
 Network, signature and installation failures are logged at warn. The UI shows errors for
 manual checks and updates offered by a manual check. A build with the placeholder public key
-has update checks and controls disabled. Windows and the browser UI have no updater.
+has update checks and controls disabled. On Windows the NSIS and MSI installs update in place with the signed installer (a bare nertorrent.exe does not). The browser UI has no updater.
 
 The non-modal notice offers **Install and restart** and **Later**. Later dismisses that version
 for the running UI and a manual check can show it again. Linux installations without `APPIMAGE`

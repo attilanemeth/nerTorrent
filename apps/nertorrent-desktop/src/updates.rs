@@ -40,6 +40,14 @@ fn can_install_here() -> bool {
     true
 }
 
+#[cfg(target_os = "windows")]
+fn can_install_here() -> bool {
+    use tauri::utils::{config::BundleType, platform::bundle_type};
+
+    // Only an installed copy can be replaced; a bare nertorrent.exe (cargo run) cannot.
+    matches!(bundle_type(), Some(BundleType::Nsis | BundleType::Msi))
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct UpdateInfo {
     version: String,

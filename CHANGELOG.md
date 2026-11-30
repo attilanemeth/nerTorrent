@@ -4,6 +4,22 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.0-rc.5] - 2026-11-30
+
+### Fixed
+
+- The Windows desktop app did not compile with the updater enabled (rc.4 was stopped by the private release gate and not published).
+
+### Added
+
+- The Windows app updates itself from signed releases, like on macOS and the AppImage.
+
+## [0.1.0-rc.4] - 2026-11-30
+
+### Added
+
+- Windows x64 builds: an NSIS installer (and an MSI for stable releases) and the `nt` CLI as a zip. Not code-signed yet; the app does not update itself on Windows yet.
+
 ## [0.1.0-rc.3] - 2026-11-30
 
 ### Fixed
