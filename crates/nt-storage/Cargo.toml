@@ -17,7 +17,6 @@ nt-core.workspace = true
 nt-hash.workspace = true
 nt-metainfo.workspace = true
 bytes.workspace = true
-crossbeam-channel.workspace = true
 thiserror.workspace = true
 # Only `tokio::sync::Semaphore` is used (workspace feature set is unified by cargo).
 tokio.workspace = true

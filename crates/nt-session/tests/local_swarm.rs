@@ -40,13 +40,16 @@ fn make_torrent(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
 
 fn make_torrent_named(files: &[(&str, Vec<u8>)], name: &str) -> Vec<u8> {
     OwnedValue::dict()
-        .with("info", make_info(files, name))
+        .with("info", make_info(files, name, PIECE))
         .to_bytes()
 }
 
-fn make_info(files: &[(&str, Vec<u8>)], name: &str) -> OwnedValue {
+fn make_info(files: &[(&str, Vec<u8>)], name: &str, piece_len: usize) -> OwnedValue {
     let all: Vec<u8> = files.iter().flat_map(|(_, d)| d.iter().copied()).collect();
-    let pieces: Vec<u8> = all.chunks(PIECE).flat_map(|c| nt_hash::sha1(c).0).collect();
+    let pieces: Vec<u8> = all
+        .chunks(piece_len)
+        .flat_map(|c| nt_hash::sha1(c).0)
+        .collect();
     let list: Vec<OwnedValue> = files
         .iter()
         .map(|(name, d)| {
@@ -58,7 +61,7 @@ fn make_info(files: &[(&str, Vec<u8>)], name: &str) -> OwnedValue {
     OwnedValue::dict()
         .with("files", list)
         .with("name", name)
-        .with("piece length", PIECE as i64)
+        .with("piece length", piece_len as i64)
         .with("pieces", pieces)
 }
 
@@ -232,6 +235,40 @@ async fn download_from_local_seeder() {
         .await
         .expect("leecher did not shut down");
     assert_same(leech_dir.path(), &files);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_buffered_v1_pieces_at_both_verify_write_limits() {
+    for piece_len in [16 * 1024, 256 * 1024] {
+        let files = [
+            ("a.bin", data(piece_len - 5, 1)),
+            ("b.bin", data(piece_len + 12, 2)),
+        ];
+        let torrent = OwnedValue::dict()
+            .with("info", make_info(&files, "swarm-test", piece_len))
+            .to_bytes();
+        let (_seed, _seed_dir, seed_addr) = seeder(&files, &torrent).await;
+        let dest = tempfile::tempdir().unwrap();
+        let leech = Session::new(config_with_store(None, 2 * 1024 * 1024))
+            .await
+            .unwrap();
+        let meta = Metainfo::from_bytes(&torrent).unwrap();
+        let mut handle = leech.add_torrent(meta, dest.path()).unwrap();
+        handle.add_peers(vec![seed_addr]).await;
+        let st = tokio::time::timeout(IO_TIMEOUT, handle.wait_complete())
+            .await
+            .unwrap_or_else(|_| panic!("download timed out: {:?}", handle.stats()));
+        assert!(st.is_durable_complete(), "{st:?}");
+        assert_eq!(st.hash_failures, 0);
+        assert_eq!(st.pieces_admitted_memory, 3);
+        assert_eq!(st.pieces_spilled, 0);
+        assert_eq!(st.write_jobs, 3);
+        assert_eq!(st.write_bytes, (2 * piece_len + 7) as u64);
+        assert_same(dest.path(), &files);
+        tokio::time::timeout(IO_TIMEOUT, handle.shutdown())
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1004,7 +1041,8 @@ mod magnet {
         // Make the dictionary one block larger than a peer's request window without
         // increasing the number of files the seeder and leecher create on disk.
         let metadata_piece_size = PIECE_SIZE as usize;
-        let info = make_info(&files, "swarm-test").with("source", vec![b'x'; metadata_piece_size]);
+        let info =
+            make_info(&files, "swarm-test", PIECE).with("source", vec![b'x'; metadata_piece_size]);
         let torrent = OwnedValue::dict().with("info", info).to_bytes();
         let meta = Metainfo::from_bytes(&torrent).unwrap();
         let ih = meta.info_hash.wire_id();

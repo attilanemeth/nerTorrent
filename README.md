@@ -2,7 +2,7 @@
 
 Fast, simple, cross-platform (Linux, macOS, Windows) BitTorrent client with its own engine written in Rust and a Tauri 2 desktop app.
 
-Status: the engine (v1, v2 and hybrid torrents, DHT, uTP, encryption, IPv6, resume), the desktop app, the `nt` command-line client, and the `ntd` daemon with its web UI and Transmission-compatible RPC are implemented. The first release is 0.1.0. Design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); plan: [`docs/ROADMAP.md`](docs/ROADMAP.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md). Changes: [`CHANGELOG.md`](CHANGELOG.md).
+Status: the engine (v1, v2 and hybrid torrents, DHT, uTP, encryption, IPv6, resume), the desktop app, the `nt` command-line client, and the `ntd` daemon with its web UI and Transmission-compatible RPC are implemented. The first release is 0.1.0. Supported BEPs: [`docs/BEPS.md`](docs/BEPS.md). Design: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md); plan: [`docs/ROADMAP.md`](docs/ROADMAP.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md). Changes: [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Install
 

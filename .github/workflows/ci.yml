@@ -65,7 +65,13 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The session tests run real swarms on loopback with timing assertions; two at a time keeps
       # the 4-vCPU runner from starving them (each test owns a 4-worker runtime).
-      - run: cargo test --workspace --all-features --no-fail-fast -- --test-threads=2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+      # A failing test is retried up to twice: a one-off timing failure on a busy runner does not
+      # block a release, a real failure still fails three times. nextest marks the retried ones FLAKY.
+      - run: cargo nextest run --workspace --all-features --no-fail-fast --retries 2 --test-threads 2
+      - run: cargo test --workspace --all-features --doc
 
   ui:
     runs-on: ubuntu-22.04

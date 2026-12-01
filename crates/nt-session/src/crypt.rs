@@ -14,14 +14,18 @@ use nt_wire::mse::{
     Cipher, Initiator, MAX_PADDING_LEN, Policy, Rc4Pair, Responder, ResponderOutcome,
 };
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+mod pool;
+pub use pool::MsePool;
+
 const PLAINTEXT_PREFIX: &[u8; 20] = b"\x13BitTorrent protocol";
+// Bound the input handed to a worker: one read plus at most 513 unconsumed bytes.
+const MSE_READ_LIMIT: usize = 1024;
 
 /// Whether the bytes so far are the start of a plaintext BitTorrent handshake (the length 19
 /// and the protocol string), as far as they go. Such input costs the responder nothing, so it
-/// is not worth a trip to the blocking pool; anything else may start a Diffie-Hellman step.
+/// is not worth a trip to the MSE pool; anything else may start a Diffie-Hellman step.
 fn looks_plaintext(buf: &[u8]) -> bool {
     !buf.is_empty() && PLAINTEXT_PREFIX.starts_with(&buf[..buf.len().min(PLAINTEXT_PREFIX.len())])
 }
@@ -128,21 +132,9 @@ pub(crate) async fn read_handshake_with(
     }
 }
 
-/// Runs one CPU-bound step of an MSE handshake (the Diffie-Hellman modular exponentiations)
-/// off the async worker threads, after taking one of the session's few MSE permits. `None`:
-/// the permit pool is closed or the blocking task failed; drop the connection.
-async fn offload<T: Send + 'static>(
-    limit: &Arc<Semaphore>,
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    let permit = Arc::clone(limit).acquire_owned().await.ok()?;
-    tokio::task::spawn_blocking(move || {
-        // Cancelling the handshake does not stop a running blocking computation.
-        let _permit = permit;
-        f()
-    })
-    .await
-    .ok()
+/// Reads a bounded chunk for an MSE step. Returns `None` when the stream ends or fails.
+async fn read_mse(stream: &mut Transport, buf: &mut BytesMut) -> Option<()> {
+    (stream.read_buf_limited(buf, MSE_READ_LIMIT).await.ok()? != 0).then_some(())
 }
 
 /// Maps an unmasked SKEY digest to a registered info hash (see [`accept`]).
@@ -169,27 +161,26 @@ pub(crate) async fn connect_mse(
     stream: &mut Transport,
     cfg: &SessionConfig,
     ours: &Handshake,
-    mse: &Arc<Semaphore>,
+    mse: &MsePool,
 ) -> Result<Done, MseFailure> {
-    let mut inbuf = BytesMut::with_capacity(1024);
+    let mut inbuf = BytesMut::with_capacity(MSE_READ_LIMIT);
     let (mut init, mut out) = timeout(cfg.mse_key_timeout, async {
         let wire = wire_policy(cfg.encryption);
         let (key, pad_a, pad_c) = (private_key(), padding(), padding());
         let info_hash = ours.info_hash;
         let ia = Bytes::copy_from_slice(&ours.to_bytes());
-        let (init, mut out) = offload(mse, move || {
-            let mut out = BytesMut::with_capacity(1024);
-            let init = Initiator::start(wire, key, info_hash, &pad_a, pad_c, ia, &mut out);
-            (init, out)
-        })
-        .await?;
+        let (init, mut out) = mse
+            .offload(move || {
+                let mut out = BytesMut::with_capacity(1024);
+                let init = Initiator::start(wire, key, info_hash, &pad_a, pad_c, ia, &mut out);
+                (init, out)
+            })
+            .await?;
         let init = init.ok()?;
         stream.write_all(&out).await.ok()?;
         out.clear();
         while inbuf.len() < DH_KEY_LEN {
-            if stream.read_buf(&mut inbuf).await.ok()? == 0 {
-                return None;
-            }
+            read_mse(stream, &mut inbuf).await?;
             // A peer that answers MSE with a plaintext BitTorrent handshake is not an MSE
             // peer: stop at once and let the caller retry in plaintext. Only the whole
             // 20-byte prefix (0x13 + "BitTorrent protocol") counts, so fewer bytes never
@@ -208,11 +199,12 @@ pub(crate) async fn connect_mse(
 
     timeout(cfg.handshake_timeout, async {
         let outcome = loop {
-            let (r, back, i, o) = offload(mse, move || {
-                let r = init.feed(&mut inbuf, &mut out);
-                (r, init, inbuf, out)
-            })
-            .await?;
+            let (r, back, i, o) = mse
+                .offload(move || {
+                    let r = init.feed(&mut inbuf, &mut out);
+                    (r, init, inbuf, out)
+                })
+                .await?;
             (init, inbuf, out) = (back, i, o);
             if let Some(o) = r.ok()? {
                 break o;
@@ -221,9 +213,7 @@ pub(crate) async fn connect_mse(
                 stream.write_all(&out).await.ok()?;
                 out.clear();
             }
-            if stream.read_buf(&mut inbuf).await.ok()? == 0 {
-                return None;
-            }
+            read_mse(stream, &mut inbuf).await?;
         };
         let mut buf = BytesMut::from(&outcome.leftover_plaintext[..]);
         let mut crypto = Crypto::from_pair(outcome.cipher);
@@ -242,31 +232,33 @@ pub(crate) async fn connect_mse(
 /// Detects plaintext or MSE on a fresh incoming connection and reads the peer's BitTorrent
 /// handshake. `lookup` maps an unmasked SKEY digest to a registered info hash (it must not
 /// block or hold a lock across an await). An MSE handshake's modular exponentiations run on
-/// the blocking pool, `mse` permits at a time. `None` means: drop the connection.
+/// the session's dedicated MSE pool. `None` means the connection should be dropped.
 pub(crate) async fn accept(
     stream: &mut Transport,
     policy: EncryptionPolicy,
-    mse: &Arc<Semaphore>,
+    mse: &MsePool,
     lookup: &SkeyLookup,
 ) -> Option<Done> {
     let mut resp = Responder::new(wire_policy(policy), private_key(), padding(), padding()).ok()?;
-    let mut inbuf = BytesMut::with_capacity(1024);
+    let mut inbuf = BytesMut::with_capacity(MSE_READ_LIMIT);
     let mut out = BytesMut::with_capacity(1024);
+    let mut detecting_plaintext = true;
     let outcome = loop {
-        let n = stream.read_buf(&mut inbuf).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        let r = if looks_plaintext(&inbuf) {
-            // A plaintext handshake: nothing to compute.
+        read_mse(stream, &mut inbuf).await?;
+        let r = if policy == EncryptionPolicy::Disabled
+            || (detecting_plaintext && looks_plaintext(&inbuf))
+        {
+            // Disabled rejects an encrypted opener before the responder can reach Diffie-Hellman.
             resp.feed(&mut inbuf, &mut out, |d| lookup(d)).ok()?
         } else {
+            detecting_plaintext = false;
             let lookup = Arc::clone(lookup);
-            let (r, back, i, o) = offload(mse, move || {
-                let r = resp.feed(&mut inbuf, &mut out, |d| lookup(d));
-                (r, resp, inbuf, out)
-            })
-            .await?;
+            let (r, back, i, o) = mse
+                .offload(move || {
+                    let r = resp.feed(&mut inbuf, &mut out, |d| lookup(d));
+                    (r, resp, inbuf, out)
+                })
+                .await?;
             (resp, inbuf, out) = (back, i, o);
             r.ok()?
         };
@@ -300,55 +292,5 @@ pub(crate) async fn accept(
                 crypto,
             })
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::future::{Future, poll_fn};
-    use std::sync::mpsc;
-    use std::task::Poll;
-    use std::time::Duration;
-    use tokio::sync::oneshot;
-
-    #[tokio::test]
-    async fn cancelled_handshakes_hold_slots_until_blocking_work_finishes() {
-        const CONCURRENCY: usize = 2;
-        let limit = Arc::new(Semaphore::new(CONCURRENCY));
-        let mut handshakes = Vec::new();
-        let mut releases = Vec::new();
-        for _ in 0..CONCURRENCY {
-            let (started, entered) = oneshot::channel();
-            let (release, wait) = mpsc::channel::<()>();
-            let worker_limit = Arc::clone(&limit);
-            handshakes.push(tokio::spawn(async move {
-                offload(&worker_limit, move || {
-                    let _ = started.send(());
-                    let _ = wait.recv_timeout(Duration::from_secs(10));
-                })
-                .await
-            }));
-            releases.push(release);
-            timeout(Duration::from_secs(5), entered)
-                .await
-                .unwrap()
-                .unwrap();
-        }
-        for handshake in handshakes {
-            handshake.abort();
-            assert!(handshake.await.unwrap_err().is_cancelled());
-        }
-
-        let mut next = std::pin::pin!(offload(&limit, || 42));
-        assert!(poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx).is_pending())).await);
-        // A poll under the old implementation acquires an available slot and schedules
-        // another computation. Check the permits before polling any further waiter.
-        assert_eq!(limit.available_permits(), 0);
-        drop(releases.pop());
-        assert_eq!(
-            timeout(Duration::from_secs(5), next).await.unwrap(),
-            Some(42)
-        );
     }
 }

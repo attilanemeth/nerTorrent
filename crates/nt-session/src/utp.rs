@@ -14,8 +14,10 @@
 //!   copy when the slab pool is exhausted). nt-utp keeps the payload as a zero-copy slice,
 //!   the driver forwards that `Bytes` through a channel, and the peer's `read_buf` copies it
 //!   once into the peer's read buffer (`BytesMut`), exactly where a TCP `read` would have
-//!   written it. Blocks handed to storage are then slices of that buffer, as for TCP. So:
-//!   **one user-space copy per received byte** (plus the kernel's copy into the slab).
+//!   written it. As for TCP, Piece payloads are decoded as slices of that buffer, and each
+//!   accepted payload is copied once more at store admission (`flush_blocks`) so it does not
+//!   keep the read buffer alive. So: **two user-space copies per received payload byte**
+//!   (one for control messages), plus the kernel's copy into the slab.
 //! * Send: the peer freezes its write buffer into a `Bytes` and passes it to the driver
 //!   without copying; nt-utp queues it and copies each segment into a datagram once.
 //!   So: **one user-space copy per sent byte** (the same one TCP does into the kernel), and
@@ -304,6 +306,18 @@ impl UtpStream {
     /// exactly full) and returns how many. `Ok(0)` is a clean end. Cancel-safe: nothing is
     /// consumed before the await completes.
     pub(crate) async fn read_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        self.read_buf_limited(buf, usize::MAX).await
+    }
+
+    /// Appends at most `limit` bytes, keeping any remainder available for the next read.
+    pub(crate) async fn read_buf_limited(
+        &mut self,
+        buf: &mut BytesMut,
+        limit: usize,
+    ) -> io::Result<usize> {
+        if limit == 0 {
+            return Ok(0);
+        }
         while self.stash.is_empty() {
             if let Some(end) = self.ended {
                 return end_result(end, self.shared.pmtu_reset.load(Ordering::SeqCst));
@@ -327,14 +341,14 @@ impl UtpStream {
         let mut n = 0;
         loop {
             if buf.capacity() == buf.len() {
-                buf.reserve(MIN_ROOM);
+                buf.reserve(MIN_ROOM.min(limit - n));
             }
-            let room = buf.capacity() - buf.len();
+            let room = (buf.capacity() - buf.len()).min(limit - n);
             let take = room.min(self.stash.len());
             buf.extend_from_slice(&self.stash[..take]);
             self.stash.advance(take);
             n += take;
-            if !self.stash.is_empty() {
+            if n == limit || !self.stash.is_empty() {
                 break;
             }
             match self.rx.try_recv() {

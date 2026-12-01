@@ -38,7 +38,7 @@ fn assert_matches_fresh_parse(result: &BuiltTorrent) {
     assert_eq!(retained.created_by, fresh.created_by);
     assert_eq!(retained.creation_date, fresh.creation_date);
     assert_eq!(retained.files, fresh.files);
-    assert_eq!(retained.piece_hashes_v1, fresh.piece_hashes_v1);
+    assert_eq!(retained.piece_hashes_v1(), fresh.piece_hashes_v1());
     assert_eq!(retained.raw_info(), fresh.raw_info());
     assert_eq!(retained.num_pieces(), fresh.num_pieces());
     for index in 0..fresh.files.len() {

@@ -84,7 +84,8 @@ pub(super) fn lookup(name: &str) -> Option<Field> {
         "labels" => |row, _| json!(row.labels),
         "queuePosition" => |row, _| json!(row.queue_position.map_or(-1, i64::from)),
         "peersConnected" => |row, _| json!(row.peers),
-        "peersSendingToUs" | "peersGettingFromUs" => |_, _| json!(0),
+        "peersSendingToUs" => |row, _| json!(row.peers_sending),
+        "peersGettingFromUs" => |row, _| json!(row.peers_receiving),
         "metadataPercentComplete" => |row, _| {
             json!(if row.state == TorrentState::FetchingMetadata {
                 0.0
@@ -209,6 +210,8 @@ mod tests {
         row.labels = vec!["tv".into()];
         row.queue_position = Some(3);
         row.peers = 2;
+        row.peers_sending = 1;
+        row.peers_receiving = 2;
         let values = Values {
             goals: SeedingGoalsView {
                 ratio_milli: Some(2250),
@@ -226,7 +229,7 @@ mod tests {
             "addedDate": 1000, "doneDate": 1100, "error": 3, "errorString": "no space",
             "seedRatioLimit": 2.25, "seedRatioMode": 1, "seedIdleLimit": 0, "seedIdleMode": 2,
             "fileCount": 4, "file-count": 4, "labels": ["tv"], "queuePosition": 3,
-            "peersConnected": 2, "peersSendingToUs": 0, "peersGettingFromUs": 0,
+            "peersConnected": 2, "peersSendingToUs": 1, "peersGettingFromUs": 2,
             "metadataPercentComplete": 1.0
         })
         .as_object()

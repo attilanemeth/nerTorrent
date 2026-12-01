@@ -17,8 +17,9 @@
 //!   waiting for its slot, and hands its slot back when the check ends.
 //! * **Resume** undoes it: trackers `started`, DHT registered again, connections again. The
 //!   state it returns to is the underlying `state`, which pause never touched.
-//! * **Recheck** closes the peers, waits until every in-flight write, hash, read and the
-//!   checkpoint are done, then replaces the picker and re-runs the full initial check (reading
+//! * **Recheck** closes the peers and cancels verification ranges and reservations. It waits
+//!   for issued writes, hashes, reads and the checkpoint to return, then replaces the picker
+//!   and re-runs the full initial check (reading
 //!   every piece, ignoring the resume record, which is first replaced by an empty one that
 //!   keeps only the counters, bans and paused bit, so a crash mid-recheck restarts with a full
 //!   check, never from the old have-set). Pieces that fail stay missing and are fetched
@@ -210,6 +211,7 @@ impl Actor {
         }
         info!(name = %self.name(), "recheck requested");
         self.recheck_drain = true;
+        self.cancel_checks();
         self.recheck_warned = super::maintenance::now();
         self.set_state(TorrentState::Checking);
         self.pending_incoming.clear();
@@ -231,9 +233,7 @@ impl Actor {
             && !self.lengths_pending
             && !self.selecting()
             && !self.ckpt.in_flight
-            && self.read_wait.is_empty()
-            && self.read_permits.is_empty()
-            && self.retry_reads.is_empty()
+            && self.reads.idle()
             && self.pending_disk.is_empty()
             && self.pending_checks.is_empty()
             && self.pending_hash.is_empty()
@@ -255,7 +255,9 @@ impl Actor {
             self.pieces.retain(|_, s| match s {
                 PieceState::Mem(_) => false,
                 PieceState::Spill(sp) => sp.pending > 0 || sp.hashing,
-                PieceState::Hashing { .. } | PieceState::Writing => true,
+                PieceState::Hashing { .. }
+                | PieceState::Writing
+                | PieceState::VerifyWriting { .. } => true,
             });
             self.leaves.clear();
         }
@@ -334,7 +336,6 @@ impl Actor {
         self.picker = make_picker(&self.ctx);
         self.reset_picker_modes();
         self.apply_piece_priorities();
-        self.readback.clear();
         self.restored_partial.clear();
         self.check_next = 0;
         self.check_mask = None;

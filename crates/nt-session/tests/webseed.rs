@@ -7,14 +7,17 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use nt_bencode::OwnedValue;
 use nt_metainfo::{Magnet, Metainfo};
 use nt_session::{Session, SessionConfig, TorrentHandle, TorrentState};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+
+#[path = "webseed/http.rs"]
+mod http;
+
+use http::{Reply, Request, Server, honest, status};
 
 const PIECE: usize = 32 * 1024;
 const NAME: &str = "swarm-test";
@@ -30,160 +33,6 @@ fn data(len: usize, seed: u64) -> Vec<u8> {
             (x >> 24) as u8
         })
         .collect()
-}
-
-// ---- the HTTP server -------------------------------------------------------------------
-
-struct Request {
-    path: String,
-    range: Option<(u64, u64)>,
-}
-
-enum Reply {
-    Http {
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    },
-    /// Bytes written as they are, then the connection closes.
-    Raw(Vec<u8>),
-    /// Accept the request and never answer.
-    Hang,
-    /// The inner reply once the flag is set.
-    Until(Arc<AtomicBool>, Box<Reply>),
-}
-
-/// Called with the index of the request (over all connections) and the request.
-type Handler = Arc<dyn Fn(usize, &Request) -> Reply + Send + Sync>;
-
-struct Server {
-    addr: SocketAddr,
-    hits: Arc<AtomicUsize>,
-}
-
-impl Server {
-    async fn start(handler: Handler) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let h = Arc::clone(&hits);
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    return;
-                };
-                tokio::spawn(serve(stream, Arc::clone(&handler), Arc::clone(&h)));
-            }
-        });
-        Self { addr, hits }
-    }
-
-    fn hits(&self) -> usize {
-        self.hits.load(Ordering::SeqCst)
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{path}", self.addr)
-    }
-}
-
-async fn serve(mut stream: TcpStream, handler: Handler, hits: Arc<AtomicUsize>) {
-    let mut buf = Vec::new();
-    loop {
-        let end = loop {
-            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break i + 4;
-            }
-            let mut chunk = [0u8; 4096];
-            match stream.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
-        buf.drain(..end);
-        let mut lines = head.split("\r\n");
-        let path = lines
-            .next()
-            .and_then(|l| l.split(' ').nth(1))
-            .unwrap_or("/")
-            .to_owned();
-        let range = lines
-            .filter_map(|l| l.split_once(':'))
-            .find(|(k, _)| k.eq_ignore_ascii_case("range"))
-            .and_then(|(_, v)| v.trim().strip_prefix("bytes="))
-            .and_then(|v| v.split_once('-'))
-            .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
-        let n = hits.fetch_add(1, Ordering::SeqCst);
-        let mut reply = handler(n, &Request { path, range });
-        if let Reply::Until(flag, inner) = reply {
-            while !flag.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            reply = *inner;
-        }
-        match reply {
-            Reply::Until(..) => return,
-            Reply::Hang => std::future::pending::<()>().await,
-            Reply::Raw(bytes) => {
-                let _ = stream.write_all(&bytes).await;
-                return;
-            }
-            Reply::Http {
-                status,
-                headers,
-                body,
-            } => {
-                let mut out = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n", body.len());
-                for (k, v) in headers {
-                    out.push_str(&format!("{k}: {v}\r\n"));
-                }
-                out.push_str("\r\n");
-                let mut bytes = out.into_bytes();
-                bytes.extend_from_slice(&body);
-                if stream.write_all(&bytes).await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// What a correct server answers; `corrupt` flips one byte in every body.
-fn honest(files: &HashMap<String, Vec<u8>>, req: &Request, corrupt: bool) -> Reply {
-    let Some(file) = files.get(&req.path) else {
-        return status(404);
-    };
-    let total = file.len() as u64;
-    let (s, e) = req.range.unwrap_or((0, total.saturating_sub(1)));
-    if s > e || e >= total {
-        return status(416);
-    }
-    let mut body = file[s as usize..=e as usize].to_vec();
-    if corrupt {
-        body[0] ^= 0xff;
-    }
-    if req.range.is_some() {
-        Reply::Http {
-            status: 206,
-            headers: vec![("Content-Range".into(), format!("bytes {s}-{e}/{total}"))],
-            body,
-        }
-    } else {
-        Reply::Http {
-            status: 200,
-            headers: Vec::new(),
-            body,
-        }
-    }
-}
-
-fn status(code: u16) -> Reply {
-    Reply::Http {
-        status: code,
-        headers: Vec::new(),
-        body: Vec::new(),
-    }
 }
 
 fn files_map(files: &[(&str, Vec<u8>)], multi: bool) -> Arc<HashMap<String, Vec<u8>>> {
@@ -357,6 +206,57 @@ async fn single_file_from_a_web_seed_only() {
     assert!(st.downloaded >= st.webseed_downloaded);
     assert_eq!(st.hash_failures, 0);
     assert!(server.hits() > 0);
+}
+
+/// Each file can be fetched whole, including the middle file shared by both blocks.
+#[tokio::test]
+async fn cross_file_blocks_complete_in_three_gets_when_the_server_ignores_range() {
+    let files = [
+        ("first", data(8 * 1024, 1)),
+        ("middle", data(16 * 1024, 2)),
+        ("last", data(8 * 1024, 3)),
+    ];
+    let map = files_map(&files, true);
+    let server = Server::start(Arc::new(move |_, req| Reply::Http {
+        status: 200,
+        headers: Vec::new(),
+        body: map[&req.path].clone(),
+    }))
+    .await;
+    let torrent = make_torrent(&files, true, false, &[server.url("/")]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(config()).await.unwrap();
+    let mut handle = session
+        .add_torrent(Metainfo::from_bytes(&torrent).unwrap(), dir.path())
+        .unwrap();
+    let stats = complete(&mut handle).await;
+    assert_eq!(stats.webseed_downloaded, total(&files));
+    assert_files(dir.path(), true, &files);
+    assert_eq!(server.hits(), 3);
+}
+
+#[tokio::test]
+async fn web_seed_only_completes_with_an_eight_kib_store() {
+    let files = [("one.bin", data(PIECE, 7))];
+    let map = files_map(&files, false);
+    let server = Server::start(Arc::new(move |_, req| honest(&map, req, false))).await;
+    let torrent = make_torrent(&files, false, false, &[server.url("/one.bin")]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        store_buffer_bytes: 8 * 1024,
+        ..config()
+    })
+    .await
+    .unwrap();
+    let mut handle = session
+        .add_torrent(Metainfo::from_bytes(&torrent).unwrap(), dir.path())
+        .unwrap();
+    let stats = complete(&mut handle).await;
+    assert_eq!(stats.webseed_downloaded, total(&files));
+    assert_files(dir.path(), false, &files);
+    let memory = session.memory_stats();
+    assert_eq!(memory.store_limit_bytes, 8 * 1024);
+    assert_eq!(memory.store_reserved_bytes, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

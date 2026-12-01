@@ -45,6 +45,54 @@ async fn read_all(s: &mut UtpStream, len: usize) -> Vec<u8> {
     out.to_vec()
 }
 
+impl UtpStream {
+    /// A socket-free incoming stream that reaches EOF after the supplied chunks.
+    pub(crate) fn with_test_input(chunks: impl IntoIterator<Item = Bytes>) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut queued = 0;
+        for data in chunks {
+            queued += data.len();
+            assert!(tx.send(Item::Data(data)).is_ok());
+        }
+        assert!(tx.send(Item::End(None)).is_ok());
+        Self {
+            id: Ref {
+                key: ConnectionKey {
+                    remote: "127.0.0.1:1".parse().unwrap(),
+                    recv_id: 0,
+                },
+                gen_id: 0,
+            },
+            rx,
+            stash: Bytes::new(),
+            ended: None,
+            shared: Arc::new(ConnShared {
+                rx_queued: AtomicUsize::new(queued),
+                rx_blocked: AtomicBool::new(false),
+                tx: Arc::new(Semaphore::new(TX_LIMIT)),
+                pmtu_reset: AtomicBool::new(false),
+            }),
+            counters: Arc::new(Counters {
+                rx_queued: AtomicUsize::new(queued),
+                ..Counters::default()
+            }),
+            cmds: mpsc::unbounded_channel().0,
+        }
+    }
+}
+
+#[tokio::test]
+async fn limited_read_preserves_queued_bytes_and_eof() {
+    let mut stream =
+        UtpStream::with_test_input([Bytes::from_static(b"abc"), Bytes::from_static(b"def")]);
+    let mut buf = BytesMut::new();
+    assert_eq!(stream.read_buf_limited(&mut buf, 4).await.unwrap(), 4);
+    assert_eq!(&buf[..], b"abcd");
+    assert_eq!(stream.read_buf_limited(&mut buf, 2).await.unwrap(), 2);
+    assert_eq!(&buf[..], b"abcdef");
+    assert_eq!(stream.read_buf(&mut buf).await.unwrap(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_reader_stops_the_driver_from_buffering() {
     const LEN: usize = 3 * 1024 * 1024;

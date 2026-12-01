@@ -9,7 +9,8 @@
 //! The existing peer_commands bench isolates mailbox fan-out with no concurrent consumer.
 //!
 //! `spill_delivery` uses the same workload with a one-block store. This forces all
-//! pieces through write-through, one DiskPool ReadPiece each, and SHA-1 verification.
+//! pieces through write-through, one verification range each, and SHA-1 verification
+//! with a block fingerprint.
 //! The 64 initial missing-file probe jobs, peer setup and the final durability wait
 //! are excluded from both delivery timings.
 //!
@@ -19,6 +20,9 @@
 //! Measuring peak mailbox bytes or holding a consumer to saturate its ordered queue
 //! requires internal instrumentation. The existing nt-session mailbox unit tests
 //! exercise both caps.
+//!
+//! `fragmented_tcp_delivery` compares TCP receive low-water batching on and off on Linux.
+//! The synthetic seed writes 3,000 bytes at a time with a pause between writes.
 
 #![forbid(unsafe_code)]
 
@@ -55,11 +59,12 @@ fn runtime() -> Runtime {
         .expect("create delivery runtime")
 }
 
-async fn session(store_buffer_bytes: usize) -> io::Result<Session> {
+async fn session(store_buffer_bytes: usize, tcp_recv_lowat: bool) -> io::Result<Session> {
     Session::new(SessionConfig {
         listen_addr: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         encryption: EncryptionPolicy::Disabled,
         utp: UtpPolicy::Disabled,
+        tcp_recv_lowat,
         enable_dht: false,
         enable_trackers: false,
         enable_pex: false,
@@ -112,13 +117,27 @@ impl Payload {
         Self { meta, frames }
     }
 
-    async fn reply(&self, peer: &mut FakePeer, request: BlockRef) -> io::Result<()> {
+    async fn reply(
+        &self,
+        peer: &mut FakePeer,
+        request: BlockRef,
+        fragmented: bool,
+    ) -> io::Result<()> {
         let frame = self
             .frames
             .get(request.piece.0 as usize)
             .filter(|_| request.offset == 0 && request.len == BLOCK_SIZE)
             .ok_or_else(|| io::Error::other("unexpected block geometry in request"))?;
-        peer.socket.write_all(frame).await
+        if !fragmented {
+            return peer.socket.write_all(frame).await;
+        }
+        for (index, chunk) in frame.chunks(3000).enumerate() {
+            if index != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            peer.socket.write_all(chunk).await?;
+        }
+        Ok(())
     }
 }
 
@@ -231,12 +250,12 @@ async fn wait_haves(mut peer: FakePeer, pieces: u32) -> io::Result<FakePeer> {
     Ok(peer)
 }
 
-async fn serve(mut seed: FakePeer, payload: &Payload) -> io::Result<FakePeer> {
+async fn serve(mut seed: FakePeer, payload: &Payload, fragmented: bool) -> io::Result<FakePeer> {
     seed.send(&[Message::HaveAll, Message::Unchoke]).await?;
     let mut have = Bitfield::new(payload.meta.num_pieces());
     while !have.is_full() {
         match seed.next().await? {
-            Message::Request(block) => payload.reply(&mut seed, block).await?,
+            Message::Request(block) => payload.reply(&mut seed, block, fragmented).await?,
             Message::Have(piece) if !have.set(piece.0) => {
                 return Err(io::Error::other("duplicate or invalid HAVE at seed"));
             }
@@ -246,7 +265,12 @@ async fn serve(mut seed: FakePeer, payload: &Payload) -> io::Result<FakePeer> {
     Ok(seed)
 }
 
-async fn delivery_sample(session: &Session, payload: &Payload, observers: usize) -> Duration {
+async fn delivery_sample(
+    session: &Session,
+    payload: &Payload,
+    observers: usize,
+    fragmented: bool,
+) -> Duration {
     let root = tempfile::tempdir().expect("create delivery directory");
     let mut torrent = start_torrent(session, payload, &root).await;
     let addr = session.local_addr().expect("get session loopback address");
@@ -268,7 +292,7 @@ async fn delivery_sample(session: &Session, payload: &Payload, observers: usize)
     let start = Instant::now();
     let _connected = timeout(TIMEOUT, async {
         let mut connected = Vec::with_capacity(observers + 1);
-        connected.push(serve(seed, payload).await?);
+        connected.push(serve(seed, payload, fragmented).await?);
         while let Some(result) = receivers.join_next().await {
             connected.push(result.map_err(io::Error::other)??);
         }
@@ -312,7 +336,7 @@ async fn control_sample(session: &Session, payload: &Payload, control: Control) 
                 }
 
                 let start = Instant::now();
-                payload.reply(&mut second, requested).await?;
+                payload.reply(&mut second, requested, false).await?;
                 loop {
                     if let Message::Cancel(cancelled) = first.next().await? {
                         if cancelled != requested {
@@ -329,7 +353,7 @@ async fn control_sample(session: &Session, payload: &Payload, control: Control) 
                     return Err(io::Error::other("aborted request was not reissued"));
                 }
                 let elapsed = start.elapsed();
-                payload.reply(&mut first, requested).await?;
+                payload.reply(&mut first, requested, false).await?;
                 (elapsed, first)
             }
         };
@@ -363,14 +387,14 @@ fn have_delivery(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("observers", observers), |b| {
             let session = buffered.get_or_init(|| {
                 runtime
-                    .block_on(session(BUFFERED_STORE))
+                    .block_on(session(BUFFERED_STORE, true))
                     .expect("bind TCP loopback session")
             });
             b.iter_custom(|iterations| {
                 runtime.block_on(async {
                     let mut total = Duration::ZERO;
                     for _ in 0..iterations {
-                        total += delivery_sample(session, &payload, observers).await;
+                        total += delivery_sample(session, &payload, observers, false).await;
                     }
                     total
                 })
@@ -389,14 +413,14 @@ fn have_delivery(c: &mut Criterion) {
     group.bench_function("64_read_jobs", |b| {
         let session = spill.get_or_init(|| {
             runtime
-                .block_on(session(BLOCK_SIZE as usize))
+                .block_on(session(BLOCK_SIZE as usize, true))
                 .expect("bind spill loopback session")
         });
         b.iter_custom(|iterations| {
             runtime.block_on(async {
                 let mut total = Duration::ZERO;
                 for _ in 0..iterations {
-                    total += delivery_sample(session, &payload, 0).await;
+                    total += delivery_sample(session, &payload, 0, false).await;
                 }
                 total
             })
@@ -419,7 +443,7 @@ fn control_delivery(c: &mut Criterion) {
         group.bench_function(name, |b| {
             let session = fixture.get_or_init(|| {
                 runtime
-                    .block_on(session(BUFFERED_STORE))
+                    .block_on(session(BUFFERED_STORE, true))
                     .expect("bind control loopback session")
             });
             b.iter_custom(|iterations| {
@@ -436,5 +460,42 @@ fn control_delivery(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, have_delivery, control_delivery);
+fn fragmented_tcp_delivery(c: &mut Criterion) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+
+    let runtime = runtime();
+    let payload = Payload::new(PIECES);
+    let mut group = c.benchmark_group("fragmented_tcp_delivery");
+    group.sample_size(10);
+    group.throughput(Throughput::Bytes(u64::from(PIECES) * u64::from(BLOCK_SIZE)));
+    for (name, enabled) in [("lowat_off", false), ("lowat_on", true)] {
+        let fixture = OnceCell::new();
+        group.bench_function(name, |b| {
+            let session = fixture.get_or_init(|| {
+                runtime
+                    .block_on(session(BUFFERED_STORE, enabled))
+                    .expect("bind fragmented loopback session")
+            });
+            b.iter_custom(|iterations| {
+                runtime.block_on(async {
+                    let mut total = Duration::ZERO;
+                    for _ in 0..iterations {
+                        total += delivery_sample(session, &payload, 0, true).await;
+                    }
+                    total
+                })
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    have_delivery,
+    control_delivery,
+    fragmented_tcp_delivery
+);
 criterion_main!(benches);

@@ -28,6 +28,8 @@ pub trait Storage: Send + Sync {
     fn write(&self, piece: PieceIndex, offset: u32, blocks: &[Bytes]) -> io::Result<()>;
 
     /// Reads `len` bytes at `offset` within `piece`. Padding files read as zeros.
+    /// The returned buffer's backing allocation is exactly `len` bytes, which is the
+    /// amount reserved by the verification pipeline.
     ///
     /// # Errors
     /// `InvalidInput` if out of range; `NotFound`/`UnexpectedEof` if the data is not on disk.

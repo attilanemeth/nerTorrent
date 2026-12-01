@@ -377,6 +377,13 @@ patchable! {
             /// Connected peers that have every piece in the torrent, including skipped pieces.
             /// Upload-only peers count when they report full availability.
             seeds: u64,
+            /// Connected peers we currently receive payload from (nonzero per-peer download
+            /// rate).
+            #[serde(default)]
+            peers_sending: u64,
+            /// Connected peers we currently send payload to (nonzero per-peer upload rate).
+            #[serde(default)]
+            peers_receiving: u64,
             /// Verified pieces.
             pieces_have: u32,
             /// Pieces in the torrent (0 until the metadata is known).
@@ -457,6 +464,8 @@ impl TorrentRow {
             uploaded: 0,
             peers: 0,
             seeds: 0,
+            peers_sending: 0,
+            peers_receiving: 0,
             pieces_have: 0,
             pieces_total: 0,
             verified_bytes: 0,

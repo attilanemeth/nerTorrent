@@ -7,7 +7,9 @@
 //!    no new blocks) and the move waits until nothing can touch the files any more: no
 //!    peer, no disk or hash job, no checkpoint, no initial check, and the completion flush
 //!    is done. Partial pieces held in memory stay as they are (they hold no file state);
-//!    write-through pieces only need their writes to have landed.
+//!    incomplete write-through pieces only need their writes to have landed. A spill
+//!    accepted for read-back finishes on the old storage, including any FD retry. Its one
+//!    verdict updates the picker before the storage swap.
 //! 2. **Prepare** (blocking thread): open the new [`SaveDirectory`] (created if missing)
 //!    and compute the layout's [`PreparedLayout`] there. If it is the directory the
 //!    torrent already uses (same directory identity, however spelled), the move is a no-op.
@@ -281,9 +283,7 @@ impl Actor {
             && !self.recheck_drain
             && !self.recheck_invalidating
             && self.range_reads == 0
-            && self.read_wait.is_empty()
-            && self.read_permits.is_empty()
-            && self.retry_reads.is_empty()
+            && self.reads.idle()
             && !self.flush_retry
             && self.pending_disk.is_empty()
             && self.pending_checks.is_empty()
@@ -292,7 +292,9 @@ impl Actor {
             && self.pieces.values().all(|p| match p {
                 PieceState::Mem(_) => true,
                 PieceState::Spill(s) => s.pending == 0 && !s.hashing,
-                PieceState::Hashing { .. } | PieceState::Writing => false,
+                PieceState::Hashing { .. }
+                | PieceState::Writing
+                | PieceState::VerifyWriting { .. } => false,
             })
     }
 

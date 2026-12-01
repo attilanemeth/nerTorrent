@@ -889,6 +889,10 @@ mod tests {
                     "{p}"
                 );
             }
+            // A verification range crossing the boundary owns exactly its reserved length.
+            let verification = s.read(PieceIndex(1), 3, 5).unwrap().try_into_mut().unwrap();
+            assert_eq!(verification.as_ref(), &all[13..18]);
+            assert_eq!(verification.capacity(), 5);
             // The interior is simply not there.
             assert!(s.read_piece(PieceIndex(2)).is_err());
             // Skipped files do not count for the length check, wanted ones do.

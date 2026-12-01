@@ -1,5 +1,6 @@
 //! The torrent actor: the single owner of a torrent's picker, peer table and progress.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::io;
@@ -47,7 +48,7 @@ use crate::webseed::WebEvent;
 
 mod addrbook;
 mod bans;
-mod check;
+pub(crate) mod check;
 mod choking;
 mod control;
 mod detail;
@@ -69,10 +70,11 @@ mod selection;
 mod streaming;
 #[cfg(test)]
 mod tests;
+mod verify_write;
 mod web;
 
 use addrbook::{AddrBook, Source};
-use check::{CheckProgress, CheckRead};
+use check::{CheckProgress, CheckRead, RangePermit, ReadKey, Reads};
 
 use layers::{LayerFetch, ServerBuild};
 use metadata::{MetaFetch, PeerMeta};
@@ -291,23 +293,27 @@ pub(crate) enum IoEvent {
         piece: u32,
         result: Result<(), DiskErr>,
     },
-    PieceRead {
+    /// A buffered v1 attempt finished its combined verification and write job.
+    VerifyWritten {
         piece: u32,
-        result: io::Result<Bytes>,
-        spill: Option<ByteCharge>,
+        attempt: u64,
+        outcome: verify_write::Outcome,
     },
     Hashed {
         piece: u32,
         verdict: PieceVerdict,
     },
+    CheckGranted {
+        key: ReadKey,
+        permit: RangePermit,
+    },
     CheckRead {
         read: CheckRead,
         result: io::Result<Bytes>,
-        permit: Permit,
+        permit: RangePermit,
     },
     CheckHashed {
-        piece: u32,
-        bytes: usize,
+        key: ReadKey,
         result: CheckProgress,
     },
     /// Per-block digests of a failed attempt or of the verified data of a piece that failed
@@ -491,6 +497,12 @@ enum PieceState {
     /// Verified in memory and being written to disk; HAVE follows `PieceWritten`. Late
     /// duplicates of its blocks must not create a new entry (and a second write).
     Writing,
+    /// On the disk pool. An abandoned attempt keeps its slot until the worker returns
+    /// so its write cannot race a new attempt. Its senders are cleared on abandonment.
+    VerifyWriting {
+        attempt: u64,
+        senders: Option<PieceSenders>,
+    },
     /// Over the in-memory budget: blocks are claimed in the picker and written on arrival;
     /// the piece is read back to be hashed once complete and every write has landed.
     Spill(SpillPiece),
@@ -525,6 +537,9 @@ struct SpillPiece {
     /// The attempt was abandoned (parole restart) while writes were in flight: wait for them
     /// before accepting data for the piece again, so a stale write cannot land over new data.
     draining: bool,
+    /// Candidate for a direct Guilty ban. A restored, unknown or mixed source clears it.
+    /// An untracked check retains it only if the cache confirms it at pass-one admission.
+    sole_source: Option<(PeerKey, SocketAddr)>,
     /// Who sent each block (smart ban). Blocks restored from a resume record have no sender.
     senders: PieceSenders,
     /// Blocks of this attempt whose write completed (or that a resume record restored from
@@ -616,6 +631,14 @@ fn zero_pad_ranges(blocks: &[Bytes], pads: &[(u32, u32)]) -> Vec<Bytes> {
             out.map_or_else(|| b.clone(), bytes::BytesMut::freeze)
         })
         .collect()
+}
+
+fn v1_hash_view<'a>(blocks: &'a [Bytes], pads: &[(u32, u32)]) -> Cow<'a, [Bytes]> {
+    if pads.is_empty() {
+        Cow::Borrowed(blocks)
+    } else {
+        Cow::Owned(zero_pad_ranges(blocks, pads))
+    }
 }
 
 /// Sends CANCEL for `block` to the peers the picker says still hold a request for it.
@@ -776,11 +799,6 @@ enum FilePreparation {
     Pending,
 }
 
-enum ReadRequest {
-    Check(CheckRead),
-    Spill(u32),
-}
-
 struct Actor {
     /// The registered swarms, expanded after adopting hybrid metadata for a single-topic magnet.
     swarm_hash: InfoHash,
@@ -813,6 +831,7 @@ struct Actor {
     choker: choker::Choker,
     peers: HashMap<u32, PeerEntry>,
     pieces: HashMap<u32, PieceState>,
+    verify_write_attempt: u64,
     pieces_admitted_memory: u64,
     pieces_spilled: u64,
     spill_readback_bytes: u64,
@@ -857,21 +876,14 @@ struct Actor {
     disk_errors: u32,
     /// No new connections and no retries of descriptor-starved work before this.
     fd_backoff_until: Option<Instant>,
-    /// Reads that hit `EMFILE`, redone after the backoff.
-    retry_reads: Vec<ReadRequest>,
     /// Disk reads submitted for `read_range` calls and not finished yet. A storage move
     /// waits for them (see `relocate.rs`), and no new one starts while it runs.
     range_reads: usize,
-    /// Reads waiting for store-buffer budget.
-    read_wait: VecDeque<ReadRequest>,
-    /// Budget of write-through read-backs until their hash verdict.
-    read_permits: HashMap<u32, Permit>,
-    /// Budget held by check ranges in the disk and hash pipelines.
-    check_held: usize,
-    /// High-water mark of all read reservations.
-    read_peak: usize,
+    reads: Reads,
     /// The completion flush hit `EMFILE`; redo it after the backoff.
     flush_retry: bool,
+    #[cfg(test)]
+    piece_verified_calls: usize,
     hash_failures: u64,
     /// Payload bytes received that were not needed: duplicates and late blocks.
     wasted: u64,
@@ -884,9 +896,6 @@ struct Actor {
     key_addrs: HashMap<u32, SocketAddr>,
     /// Smart ban: failed pieces awaiting their verified data (bounded, see `smart_ban`).
     smart: SmartBan,
-    /// The bytes of a piece read back for hashing, until its verdict (a refcount of the
-    /// data the hash job holds; the read budget permit is unchanged).
-    readback: HashMap<u32, (Bytes, ByteCharge)>,
     /// Peers banned for sending corrupt data.
     banned: bans::BanList,
     ckpt: Checkpoint,
@@ -1300,6 +1309,7 @@ fn make_actor(
         choker,
         peers: HashMap::new(),
         pieces: HashMap::new(),
+        verify_write_attempt: 0,
         pieces_admitted_memory: 0,
         pieces_spilled: 0,
         spill_readback_bytes: 0,
@@ -1331,20 +1341,17 @@ fn make_actor(
         leaf_generation: 0,
         disk_errors: 0,
         fd_backoff_until: None,
-        retry_reads: Vec::new(),
         range_reads: 0,
-        read_wait: VecDeque::new(),
-        read_permits: HashMap::new(),
-        check_held: 0,
-        read_peak: 0,
+        reads: Reads::default(),
         flush_retry: false,
+        #[cfg(test)]
+        piece_verified_calls: 0,
         hash_failures: 0,
         wasted: 0,
         durable: false,
         transport_fallbacks: 0,
         key_addrs: HashMap::new(),
         smart: SmartBan::default(),
-        readback: HashMap::new(),
         banned: bans::BanList::default(),
         restored_partial: BTreeMap::new(),
         paused: queued,
@@ -1477,6 +1484,7 @@ impl Actor {
             let _ = p.tx.send(PeerCmd::Close);
         }
         self.web_close_all();
+        self.cancel_checks();
         let (tx, rx) = oneshot::channel();
         let notify = Arc::new(Mutex::new(Some(tx)));
         let signal = |n: &Mutex<Option<oneshot::Sender<()>>>| {
@@ -2211,19 +2219,28 @@ impl Actor {
         // An interrupted parole retry restarts from scratch: drop the blocks collected so
         // far, they must not mix with a later owner's.
         for piece in self.picker.abort_peer_with_parole(PeerKey(key)) {
-            match self.pieces.get_mut(&piece.0) {
-                // Writes of the abandoned attempt are still in flight: keep the entry
-                // until they land (see `SpillPiece::draining`).
-                Some(PieceState::Spill(sp)) if sp.pending > 0 => {
-                    sp.draining = true;
-                    sp.hashing = false;
-                }
-                _ => {
-                    self.pieces.remove(&piece.0);
-                }
-            }
-            self.leaves.remove(&piece.0);
+            self.abandon_received_piece(piece.0);
         }
+    }
+
+    fn abandon_received_piece(&mut self, piece: u32) {
+        if matches!(self.pieces.get(&piece), Some(PieceState::Spill(sp)) if sp.hashing) {
+            self.cancel_spill_read(piece);
+            self.pump_reads();
+        }
+        match self.pieces.get_mut(&piece) {
+            // Writes of the abandoned attempt are still in flight: keep the entry until
+            // they land so another attempt cannot write the same piece concurrently.
+            Some(PieceState::Spill(sp)) if sp.pending > 0 => {
+                sp.draining = true;
+                sp.hashing = false;
+            }
+            Some(PieceState::VerifyWriting { senders, .. }) => *senders = None,
+            _ => {
+                self.pieces.remove(&piece);
+            }
+        }
+        self.leaves.remove(&piece);
     }
 
     fn drop_peer(&mut self, key: u32) {
@@ -2337,6 +2354,7 @@ impl Actor {
             .get(&peer)
             .map(|p| p.addr)
             .or_else(|| self.web.addr_of(peer));
+        let source = sender.map(|addr| (PeerKey(peer), addr));
         for (block, data) in blocks {
             let mine = permit.split(data.len());
             let dlen = data.len() as u64;
@@ -2364,7 +2382,10 @@ impl Actor {
                         }
                         None => {
                             self.pieces_spilled += 1;
-                            PieceState::Spill(SpillPiece::default())
+                            PieceState::Spill(SpillPiece {
+                                sole_source: source,
+                                ..SpillPiece::default()
+                            })
                         }
                     })
                 }
@@ -2406,36 +2427,17 @@ impl Actor {
                         let Some(PieceState::Mem(buf)) = self.pieces.remove(&piece) else {
                             continue;
                         };
-                        let (blocks, permit, senders, buffered) = buf.into_parts();
-                        if self.v2 {
-                            // The leaves were hashed as they arrived: fold them once all are in.
-                            self.pieces.insert(
-                                piece,
-                                PieceState::Hashing {
-                                    blocks,
-                                    permit,
-                                    senders,
-                                    buffered,
-                                },
-                            );
-                            self.fold_leaves(piece);
-                        } else {
-                            let view = self.v1_hash_input(piece, &blocks);
-                            self.hash_piece(piece, plen as usize, view);
-                            self.pieces.insert(
-                                piece,
-                                PieceState::Hashing {
-                                    blocks,
-                                    permit,
-                                    senders,
-                                    buffered,
-                                },
-                            );
-                        }
+                        self.finish_buffered_piece(piece, plen, buf);
                     }
                 }
                 PieceState::Hashing { .. } | PieceState::Writing => {
                     self.wasted += dlen;
+                }
+                PieceState::VerifyWriting { senders, .. } => {
+                    self.wasted += dlen;
+                    if senders.is_none() {
+                        self.drop_draining_request(peer, block);
+                    }
                 }
                 PieceState::Spill(sp) => {
                     if sp.draining || sp.complete {
@@ -2443,12 +2445,7 @@ impl Actor {
                         // already has every block: nothing may be written for it now.
                         self.wasted += dlen;
                         if sp.draining {
-                            // The picker reopened the piece: free this peer's reservation
-                            // now instead of waiting for the request timeout.
-                            self.picker.abort_request(PeerKey(peer), block);
-                            if let Some(st) = &mut self.stream {
-                                st.request_dropped(peer, block);
-                            }
+                            self.drop_draining_request(peer, block);
                         }
                         continue;
                     }
@@ -2471,6 +2468,9 @@ impl Actor {
                     };
                     streaming::on_block(&mut self.stream, &self.peers, peer, block, received);
                     sp.queued(completes);
+                    if sp.sole_source != source {
+                        sp.sole_source = None;
+                    }
                     if let Some(addr) = sender {
                         sp.senders
                             .set((block.offset / nt_core::BLOCK_SIZE) as usize, addr);
@@ -2527,6 +2527,15 @@ impl Actor {
         }
     }
 
+    /// The picker reopened the piece, but the old write is still draining. Release the
+    /// reservation now to avoid waiting for a timeout before the block can be requested again.
+    fn drop_draining_request(&mut self, peer: u32, block: BlockRef) {
+        self.picker.abort_request(PeerKey(peer), block);
+        if let Some(st) = &mut self.stream {
+            st.request_dropped(peer, block);
+        }
+    }
+
     // ---- disk / hash completions --------------------------------------------------------
 
     fn on_io(&mut self, ev: IoEvent) {
@@ -2559,7 +2568,7 @@ impl Actor {
                 };
                 match step {
                     SpillStep::Wait => {}
-                    SpillStep::Read => self.queue_piece_read(ReadRequest::Spill(piece)),
+                    SpillStep::Read => self.queue_spill_read(piece),
                     SpillStep::Reset => {
                         // The picker holds the failed blocks as received and cannot reopen
                         // single blocks: re-download the whole piece.
@@ -2574,67 +2583,26 @@ impl Actor {
             }
             IoEvent::PieceWritten { piece, result } => {
                 self.pieces.remove(&piece);
-                match result {
-                    Ok(()) => {
-                        self.disk_errors = 0;
-                        self.piece_verified(piece);
-                    }
-                    Err(e) => {
-                        warn!(error = %e, piece, "writing verified piece failed");
-                        self.picker.on_hash_result(PieceIndex(piece), false);
-                        self.stream_piece_result(piece, false);
-                        self.disk_error(&e);
-                    }
-                }
+                self.on_piece_written(piece, result);
             }
-            IoEvent::PieceRead {
+            IoEvent::VerifyWritten {
                 piece,
-                result,
-                spill,
+                attempt,
+                outcome,
             } => {
-                // A read repeated after descriptor exhaustion is counted once, on its final try.
-                let retry = matches!(&result, Err(e) if crate::fdlimit::is_fd_exhaustion(e));
-                if !retry {
-                    self.spill_readback_bytes += u64::from(self.ctx.piece_len(piece));
-                }
-                match result {
-                    Ok(data) => {
-                        if let Some(spill) = spill {
-                            self.readback.insert(piece, (data.clone(), spill));
-                        }
-                        self.hash_piece(piece, data.len(), vec![data]);
-                    }
-                    Err(e) if crate::fdlimit::is_fd_exhaustion(&e) => {
-                        // Not a missing file: read it again once descriptors are free.
-                        self.release_read(piece);
-                        self.fd_backoff();
-                        self.retry_reads.push(ReadRequest::Spill(piece));
-                    }
-                    Err(e) => {
-                        self.release_read(piece);
-                        warn!(error = %e, piece, "reading piece for hashing failed");
-                        self.pieces.remove(&piece);
-                        self.leaves.remove(&piece);
-                        self.picker.on_hash_result(PieceIndex(piece), false);
-                        self.stream_piece_result(piece, false);
-                    }
-                }
+                self.on_verify_written(piece, attempt, outcome);
             }
             IoEvent::Hashed { piece, verdict } => {
                 let ok = self.piece_verdict(piece, verdict);
-                self.release_read(piece);
                 self.on_hashed(piece, ok);
             }
+            IoEvent::CheckGranted { key, permit } => self.on_check_granted(key, permit),
             IoEvent::CheckRead {
                 read,
                 permit,
                 result,
             } => self.on_check_read(read, permit, result),
-            IoEvent::CheckHashed {
-                piece,
-                bytes,
-                result,
-            } => self.on_check_hashed(piece, bytes, result),
+            IoEvent::CheckHashed { key, result } => self.on_check_hashed(key, result),
             IoEvent::BlockDigests {
                 piece,
                 kind,
@@ -2645,10 +2613,7 @@ impl Actor {
                     DigestKind::Failed(id) => self.smart.failed_digests(piece, id, digests),
                     DigestKind::Verified => self.smart.verified_digests(piece, digests),
                 };
-                for addr in guilty {
-                    warn!(piece, %addr, "peer sent a block that differs from the verified data");
-                    self.ban(addr);
-                }
+                self.ban_digest_mismatches(piece, guilty);
             }
             IoEvent::LeafHashed {
                 piece,
@@ -2748,89 +2713,7 @@ impl Actor {
 
     /// Hash the complete v1 piece with pad ranges set to zeros as on storage read-back.
     fn v1_hash_input(&self, piece: u32, blocks: &[Bytes]) -> Vec<Bytes> {
-        let pads = self.pad_ranges(piece);
-        if pads.is_empty() {
-            blocks.to_vec()
-        } else {
-            zero_pad_ranges(blocks, &pads)
-        }
-    }
-
-    /// Issue the read once the store buffer has room for it.
-    fn queue_piece_read(&mut self, read: ReadRequest) {
-        self.read_wait.push_back(read);
-        self.pump_reads();
-    }
-
-    /// Store-buffer bytes reserved for a write-through piece read-back.
-    fn spill_read_reserve(&self, piece: u32) -> usize {
-        let cap = self.shared.partial.read_limit(self.shared.store.capacity());
-        (self.ctx.piece_len(piece) as usize).min(cap)
-    }
-
-    /// Issues queued reads while the budget lasts. The initial check keeps at most
-    /// [`check_cap`] bytes (one piece at least) in flight.
-    fn pump_reads(&mut self) {
-        let check_cap = check_cap(self.shared.store.capacity(), self.ctx.piece_length);
-        while let Some(read) = self.read_wait.front() {
-            let want = match read {
-                ReadRequest::Check(read) => {
-                    let want = read.len() as usize;
-                    if self.check_held > 0 && self.check_held + want > check_cap {
-                        break;
-                    }
-                    want
-                }
-                ReadRequest::Spill(piece) => self.spill_read_reserve(*piece),
-            };
-            let Some(permit) = self.shared.store.try_reserve(want) else {
-                break; // retried when a read finishes and at every tick
-            };
-            match self.read_wait.pop_front() {
-                Some(ReadRequest::Check(read)) => {
-                    self.check_held += permit.bytes();
-                    let job =
-                        read.disk_job(Arc::clone(&self.ctx.storage), permit, self.ctx.io.clone());
-                    self.submit_disk(job);
-                }
-                Some(ReadRequest::Spill(piece)) => {
-                    self.read_permits.insert(piece, permit);
-                    self.issue_spill_read(piece);
-                }
-                None => break,
-            }
-            let held: usize = self.read_permits.values().map(Permit::bytes).sum();
-            self.read_peak = self.read_peak.max(held + self.check_held);
-        }
-    }
-
-    /// The hash verdict (or a read failure) is in: give the budget back.
-    fn release_read(&mut self, piece: u32) {
-        if let Some(p) = self.read_permits.remove(&piece) {
-            drop(p);
-            self.pump_reads();
-        }
-    }
-
-    fn issue_spill_read(&mut self, piece: u32) {
-        let io = self.ctx.io.clone();
-        let memory = Arc::clone(&self.shared.memory);
-        let job = DiskJob::ReadPiece {
-            storage: Arc::clone(&self.ctx.storage),
-            piece: PieceIndex(piece),
-            on_done: Box::new(move |result| {
-                let spill = result
-                    .as_ref()
-                    .ok()
-                    .map(|data| memory.charge(Gauge::Spill, data.len()));
-                let _ = io.send(IoEvent::PieceRead {
-                    piece,
-                    result,
-                    spill,
-                });
-            }),
-        };
-        self.submit_disk(job);
+        v1_hash_view(blocks, &self.pad_ranges(piece)).into_owned()
     }
 
     /// The v2 verification geometry of a piece: its file's expected hashes.
@@ -2920,39 +2803,6 @@ impl Actor {
         self.submit_v2(job);
     }
 
-    /// v2: verifies a piece written through to disk. Truncate virtual padding first.
-    fn hash_piece_v2(&mut self, piece: u32, data: Vec<Bytes>) {
-        let real = self.ctx.piece_len(piece) as usize;
-        let job = match (self.v2_piece(piece), data.into_iter().next()) {
-            (Ok(geometry), Some(data)) if data.len() >= real => {
-                let io = self.ctx.io.clone();
-                let charge = self.shared.memory.charge(Gauge::Hash, real);
-                Some(VerificationJob::piece(
-                    geometry,
-                    data.slice(..real),
-                    None,
-                    move |result| {
-                        drop(charge);
-                        let _ = io.send(IoEvent::Hashed {
-                            piece,
-                            verdict: PieceVerdict::Checked(result.is_ok()),
-                        });
-                    },
-                ))
-            }
-            _ => None,
-        };
-        match job {
-            Some(job) => self.submit_v2(job),
-            None => {
-                let _ = self.ctx.io.send(IoEvent::Hashed {
-                    piece,
-                    verdict: PieceVerdict::Checked(false),
-                });
-            }
-        }
-    }
-
     fn submit_hash(&mut self, job: HashJob) {
         if let Err(nt_hash::PoolFull(job)) = self.shared.hasher.submit(job) {
             self.pending_hash.push_back(job);
@@ -2966,14 +2816,11 @@ impl Actor {
     }
 
     fn hash_piece(&mut self, piece: u32, bytes: usize, data: Vec<Bytes>) {
-        if self.v2 {
-            self.hash_piece_v2(piece, data);
-            return;
-        }
         let meta = self.meta.as_ref();
         let expected = meta
             .and_then(|m| m.piece_hash_v1(PieceIndex(piece)))
-            .copied();
+            .copied()
+            .map(Id20);
         let io = self.ctx.io.clone();
         let charge = self.shared.memory.charge(Gauge::Hash, bytes);
         if let Some(expected_v1) = expected
@@ -3045,13 +2892,10 @@ impl Actor {
     }
 
     fn retry_pending(&mut self, now: Instant) {
-        if !self.fd_starved(now) {
-            if std::mem::take(&mut self.flush_retry) {
-                self.submit_complete_flush();
-            }
-            self.read_wait.extend(std::mem::take(&mut self.retry_reads));
+        if !self.fd_starved(now) && std::mem::take(&mut self.flush_retry) {
+            self.submit_complete_flush();
         }
-        self.pump_reads();
+        self.retry_check_reads(now);
         while let Some(job) = self.pending_disk.pop_front() {
             if let Err(nt_storage::DiskQueueFull(job)) = self.try_submit_disk(job) {
                 self.pending_disk.push_front(job);
@@ -3101,82 +2945,71 @@ impl Actor {
         // Whatever the outcome, this attempt's leaves are done (a re-download starts a new
         // verifier generation).
         self.leaves.remove(&piece);
-        let readback = self.readback.remove(&piece);
+        if !matches!(self.pieces.get(&piece), Some(PieceState::Hashing { .. })) {
+            return;
+        }
         let state = self.pieces.remove(&piece);
         if self.state == TorrentState::Error {
             return;
         }
-        match state {
-            Some(PieceState::Hashing {
-                blocks,
-                permit,
-                senders,
-                buffered,
-            }) => {
-                drop(buffered);
-                if ok {
-                    if self.smart.tracks(piece) {
-                        self.digest_blocks(piece, DigestKind::Verified, blocks.clone());
-                    }
-                    // Verified in memory: one coalesced write; HAVE only once it is on disk,
-                    // because uploads read the piece back from the file. The marker keeps late
-                    // duplicates of its blocks from opening a second, competing write.
-                    self.pieces.insert(piece, PieceState::Writing);
-                    self.write_piece(piece, blocks, permit);
-                } else {
-                    self.remember_failed(piece, senders, blocks);
-                    self.on_hash_failed(piece);
-                }
+        let Some(PieceState::Hashing {
+            blocks,
+            permit,
+            senders,
+            buffered,
+        }) = state
+        else {
+            return;
+        };
+        drop(buffered);
+        if ok {
+            if self.smart.tracks(piece) {
+                self.digest_blocks(piece, DigestKind::Verified, blocks.clone(), None);
             }
-            state => {
-                // Write-through piece: the bytes it was hashed from are the read-back.
-                let blocks = readback.map(|(data, _)| self.split_blocks(piece, data));
-                match (state, blocks) {
-                    // Only the entry that started the read owns its read-back: a stale
-                    // verdict for an abandoned attempt must not be paired with the senders
-                    // of a newer one.
-                    (Some(PieceState::Spill(sp)), Some(blocks)) if !ok && sp.hashing => {
-                        self.remember_failed(piece, sp.senders, blocks);
-                    }
-                    (_, Some(blocks)) if ok && self.smart.tracks(piece) => {
-                        self.digest_blocks(piece, DigestKind::Verified, blocks);
-                    }
-                    _ => {}
-                }
-                if ok {
-                    self.piece_verified(piece);
-                } else {
-                    self.on_hash_failed(piece);
-                }
-            }
+            // HAVE follows the write. Keep late duplicates from opening a competing write.
+            self.pieces.insert(piece, PieceState::Writing);
+            self.write_piece(piece, blocks, permit);
+        } else {
+            self.remember_failed(piece, senders, blocks, None);
+            self.on_hash_failed(piece, None);
         }
     }
 
-    /// The piece as 16 KiB blocks (a read-back may be longer than the piece).
-    fn split_blocks(&self, piece: u32, data: Bytes) -> Vec<Bytes> {
-        let real = (self.ctx.piece_len(piece) as usize).min(data.len());
-        let step = nt_core::BLOCK_SIZE as usize;
-        (0..real)
-            .step_by(step)
-            .map(|at| data.slice(at..(at + step).min(real)))
-            .collect()
+    fn ban_digest_mismatches(&mut self, piece: u32, guilty: Vec<SocketAddr>) {
+        for addr in guilty {
+            warn!(piece, %addr, "peer sent a block that differs from the verified data");
+            self.ban(addr);
+        }
     }
 
     /// Smart ban: remembers what each sender sent for a piece that failed its hash.
-    fn remember_failed(&mut self, piece: u32, senders: PieceSenders, blocks: Vec<Bytes>) {
+    fn remember_failed(
+        &mut self,
+        piece: u32,
+        senders: PieceSenders,
+        blocks: Vec<Bytes>,
+        reservation: Option<verify_write::Reservation>,
+    ) {
         let id = self.smart.failed(piece, senders);
-        self.digest_blocks(piece, DigestKind::Failed(id), blocks);
+        self.digest_blocks(piece, DigestKind::Failed(id), blocks, reservation);
     }
 
     /// Smart ban: a 64-bit digest of every block, computed on the hasher pool from the
     /// buffers already held (no payload copy; pad ranges are zeroed so the failed and the
     /// verified side agree on what storage keeps).
-    fn digest_blocks(&mut self, piece: u32, kind: DigestKind, blocks: Vec<Bytes>) {
+    fn digest_blocks(
+        &mut self,
+        piece: u32,
+        kind: DigestKind,
+        blocks: Vec<Bytes>,
+        reservation: Option<verify_write::Reservation>,
+    ) {
         use std::sync::atomic::AtomicUsize;
         struct Collect {
             slots: Mutex<Vec<u64>>,
             left: AtomicUsize,
             _charge: ByteCharge,
+            _reservation: Option<verify_write::Reservation>,
         }
         let pads = if self.v2 {
             Vec::new()
@@ -3203,6 +3036,7 @@ impl Actor {
             slots: Mutex::new(vec![0; blocks.len()]),
             left: AtomicUsize::new(blocks.len()),
             _charge: self.shared.memory.charge(Gauge::Hash, total),
+            _reservation: reservation,
         });
         for (i, b) in blocks.into_iter().enumerate() {
             let collect = Arc::clone(&collect);
@@ -3233,7 +3067,7 @@ impl Actor {
     /// A completed piece failed its hash. The picker says who is to blame: a lone source is
     /// guilty and banned; with several sources it starts parole (the next attempt comes from
     /// one peer); a peer whose solo retry fails too comes back as `Guilty` and is banned.
-    fn on_hash_failed(&mut self, piece: u32) {
+    fn on_hash_failed(&mut self, piece: u32, admitted_source: Option<(PeerKey, SocketAddr)>) {
         self.hash_failures += 1;
         let outcome = self
             .picker
@@ -3245,7 +3079,13 @@ impl Actor {
         let mut to_ban: Vec<SocketAddr> = Vec::new();
         match &outcome {
             HashOutcome::Guilty(k) => {
-                if let Some(&addr) = self.key_addrs.get(&k.0) {
+                // Only an untracked solo spill with a matching cache entry at
+                // verification admission can supply an address after cache eviction.
+                if let Some(addr) = admitted_source
+                    .filter(|(peer, _)| peer == k)
+                    .map(|(_, addr)| addr)
+                    .or_else(|| self.key_addrs.get(&k.0).copied())
+                {
                     peers.push(addr);
                     to_ban.push(addr);
                 }
@@ -3323,6 +3163,21 @@ impl Actor {
         self.submit_disk(job);
     }
 
+    fn on_piece_written(&mut self, piece: u32, result: Result<(), DiskErr>) {
+        match result {
+            Ok(()) => {
+                self.disk_errors = 0;
+                self.piece_verified(piece);
+            }
+            Err(e) => {
+                warn!(error = %e, piece, "writing verified piece failed");
+                self.picker.on_hash_result(PieceIndex(piece), false);
+                self.stream_piece_result(piece, false);
+                self.disk_error(&e);
+            }
+        }
+    }
+
     /// A disk write failed. Running out of descriptors is not the disk's fault: back off and
     /// let the work be redone, without counting toward `MAX_DISK_ERRORS`.
     fn disk_error(&mut self, e: &DiskErr) {
@@ -3347,6 +3202,10 @@ impl Actor {
 
     /// The piece is verified and on disk.
     fn piece_verified(&mut self, piece: u32) {
+        #[cfg(test)]
+        {
+            self.piece_verified_calls += 1;
+        }
         if self.state == TorrentState::Error {
             return;
         }
@@ -3449,7 +3308,6 @@ impl Actor {
         info!(name = %self.name(), "download complete");
         // Attribution state is only useful while pieces can still fail.
         self.key_addrs = HashMap::new();
-        self.readback.clear();
         self.set_state(self.finished_state());
         self.ckpt.seeding_since = Some(self.ckpt.clock_now(now));
         self.sync_upload_only();
@@ -3563,6 +3421,7 @@ impl Actor {
         warn!(error = %msg, "torrent stopped");
         self.pending_incoming.clear();
         self.set_state(TorrentState::Error);
+        self.cancel_checks();
         self.error = Some(msg);
         self.rechoke_now(maintenance::now());
         for p in self.peers.values() {
@@ -3576,6 +3435,7 @@ impl Actor {
     /// Starts the initial check: with a state dir, first load and validate the resume record
     /// on a blocking thread (`on_resume_loaded` continues); otherwise check everything.
     fn start_check(&mut self) {
+        self.next_check_generation();
         self.start_hash_server();
         self.hybrid_verified = self.meta.as_ref().is_some_and(|meta| {
             matches!(meta.info_hash, InfoHash::Hybrid { .. })
@@ -4147,16 +4007,13 @@ impl Actor {
             .bound
             .as_ref()
             .map_or((0, 0), |bound| bound.storage.write_counts());
-        let (peers, seeds) =
-            self.peers
-                .values()
-                .filter(|p| p.connected)
-                .fold((0, 0), |(peers, seeds), p| {
-                    (
-                        peers + 1,
-                        seeds + usize::from(!p.closing && p.has_every_piece()),
-                    )
-                });
+        let (mut peers, mut seeds, mut sending, mut getting) = (0, 0, 0, 0);
+        for p in self.peers.values().filter(|p| p.connected) {
+            peers += 1;
+            seeds += usize::from(!p.closing && p.has_every_piece());
+            sending += usize::from(p.rate.down > 0);
+            getting += usize::from(p.rate.up > 0);
+        }
         TorrentStats {
             state: if self.user_paused && self.state != TorrentState::Error {
                 TorrentState::Paused
@@ -4174,6 +4031,8 @@ impl Actor {
             upload_rate: self.rates.up.bytes_per_second(),
             peers,
             seeds,
+            peers_sending_to_us: sending,
+            peers_getting_from_us: getting,
             unchoked_by_remote: self
                 .peers
                 .values()
@@ -4213,7 +4072,7 @@ impl Actor {
             symlinks_created: self.links.created,
             symlinks_skipped: self.links.skipped,
             symlink_errors: self.links.errors,
-            read_bytes_peak: self.read_peak as u64,
+            read_bytes_peak: self.reads.peak() as u64,
             dht_peers: self.dht_peers,
             peers_utp: self
                 .peers
@@ -4420,9 +4279,8 @@ impl Actor {
 
     /// Hands the block maps of the resume record to the picker once the initial check is
     /// done (pieces the check found complete are skipped). A restored piece continues as a
-    /// write-through piece: its remaining blocks are fetched, then the whole piece is read
-    /// back and hashed, so blocks that the disk lost or changed only fail the hash. Restored
-    /// blocks have no sender, so such a failure blames nobody.
+    /// write-through piece: after the missing blocks land, the complete piece is checked in
+    /// bounded ranges. Restored blocks have no sender and cannot be attributed to a peer.
     fn restore_partials(&mut self) {
         let maps = std::mem::take(&mut self.restored_partial);
         let mut restored = 0u32;

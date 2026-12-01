@@ -124,8 +124,8 @@ pub struct SessionConfig {
     pub max_inflight_handshakes: usize,
     /// Incoming handshakes in flight per remote IP address (loopback is exempt).
     pub max_half_open_per_ip: usize,
-    /// MSE handshakes computing their Diffie-Hellman step at the same time. The modular
-    /// exponentiation runs on the blocking pool, never on a tokio worker.
+    /// Maximum queued or running MSE Diffie-Hellman steps per session (default 4,
+    /// zero selects 1, values above 64 are rejected). Workers start one at a time on demand.
     pub max_concurrent_mse: usize,
     /// Raise the soft `RLIMIT_NOFILE` toward the hard limit at startup and size
     /// `max_connections` and `max_open_files` to what is granted.
@@ -193,6 +193,8 @@ pub struct SessionConfig {
     pub peer_timeout: Duration,
     /// MSE/PE policy for peer connections.
     pub encryption: EncryptionPolicy,
+    /// Coalesce reads of partial TCP Piece messages on Linux and Android (default on).
+    pub tcp_recv_lowat: bool,
     /// uTP policy for peer connections.
     pub utp: UtpPolicy,
     /// How long an outgoing uTP connect may take before it counts as failed (nt-utp's SYN
@@ -366,6 +368,7 @@ impl Default for SessionConfig {
             request_timeout: Duration::from_secs(60),
             peer_timeout: Duration::from_secs(120),
             encryption: EncryptionPolicy::default(),
+            tcp_recv_lowat: true,
             utp: UtpPolicy::default(),
             utp_connect_timeout: Duration::from_secs(9),
             utp_buffer_bytes: 512 * 1024,

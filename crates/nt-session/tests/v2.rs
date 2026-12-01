@@ -145,7 +145,7 @@ async fn single_file_is_checked_seeded_and_downloaded() {
     let files = [("one.bin", data(PIECE * 7 + 1234, 1))];
     let (torrent, content) = make(root.path(), &files, TorrentFormat::V2);
     let (_seed, addr, meta) = start_seeder(&torrent, &content).await;
-    assert!(meta.piece_hashes_v1.is_none());
+    assert!(meta.piece_hashes_v1().is_none());
     assert_eq!(meta.num_pieces(), 8);
     // Both with a roomy store buffer (pieces verified in memory) and a tiny one (blocks
     // written through, the piece read back and verified from disk).
@@ -347,7 +347,7 @@ async fn hybrid_torrent_still_downloads() {
     ];
     let (torrent, content) = make(root.path(), &files, TorrentFormat::Hybrid);
     let (_seed, addr, meta) = start_seeder(&torrent, &content).await;
-    assert!(meta.piece_hashes_v1.is_some());
+    assert!(meta.piece_hashes_v1().is_some());
     leech(&meta, addr, &files, 1024 * 1024).await;
 }
 

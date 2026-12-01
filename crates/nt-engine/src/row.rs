@@ -22,6 +22,8 @@ pub(crate) struct Sample<'a> {
     pub upload_rate: u64,
     pub peers: u64,
     pub seeds: u64,
+    pub peers_sending: u64,
+    pub peers_receiving: u64,
     /// The session's queue holds the torrent back (no free slot).
     pub queued: bool,
     pub error: Option<&'a str>,
@@ -54,6 +56,8 @@ impl<'a> Sample<'a> {
             upload_rate: s.upload_rate,
             peers: s.peers as u64,
             seeds: s.seeds as u64,
+            peers_sending: s.peers_sending_to_us as u64,
+            peers_receiving: s.peers_getting_from_us as u64,
             queued: s.queued,
             error: s.error.as_deref(),
             moving: s.moving,
@@ -94,6 +98,8 @@ impl<'a> Sample<'a> {
             upload_rate: 0,
             peers: 0,
             seeds: 0,
+            peers_sending: 0,
+            peers_receiving: 0,
             queued: false,
             error: None,
             moving: false,
@@ -160,6 +166,8 @@ pub(crate) fn torrent_row(
     row.uploaded = s.uploaded;
     row.peers = if live { s.peers } else { 0 };
     row.seeds = if live { s.seeds } else { 0 };
+    row.peers_sending = if live { s.peers_sending } else { 0 };
+    row.peers_receiving = if live { s.peers_receiving } else { 0 };
     row.pieces_have = s.pieces_have;
     row.pieces_total = s.pieces_total;
     row.verified_bytes = s.verified_bytes;
@@ -197,6 +205,8 @@ mod tests {
             upload_rate: 10,
             peers: 4,
             seeds: 2,
+            peers_sending: 3,
+            peers_receiving: 1,
             queued: false,
             error: None,
             moving: false,
@@ -281,6 +291,7 @@ mod tests {
         assert_eq!(r.ratio_milli, Some(500));
         assert_eq!(r.peers, 4);
         assert_eq!(r.seeds, 2);
+        assert_eq!((r.peers_sending, r.peers_receiving), (3, 1));
     }
 
     #[test]
@@ -297,6 +308,7 @@ mod tests {
         assert_eq!(r.progress.as_ppm(), 500_000);
         assert_eq!((r.download_rate, r.upload_rate, r.peers), (0, 0, 0));
         assert_eq!(r.seeds, 0);
+        assert_eq!((r.peers_sending, r.peers_receiving), (0, 0));
         assert_eq!(r.eta_secs, None);
     }
 

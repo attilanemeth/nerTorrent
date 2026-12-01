@@ -5,8 +5,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use bytes::Bytes;
-use crossbeam_channel::{Receiver, Sender, bounded};
 use nt_core::PieceIndex;
+use nt_core::workq::WorkQueue;
 
 use crate::read_batch::{ReadBlocksJob, ReadBlocksQueueFull};
 use crate::{Permit, Storage};
@@ -15,6 +15,19 @@ use crate::{Permit, Storage};
 pub type IoCallback = Box<dyn FnOnce(io::Result<()>) + Send + 'static>;
 /// Completion callback for jobs that return data.
 pub type ReadCallback = Box<dyn FnOnce(io::Result<Bytes>) + Send + 'static>;
+/// Verifies the ordered blocks of a complete piece on the disk worker.
+pub type VerifyCallback = Box<dyn FnOnce(&[Bytes]) -> bool + Send>;
+/// Receives the result and returns the store reservation to the caller on hash failure.
+pub type VerifyWriteCallback = Box<dyn FnOnce(VerifyWriteResult, Option<Permit>) + Send>;
+
+/// Result of verifying a buffered piece and writing it if valid.
+#[derive(Debug)]
+pub enum VerifyWriteResult {
+    /// The hash matched and storage attempted the write.
+    Written(io::Result<()>),
+    /// The hash failed. The original blocks are returned for sender attribution.
+    HashFailed(Vec<Bytes>),
+}
 
 /// Filesystem work needed before checking a torrent or declaring it complete.
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +79,21 @@ pub enum DiskJob {
         /// Completion.
         on_done: IoCallback,
     },
+    /// Verify a complete piece and write it at offset zero if the hash matches.
+    VerifyWrite {
+        /// Target storage.
+        storage: Arc<dyn Storage>,
+        /// Piece.
+        piece: PieceIndex,
+        /// Original block data (zero-copy).
+        blocks: Vec<Bytes>,
+        /// Released after writing or passed to the callback on hash failure.
+        permit: Option<Permit>,
+        /// Verifier supplied by the caller.
+        verify: VerifyCallback,
+        /// Completion on the same disk worker.
+        on_done: VerifyWriteCallback,
+    },
     /// Read a range.
     Read {
         /// Source storage.
@@ -92,15 +120,6 @@ pub enum DiskJob {
         /// Completion.
         on_done: ReadCallback,
     },
-    /// Read a whole piece (hashing / recheck).
-    ReadPiece {
-        /// Source storage.
-        storage: Arc<dyn Storage>,
-        /// Piece.
-        piece: PieceIndex,
-        /// Completion.
-        on_done: ReadCallback,
-    },
     /// Make written data durable.
     Flush {
         /// Storage to flush.
@@ -124,6 +143,11 @@ impl fmt::Debug for DiskJob {
                 .field("offset", offset)
                 .field("blocks", &blocks.len())
                 .finish_non_exhaustive(),
+            Self::VerifyWrite { piece, blocks, .. } => f
+                .debug_struct("VerifyWrite")
+                .field("piece", piece)
+                .field("blocks", &blocks.len())
+                .finish_non_exhaustive(),
             Self::Read {
                 piece, offset, len, ..
             }
@@ -134,10 +158,6 @@ impl fmt::Debug for DiskJob {
                 .field("piece", piece)
                 .field("offset", offset)
                 .field("len", len)
-                .finish_non_exhaustive(),
-            Self::ReadPiece { piece, .. } => f
-                .debug_struct("ReadPiece")
-                .field("piece", piece)
                 .finish_non_exhaustive(),
             Self::Flush { .. } => f.debug_struct("Flush").finish_non_exhaustive(),
         }
@@ -160,7 +180,7 @@ impl std::error::Error for DiskQueueFull {}
 /// remaining queued jobs have been executed.
 #[derive(Debug)]
 pub struct DiskPool {
-    tx: Option<Sender<QueueEntry>>,
+    queue: Arc<WorkQueue<QueueEntry>>,
     read_budget: Arc<ReadBudget>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -189,10 +209,10 @@ impl QueuedJob {
             Self::Disk(DiskJob::Read { len, .. } | DiskJob::VerifyRead { len, .. }) => {
                 *len as usize
             }
-            Self::Disk(DiskJob::ReadPiece { storage, piece, .. }) => {
-                storage.layout().piece_len(*piece).unwrap_or(0) as usize
-            }
-            Self::Disk(DiskJob::Write { .. } | DiskJob::Flush { .. }) | Self::FileCheck(_) => 0,
+            Self::Disk(
+                DiskJob::Write { .. } | DiskJob::VerifyWrite { .. } | DiskJob::Flush { .. },
+            )
+            | Self::FileCheck(_) => 0,
         }
     }
 
@@ -296,14 +316,14 @@ impl DiskPool {
         queue_cap: usize,
         read_queue_bytes: usize,
     ) -> Self {
-        let (tx, rx): (Sender<QueueEntry>, Receiver<QueueEntry>) = bounded(queue_cap.max(1));
+        let queue = Arc::new(WorkQueue::new(queue_cap));
         let threads = (0..threads.max(1))
             .filter_map(|i| {
-                let rx = rx.clone();
+                let queue = Arc::clone(&queue);
                 std::thread::Builder::new()
                     .name(format!("nt-disk-{i}"))
                     .spawn(move || {
-                        while let Ok(QueueEntry { job, read_permit }) = rx.recv() {
+                        while let Some(QueueEntry { job, read_permit }) = queue.recv() {
                             drop(read_permit);
                             // A panicking callback must not kill the worker.
                             let _ = catch_unwind(AssertUnwindSafe(|| job.run()));
@@ -313,7 +333,7 @@ impl DiskPool {
             })
             .collect();
         Self {
-            tx: Some(tx),
+            queue,
             read_budget: Arc::new(ReadBudget {
                 capacity: read_queue_bytes,
                 used: Mutex::new(0),
@@ -388,9 +408,9 @@ impl DiskPool {
     }
 
     fn enqueue(&self, job: QueuedJob, blocking: bool) -> Result<(), QueuedJob> {
-        let Some(tx) = self.sender() else {
+        if self.threads.is_empty() {
             return Err(job);
-        };
+        }
         let bytes = job.read_bytes();
         let read_permit = if bytes == 0 {
             None
@@ -402,24 +422,16 @@ impl DiskPool {
         };
         let entry = QueueEntry { job, read_permit };
         if blocking {
-            tx.send(entry).map_err(|error| error.into_inner().job)
+            self.queue.send(entry).map_err(|entry| entry.job)
         } else {
-            tx.try_send(entry).map_err(|error| error.into_inner().job)
-        }
-    }
-
-    fn sender(&self) -> Option<&Sender<QueueEntry>> {
-        if self.threads.is_empty() {
-            None
-        } else {
-            self.tx.as_ref()
+            self.queue.try_send(entry).map_err(|entry| entry.job)
         }
     }
 
     /// Jobs currently queued.
     #[must_use]
     pub fn queued(&self) -> usize {
-        self.tx.as_ref().map_or(0, Sender::len)
+        self.queue.queued()
     }
 
     /// Number of worker threads.
@@ -431,7 +443,7 @@ impl DiskPool {
 
 impl Drop for DiskPool {
     fn drop(&mut self) {
-        self.tx.take();
+        self.queue.close();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -453,6 +465,23 @@ fn run(job: DiskJob) {
             drop(permit);
             on_done(r);
         }
+        DiskJob::VerifyWrite {
+            storage,
+            piece,
+            blocks,
+            permit,
+            verify,
+            on_done,
+        } => {
+            if verify(&blocks) {
+                let result = storage.write(piece, 0, &blocks);
+                drop(blocks);
+                drop(permit);
+                on_done(VerifyWriteResult::Written(result), None);
+            } else {
+                on_done(VerifyWriteResult::HashFailed(blocks), permit);
+            }
+        }
         DiskJob::Read {
             storage,
             piece,
@@ -472,16 +501,6 @@ fn run(job: DiskJob) {
             let read = || crate::read_advice::verifying(read);
             on_done(read());
         }
-        DiskJob::ReadPiece {
-            storage,
-            piece,
-            on_done,
-        } => {
-            let read = || storage.read_piece(piece);
-            #[cfg(target_os = "linux")]
-            let read = || crate::read_advice::verifying(read);
-            on_done(read());
-        }
         DiskJob::Flush { storage, on_done } => on_done(storage.flush()),
     }
 }
@@ -489,6 +508,7 @@ fn run(job: DiskJob) {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+    use std::time::Duration;
 
     use super::*;
     use crate::{FilePool, FileStorage, LayoutFile, StorageLayout, StoreBuffer};
@@ -656,9 +676,11 @@ mod tests {
         let (rtx, rrx) = mpsc::channel();
         for p in 0..n {
             let rtx = rtx.clone();
-            pool.submit_blocking(DiskJob::ReadPiece {
+            pool.submit_blocking(DiskJob::VerifyRead {
                 storage: st.clone(),
                 piece: PieceIndex(p),
+                offset: 0,
+                len: st.layout().piece_len(PieceIndex(p)).unwrap(),
                 on_done: Box::new(move |r| {
                     let _ = rtx.send((p, r));
                 }),
@@ -677,32 +699,99 @@ mod tests {
     }
 
     #[test]
-    fn queue_full_returns_job() {
+    fn blocked_worker_does_not_starve_later_jobs() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
         let dir = tempfile::tempdir().unwrap();
         let st = make(dir.path());
-        let pool = DiskPool::new(1, 1);
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let gate = std::sync::Mutex::new(gate_rx);
-        // Block the only thread.
+        let pool = DiskPool::new(3, 8);
+        let (release, gate) = mpsc::channel::<()>();
+        let (started, blocked) = mpsc::channel();
         pool.submit_blocking(DiskJob::Flush {
-            storage: st.clone(),
+            storage: Arc::clone(&st),
             on_done: Box::new(move |_| {
-                let _ = gate.lock().map(|g| g.recv());
+                started.send(()).unwrap();
+                gate.recv_timeout(TIMEOUT).unwrap();
             }),
         })
         .unwrap();
-        let mut rejected = false;
-        for _ in 0..100 {
-            let r = pool.try_submit(DiskJob::Flush {
-                storage: st.clone(),
-                on_done: Box::new(|_| {}),
-            });
-            if r.is_err() {
-                rejected = true;
-                break;
-            }
+        blocked.recv_timeout(TIMEOUT).unwrap();
+
+        let (done, result) = mpsc::channel();
+        for _ in 0..20 {
+            let done = done.clone();
+            pool.submit_blocking(DiskJob::Flush {
+                storage: Arc::clone(&st),
+                on_done: Box::new(move |_| {
+                    let _ = done.send(());
+                }),
+            })
+            .unwrap();
         }
-        assert!(rejected);
-        let _ = gate_tx.send(());
+        for _ in 0..20 {
+            result
+                .recv_timeout(TIMEOUT)
+                .expect("later job starved behind a blocked worker");
+        }
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn queue_full_returns_job_and_drop_drains_after_callback_panics() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let st = make(dir.path());
+        let pool = DiskPool::new(1, 1);
+        let (release, gate) = mpsc::channel();
+        let (started, worker) = mpsc::channel();
+        pool.try_submit(DiskJob::Flush {
+            storage: Arc::clone(&st),
+            on_done: Box::new(move |_| {
+                started
+                    .send(std::thread::current().name().unwrap().to_owned())
+                    .unwrap();
+                gate.recv_timeout(TIMEOUT).unwrap();
+                panic!("callback panics");
+            }),
+        })
+        .unwrap();
+        assert_eq!(worker.recv_timeout(TIMEOUT).unwrap(), "nt-disk-0");
+
+        let (done, result) = mpsc::channel();
+        pool.try_submit(DiskJob::Flush {
+            storage: Arc::clone(&st),
+            on_done: Box::new(move |_| {
+                done.send(()).unwrap();
+            }),
+        })
+        .unwrap();
+        assert_eq!(pool.queued(), 1);
+        let DiskQueueFull(rejected) = pool
+            .try_submit(DiskJob::Read {
+                storage: st,
+                piece: PieceIndex(3),
+                offset: 2,
+                len: 1,
+                on_done: Box::new(|_| {}),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            rejected,
+            DiskJob::Read {
+                piece: PieceIndex(3),
+                offset: 2,
+                len: 1,
+                ..
+            }
+        ));
+
+        let (dropped, joined) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(pool);
+            dropped.send(()).unwrap();
+        });
+        release.send(()).unwrap();
+        joined.recv_timeout(TIMEOUT).unwrap();
+        dropper.join().unwrap();
+        result.try_recv().unwrap();
     }
 }

@@ -238,6 +238,10 @@ sizes, …) is read **once**, at start. It derives `Serialize`/`Deserialize` wit
 change one of these settings, shut the engine down and start a new one with the same state
 directory; the torrents are restored. That is what the desktop app's "restart engine" does.
 
+`EngineSettings::tcp_recv_lowat` defaults to `true`. On Linux and Android it reduces TCP
+wakeups during Piece transfers by waiting for the remaining bytes of a partially received
+Piece body. Set it to `false` at startup to use the normal one-byte TCP readiness threshold.
+
 Some settings change live, through commands:
 
 | Live setting | Command |
@@ -340,7 +344,7 @@ let (snapshot, status) = engine.snapshot_with_status(); // one coherent publicat
 if snapshot.version != last_rendered { /* redraw */ }
 let s = &snapshot.session;                 // download_rate, upload_rate, peer_count, …
 for (id, t) in &snapshot.torrents {
-    let r = &t.row;                        // name, state, progress, rates, peers, eta_secs, …
+    let r = &t.row;                        // name, state, progress, rates, peers, peers_sending, peers_receiving, eta_secs, …
 }
 ```
 

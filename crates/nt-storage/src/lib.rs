@@ -40,7 +40,7 @@ pub use bound::{
 };
 pub use disk_pool::{
     DEFAULT_DISK_THREADS, DEFAULT_QUEUED_READ_BYTES, DiskJob, DiskPool, DiskQueueFull, FileCheck,
-    FileCheckJob, IoCallback, ReadCallback,
+    FileCheckJob, IoCallback, ReadCallback, VerifyCallback, VerifyWriteCallback, VerifyWriteResult,
 };
 pub use file_pool::{DEFAULT_MAX_OPEN_FILES, FilePool};
 pub use file_storage::{COALESCE_BYTES, DEFAULT_SYNC_THRESHOLD, FileStorage, Storage};

@@ -1,17 +1,21 @@
 //! Run with `cargo bench -p nt-bench --bench check_reads -- --quick`.
 //!
 //! `check_v1_1gib` measures Session::add_torrent through a successful full check,
-//! including the actor, DiskPool ReadPiece jobs, FileStorage and SHA-1 on HasherPool.
+//! including the actor, DiskPool VerifyRead jobs, FileStorage and SHA-1 on HasherPool.
 //! Each iteration starts with no resume record, so reopening the torrent really rechecks
 //! every piece. Criterion reports decimal MB/s. The printed pieces_rechecked counter is
 //! the number of logical whole-piece read jobs. A job can span multiple filesystem reads.
 //!
 //! `spill_readback_v1_64mib` measures the storage stage in isolation. Write-through
 //! jobs populate the ordinary payload file during setup. The timed pass submits one
-//! DiskPool ReadPiece job per piece, transfers its buffer to HasherPool and verifies
+//! DiskPool VerifyRead job per piece, transfers its buffer to HasherPool and verifies
 //! SHA-1, with at most 16 pieces in flight. Use peer_delivery for the live spill path
 //! with the session's own admission and backpressure. Both cases reuse the OS page
 //! cache across passes. Upload read_blocks batching and its piece cache are separate paths.
+//!
+//! `spill_readback_v1_16mib_piece` isolates the read and hash work of a large spill.
+//! It compares whole-piece and 256 KiB range checks, including overlapped disk and
+//! hash work at depth two. The live admission path is covered by nt-session.
 
 #![forbid(unsafe_code)]
 
@@ -24,7 +28,10 @@ use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nt_bench::data::{Layout, build};
 use nt_core::{BLOCK_SIZE, Id20, PieceIndex};
-use nt_hash::{HashAlgo, HashJob, HashOutput, HasherPool, sha1};
+use nt_hash::v2::VerificationJob;
+use nt_hash::{
+    BlockDigests, HashAlgo, HashJob, HashOutput, HasherPool, PieceCheck, PieceCheckResult, sha1,
+};
 use nt_metainfo::Metainfo;
 use nt_session::{Session, SessionConfig, TorrentState};
 use nt_storage::{DiskJob, DiskPool, FilePool, FileStorage, LayoutFile, Storage, StorageLayout};
@@ -114,26 +121,25 @@ fn check_reads(c: &mut Criterion) {
 }
 
 const SPILL_BYTES: u32 = 64 * MIB;
-const SPILL_PIECES: u32 = SPILL_BYTES / SMALL_PIECE;
 const IN_FLIGHT: usize = 16;
 
-fn stage_spill(root: &Path, disk: &DiskPool) -> (Arc<dyn Storage>, Vec<Id20>) {
+fn stage_spill(root: &Path, disk: &DiskPool, piece_len: u32) -> (Arc<dyn Storage>, Vec<Id20>) {
     let layout = StorageLayout::new(
         vec![LayoutFile {
             path: "spill.bin".into(),
             length: u64::from(SPILL_BYTES),
             pad: false,
         }],
-        SMALL_PIECE,
+        piece_len,
     )
     .expect("create spill layout");
     let storage: Arc<dyn Storage> = Arc::new(
         FileStorage::new(root, layout, Arc::new(FilePool::default())).with_sync_threshold(0),
     );
     let (done, writes) = mpsc::sync_channel(1);
-    let hashes = (0..SPILL_PIECES)
+    let hashes = (0..SPILL_BYTES / piece_len)
         .map(|piece| {
-            let payload = Bytes::from(vec![piece as u8; SMALL_PIECE as usize]);
+            let payload = Bytes::from(vec![piece as u8; piece_len as usize]);
             let expected = sha1(&payload);
             let blocks = (0..payload.len())
                 .step_by(BLOCK_SIZE as usize)
@@ -173,9 +179,11 @@ fn verify_spill(
     for batch in hashes.chunks(IN_FLIGHT) {
         for &expected in batch {
             let done = read_done.clone();
-            disk.try_submit(DiskJob::ReadPiece {
+            disk.try_submit(DiskJob::VerifyRead {
                 storage: Arc::clone(storage),
                 piece: PieceIndex(read_jobs),
+                offset: 0,
+                len: SMALL_PIECE,
                 on_done: Box::new(move |result| {
                     let _ = done.send((expected, result));
                 }),
@@ -218,7 +226,7 @@ fn spill_reads(c: &mut Criterion) {
             let root = tempfile::tempdir().expect("create spill fixture directory");
             let disk = DiskPool::new(DISK_THREADS, IN_FLIGHT);
             let hasher = HasherPool::new(HASHER_THREADS, IN_FLIGHT);
-            let (storage, hashes) = stage_spill(root.path(), &disk);
+            let (storage, hashes) = stage_spill(root.path(), &disk, SMALL_PIECE);
             eprintln!(
                 "spill_readback_v1_64mib/256KiB: {} read jobs per pass",
                 hashes.len()
@@ -232,5 +240,102 @@ fn spill_reads(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, check_reads, spill_reads);
+fn large_spill_reads(c: &mut Criterion) {
+    const PIECE_LEN: u32 = 16 * MIB;
+    let mut group = c.benchmark_group("spill_readback_v1_16mib_piece");
+    group.throughput(Throughput::BytesDecimal(u64::from(PIECE_LEN)));
+    let fixture = OnceCell::new();
+    for (name, chunk, fingerprints, prefetch) in [
+        ("whole", PIECE_LEN, false, false),
+        ("whole_with_fingerprints", PIECE_LEN, true, false),
+        ("ranges_without_fingerprints", SMALL_PIECE, false, false),
+        ("ranges_with_fingerprints", SMALL_PIECE, true, false),
+        (
+            "ranges_depth2_without_fingerprints",
+            SMALL_PIECE,
+            false,
+            true,
+        ),
+    ] {
+        group.bench_function(name, |b| {
+            let (storage, disk, hasher, hashes, _root) = fixture.get_or_init(|| {
+                let root = tempfile::tempdir().expect("create large spill fixture");
+                let disk = DiskPool::new(1, 1);
+                let hasher = HasherPool::new(1, 1);
+                let (storage, hashes) = stage_spill(root.path(), &disk, PIECE_LEN);
+                (storage, disk, hasher, hashes, root)
+            });
+            let (read_tx, read_rx) = mpsc::sync_channel(1);
+            let (hash_tx, hash_rx) = mpsc::sync_channel(1);
+            let submit_read = |offset| {
+                let done = read_tx.clone();
+                disk.try_submit(DiskJob::VerifyRead {
+                    storage: Arc::clone(storage),
+                    piece: PieceIndex(0),
+                    offset,
+                    len: chunk,
+                    on_done: Box::new(move |result| {
+                        let _ = done.send(result);
+                    }),
+                })
+                .expect("submit spill range");
+            };
+            b.iter(|| {
+                let mut check = PieceCheck::v1(PIECE_LEN, hashes[0]);
+                let mut digests = fingerprints.then(|| BlockDigests::new(PIECE_LEN));
+                submit_read(0);
+                for offset in (0..PIECE_LEN).step_by(chunk as usize) {
+                    let data = read_rx
+                        .recv_timeout(TIMEOUT)
+                        .expect("spill range timeout")
+                        .expect("read spill range");
+                    let done = hash_tx.clone();
+                    let job = match digests.take() {
+                        Some(digests) => VerificationJob::check_range_with_digests(
+                            check,
+                            data,
+                            digests,
+                            move |result, digests| {
+                                let _ = done.send((result, Some(digests)));
+                            },
+                        ),
+                        None => VerificationJob::check_range(check, data, move |result| {
+                            let _ = done.send((result, None));
+                        }),
+                    };
+                    hasher.try_submit_v2(job).expect("submit spill hash");
+                    if prefetch && offset + chunk < PIECE_LEN {
+                        submit_read(offset + chunk);
+                    }
+                    let (result, evidence) =
+                        hash_rx.recv_timeout(TIMEOUT).expect("spill hash timeout");
+                    digests = evidence;
+                    match result {
+                        PieceCheckResult::More(next) => {
+                            check = next;
+                            if !prefetch {
+                                submit_read(offset + chunk);
+                            }
+                        }
+                        PieceCheckResult::Done { ok: true, .. } => {
+                            assert_eq!(offset + chunk, PIECE_LEN);
+                            if let Some(digests) = digests {
+                                assert_eq!(
+                                    digests.finish().len(),
+                                    (PIECE_LEN / BLOCK_SIZE) as usize
+                                );
+                            }
+                            return;
+                        }
+                        other => panic!("spill verification failed: {other:?}"),
+                    }
+                }
+                panic!("spill verification did not finish");
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, check_reads, spill_reads, large_spill_reads);
 criterion_main!(benches);

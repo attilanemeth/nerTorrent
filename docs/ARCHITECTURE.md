@@ -25,7 +25,7 @@ fetcher and the engine adapter also use the async runtime.
 nertorrent/                       Cargo workspace, edition 2024
 ├─ crates/
 │  ├─ nt-bencode    zero-copy bencode parser/encoder              (fuzz target)
-│  ├─ nt-core       InfoHash v1/v2, PieceIndex, BlockRef, Bitfield, constants (BLOCK = 16 KiB)
+│  ├─ nt-core       InfoHash v1/v2, PieceIndex, BlockRef, Bitfield, constants, bounded work queue
 │  ├─ nt-metainfo   .torrent / magnet, v1/v2/hybrid, file↔piece mapping, merkle trees (BEP 52, 47), torrent builder
 │  ├─ nt-hash       Hasher trait, SHA-1/SHA-256 backends (RustCrypto default, ring/aws-lc optional), hasher pool
 │  ├─ nt-wire       peer wire codec: BEP 3, 6, 10, 11, 52 hash msgs, 55; MSE/PE
@@ -36,6 +36,7 @@ nertorrent/                       Cargo workspace, edition 2024
 │  ├─ nt-webseed    BEP 17 piece and BEP 19 range requests and validation, optional HTTP fetcher
 │  ├─ nt-portmap    UPnP IGD + NAT-PMP/PCP port mapping (sans-IO)
 │  ├─ nt-net        UDP mux (quinn-udp), connect scheduler, bandwidth manager
+│  ├─ nt-sockopt    safe SO_RCVLOWAT wrapper for Linux and Android, see DECISIONS
 │  ├─ nt-storage    Storage trait, handle-bound pread/pwrite backend, store buffer, file handle cache
 │  ├─ nt-resume     resume format, atomic file store and checkpoint scheduler
 │  ├─ nt-session    session actor, torrent actors, peer tasks, choker, queue manager
@@ -70,13 +71,25 @@ through `nt-api` (commands in, change-based snapshots out).
 | Tracker scheduler | 1 | announce priority queue, per-host limits |
 | Disk pool | `std::thread`s, per device | pread/pwrite jobs from a bounded queue |
 | Hasher pool | `std::thread`s | SHA-1/SHA-256 jobs from a bounded queue |
+| MSE pool | Up to `max_concurrent_mse` `std::thread`s per session (default 4, started on demand) | Encrypted handshake steps on `nt-mse-N` workers |
 | Checker | low priority | full rechecks, limited bytes in flight |
 
 Rules:
 - Peer tasks claim blocks from the torrent actor **in batches** (a whole piece or several blocks), never one message per 16 KiB.
   If profiling shows actor messaging dominating, the picker (pure data structure) may move behind a tiny-critical-section `Mutex`.
-- Channels: bounded `tokio::sync::mpsc`, sized by bytes in flight; peers use `try_send` so a full channel triggers throttling.
-  `kanal` or `flume` at the async ↔ thread-pool boundary.
+- Async channels use bounded `tokio::sync::mpsc`, sized by bytes in flight. Peers use `try_send`
+  so a full channel triggers throttling.
+- Disk, hash and MSE pools use the bounded FIFO in `nt_core::workq`. Producers signal one
+  sleeping worker when a queue goes from empty to nonempty and no wake is pending.
+  A worker taking a job can pass the wake to one other sleeper if there is more
+  work. Workers park on a condition variable when idle. Disk and hash pools own their
+  byte budgets and close their queues before draining and joining their threads.
+  The MSE pool bounds each job's handshake buffers and admits at most `max_concurrent_mse`
+  jobs across the queue and workers. A peer awaiting a permit pauses handshake reads.
+  Each submission starts at most one worker when admitted demand exceeds the live worker count.
+  The maximum supported limit is 64. Session shutdown closes admission and the FIFO, then waits
+  for one blocking task to join this session's workers after they drain the FIFO. The shutdown
+  timeout bounds the async wait. Concurrent and repeated waits share the same join completion.
 - Read-mostly session data (infohash → handle, counters): `arc-swap` snapshots or `DashMap`, not hot-path `RwLock`.
 - Each peer task checks its own inactivity and request deadlines and sends keepalives from its
   1 s interval. The torrent actor owns a separate maintenance timer. It runs every second
@@ -102,12 +115,37 @@ Rules:
 
 **Download (one block):**
 
-1. Peer task reads a `Piece` message into `BytesMut`, `split_to(len).freeze()` → `Bytes` (no copy).
-2. The torrent actor claims received blocks in the picker and chooses buffered or write-through storage. A write-through piece is read back after all writes land, with pad ranges read as zeros.
-3. The hasher pool verifies the piece. Buffered v2 pieces hash 16 KiB leaves on arrival and fold them into the Merkle root. Leaf results belong to a single verification generation.
-4. A verified piece can be advertised with HAVE. On failure the actor uses picker attribution, parole retries and bounded smart-ban comparisons against the verified replacement.
-5. Disk workers write file segments with positional I/O and coalesce smaller blocks within a segment.
+1. The peer task reads into `BytesMut` and decodes each `Piece` payload as a shared `Bytes`
+   view without copying. After reserving store-buffer space and before handing the batch to the
+   torrent actor, the peer copies each accepted payload once into an independent allocation sized
+   to its byte length. Blocks awaiting assembly, hashing or disk no longer pin the larger socket
+   receive allocation. A short tail consumes only its actual length in the store budget.
+2. The torrent actor claims received blocks in the picker and chooses buffered or write-through storage.
+   After all writes land, it verifies a write-through piece in ascending ranges of at most 256 KiB,
+   with one range in flight per piece. Padding reads as zeros. The hasher pool updates the piece
+   hash and any required per-block smart-ban fingerprints from the same range. A successful verdict updates
+   the picker and streaming deadlines, wakes eligible `read_range` callers, and advertises HAVE.
+3. A buffered piece from a v1 torrent with a declared piece length up to 256 KiB can use one disk job for SHA-1 verification and, if it passes, the whole-piece write. The session supplies the same zero-padded SHA-1 view used by the hasher pool. Write-through pieces, larger pieces, hybrid and v2 torrents, smart-ban-tracked retries and rechecks use the hasher pool. Buffered v2 pieces hash 16 KiB leaves on arrival and fold them into the Merkle root. Leaf results belong to a single verification generation.
+4. Disk workers write file segments with positional I/O. The actor advertises HAVE after verification and successful writing. A failed combined hash returns the original blocks and keeps their store reservation through smart-ban digesting. The actor uses picker attribution, parole retries and bounded smart-ban comparisons against the verified replacement.
+5. An abandoned combined job retains its in-flight slot until completion, so a retry cannot race its write.
+   Read grants, disk and hash replies, and spill verdicts carry the piece, attempt and range offset.
+   Recheck cancels old attempts and drains issued work before it starts a new check generation.
+   Relocation lets an accepted spill finish on the old storage, applies its verdict once, and moves
+   the piece with the resulting picker state. A cancelled, unverified piece can retry on the installed storage.
 6. Checkpoints record a piece only after storage sync. The final flush gates durable completion reported by the CLI.
+
+On Linux and Android, the peer task raises TCP `SO_RCVLOWAT` before reading an incomplete
+Piece body once the full header is buffered. The threshold is the remaining wire length
+up to 16 KiB + 13. Reads for a new frame, a partial header or other messages use 1.
+The threshold stays at 1 while the download limiter blocks reads. TCP EOF
+also signals readiness below the threshold. After MSE negotiation, RC4 decrypts the incoming
+bytes in place, so ciphertext and plaintext lengths match. A setter error disables batching
+if the threshold is already 1 or one attempt to restore 1 succeeds. A failed restore closes
+the connection. At the inactivity deadline, the peer task lowers a raised threshold to 1
+and lets the normal read loop pick up queued bytes. If the peer is still overdue on the
+next tick and the download limiter permits a read, the task checks the TCP socket with a
+non-blocking read that bypasses reactor readiness before declaring inactivity. Batching
+resumes after a successful read. Request deadlines still use their own clock.
 
 `TorrentHandle::wait_complete` waits for durable completion of the wanted files and can return
 while the torrent is queued. `wait_active_seeding` also waits for an active full or partial seed,
@@ -115,11 +153,13 @@ including the queue grant after a check.
 
 The engine, torrent actor, metadata watch, and webseed context share one immutable `Arc<Metainfo>`
 per published generation. Peer contexts share the exact bencoded `info` buffer through `Bytes`,
-including when storage relocation rebuilds the peer context.
+including when storage relocation rebuilds the peer context. V1 and hybrid piece hashes borrow
+from the `pieces` byte string in that buffer. V2 piece layers are stored separately.
 
-**Magnet metadata:** after the hasher pool verifies the exact assembled info bytes, the torrent actor
-can parse them with `Metainfo::from_verified_info_bytes`. Pass the full digest for each version in
-the dictionary, including both digests for hybrid metadata. If verification used a truncated v2
+**Magnet metadata:** metadata pieces are detached from socket buffers on receipt. After the
+hasher pool verifies the assembled info bytes, the torrent actor can retain the same buffer
+using `Metainfo::from_verified_info_buffer`. Pass the full digest for each version in the
+dictionary, including both digests for hybrid metadata. If verification used a truncated v2
 identity or one digest of a hybrid, carry the full required digests out of the pool along with
 the successful verification result. The verified parser validates the layout and resource limits
 without hashing the info dictionary again. Adoption publishes the completed generation after any
@@ -275,20 +315,49 @@ is allocated by the next preparation pass or, at the latest, reserved in full on
   durability.
 
 Queued disk reads have a separate byte cap (`DiskPool::with_read_queue_bytes`, default 256 MiB).
-Checks reserve the exact payload bytes of each read through hashing, and read only the real data of
-v2 pieces. Pieces that exceed the headroom reserved for reads are verified incrementally in ranges
-of up to 256 KiB. Hybrid checks update the SHA-1 and the v2 Merkle digest from each range,
-so oversized hybrid pieces are dual-verified in one pass. Initial checking targets four pieces in flight, with a byte cap between half and
-three quarters of the store and allowance for one read when the check is empty. Bound storage opens
-the first non-padding file before allocating its read buffer, so a missing first payload file fails
-without allocating the buffer. Write-through read-backs also hold store-buffer permits through hashing.
+Verification uses exact-sized buffers reserved before allocation and held through hashing. Pure v2
+checks read the real file bytes. Hybrid checks update SHA-1 over the padded bytes and the Merkle
+digest over the real bytes from the same read. Initial checks keep their per-torrent
+`check_cap` and whole-piece fast path when the piece fits their read headroom. Larger initial reads
+use ranges of up to 256 KiB. Bound storage opens the first non-padding file before allocating,
+so a missing first payload file fails without allocating the range.
+
+Spill read-back acquires a session-wide verification budget of `min(4 MiB, read_limit)` before
+the StoreBuffer, and both permits follow the range to its last payload owner. A positive store
+smaller than a block clamps the range to store capacity. Spills with a positive store can
+read one range ahead of the ordered hash. Both ranges use the same budgets. The hash releases its
+range independently of the prefetch grant, and the next prefetch joins the back of the ready queue.
+With a zero-byte store, prefetch is disabled and spills and initial checks share one 16 KiB slot,
+charged in full even for a short tail. The actor has at most one abortable FIFO waiter, and a
+blocked initial check joins that queue after the immediate fast path.
+This admission model relies on web seeds reserving a complete block before fetching its fragments
+(PR 2a), so an admitted block can finish without another store reservation.
+
+The verification pass computes fingerprints only for smart-ban-tracked pieces, including solo
+retries. When an untracked check genuinely fails its hash, the actor keeps the completed spill,
+sender map and picker Hashing state until a second pass finishes. That pass computes fingerprints
+(or, for a solo sender whose address was confirmed when verification started, only confirms the
+digest before a direct ban) and repeats the piece hash over the same normalized bytes. Both hybrid digests must match the
+first pass. A digest mismatch, short read or unreadable range discards the evidence and reopens
+the piece without peer attribution. A hybrid hash disagreement on the verification pass fails
+the torrent. A verified retry compares its fingerprints with remembered failed blocks.
+
+A pass that computes fingerprints reserves eight bytes per 16 KiB block (rounded up for a short
+tail). The actor caps live fingerprint storage at 128 KiB, enough for a maximum-sized piece.
+Callbacks identify the piece, attempt, pass and offset. On `EMFILE` or `ENFILE`, the affected
+range releases its permits and retries the same pass and offset with the hash and fingerprints
+intact. Relocation drains both passes on the old storage. Recheck and other cancellation paths
+discard partial evidence and buffered ranges and drain outstanding callbacks.
+`spill_readback_bytes` counts the logical piece length once per terminal attempt, including read errors.
 
 ## 5. Protocol algorithms
 
 - **MSE/PE:** the default `EncryptionPolicy::Enabled` uses `mse::Policy::PreferPlaintext` for an
   obfuscated handshake with a plaintext payload when the peer permits it. Use RC4 when the peer
-  requires it or when the local policy is `Required`. Each Diffie–Hellman step holds its blocking pool
-  permit until it finishes, including when the handshake is cancelled.
+  requires it or when the local policy is `Required`. Diffie–Hellman runs on the dedicated MSE pool.
+  The job holds a permit while queued and through execution, and returns its result over a oneshot.
+  A cancelled handshake's queued job is skipped when dequeued. If the job already started, it
+  keeps its permit until it finishes.
   An outgoing MSE attempt falls back to a fresh plaintext connection (policy `Enabled` only, never
   `Required`) at once when the peer replies with a plaintext handshake (the 20-byte prefix
   `0x13 "BitTorrent protocol"` within the first 96 bytes), or when no 96-byte DH key arrives within
@@ -440,8 +509,12 @@ without allocating the buffer. Write-through read-backs also hold store-buffer p
   disables UDP scrapes.
 - **Webseeds (BEP 19):** use `nt-webseed` to map picker blocks into bounded file-relative HTTP ranges
   and validate status, encoding, `Content-Range` and exact body length. Accept `200` for a whole-file
-  request only. The session reserves store-buffer bytes before issuing a request and uses the peer
-  block admission, piece hashing and ban path. Disable environment and system proxies, check DNS
+  request only. Blocks connected by coalesced ranges share one store reservation for their combined
+  size, taken before issuing any of those requests. Each group fits the peer reservation limit.
+  A store smaller than one block requests one block per batch and charges `min(block length, store capacity)`; short blocks can fit concurrently, and a zero store grants empty permits. Continuation
+  ranges can finish while new reservations wait. The actor receives the fetched-byte
+  permits and uses the peer block admission, piece hashing and ban path. Local padding bytes are
+  released at handoff. Disable environment and system proxies, check DNS
   results and IP literals on every hop, and bound response bytes, redirects and request time. The
   standalone `nt_webseed::fetch::Fetcher` defaults to `AddressFilter::PublicOnly`. `AllowIp` adds one
   trusted IP and `AllowLocal` adds loopback, private and link-local destinations. In both modes a public
@@ -508,6 +581,8 @@ without allocating the buffer. Write-through read-backs also hold store-buffer p
 
 `nt-api` defines the serde data contract (`API_VERSION = 1`) for the engine thread and its clients.
 `nt-engine` maps this runtime-independent contract to `nt-session` on its own runtime.
+At startup it maps `EngineSettings::tcp_recv_lowat` (default `true`) to the session's TCP
+receive threshold setting on Linux and Android.
 The underlying `nt-session` torrent stats publish about once a second for active torrents.
 Settled, peerless torrents publish on change and at least every 10 s. Rates use the elapsed
 time between samples, and active and seeding times advance with the published snapshots.
@@ -579,6 +654,8 @@ during snapshot silence.
   and known availability in millionths. Producers bound and sanitize the client display label.
   The endgame flag identifies peers with unanswered requests while the picker is in endgame.
   `TorrentRow::seeds` counts connected peers that have every piece, including skipped pieces.
+  `TorrentRow::peers_sending` and `peers_receiving` count connected peers with a nonzero per-peer
+  payload download or upload rate (peers we receive from, peers we send to).
   `TrackerSnapshot` reports tier, status, the last error and any known swarm counts. Announce times
   are relative to the sample, with seconds until the next scheduled announce and seconds elapsed
   since the most recent attempt started. `FileSnapshot` reports the original `FileIndex`, relative
@@ -689,8 +766,8 @@ Omitted memory fields deserialize as zero. Snapshot diffs carry memory changes a
 | Gauge | Bytes counted |
 |---|---|
 | Store reservation and limit | StoreBuffer semaphore capacity minus available permits, and the capacity itself. Reserved bytes include grants to waiting tasks. |
-| Piece and spill buffers | Payload received into partial pieces and complete pieces retained for verification. Spill bytes cover pending write-through runs and completed read-backs held until their verdict. |
-| Hash jobs | Logical inputs in actor retries, the hasher queue and running work. Shared padding and payload references count at their logical size, so this overlaps the piece and spill gauges. v2 per-block leaf hashing is not charged (its payload is the piece buffer); the fold, read-back piece checks, layers and metadata are. Smart-ban digests charge once per piece. |
+| Piece and spill buffers | Payload received into partial pieces and complete pieces retained for verification. A combined-job buffer stays charged through the write or through digesting if the hash fails. Spill bytes cover pending write-through runs, allocated verification ranges and active spill block fingerprints, including fingerprints parked during FD backoff. |
+| Hash jobs | Logical inputs in actor retries, worker queues and running verification, including the hash stage of combined disk jobs. Shared padding and payload references count at their logical size, so this overlaps the piece and spill gauges. v2 per-block leaf hashing is not charged (its payload is the piece buffer); the fold, read-back piece checks, layers and metadata are. Buffered smart-ban digest jobs charge their payload once per piece. |
 | Peer reads and writes | Visible `BytesMut` read capacity per established connection (sampled at emit, flush and read-reserve points) and framed bytes retained in pending writes until the transport accepts the batch. Both are published only when they move by 4 KiB or reach 0, so they can lag slightly but drain exactly. |
 | DHT tables | Estimate: 64 bytes per good or questionable routing node, summed across address families. |
 | Alert and PEX queues | Alert length and length × `size_of::<Alert>()` (valid only while `Alert` owns no heap data; asserted at compile time). PEX counts encoded outbound messages and inbound decoded address vector capacity while delivery is pending. |

@@ -8,12 +8,16 @@ use std::fs;
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::mpsc::sync_channel;
 
 use bytes::Bytes;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nt_core::{BLOCK_SIZE, PieceIndex};
+use nt_hash::{HashAlgo, HashJob, HasherPool, sha1_chunks};
 use nt_storage::bound::{BoundFilePool, BoundFileStorage, SaveDirectory};
-use nt_storage::{FilePool, FileStorage, LayoutFile, Storage, StorageLayout};
+use nt_storage::{
+    DiskJob, DiskPool, FilePool, FileStorage, LayoutFile, Storage, StorageLayout, VerifyWriteResult,
+};
 
 const CAPACITY: usize = 8;
 const PIECES: [PieceIndex; 2] = [PieceIndex(0), PieceIndex(1)];
@@ -79,23 +83,26 @@ fn bound_storage(c: &mut Criterion) {
     measure(c, "bound_file_storage", &bound, &block);
 }
 
-fn verified_piece_write(c: &mut Criterion) {
-    const PIECE_LEN: u32 = 16 * BLOCK_SIZE;
-    let root = tempfile::tempdir().unwrap();
+fn piece_storage(root: &Path, piece_len: u32) -> BoundFileStorage {
     let layout = StorageLayout::new(
         vec![LayoutFile {
             path: "payload".into(),
-            length: u64::from(PIECE_LEN),
+            length: u64::from(piece_len),
             pad: false,
         }],
-        PIECE_LEN,
+        piece_len,
     )
     .unwrap();
     let prepared = layout
-        .output_path_keys_in(&SaveDirectory::open(root.path()).unwrap())
+        .output_path_keys_in(&SaveDirectory::open(root).unwrap())
         .unwrap();
-    let storage =
-        BoundFileStorage::new(prepared, Arc::new(BoundFilePool::default())).with_sync_threshold(0);
+    BoundFileStorage::new(prepared, Arc::new(BoundFilePool::default())).with_sync_threshold(0)
+}
+
+fn verified_piece_write(c: &mut Criterion) {
+    const PIECE_LEN: u32 = 16 * BLOCK_SIZE;
+    let root = tempfile::tempdir().unwrap();
+    let storage = piece_storage(root.path(), PIECE_LEN);
     let blocks: Vec<_> = (0..16)
         .map(|i| Bytes::from(vec![i; BLOCK_SIZE as usize]))
         .collect();
@@ -110,5 +117,76 @@ fn verified_piece_write(c: &mut Criterion) {
     storage.flush().unwrap();
 }
 
-criterion_group!(benches, bound_storage, verified_piece_write);
+fn verify_and_write(c: &mut Criterion) {
+    let hash = HasherPool::new(1, 1);
+    let disk = DiskPool::new(1, 1);
+    let piece = PieceIndex(0);
+    let mut group = c.benchmark_group("verify_and_write");
+    for count in [1, 16] {
+        let piece_len = count * BLOCK_SIZE;
+        let root = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(piece_storage(root.path(), piece_len));
+        let blocks: Vec<_> = (0..count)
+            .map(|i| Bytes::from(vec![i as u8; BLOCK_SIZE as usize]))
+            .collect();
+        let expected = sha1_chunks(&blocks);
+        storage.write(piece, 0, &blocks).unwrap();
+
+        group.throughput(Throughput::Bytes(u64::from(piece_len)));
+        group.bench_function(format!("{piece_len}/separate"), |b| {
+            let (hashed, hash_result) = sync_channel(1);
+            let (written, write_result) = sync_channel(1);
+            b.iter(|| {
+                let hashed = hashed.clone();
+                let written = written.clone();
+                let data = blocks.clone();
+                hash.submit(HashJob {
+                    data: data.clone(),
+                    algo: HashAlgo::Sha1,
+                    on_done: Box::new(move |out| hashed.send(out).unwrap()),
+                })
+                .unwrap();
+                assert_eq!(hash_result.recv().unwrap().sha1(), Some(expected));
+                disk.try_submit(DiskJob::Write {
+                    storage: Arc::clone(&storage),
+                    piece,
+                    offset: 0,
+                    blocks: data,
+                    permit: None,
+                    on_done: Box::new(move |result| written.send(result).unwrap()),
+                })
+                .unwrap();
+                write_result.recv().unwrap().unwrap();
+            });
+        });
+        group.bench_function(format!("{piece_len}/combined"), |b| {
+            let (done, result) = sync_channel(1);
+            b.iter(|| {
+                let done = done.clone();
+                disk.try_submit(DiskJob::VerifyWrite {
+                    storage: Arc::clone(&storage),
+                    piece,
+                    blocks: blocks.clone(),
+                    permit: None,
+                    verify: Box::new(move |data| sha1_chunks(data) == expected),
+                    on_done: Box::new(move |result, _| done.send(result).unwrap()),
+                })
+                .unwrap();
+                assert!(matches!(
+                    result.recv().unwrap(),
+                    VerifyWriteResult::Written(Ok(()))
+                ));
+            });
+        });
+        storage.flush().unwrap();
+    }
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    bound_storage,
+    verified_piece_write,
+    verify_and_write
+);
 criterion_main!(benches);

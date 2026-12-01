@@ -404,9 +404,11 @@ fn read_byte_budget_is_shared_and_released_on_dequeue() {
     })
     .unwrap();
     assert!(
-        pool.try_submit(DiskJob::ReadPiece {
+        pool.try_submit(DiskJob::VerifyRead {
             storage: Arc::clone(&st),
             piece: PieceIndex(0),
+            offset: 0,
+            len: st.layout().piece_len(PieceIndex(0)).unwrap(),
             on_done: Box::new(|_| {}),
         })
         .is_err()

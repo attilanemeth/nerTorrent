@@ -7,8 +7,8 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use nt_metainfo::Magnet;
 use nt_metainfo::builder::{BuildOptions as MetainfoOptions, PieceSize, TorrentFormat};
-use nt_metainfo::{Magnet, Metainfo};
 use nt_storage::create::{BuildError, BuildInput, BuildOptions, CancellationToken, build_torrent};
 use serde::{Deserialize, Serialize};
 
@@ -183,9 +183,8 @@ pub fn create_torrent(
     if cancel.0.is_cancelled() {
         return Err(CreateError::Cancelled);
     }
-    let bytes = created.torrent.bytes();
-    let meta = Metainfo::from_bytes(bytes).map_err(fail)?;
-    write_output(&opts.output, bytes, opts.overwrite)?;
+    write_output(&opts.output, created.torrent.bytes(), opts.overwrite)?;
+    let meta = created.torrent.metainfo;
     Ok(Created {
         output: opts.output.clone(),
         total_bytes: meta.content_length(),
@@ -254,7 +253,7 @@ mod tests {
         assert_eq!(c.total_bytes, 70_000);
         assert_eq!(last, 70_000);
         assert!(c.magnet.starts_with("magnet:?xt=urn:btih:"));
-        assert!(Metainfo::from_bytes(&std::fs::read(&out).unwrap()).is_ok());
+        assert!(nt_metainfo::Metainfo::from_bytes(&std::fs::read(&out).unwrap()).is_ok());
         assert!(create_torrent(&opts, &CancelToken::default(), |_| {}).is_err());
     }
 }

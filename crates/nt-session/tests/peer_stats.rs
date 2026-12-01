@@ -228,6 +228,11 @@ async fn counts_are_nonzero_while_downloading_and_zero_when_complete() {
         },
     )
     .await;
+    wait_for(&h, "the peer counted as sending to us", |s| {
+        s.state == TorrentState::Downloading && s.peers_sending_to_us == 1
+    })
+    .await;
+    assert_eq!(h.stats().peers_getting_from_us, 0);
     wait_for(&h, "the download", |s| s.state == TorrentState::Seeding).await;
     wait_for(&h, "both counts back at zero", |s| {
         s.unchoked_by_remote == 0 && s.requests_outstanding == 0

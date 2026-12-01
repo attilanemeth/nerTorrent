@@ -14,5 +14,5 @@ pub mod v2;
 pub use backend::{
     HashAlgo, HashOutput, Hasher, RustCryptoHasher, sha1, sha1_chunks, sha256, sha256_chunks,
 };
-pub use check::{PieceCheck, PieceCheckResult};
+pub use check::{BlockDigests, PieceCheck, PieceCheckResult, PieceDigest};
 pub use pool::{HashCallback, HashJob, HasherPool, PoolFull};

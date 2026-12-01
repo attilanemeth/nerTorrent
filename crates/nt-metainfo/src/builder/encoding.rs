@@ -269,7 +269,11 @@ fn validate(
     {
         return Err(BuildError::RoundTrip("info hash versions"));
     }
-    if parsed.piece_hashes_v1.as_deref() != layout.format.has_v1().then_some(v1) {
+    let hashes_match = match parsed.piece_hashes_v1() {
+        Some(hashes) => layout.format.has_v1() && hashes.iter().eq(v1.iter().map(Id20::as_bytes)),
+        None => !layout.format.has_v1(),
+    };
+    if !hashes_match {
         return Err(BuildError::RoundTrip("v1 piece hashes"));
     }
     let mut roots = roots.iter();

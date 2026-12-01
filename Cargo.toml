@@ -7,7 +7,7 @@ members = ["crates/*", "apps/nt-cli", "apps/nt-ops", "apps/nt-web", "apps/ntd", 
 default-members = ["crates/*", "apps/nt-cli", "apps/nt-ops", "apps/nt-web", "apps/ntd"]
 
 [workspace.package]
-version = "0.1.0-rc.5"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/attilanemeth/nerTorrent"
@@ -26,6 +26,7 @@ nt-tracker = { path = "crates/nt-tracker" }
 nt-webseed = { path = "crates/nt-webseed" }
 nt-portmap = { path = "crates/nt-portmap" }
 nt-net = { path = "crates/nt-net" }
+nt-sockopt = { path = "crates/nt-sockopt" }
 nt-storage = { path = "crates/nt-storage" }
 nt-resume = { path = "crates/nt-resume" }
 nt-session = { path = "crates/nt-session" }
@@ -44,6 +45,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 quinn-udp = { version = "0.6.3", default-features = false }
 socket2 = "0.6"
+# Linux and Android SO_RCVLOWAT in nt-sockopt (see docs/DECISIONS.md).
+libc = "0.2"
 rustix = { version = "1.1.6", features = ["net"] }
 fs_at = "0.2.1"
 winapi-util = "0.1.11"
@@ -55,7 +58,6 @@ sha1 = "0.11"
 sha2 = "0.11"
 num-bigint = { version = "0.4.8", default-features = false }
 ring = { version = "0.17.14", default-features = false }
-crossbeam-channel = "0.5"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 webpki-roots = "1.0.12"

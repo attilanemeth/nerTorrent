@@ -43,9 +43,11 @@ fn sequential_advice_is_scoped_to_verification_reads() {
     let uploaded = storage.handle(1, Access::Read).unwrap();
     let disk = DiskPool::new(1, 2);
     let (tx, rx) = mpsc::sync_channel(1);
-    disk.submit_blocking(DiskJob::ReadPiece {
+    disk.submit_blocking(DiskJob::VerifyRead {
         storage: storage.clone(),
         piece: PieceIndex(0),
+        offset: 0,
+        len: 4,
         on_done: Box::new(move |result| tx.send(result).unwrap()),
     })
     .unwrap();

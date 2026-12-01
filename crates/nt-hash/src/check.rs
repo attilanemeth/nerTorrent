@@ -36,10 +36,80 @@ enum CheckDigest {
 pub enum PieceCheckResult {
     /// More bytes are needed to verify the piece.
     More(PieceCheck),
-    /// All bytes were consumed, or the input was invalid.
-    Done(bool),
+    /// All bytes were consumed. The observed digest can fence a later read of the piece.
+    Done {
+        /// Whether the observed digest matched the expected hash or hashes.
+        ok: bool,
+        /// The digest or digests of the input ranges.
+        digest: PieceDigest,
+    },
+    /// The supplied ranges do not match the piece geometry.
+    InvalidInput,
     /// A hybrid piece passed exactly one of its SHA-1 and v2 Merkle checks.
     Inconsistent,
+}
+
+/// Digest of the bytes actually observed by a complete piece check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PieceDigest {
+    /// SHA-1 over the complete v1 piece, including padding.
+    V1(Id20),
+    /// Merkle root over the real v2 file bytes.
+    V2(Id32),
+    /// Both digests of a hybrid piece, in v1 then v2 order.
+    Hybrid(Id20, Id32),
+}
+
+/// SHA-1 fingerprints for smart-ban comparisons, truncated to 64 bits per 16 KiB block.
+/// A split inside a block keeps only the partial digest state across ranges.
+#[derive(Debug)]
+pub struct BlockDigests {
+    digests: Vec<u64>,
+    digest: Sha1,
+    block_bytes: usize,
+}
+
+impl BlockDigests {
+    /// Allocates room for the fingerprints of a piece of `length` bytes.
+    #[must_use]
+    pub fn new(length: u32) -> Self {
+        Self {
+            digests: Vec::with_capacity(length.div_ceil(BLOCK_SIZE) as usize),
+            digest: Sha1::new(),
+            block_bytes: 0,
+        }
+    }
+
+    /// Feeds the next bytes of the piece, finishing each completed block.
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let take = (BLOCK_SIZE as usize - self.block_bytes).min(data.len());
+            let (block, rest) = data.split_at(take);
+            self.digest.update(block);
+            self.block_bytes += take;
+            if self.block_bytes == BLOCK_SIZE as usize {
+                self.finish_block();
+            }
+            data = rest;
+        }
+    }
+
+    fn finish_block(&mut self) {
+        let out = std::mem::take(&mut self.digest).finalize();
+        let mut prefix = [0; size_of::<u64>()];
+        prefix.copy_from_slice(&out[..size_of::<u64>()]);
+        self.digests.push(u64::from_be_bytes(prefix));
+        self.block_bytes = 0;
+    }
+
+    /// Finishes the short final block and returns the digests in piece order.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<u64> {
+        if self.block_bytes != 0 {
+            self.finish_block();
+        }
+        self.digests
+    }
 }
 
 impl PieceCheck {
@@ -85,7 +155,7 @@ impl PieceCheck {
 
     pub(crate) fn update(mut self, data: Bytes) -> PieceCheckResult {
         if data.is_empty() || data.len() > self.remaining as usize {
-            return PieceCheckResult::Done(false);
+            return PieceCheckResult::InvalidInput;
         }
         self.remaining -= data.len() as u32;
         match self.digest.as_mut() {
@@ -106,25 +176,43 @@ impl PieceCheck {
         if self.remaining != 0 {
             return PieceCheckResult::More(self);
         }
-        let ok = match *self.digest {
-            CheckDigest::V1 { digest, expected } => Id20(digest.finalize().into()) == expected,
-            CheckDigest::V2(check) => check.finish(),
+        let (ok, digest) = match *self.digest {
+            CheckDigest::V1 { digest, expected } => {
+                let actual = Id20(digest.finalize().into());
+                (actual == expected, PieceDigest::V1(actual))
+            }
+            CheckDigest::V2(check) => {
+                let expected = check.expected;
+                let Some(root) = check.finish() else {
+                    return PieceCheckResult::InvalidInput;
+                };
+                (root == expected, PieceDigest::V2(root))
+            }
             CheckDigest::Hybrid {
                 digest,
                 expected,
                 merkle,
                 real,
             } => {
-                let v1 = Id20(digest.finalize().into()) == expected;
+                let actual = Id20(digest.finalize().into());
+                let v1 = actual == expected;
                 // Real bytes beyond the piece length mean a geometry mismatch: v2 fails.
-                let v2 = real == 0 && merkle.finish();
+                let expected_root = merkle.expected;
+                let Some(root) = (real == 0).then(|| merkle.finish()).flatten() else {
+                    return if v1 {
+                        PieceCheckResult::Inconsistent
+                    } else {
+                        PieceCheckResult::InvalidInput
+                    };
+                };
+                let v2 = root == expected_root;
                 if v1 != v2 {
                     return PieceCheckResult::Inconsistent;
                 }
-                v1
+                (v1, PieceDigest::Hybrid(actual, root))
             }
         };
-        PieceCheckResult::Done(ok)
+        PieceCheckResult::Done { ok, digest }
     }
 }
 
@@ -181,7 +269,7 @@ impl MerkleCheck {
         self.leaves += width;
     }
 
-    fn finish(mut self) -> bool {
+    fn finish(mut self) -> Option<Id32> {
         if self.leaf_bytes != 0 {
             self.finish_leaf();
         }
@@ -189,7 +277,10 @@ impl MerkleCheck {
             let level = self.leaves.trailing_zeros();
             self.push(merkle::zero_hash(level), level);
         }
-        self.stack.as_slice() == [self.expected]
+        match self.stack.as_slice() {
+            [root] if self.leaves == self.width => Some(*root),
+            _ => None,
+        }
     }
 }
 
@@ -201,21 +292,112 @@ mod tests {
 
     /// `Some(ok)` for a consistent verdict, `None` for an inconsistent hybrid piece.
     fn run(mut check: PieceCheck, data: &[u8], chunk: usize) -> Option<bool> {
-        for data in data.chunks(chunk) {
-            match check.update(Bytes::copy_from_slice(data)) {
-                PieceCheckResult::More(next) => check = next,
-                PieceCheckResult::Done(ok) => return Some(ok),
-                PieceCheckResult::Inconsistent => return None,
-            }
+        let mut digests = BlockDigests::new(data.len() as u32);
+        for range in data.chunks(chunk) {
+            digests.update(range);
+            let verdict = match check.update(Bytes::copy_from_slice(range)) {
+                PieceCheckResult::More(next) => {
+                    check = next;
+                    continue;
+                }
+                PieceCheckResult::Done { ok, .. } => Some(ok),
+                PieceCheckResult::InvalidInput => Some(false),
+                PieceCheckResult::Inconsistent => None,
+            };
+            assert_eq!(digests.finish(), reference_digests(data));
+            return verdict;
         }
         panic!("piece check did not finish")
+    }
+
+    fn reference_digests(data: &[u8]) -> Vec<u64> {
+        data.chunks(BLOCK_SIZE as usize)
+            .map(|block| {
+                let id = crate::sha1(block);
+                u64::from_be_bytes(id.0[..8].try_into().unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn block_fingerprints_join_fragments_and_finish_the_short_tail() {
+        let data = vec![47; BLOCK_SIZE as usize + 11];
+        let mut digests = BlockDigests::new(data.len() as u32);
+        for range in data.chunks(1023) {
+            digests.update(range);
+        }
+        assert_eq!(digests.digests.capacity(), 2);
+        assert_eq!(digests.finish(), reference_digests(&data));
     }
 
     fn verify(check: PieceCheck, data: &[u8], chunk: usize) -> bool {
         run(check, data, chunk).expect("not a hybrid check")
     }
 
+    #[test]
+    fn failed_checks_return_observed_digests_including_both_hybrid_hashes() {
+        let real = b"corrupt";
+        let expected = crate::sha256(b"correct");
+        let geometry = FileVerifier::new(real.len() as u64, BLOCK_SIZE, Some(expected), None)
+            .unwrap()
+            .piece(0)
+            .unwrap();
+        let v2 = crate::sha256(real);
+        let mut padded = real.to_vec();
+        padded.resize(BLOCK_SIZE as usize, 0);
+        let v1 = crate::sha1(&padded);
+        for (check, data, actual) in [
+            (
+                PieceCheck::v1(BLOCK_SIZE, Id20::default()),
+                padded.as_slice(),
+                PieceDigest::V1(v1),
+            ),
+            (
+                PieceCheck::v2(geometry),
+                real.as_slice(),
+                PieceDigest::V2(v2),
+            ),
+            (
+                PieceCheck::hybrid(BLOCK_SIZE, Id20::default(), geometry),
+                padded.as_slice(),
+                PieceDigest::Hybrid(v1, v2),
+            ),
+        ] {
+            let PieceCheckResult::More(check) = check.update(Bytes::copy_from_slice(&data[..2]))
+            else {
+                panic!("partial check finished early");
+            };
+            let PieceCheckResult::Done { ok, digest } =
+                check.update(Bytes::copy_from_slice(&data[2..]))
+            else {
+                panic!("complete check did not return a digest");
+            };
+            assert!(!ok);
+            assert_eq!(digest, actual);
+        }
+    }
+
     proptest! {
+        #[test]
+        fn v1_check_and_fingerprints_match_whole_piece_with_padding(
+            real in 1usize..(4 * BLOCK_SIZE as usize),
+            pad in 0usize..(2 * BLOCK_SIZE as usize),
+            chunk in 1usize..(3 * BLOCK_SIZE as usize),
+            seed in any::<u8>(),
+            corrupt in any::<bool>(),
+        ) {
+            let mut data: Vec<_> = (0..real).map(|i| seed.wrapping_add(i as u8)).collect();
+            data.resize(real + pad, 0);
+            let expected = crate::sha1(&data);
+            if corrupt {
+                data[real / 2] ^= 1;
+            }
+            prop_assert_eq!(
+                verify(PieceCheck::v1(data.len() as u32, expected), &data, chunk),
+                crate::sha1(&data) == expected
+            );
+        }
+
         #[test]
         fn merkle_check_matches_contiguous_input(
             len in 1usize..(8 * BLOCK_SIZE as usize),

@@ -6,7 +6,7 @@ use nt_core::{BLOCK_SIZE, Id20, Id32};
 use nt_wire::v2hash::{self, HashError, HashTree};
 
 use super::{Piece, PieceVerifier, VerifyError};
-use crate::{PieceCheck, PieceCheckResult, sha1_chunks, sha256};
+use crate::{BlockDigests, PieceCheck, PieceCheckResult, sha1_chunks, sha256};
 
 type PieceWork = Box<dyn FnOnce(Piece, Bytes) + Send + 'static>;
 type IncrementalWork = Box<dyn FnOnce(PieceVerifier) + Send + 'static>;
@@ -37,7 +37,8 @@ pub struct VerificationJob {
 
 impl VerificationJob {
     /// Advances a sequential SHA-1 or Merkle check on a hasher thread. The input
-    /// range is released before the callback runs.
+    /// range is released before the callback runs. A completed check reports the observed
+    /// piece digest, including when it does not match the expected digest.
     pub fn check_range(
         check: PieceCheck,
         data: Bytes,
@@ -46,6 +47,29 @@ impl VerificationJob {
         Self {
             queued_bytes: data.len(),
             input: Input::Check(data, Box::new(move |data| on_done(check.update(data)))),
+        }
+    }
+
+    /// Checks the range and records its block fingerprints from the same buffer.
+    /// The fingerprints must start at piece offset zero and advance in piece order.
+    /// The range is released before the callback runs.
+    pub fn check_range_with_digests(
+        check: PieceCheck,
+        data: Bytes,
+        mut digests: BlockDigests,
+        on_done: impl FnOnce(PieceCheckResult, BlockDigests) + Send + 'static,
+    ) -> Self {
+        Self {
+            queued_bytes: data.len(),
+            input: Input::Check(
+                data,
+                Box::new(move |data| {
+                    if data.len() <= check.remaining() as usize {
+                        digests.update(&data);
+                    }
+                    on_done(check.update(data), digests);
+                }),
+            ),
         }
     }
 

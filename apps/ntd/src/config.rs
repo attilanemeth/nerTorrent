@@ -45,6 +45,7 @@ interval_hours = 24               # 1 to 168 hours between checks
 # nt_engine::EngineSettings; every field is optional.
 [engine]
 listen_port = 6881
+tcp_recv_lowat = true             # reduce TCP Piece read wakeups on Linux and Android
 "#;
 
 /// A configuration problem. The message says what to change.
@@ -408,6 +409,7 @@ mod tests {
         assert_eq!(cfg.download_dir, test_home().join("Downloads"));
         assert_eq!(cfg.state_dir, test_home().join(".local/share/ntd"));
         assert_eq!(cfg.engine.listen_port, 6881);
+        assert!(cfg.engine.tcp_recv_lowat);
         assert!(!cfg.auth_enabled());
         cfg.validate(None).expect("loopback defaults are valid");
     }
@@ -611,8 +613,10 @@ mod tests {
 
     #[test]
     fn engine_table_overrides_settings() {
-        let cfg = parse("[engine]\nlisten_port = 51413\nenable_dht = false");
+        let cfg =
+            parse("[engine]\nlisten_port = 51413\nenable_dht = false\ntcp_recv_lowat = false");
         assert_eq!(cfg.engine.listen_port, 51413);
         assert!(!cfg.engine.enable_dht);
+        assert!(!cfg.engine.tcp_recv_lowat);
     }
 }

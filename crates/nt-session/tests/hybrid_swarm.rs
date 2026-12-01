@@ -819,8 +819,8 @@ async fn hybrid_downloads_padded_pieces_from_v1_and_serves_padding_to_v2() {
         let mut padded = first.to_vec();
         padded.resize(PIECE as usize, 0);
         let expected = meta.piece_hash_v1(PieceIndex(0)).unwrap();
-        assert_eq!(*expected, nt_hash::sha1(&padded));
-        assert_ne!(*expected, nt_hash::sha1(&first));
+        assert_eq!(expected, nt_hash::sha1(&padded).as_bytes());
+        assert_ne!(expected, nt_hash::sha1(&first).as_bytes());
         let mut last = second[PIECE as usize..].to_vec();
         last.resize(PIECE as usize, 0);
         let pieces = [

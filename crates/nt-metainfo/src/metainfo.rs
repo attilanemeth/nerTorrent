@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read};
+use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use bytes::Bytes;
@@ -191,8 +192,8 @@ pub struct Metainfo {
     pub creation_date: Option<i64>,
     /// Files in torrent order, including padding and symlink entries.
     pub files: Vec<FileEntry>,
-    /// v1 piece hashes (`None` for v2-only torrents).
-    pub piece_hashes_v1: Option<Vec<Id20>>,
+    // Start of the `pieces` byte string payload in `raw_info`. Its length is num_pieces * 20.
+    v1_pieces_offset: Option<NonZeroUsize>,
     geometry: Geometry,
     single_file: bool,
     num_pieces: u32,
@@ -375,7 +376,7 @@ impl Metainfo {
         let root = root.as_dict().ok_or(MetainfoError::Field("<root>"))?;
         let info = root.get_dict(b"info").ok_or(MetainfoError::Field("info"))?;
         let layers = root.get_dict(b"piece layers");
-        let mut m = Self::from_info(info, layers, limits, None)?;
+        let mut m = Self::from_info(info, layers, limits, None, Bytes::copy_from_slice)?;
         m.trackers = parse_trackers(root);
         m.url_list = string_list(root.get(b"url-list"), MAX_WEB_SEEDS, false);
         m.http_seeds = root.get_list(b"httpseeds").map(|list| {
@@ -405,7 +406,7 @@ impl Metainfo {
         info: &[u8],
         limits: MetainfoLimits,
     ) -> Result<Self, MetainfoError> {
-        Self::parse_info_bytes(info, limits, None)
+        Self::parse_info_bytes(info, limits, None, Bytes::copy_from_slice)
     }
 
     /// Parses a bare info dictionary whose exact bytes were already verified.
@@ -428,17 +429,31 @@ impl Metainfo {
         info_hash: InfoHash,
         limits: MetainfoLimits,
     ) -> Result<Self, MetainfoError> {
-        Self::parse_info_bytes(info, limits, Some(info_hash))
+        Self::parse_info_bytes(info, limits, Some(info_hash), Bytes::copy_from_slice)
+    }
+
+    /// Parses verified info bytes and shares their backing buffer without copying it.
+    /// Supply a dedicated buffer to avoid retaining unrelated bytes from a larger allocation.
+    ///
+    /// See [`Self::from_verified_info_bytes`] for the caller's verification contract.
+    pub fn from_verified_info_buffer(
+        info: &Bytes,
+        info_hash: InfoHash,
+    ) -> Result<Self, MetainfoError> {
+        Self::parse_info_bytes(info, MetainfoLimits::default(), Some(info_hash), |_| {
+            info.clone()
+        })
     }
 
     fn parse_info_bytes(
         info: &[u8],
         limits: MetainfoLimits,
         verified_hash: Option<InfoHash>,
+        retain_raw: impl FnOnce(&[u8]) -> Bytes,
     ) -> Result<Self, MetainfoError> {
         let v = decode::decode(info, limits, true)?;
         let d = v.as_dict().ok_or(MetainfoError::Field("info"))?;
-        Self::from_info(d, None, limits, verified_hash)
+        Self::from_info(d, None, limits, verified_hash, retain_raw)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -447,6 +462,7 @@ impl Metainfo {
         layers: Option<&Dict<'_>>,
         limits: MetainfoLimits,
         verified_hash: Option<InfoHash>,
+        retain_raw: impl FnOnce(&[u8]) -> Bytes,
     ) -> Result<Self, MetainfoError> {
         let meta_version = info.get_int(b"meta version");
         if let Some(v) = meta_version
@@ -509,7 +525,7 @@ impl Metainfo {
             None
         };
 
-        let (mut files, total_length, geometry, num_pieces, hashes_v1, single_file);
+        let (mut files, total_length, geometry, num_pieces, v1_pieces_offset, single_file);
         if has_v1 {
             single_file = info.get(b"files").is_none();
             let (mut f, total) = parse_v1_files(
@@ -526,7 +542,7 @@ impl Metainfo {
                 .get_bytes(b"pieces")
                 .ok_or(MetainfoError::Field("pieces"))?;
             let n = total.div_ceil(u64::from(piece_length));
-            if pieces.len() % 20 != 0 || (pieces.len() / 20) as u64 != n {
+            if !pieces.len().is_multiple_of(Id20::LEN) || (pieces.len() / Id20::LEN) as u64 != n {
                 return Err(MetainfoError::PiecesLength);
             }
             num_pieces = limits.piece_count(n)?;
@@ -538,13 +554,10 @@ impl Metainfo {
                         .filter_map(|(i, file)| (!file.pad).then_some(i)),
                 );
             }
-            hashes_v1 = Some(
-                pieces
-                    .as_chunks::<20>()
-                    .0
-                    .iter()
-                    .map(|c| Id20(*c))
-                    .collect::<Vec<_>>(),
+            v1_pieces_offset = Some(
+                raw.subslice_range(pieces)
+                    .and_then(|range| NonZeroUsize::new(range.start))
+                    .ok_or(MetainfoError::Field("pieces"))?,
             );
             files = f;
             total_length = total;
@@ -568,7 +581,7 @@ impl Metainfo {
             files = v2f;
             total_length = total;
             geometry = Geometry::Aligned;
-            hashes_v1 = None;
+            v1_pieces_offset = None;
         }
 
         validate_paths(&files)?;
@@ -606,12 +619,12 @@ impl Metainfo {
             created_by: None,
             creation_date: None,
             files,
-            piece_hashes_v1: hashes_v1,
+            v1_pieces_offset,
             geometry,
             single_file,
             num_pieces,
             layers: layer_map,
-            raw_info: Bytes::copy_from_slice(raw),
+            raw_info: retain_raw(raw),
             warnings,
             v2_paths: has_v2.then(|| Box::new(v2_paths)),
         })
@@ -713,10 +726,26 @@ impl Metainfo {
         self.layers.get(&root).map(Vec::as_slice)
     }
 
-    /// Expected v1 hash of a piece.
+    /// Expected v1 SHA-1 hashes in piece order, borrowed from the exact info dictionary.
+    /// Returns `None` for v2-only torrents. A v1 torrent with zero pieces has an empty slice.
     #[must_use]
-    pub fn piece_hash_v1(&self, piece: PieceIndex) -> Option<&Id20> {
-        self.piece_hashes_v1.as_ref()?.get(piece.get())
+    pub fn piece_hashes_v1(&self) -> Option<&[[u8; Id20::LEN]]> {
+        let start = self.v1_pieces_offset?.get();
+        let end = start + self.num_pieces as usize * Id20::LEN;
+        Some(self.raw_info[start..end].as_chunks().0)
+    }
+
+    /// Expected v1 SHA-1 hash of a piece, borrowed from the exact info dictionary.
+    /// Returns `None` for v2-only torrents or an out-of-range piece index.
+    #[must_use]
+    #[inline]
+    pub fn piece_hash_v1(&self, piece: PieceIndex) -> Option<&[u8; Id20::LEN]> {
+        let offset = self.v1_pieces_offset?.get();
+        if piece.0 >= self.num_pieces {
+            return None;
+        }
+        let start = offset + piece.get() * Id20::LEN;
+        self.raw_info.get(start..start + Id20::LEN)?.try_into().ok()
     }
 }
 

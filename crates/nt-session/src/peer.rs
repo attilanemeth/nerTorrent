@@ -35,6 +35,9 @@ use crate::peer_cmd::{CloseWatch, PeerRx};
 use crate::torrent::{BlockPull, PeerEvent, TorrentCtx, TorrentMsg};
 use crate::transport::{Transport, TransportKind};
 
+mod recv_lowat;
+use recv_lowat::{RecvLowat, piece_recv_lowat};
+
 /// A finished batched upload read: its requests and their data in the same order.
 type UploadRead = (Vec<BlockRef>, io::Result<Vec<Bytes>>);
 
@@ -61,7 +64,7 @@ const START_QUEUE: usize = 32;
 /// Seconds of transfer the request queue should cover.
 const QUEUE_SECONDS: u64 = 3;
 /// Control-only peers start small. Bulk reads use power-of-two classes covering about
-/// 1/16 s of payload, since each frozen block can keep the whole allocation alive.
+/// 1/16 s of payload. Pending blocks share the allocation until store space is reserved.
 const IDLE_READ_CHUNK: usize = 4 * 1024;
 const MIN_READ_CHUNK: usize = MIN_READ.next_power_of_two();
 const MAX_READ_CHUNK: usize = 256 * 1024;
@@ -600,10 +603,15 @@ async fn connect(
     }
 }
 
-/// The peer loop only needs the established byte stream's two operations.
+/// The established byte stream's I/O and optional TCP socket.
 trait PeerIo {
     async fn read_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize>;
+    fn try_read_tcp_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize>;
     async fn write_bytes(&mut self, data: Bytes) -> io::Result<()>;
+
+    fn tcp_socket(&self) -> Option<&TcpStream> {
+        None
+    }
 }
 
 impl PeerIo for Transport {
@@ -611,8 +619,19 @@ impl PeerIo for Transport {
         Transport::read_buf(self, buf).await
     }
 
+    fn try_read_tcp_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        Transport::try_read_tcp_buf(self, buf)
+    }
+
     async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> {
         Transport::write_bytes(self, data).await
+    }
+
+    fn tcp_socket(&self) -> Option<&TcpStream> {
+        match self {
+            Self::Tcp(socket) => Some(socket),
+            Self::Utp(_) => None,
+        }
     }
 }
 
@@ -886,6 +905,7 @@ struct Peer<S> {
     last_send: Instant,
     bytes_this_tick: u64,
     read_sizing: ReadSizing,
+    recv_lowat: RecvLowat,
     /// Last non-zero rate (bytes per second) the peer delivered, for the snub threshold.
     last_rate: u64,
     /// Since when the peer is snubbed (it owed us blocks and delivered none for too long).
@@ -936,6 +956,11 @@ impl<S: PeerIo> Peer<S> {
         let mut read_capacity = ctx.shared.memory.charge(Gauge::PeerRead, 0);
         read_capacity.set_coarse(rbuf.capacity());
         let read_sizing = ReadSizing::new(rbuf.capacity());
+        let recv_lowat = RecvLowat::new(
+            cfg!(any(target_os = "linux", target_os = "android"))
+                && ctx.shared.cfg.tcp_recv_lowat
+                && stream.tcp_socket().is_some(),
+        );
         let request_window = RequestWindow::new(ctx.downloaded.load(Ordering::Relaxed));
         let write_pending = ctx.shared.memory.charge(Gauge::PeerWrite, 0);
         Ok(Self {
@@ -1005,6 +1030,7 @@ impl<S: PeerIo> Peer<S> {
             last_send: now,
             bytes_this_tick: 0,
             read_sizing,
+            recv_lowat,
             last_rate: 0,
             snubbed: None,
             unsnub_pending: false,
@@ -1036,8 +1062,14 @@ impl<S: PeerIo> Peer<S> {
                 self.read_sizing.prepare(&mut self.rbuf, &self.decoder);
                 self.read_capacity
                     .set_coarse(self.read_sizing.held(&self.rbuf));
+                let can_read = !self.bw.blocked(Direction::Download);
+                if can_read && self.recv_lowat.should_batch() {
+                    // The buffer is already plaintext. Post-handshake RC4 transforms the new
+                    // bytes in place, so the remaining wire length is the same on encrypted TCP.
+                    self.set_recv_lowat(piece_recv_lowat(&self.decoder, &self.rbuf))?;
+                }
                 tokio::select! {
-                    r = self.io.read_buf(&mut self.rbuf), if !self.bw.blocked(Direction::Download) => Input::Read(r?),
+                    r = self.io.read_buf(&mut self.rbuf), if can_read => Input::Read(r?),
                     cmd = cmds.recv() => Input::Mailbox(cmd),
                     Some(done) = self.up_rx.recv() => Input::Upload(done),
                     _ = tick.tick() => Input::Tick,
@@ -1056,17 +1088,9 @@ impl<S: PeerIo> Peer<S> {
             let have_bytes = self.wbuf.len();
             let ticked = matches!(input, Input::Tick);
             match input {
-                // The remote closed: nothing more can be delivered, same exit as before.
-                Input::Read(0) => return Err(Exit::Closed),
                 Input::Mailbox(Some(PeerCmd::Close)) => return self.flush().await,
                 Input::Buffered => self.process_buffer().await?,
-                Input::Read(n) => {
-                    self.read_sizing.record_capacity(self.rbuf.capacity());
-                    self.bw.charge(Direction::Download, n);
-                    self.crypto.dec.apply(&mut self.rbuf[read_from..]);
-                    self.last_recv = Instant::now();
-                    self.process_buffer().await?;
-                }
+                Input::Read(n) => self.on_socket_read(read_from, n).await?,
                 Input::Mailbox(Some(PeerCmd::MetadataReady { ctx, have })) => {
                     if let Some(pre) = self.adopt_metadata(ctx, have) {
                         tokio::select! {
@@ -1084,6 +1108,7 @@ impl<S: PeerIo> Peer<S> {
                 Input::Mailbox(None) => {}
                 Input::Upload((blocks, res)) => self.on_read_done(&blocks, res),
                 Input::Tick => {
+                    self.check_inactivity(Instant::now(), read_from).await?;
                     if let Err(exit) = self.on_tick().await {
                         self.flush().await?;
                         return Err(exit);
@@ -1107,6 +1132,29 @@ impl<S: PeerIo> Peer<S> {
             }
             self.gauge.store(self.outstanding.len(), Ordering::Relaxed);
         }
+    }
+
+    fn set_recv_lowat(&mut self, want: u32) -> io::Result<()> {
+        self.recv_lowat.update(want, |bytes| {
+            let socket = self.io.tcp_socket().ok_or(io::ErrorKind::Unsupported)?;
+            nt_sockopt::set_recv_lowat(socket, bytes)
+        })
+    }
+
+    async fn on_socket_read(&mut self, read_from: usize, n: usize) -> Result<(), Exit> {
+        if n == 0 {
+            return Err(Exit::Closed);
+        }
+        self.read_sizing.record_capacity(self.rbuf.capacity());
+        self.bw.charge(Direction::Download, n);
+        // Decoding and handing off blocks can also wait, so reset before entering that path.
+        if self.recv_lowat.is_raised() && self.bw.blocked(Direction::Download) {
+            self.set_recv_lowat(1)?;
+        }
+        self.crypto.dec.apply(&mut self.rbuf[read_from..]);
+        self.last_recv = Instant::now();
+        self.recv_lowat.on_read();
+        self.process_buffer().await
     }
 
     async fn stage_haves(
@@ -1344,6 +1392,7 @@ impl<S: PeerIo> Peer<S> {
     /// Hands the blocks of this read to the torrent actor. Waits for store-buffer space
     /// first, so a full buffer stops us from reading the socket (ARCHITECTURE §1.2).
     /// Reservations are at most `chunk_limit`, made one at a time while holding nothing else.
+    /// Webseed blocks use a separate path in `webseed.rs`.
     async fn flush_blocks(&mut self) -> Result<(), Exit> {
         self.update_buffer_gauges();
         if self.batch.is_empty() {
@@ -1355,8 +1404,8 @@ impl<S: PeerIo> Peer<S> {
         while rest.peek().is_some() {
             let mut chunk = Vec::new();
             let mut bytes = 0usize;
-            while let Some((b, _)) = rest.peek() {
-                let len = b.len as usize;
+            while let Some((_, data)) = rest.peek() {
+                let len = data.len();
                 if !chunk.is_empty() && bytes + len > limit {
                     break;
                 }
@@ -1370,6 +1419,10 @@ impl<S: PeerIo> Peer<S> {
                     self.ctx.shared.store.reserve(bytes).await
                 }
             };
+            // Keep the permit on the store pipeline's explicit ownership path. Tying it
+            // to the last Bytes clone would extend the partial-budget headroom argument
+            // to leaf hashes and smart-ban jobs that can outlive their piece state.
+            detach_blocks(&mut chunk);
             self.emit(PeerEvent::Blocks {
                 blocks: chunk,
                 permit,
@@ -2229,9 +2282,34 @@ impl<S: PeerIo> Peer<S> {
         expected.max(floor).min(cap)
     }
 
+    async fn check_inactivity(&mut self, now: Instant, read_from: usize) -> Result<(), Exit> {
+        let blocked = self.bw.blocked(Direction::Download);
+        self.credit_throttled(now, blocked);
+        if blocked || now.duration_since(self.last_recv) <= self.ctx.shared.cfg.peer_timeout {
+            return Ok(());
+        }
+        if self.recv_lowat.is_raised() {
+            // Give the normal read a chance to drain bytes queued below the watermark.
+            self.set_recv_lowat(1)?;
+            self.recv_lowat.suspend_until_read();
+            return Ok(());
+        }
+        if self.recv_lowat.is_suspended() {
+            // A tick can win the select, and lowering the watermark may not signal readiness.
+            match self.io.try_read_tcp_buf(&mut self.rbuf) {
+                Ok(n) => return self.on_socket_read(read_from, n).await,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                // A signal interrupted the read: decide on the next tick.
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        self.flush().await?;
+        Err(Exit::Timeout("inactive"))
+    }
+
     async fn on_tick(&mut self) -> Result<(), Exit> {
         let now = Instant::now();
-        self.credit_throttled(now, self.bw.blocked(Direction::Download));
         self.meta_budget = META_REPLIES_PER_TICK;
         self.hp_budget = HOLEPUNCH_MSGS_PER_TICK;
         self.hash_reqs = 0;
@@ -2239,9 +2317,6 @@ impl<S: PeerIo> Peer<S> {
         self.hash_pending
             .retain(|(_, at)| now.duration_since(*at) < HASH_PENDING_TTL);
         let cfg = &self.ctx.shared.cfg;
-        if now.duration_since(self.last_recv) > cfg.peer_timeout {
-            return Err(Exit::Timeout("inactive"));
-        }
         // While choked only Allowed Fast requests (BEP 6) can be outstanding.
         let waiting = !self.outstanding.is_empty();
         if waiting && now.duration_since(self.silent_since) > cfg.request_timeout {
@@ -2295,6 +2370,15 @@ impl<S: PeerIo> Peer<S> {
         );
         self.read_sizing.on_tick(&mut self.rbuf, rate);
         Ok(())
+    }
+}
+
+/// Copy each admitted peer payload once into its own allocation, sized to its byte length.
+/// The actor can retain the block without pinning the peer's larger receive allocation.
+/// Webseed payloads are assembled separately and do not pass through this helper.
+fn detach_blocks(blocks: &mut [(BlockRef, Bytes)]) {
+    for (_, data) in blocks {
+        *data = Bytes::copy_from_slice(data);
     }
 }
 
@@ -2413,7 +2497,7 @@ mod tests {
         unrequested_excess,
     };
     use bytes::{Bytes, BytesMut};
-    use nt_core::{BLOCK_SIZE, PieceIndex};
+    use nt_core::{BLOCK_SIZE, BlockRef, PieceIndex};
     use nt_wire::{Decoder, Message, encode, ut_metadata};
 
     #[test]
@@ -2544,6 +2628,68 @@ mod tests {
         sizing.prepare(&mut buf, &decoder);
         assert_eq!(buf.capacity(), IDLE_READ_CHUNK);
         assert_eq!(frozen, Ok(Some(block)));
+    }
+
+    #[test]
+    fn detached_block_does_not_pin_receive_chunk() {
+        let decoder = Decoder::default();
+        let mut buf = BytesMut::with_capacity(MAX_READ_CHUNK);
+        for value in [1, 2, 3] {
+            encode(
+                &Message::Piece {
+                    piece: PieceIndex(u32::from(value)),
+                    offset: 0,
+                    data: Bytes::from(vec![value; BLOCK_SIZE as usize]),
+                },
+                &mut buf,
+            );
+        }
+        // Keep a nonempty view of the receive allocation to observe its reference count.
+        encode(&Message::KeepAlive, &mut buf);
+        let mut blocks = Vec::new();
+        for _ in 0..3 {
+            let Some(Message::Piece {
+                piece,
+                offset,
+                data,
+            }) = decoder.decode(&mut buf).unwrap()
+            else {
+                panic!("expected a Piece frame");
+            };
+            let len = data.len() as u32;
+            blocks.push((BlockRef { piece, offset, len }, data));
+        }
+        let receive_chunk = buf.freeze();
+        assert!(!receive_chunk.is_unique());
+
+        super::detach_blocks(&mut blocks);
+        assert!(receive_chunk.is_unique());
+        drop(receive_chunk);
+
+        let (block, retained) = blocks.pop().unwrap();
+        assert_eq!(block.piece, PieceIndex(3));
+        assert_eq!(retained.as_ref(), &[3; BLOCK_SIZE as usize]);
+    }
+
+    #[test]
+    fn detached_short_tail_has_payload_sized_storage() {
+        let tail = b"short tail";
+        let mut buf = BytesMut::with_capacity(MAX_READ_CHUNK);
+        buf.extend_from_slice(tail);
+        let block = BlockRef {
+            piece: PieceIndex(0),
+            offset: BLOCK_SIZE,
+            len: tail.len() as u32,
+        };
+        let mut blocks = [(block, buf.freeze())];
+
+        super::detach_blocks(&mut blocks);
+
+        let [(actual, data)] = blocks;
+        assert_eq!(actual, block);
+        let data = data.try_into_mut().expect("independent payload storage");
+        assert_eq!(data.as_ref(), tail);
+        assert_eq!(data.capacity(), tail.len());
     }
 
     #[test]

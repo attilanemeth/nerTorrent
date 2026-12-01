@@ -5,6 +5,8 @@ mod bep47;
 use nt_bencode::OwnedValue as V;
 use nt_core::{BLOCK_SIZE, Id20, Id32, InfoHash, PieceIndex};
 use proptest::prelude::*;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
 
 use crate::merkle;
 use crate::metainfo::{MAX_HTTP_SEED_URL_BYTES, MAX_WEB_SEEDS};
@@ -77,6 +79,12 @@ fn export_v1_matches_previous_writer() {
     let shared = meta.raw_info_bytes();
     assert_eq!(shared.as_ref(), info);
     assert_eq!(shared.as_ptr(), meta.raw_info().as_ptr());
+    assert_eq!(
+        meta.piece_hash_v1(PieceIndex(0)),
+        Some(b"01234567890123456789")
+    );
+    let expected_hash = InfoHash::V1("7b212a82bf3d190862ce409b0653716212f1bddc".parse().unwrap());
+    assert_eq!(meta.info_hash, expected_hash);
     let trackers = [vec![], vec!["http://t/a".into()], vec!["udp://u:1".into()]];
     let url_list = ["http://ws/".into()];
     let expected = [
@@ -282,7 +290,7 @@ fn single_file_v1() {
     assert_eq!(m.trackers[0], ["http://t1/a", "http://t2/a"]);
     assert_eq!(m.url_list, ["http://ws/"]);
     assert_eq!(m.creation_date, Some(1_700_000_000));
-    assert_eq!(m.piece_hashes_v1.as_ref().unwrap().len(), 3);
+    assert_eq!(m.piece_hashes_v1().unwrap().len(), 3);
     let InfoHash::V1(h) = m.info_hash else {
         panic!("v1 expected")
     };
@@ -846,7 +854,8 @@ fn v2_single_and_multi_file() {
     let raw = wrap(v2_info("one.bin", tree, pl));
     let m = Metainfo::from_bytes(&raw).unwrap();
     assert!(matches!(m.info_hash, InfoHash::V2(_)));
-    assert!(m.piece_hashes_v1.is_none());
+    assert!(m.piece_hashes_v1().is_none());
+    assert!(m.piece_hash_v1(PieceIndex(0)).is_none());
     assert!(m.is_single_file());
     assert_eq!(m.num_pieces(), 1);
     assert_eq!(m.piece_len(PieceIndex(0)), 1000);
@@ -951,6 +960,29 @@ fn hybrid_info(v1_files: Vec<V>, v1_total: u64, tree: V, pl: u32) -> V {
     v1_multi("root", v1_files, v1_total, pl)
         .with("meta version", 2)
         .with("file tree", tree)
+}
+
+#[test]
+fn hybrid_rejects_malformed_v1_pieces_before_exposing_hashes() {
+    let files = vec![v1_file(i64::from(PL), &["a"], false)];
+    let tree = V::dict().with("a", v2_leaf(i64::from(PL), &Id32([1; 32])));
+    let info = hybrid_info(files, u64::from(PL), tree, PL);
+    let hash = InfoHash::Hybrid {
+        v1: Id20::default(),
+        v2: Id32::default(),
+    };
+    for len in [0, 19, 21, 40] {
+        let invalid = info.clone().with("pieces", vec![0u8; len]);
+        let raw = bytes::Bytes::from(invalid.to_bytes());
+        assert_eq!(
+            Metainfo::from_verified_info_buffer(&raw, hash).unwrap_err(),
+            MetainfoError::PiecesLength,
+        );
+        assert_eq!(
+            Metainfo::from_bytes(&wrap(invalid)).unwrap_err(),
+            MetainfoError::PiecesLength,
+        );
+    }
 }
 
 #[test]
@@ -1076,6 +1108,48 @@ fn arb_layout() -> impl Strategy<Value = (Vec<(u64, bool)>, u32)> {
 }
 
 proptest! {
+    #[test]
+    fn v1_and_hybrid_piece_hashes_borrow_exact_info_bytes(
+        hashes in proptest::collection::vec(any::<[u8; Id20::LEN]>(), 0..129),
+    ) {
+        let total = hashes.len() as i64 * i64::from(PL);
+        let files = vec![v1_file(total, &["a"], false)];
+        let tree = V::dict().with("a", v2_leaf(total, &Id32([1; 32])));
+        for (info, hybrid) in [
+            (v1_multi("root", files.clone(), total as u64, PL), false),
+            (hybrid_info(files, total as u64, tree, PL), true),
+        ] {
+            let info = info.with("pieces", hashes.as_flattened().to_vec());
+            let raw = bytes::Bytes::from(info.to_bytes());
+            let v1 = Id20(Sha1::digest(&raw).into());
+            let expected_id = if hybrid {
+                InfoHash::Hybrid { v1, v2: Id32(Sha256::digest(&raw).into()) }
+            } else {
+                InfoHash::V1(v1)
+            };
+            let parsed = Metainfo::from_bytes(&wrap(info)).unwrap();
+            let verified = Metainfo::from_verified_info_buffer(&raw, expected_id).unwrap();
+            prop_assert_eq!(verified.raw_info().as_ptr(), raw.as_ptr());
+            let clone = parsed.clone();
+            prop_assert_eq!(clone.raw_info().as_ptr(), parsed.raw_info().as_ptr());
+
+            for meta in [&parsed, &clone, &verified] {
+                prop_assert_eq!(meta.raw_info(), raw.as_ref());
+                prop_assert_eq!(meta.info_hash, expected_id);
+                let info = nt_bencode::decode(meta.raw_info()).unwrap();
+                let pieces = info.as_dict().unwrap().get_bytes(b"pieces").unwrap();
+                let view = meta.piece_hashes_v1().unwrap();
+                prop_assert_eq!(view, hashes.as_slice());
+                prop_assert_eq!(view.as_flattened().as_ptr(), pieces.as_ptr());
+                for (i, expected) in hashes.iter().enumerate() {
+                    prop_assert_eq!(meta.piece_hash_v1(PieceIndex(i as u32)), Some(expected));
+                }
+                prop_assert_eq!(meta.piece_hash_v1(PieceIndex(hashes.len() as u32)), None);
+                prop_assert_eq!(meta.piece_hash_v1(PieceIndex(u32::MAX)), None);
+            }
+        }
+    }
+
     #[test]
     fn torrent_reader_consumes_at_most_the_limit_and_one_byte(
         len in 0..2048usize,

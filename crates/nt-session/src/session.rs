@@ -27,7 +27,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::admission::{Admission, ConnPermit, HandshakeSlot};
 use crate::bandwidth::BandwidthHub;
 use crate::config::{AddTorrentOptions, SessionConfig, UtpPolicy};
-use crate::crypt::{self, SkeyLookup};
+use crate::crypt::{self, MsePool, SkeyLookup};
 use crate::detail::{DetailInclude, TorrentDetailData};
 use crate::dht::{self, DhtHandle, DhtStats};
 use crate::fdlimit;
@@ -40,7 +40,7 @@ use crate::piece_buf::PartialBudget;
 use crate::portmap::{Params as PortmapParams, Portmap, PortmapState};
 use crate::queue_task::{self, Move, Msg as QueueMsg, QueueHandle};
 use crate::stats::{TorrentState, TorrentStats};
-use crate::torrent::{self, Ctl, MoveError, Origin, StreamError, TorrentMsg};
+use crate::torrent::{self, Ctl, MoveError, Origin, StreamError, TorrentMsg, check::VerifyBudget};
 use crate::trackers::{Issues, Params as TrackerParams, TrackerIssue, Trackers};
 use crate::transport::Transport;
 use crate::utp::{self, UtpHandle, UtpStats, UtpStream};
@@ -57,6 +57,7 @@ pub(crate) struct Shared {
     pub(crate) disk: DiskPool,
     pub(crate) hasher: HasherPool,
     pub(crate) store: StoreBuffer,
+    pub(crate) verify: VerifyBudget,
     pub(crate) memory: Arc<MemoryCounters>,
     udp_stats: [Option<udp::Stats>; 2],
     /// Cap on bytes of incomplete pieces held in memory (see `piece_buf`).
@@ -71,8 +72,8 @@ pub(crate) struct Shared {
     pub(crate) admission: Arc<Admission>,
     /// Upload/download rate limits (global and per torrent) and their token buckets.
     pub(crate) bandwidth: Arc<BandwidthHub>,
-    /// Permits for MSE Diffie-Hellman steps running on the blocking pool.
-    pub(crate) mse: Arc<tokio::sync::Semaphore>,
+    /// Dedicated workers and admission permits for MSE Diffie-Hellman steps.
+    pub(crate) mse: MsePool,
     pub(crate) trackers: Option<Trackers>,
     /// The uTP driver; `None` when uTP is disabled or there is no UDP socket.
     /// With a dual-stack listener this is the IPv4 one; see `utp6`.
@@ -147,13 +148,6 @@ impl Shared {
         self.torrents.lock().ok().and_then(|m| m.sender(ih))
     }
 
-    /// The registered info hash whose SKEY digest (`HASH('req2', ih)`) is `digest`. Compares
-    /// digests precomputed at registration, so no hashing happens under the registry lock,
-    /// which is never held across an `.await`.
-    pub(crate) fn lookup_skey(&self, digest: Id20) -> Option<Id20> {
-        self.torrents.lock().ok()?.lookup_skey(digest)
-    }
-
     /// The shared web seed fetcher (connection pool, in-flight byte budget and the SSRF
     /// address filter), built on first use; `None` if the HTTP client cannot be constructed.
     pub(crate) fn webseed_fetcher(&self) -> Option<Arc<crate::webseed::Fetcher>> {
@@ -212,6 +206,7 @@ impl Shared {
     /// checks it under, so a torrent is either registered before this returns (and then found
     /// by [`Self::mailboxes`]) or refused. `true` if this call closed the session.
     fn close(&self) -> bool {
+        self.mse.close();
         let _registry = self
             .torrents
             .lock()
@@ -456,6 +451,7 @@ impl Session {
     /// # Errors
     /// Invalid configuration, or a failure binding the listen socket or building the HTTP client.
     pub async fn new(mut cfg: SessionConfig) -> io::Result<Self> {
+        let mse = MsePool::new(cfg.max_concurrent_mse)?;
         if cfg.mse_key_timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -622,11 +618,13 @@ impl Session {
         // Size the disk queue so that writes admitted by the store buffer always fit.
         let disk_queue = cfg.store_buffer_bytes / BLOCK_SIZE as usize + 4096;
         let memory = Arc::new(MemoryCounters::default());
+        let store = StoreBuffer::new(cfg.store_buffer_bytes);
         let partial = Arc::new(PartialBudget::for_store(
-            cfg.store_buffer_bytes,
+            store.capacity(),
             Arc::clone(&memory),
         ));
-        let chunk_limit = partial.chunk_limit(cfg.store_buffer_bytes);
+        let verify = VerifyBudget::new(&store, &partial);
+        let chunk_limit = partial.chunk_limit(store.capacity());
         let files = Arc::new(FilePool::new(cfg.max_open_files));
         let bound = Arc::new(BoundFilePool::new(cfg.max_open_files, Arc::clone(&files)));
         let queue = queue_task::spawn(queue_task::Settings {
@@ -639,7 +637,8 @@ impl Session {
         let shared = Arc::new(Shared {
             disk: DiskPool::new(cfg.disk_threads, disk_queue),
             hasher: HasherPool::new(cfg.hasher_threads, 1024),
-            store: StoreBuffer::new(cfg.store_buffer_bytes),
+            store,
+            verify,
             memory,
             udp_stats,
             partial,
@@ -656,7 +655,7 @@ impl Session {
                 cfg.max_connections.max(1),
                 MAX_BANDWIDTH_TORRENTS,
             ),
-            mse: Arc::new(tokio::sync::Semaphore::new(cfg.max_concurrent_mse.max(1))),
+            mse,
             trackers,
             utp: utp_handle,
             utp6: utp6_handle,
@@ -841,7 +840,8 @@ impl Session {
     /// waits, within its own bounds, for its last writes and releases its files), the router's
     /// port mappings are removed (best effort, a couple of seconds at most), the DHT's routing
     /// table is written to [`SessionConfig::state_dir`] if one is set, and the accept loops,
-    /// the UDP sockets, the DHT nodes and LSD stop. The whole call is bounded: a torrent that
+    /// the UDP sockets, the DHT nodes and LSD stop. The MSE workers drain admitted steps and exit.
+    /// The whole call is bounded: a torrent that
     /// does not answer within [`SHUTDOWN_TORRENTS_TIMEOUT`] is left to be aborted with its
     /// handle, and a warning says so. Calling it again is harmless.
     ///
@@ -898,6 +898,12 @@ impl Session {
             .is_err()
         {
             tracing::warn!("session tasks did not end in time");
+        }
+        if tokio::time::timeout(SHUTDOWN_TASKS_TIMEOUT, self.shared.mse.wait_stopped())
+            .await
+            .is_err()
+        {
+            tracing::warn!("MSE workers did not stop in time");
         }
         // Last: the queue task writes its final state and ends, so no write is in flight or
         // pending once this returns (a successor on the same state dir cannot collide).
@@ -1207,7 +1213,7 @@ impl Session {
         {
             return None;
         }
-        Metainfo::from_verified_info_bytes(&info, actual).ok()
+        Metainfo::from_verified_info_buffer(&info, actual).ok()
     }
 
     fn add_magnet_inner(
@@ -2193,10 +2199,10 @@ async fn incoming_handshake(
 ) {
     let timeout = shared.cfg.handshake_timeout;
     let policy = shared.cfg.encryption;
-    let lookup: SkeyLookup = {
-        let shared = Arc::clone(shared);
-        Arc::new(move |digest| shared.lookup_skey(digest))
-    };
+    // Queued workers need only the registry and its precomputed SKEY digests.
+    let registry = Arc::downgrade(&shared.torrents);
+    let lookup: SkeyLookup =
+        Arc::new(move |digest| registry.upgrade()?.lock().ok()?.lookup_skey(digest));
     let done = tokio::time::timeout(
         timeout,
         crypt::accept(&mut stream, policy, &shared.mse, &lookup),

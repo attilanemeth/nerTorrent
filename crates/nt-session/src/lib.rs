@@ -89,6 +89,9 @@ pub use config::{
     AddTorrentOptions, EncryptionPolicy, MAX_DEFAULT_WORKER_THREADS, MoveGate, SessionConfig,
     UtpPolicy, default_worker_threads,
 };
+#[cfg(feature = "mse-bench")]
+#[doc(hidden)]
+pub use crypt::MsePool as BenchMsePool;
 pub use detail::{
     DetailInclude, FileDetail, MAX_CLIENT_LEN, MAX_DETAIL_PEERS, PeerDetail, PeerSource,
     PeerTransport, TorrentDetailData, TrackerDetail, TrackerState,

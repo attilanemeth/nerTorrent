@@ -23,6 +23,7 @@ tokio.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+nt-session = { workspace = true, features = ["mse-bench"] }
 nt-api.workspace = true
 nt-storage.workspace = true
 nt-resume.workspace = true
@@ -118,6 +119,10 @@ name = "rc4"
 harness = false
 
 [[bench]]
+name = "mse_burst"
+harness = false
+
+[[bench]]
 name = "storage_read"
 harness = false
 
@@ -131,6 +136,10 @@ harness = false
 
 [[bench]]
 name = "v2_verification"
+harness = false
+
+[[bench]]
+name = "pool_workq"
 harness = false
 
 [[bench]]
@@ -187,4 +196,8 @@ harness = false
 
 [[bench]]
 name = "idle_torrents"
+harness = false
+
+[[bench]]
+name = "v1_metainfo"
 harness = false

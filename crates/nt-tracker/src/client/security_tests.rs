@@ -28,6 +28,10 @@ fn http_rejects_system_proxy_configuration_before_sending_requests() {
 
 #[tokio::test]
 async fn http_with_client_preserves_private_ca_trust() {
+    // The test server builds its rustls config before any client exists. When the workspace
+    // also compiles rustls's ring backend (the desktop updater does), rustls cannot choose a
+    // provider by itself, and nextest runs this test alone in its process.
+    nt_net::http_client::ensure_crypto_provider();
     let mut ca = rcgen::CertificateParams::default();
     ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     ca.distinguished_name

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use bytes::Bytes;
-use crossbeam_channel::{Receiver, Sender, bounded};
+use nt_core::workq::WorkQueue;
 use nt_metainfo::MAX_PIECE_LENGTH;
 
 use crate::v2::{V2QueueFull, VerificationJob};
@@ -85,7 +85,7 @@ impl std::error::Error for PoolFull {}
 /// (queued jobs are completed first).
 #[derive(Debug)]
 pub struct HasherPool {
-    tx: Option<Sender<Work>>,
+    queue: Arc<WorkQueue<Work>>,
     threads: Vec<JoinHandle<()>>,
     v2_queued_bytes: Arc<AtomicUsize>,
 }
@@ -100,15 +100,15 @@ impl HasherPool {
     /// Pool with a custom backend.
     #[must_use]
     pub fn with_hasher(threads: usize, queue_cap: usize, hasher: Arc<dyn Hasher>) -> Self {
-        let (tx, rx): (Sender<Work>, Receiver<Work>) = bounded(queue_cap.max(1));
+        let queue = Arc::new(WorkQueue::new(queue_cap));
         let threads = (0..threads.max(1))
             .filter_map(|i| {
-                let rx = rx.clone();
+                let queue = Arc::clone(&queue);
                 let hasher = Arc::clone(&hasher);
                 std::thread::Builder::new()
                     .name(format!("nt-hash-{i}"))
                     .spawn(move || {
-                        while let Ok(work) = rx.recv() {
+                        while let Some(work) = queue.recv() {
                             // A panicking callback must not kill the worker thread.
                             let _ =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -130,7 +130,7 @@ impl HasherPool {
             })
             .collect();
         Self {
-            tx: Some(tx),
+            queue,
             threads,
             v2_queued_bytes: Arc::default(),
         }
@@ -141,14 +141,12 @@ impl HasherPool {
     /// # Errors
     /// [`PoolFull`] (carrying the job back) if the queue is full or no thread could be spawned.
     pub fn submit(&self, job: HashJob) -> Result<(), PoolFull> {
-        let Some(tx) = &self.tx else {
-            return Err(PoolFull(job));
-        };
         if self.threads.is_empty() {
             return Err(PoolFull(job));
         }
-        tx.try_send(Work::Hash(job))
-            .map_err(|error| error.into_inner().into_hash_error())
+        self.queue
+            .try_send(Work::Hash(job))
+            .map_err(Work::into_hash_error)
     }
 
     /// Blocking submit; waits for queue space. For use from non-async threads only.
@@ -156,23 +154,18 @@ impl HasherPool {
     /// # Errors
     /// [`PoolFull`] if the pool has no running threads.
     pub fn submit_blocking(&self, job: HashJob) -> Result<(), PoolFull> {
-        let Some(tx) = &self.tx else {
-            return Err(PoolFull(job));
-        };
         if self.threads.is_empty() {
             return Err(PoolFull(job));
         }
-        tx.send(Work::Hash(job))
-            .map_err(|error| error.into_inner().into_hash_error())
+        self.queue
+            .send(Work::Hash(job))
+            .map_err(Work::into_hash_error)
     }
 
     /// Queues piece and hash-tree verification on the same workers as digest jobs, without blocking.
     /// The queue applies both the job limit and a 257 MiB verification byte budget. Returns
     /// the job if either limit is reached or there are no workers.
     pub fn try_submit_v2(&self, job: VerificationJob) -> Result<(), V2QueueFull> {
-        let Some(tx) = &self.tx else {
-            return Err(V2QueueFull(job));
-        };
         let bytes = job.queued_bytes();
         if self.threads.is_empty()
             || self
@@ -189,14 +182,15 @@ impl HasherPool {
             used: Arc::clone(&self.v2_queued_bytes),
             bytes,
         };
-        tx.try_send(Work::Verify(job, permit))
-            .map_err(|error| error.into_inner().into_v2_error())
+        self.queue
+            .try_send(Work::Verify(job, permit))
+            .map_err(Work::into_v2_error)
     }
 
     /// Number of jobs currently queued.
     #[must_use]
     pub fn queued(&self) -> usize {
-        self.tx.as_ref().map_or(0, Sender::len)
+        self.queue.queued()
     }
 
     /// Number of worker threads.
@@ -208,7 +202,7 @@ impl HasherPool {
 
 impl Drop for HasherPool {
     fn drop(&mut self) {
-        self.tx.take();
+        self.queue.close();
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
@@ -217,8 +211,8 @@ impl Drop for HasherPool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use super::*;
     use crate::v2::FileVerifier;
@@ -249,37 +243,76 @@ mod tests {
     }
 
     #[test]
-    fn full_queue_returns_job_and_drop_drains() {
-        let done = Arc::new(AtomicUsize::new(0));
-        let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let gate_rx = Arc::new(Mutex::new(gate_rx));
-        let pool = HasherPool::new(1, 1);
-        let mk = |done: Arc<AtomicUsize>, gate: Option<Arc<Mutex<mpsc::Receiver<()>>>>| HashJob {
-            data: vec![Bytes::from_static(b"x")],
+    fn blocked_worker_does_not_starve_later_jobs() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let pool = HasherPool::new(3, 8);
+        let (release, gate) = mpsc::channel::<()>();
+        let (started, blocked) = mpsc::channel();
+        pool.submit(HashJob {
+            data: vec![],
             algo: HashAlgo::Sha1,
             on_done: Box::new(move |_| {
-                if let Some(g) = gate {
-                    let _ = g.lock().unwrap().recv();
-                }
-                done.fetch_add(1, Ordering::SeqCst);
+                started.send(()).unwrap();
+                gate.recv_timeout(TIMEOUT).unwrap();
             }),
-        };
-        // First job blocks the only worker; further ones fill the queue until rejected.
-        pool.submit(mk(done.clone(), Some(gate_rx))).unwrap();
-        let mut accepted = 1;
-        let mut rejected = false;
-        for _ in 0..1000 {
-            if pool.submit(mk(done.clone(), None)).is_err() {
-                rejected = true;
-                break;
-            }
-            accepted += 1;
-            std::thread::yield_now();
+        })
+        .unwrap();
+        blocked.recv_timeout(TIMEOUT).unwrap();
+
+        let (done, result) = mpsc::channel();
+        for _ in 0..20 {
+            pool.submit_blocking(job(&[b"later"], HashAlgo::Sha1, done.clone()))
+                .unwrap();
         }
-        assert!(rejected);
-        gate_tx.send(()).unwrap();
-        drop(pool);
-        assert_eq!(done.load(Ordering::SeqCst), accepted);
+        for _ in 0..20 {
+            result
+                .recv_timeout(TIMEOUT)
+                .expect("later job starved behind a blocked worker");
+        }
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn full_queue_returns_job_and_drop_drains_after_callback_panics() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let pool = HasherPool::new(1, 1);
+        let (release, gate) = mpsc::channel();
+        let (started, worker) = mpsc::channel();
+        pool.submit(HashJob {
+            data: vec![],
+            algo: HashAlgo::Sha1,
+            on_done: Box::new(move |_| {
+                started
+                    .send(std::thread::current().name().unwrap().to_owned())
+                    .unwrap();
+                gate.recv_timeout(TIMEOUT).unwrap();
+                panic!("callback panics");
+            }),
+        })
+        .unwrap();
+        assert_eq!(worker.recv_timeout(TIMEOUT).unwrap(), "nt-hash-0");
+
+        let (done, result) = mpsc::channel();
+        pool.submit(job(&[b"queued"], HashAlgo::Sha1, done.clone()))
+            .unwrap();
+        assert_eq!(pool.queued(), 1);
+        let PoolFull(rejected) = pool
+            .submit(job(&[b"retry"], HashAlgo::Sha1, done))
+            .unwrap_err();
+        assert_eq!(rejected.data, [Bytes::from_static(b"retry")]);
+
+        let (dropped, joined) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(pool);
+            dropped.send(()).unwrap();
+        });
+        release.send(()).unwrap();
+        joined.recv_timeout(TIMEOUT).unwrap();
+        dropper.join().unwrap();
+        assert_eq!(
+            result.try_recv().unwrap(),
+            HashOutput::Sha1(sha1(b"queued"))
+        );
     }
 
     #[test]

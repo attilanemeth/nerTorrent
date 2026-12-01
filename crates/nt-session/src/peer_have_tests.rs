@@ -1,4 +1,4 @@
-//! Drive the established peer loop without OS sockets and retain transport write boundaries.
+//! Drive the established peer loop without OS sockets and observe transport I/O.
 #![allow(clippy::unwrap_used)]
 
 use super::*;
@@ -6,7 +6,6 @@ use crate::{Session, SessionConfig, peer_cmd};
 use nt_bencode::OwnedValue;
 use nt_metainfo::Metainfo;
 use nt_storage::{FileStorage, StorageLayout};
-use std::future::pending;
 use tokio::time::{advance, sleep};
 
 const PIECES: u32 = 2048;
@@ -14,34 +13,47 @@ const UPLOAD_ONLY_ID: u8 = 42;
 
 const WRITE_CAPACITY: usize = 8;
 
-struct Recorder(mpsc::Sender<Bytes>);
+struct Recorder {
+    incoming: mpsc::Receiver<Bytes>,
+    writes: mpsc::Sender<Bytes>,
+}
 
 impl PeerIo for Recorder {
-    async fn read_buf(&mut self, _: &mut BytesMut) -> io::Result<usize> {
-        pending().await
+    async fn read_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        let Some(bytes) = self.incoming.recv().await else {
+            return Ok(0);
+        };
+        buf.extend_from_slice(&bytes);
+        Ok(bytes.len())
+    }
+
+    fn try_read_tcp_buf(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        match self.incoming.try_recv() {
+            Ok(bytes) => {
+                buf.extend_from_slice(&bytes);
+                Ok(bytes.len())
+            }
+            Err(mpsc::error::TryRecvError::Empty) => Err(io::ErrorKind::WouldBlock.into()),
+            Err(mpsc::error::TryRecvError::Disconnected) => Ok(0),
+        }
     }
 
     async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> {
-        self.0.send(data).await.map_err(io::Error::other)
+        self.writes.send(data).await.map_err(io::Error::other)
     }
 }
 
-struct Fixture {
-    _session: Session,
-    tx: peer_cmd::PeerTx,
-    allowed: Vec<PieceIndex>,
+struct Setup {
+    session: Session,
+    peer: Peer<Recorder>,
+    incoming: mpsc::Sender<Bytes>,
     writes: mpsc::Receiver<Bytes>,
     ctx: Arc<TorrentCtx>,
-    _events: mpsc::Receiver<TorrentMsg>,
-    task: tokio::task::JoinHandle<Result<(), Exit>>,
+    events: mpsc::Receiver<TorrentMsg>,
 }
 
-impl Fixture {
-    async fn new() -> Self {
-        Self::start(true).await
-    }
-
-    async fn start(metadata_known: bool) -> Self {
+impl Setup {
+    async fn new(metadata_known: bool, lowat: Option<RecvLowat>) -> Self {
         let session = Session::new(SessionConfig {
             listen_addr: None,
             enable_trackers: false,
@@ -82,6 +94,7 @@ impl Fixture {
         } else {
             make_ctx(None)
         };
+        let (incoming, reads) = mpsc::channel(2);
         let (record, writes) = mpsc::channel(WRITE_CAPACITY);
         let mut buf = BytesMut::new();
         encode(
@@ -96,7 +109,10 @@ impl Fixture {
             initial,
             1,
             Established {
-                stream: Recorder(record),
+                stream: Recorder {
+                    incoming: reads,
+                    writes: record,
+                },
                 swarm_id: id,
                 remote: Handshake {
                     reserved: Reserved::NONE
@@ -118,16 +134,61 @@ impl Fixture {
             false,
         )
         .unwrap();
-        let allowed = nt_wire::fast::allowed_fast_set(peer.addr.ip(), id, PIECES, ALLOWED_FAST_K);
+        if let Some(lowat) = lowat {
+            peer.recv_lowat = lowat;
+        }
+        Self {
+            session,
+            peer,
+            incoming,
+            writes,
+            ctx,
+            events: actor,
+        }
+    }
+}
+
+struct Fixture {
+    session: Session,
+    tx: peer_cmd::PeerTx,
+    incoming: mpsc::Sender<Bytes>,
+    allowed: Vec<PieceIndex>,
+    writes: mpsc::Receiver<Bytes>,
+    ctx: Arc<TorrentCtx>,
+    _events: mpsc::Receiver<TorrentMsg>,
+    task: tokio::task::JoinHandle<Result<(), Exit>>,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::start(true).await
+    }
+
+    async fn start(metadata_known: bool) -> Self {
+        Self::with_lowat(metadata_known, None).await
+    }
+
+    async fn with_lowat(metadata_known: bool, lowat: Option<RecvLowat>) -> Self {
+        let Setup {
+            session,
+            mut peer,
+            incoming,
+            writes,
+            ctx,
+            events,
+        } = Setup::new(metadata_known, lowat).await;
+        let allowed =
+            nt_wire::fast::allowed_fast_set(peer.addr.ip(), peer.swarm_id, PIECES, ALLOWED_FAST_K);
         let (tx, rx) = peer_cmd::channel(&session.shared.memory);
         let task = tokio::spawn(async move { peer.run(rx).await });
         let mut f = Self {
-            _session: session,
+            session,
             tx,
+            incoming,
             allowed,
             writes,
             ctx,
-            _events: actor,
+            _events: events,
             task,
         };
         let hello = f.next_write().await;
@@ -165,6 +226,71 @@ impl Fixture {
         }
         messages
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_store_stops_peer_reads_until_a_reservation_is_released() {
+    let Setup {
+        session,
+        mut peer,
+        incoming,
+        writes: _writes,
+        mut events,
+        ..
+    } = Setup::new(true, None).await;
+    let store = &session.shared.store;
+    let held = store.try_reserve(store.capacity()).unwrap();
+    let block = BlockRef {
+        piece: PieceIndex(0),
+        offset: 0,
+        len: BLOCK_SIZE,
+    };
+    peer.outstanding.push(block);
+    let payload = Bytes::from_static(&[42; BLOCK_SIZE as usize]);
+    let mut frame = BytesMut::new();
+    encode(
+        &Message::Piece {
+            piece: block.piece,
+            offset: block.offset,
+            data: payload.clone(),
+        },
+        &mut frame,
+    );
+    incoming.try_send(frame.split().freeze()).unwrap();
+    encode(&Message::KeepAlive, &mut frame);
+    incoming.try_send(frame.freeze()).unwrap();
+
+    let (_tx, rx) = peer_cmd::channel(&session.shared.memory);
+    // Both reads are ready. Poll the peer directly so progress depends only on the permit.
+    let mut run = std::pin::pin!(peer.run(rx));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(incoming.capacity(), 1, "the second read must wait");
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        TorrentMsg::Peer(1, PeerEvent::Ext { .. })
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    drop(held);
+    assert!(run.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(incoming.capacity(), 2, "reads must resume");
+    let TorrentMsg::Peer(1, PeerEvent::Blocks { blocks, permit, .. }) = events.try_recv().unwrap()
+    else {
+        panic!("expected the accepted block");
+    };
+    assert_eq!(blocks, [(block, payload)]);
+    let (_, data) = blocks.into_iter().next().unwrap();
+    assert!(
+        data.try_into_mut().is_ok(),
+        "the emitted payload must own its allocation, not a view of the receive buffer"
+    );
+    assert_eq!(permit.bytes(), block.len as usize);
+    assert_eq!(store.reserved_bytes(), block.len as usize);
 }
 
 #[tokio::test(start_paused = true)]
@@ -300,6 +426,152 @@ async fn graceful_close_finishes_a_backpressured_have_write() {
     }
     assert_eq!(f.next_write().await, f.announcements([4]));
     f.task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn piece_body_raises_and_then_resets_the_receive_watermark() {
+    let (called, mut calls) = mpsc::channel(4);
+    let lowat =
+        RecvLowat::with_setter(move |bytes| called.try_send(bytes).map_err(io::Error::other));
+    let f = Fixture::with_lowat(true, Some(lowat)).await;
+    let body = Bytes::from_static(&[0; 128]);
+    let mut header = BytesMut::new();
+    encode_piece_header(PieceIndex(0), 0, body.len() as u32, &mut header);
+    f.incoming.send(header.freeze()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), calls.recv())
+            .await
+            .unwrap(),
+        Some(body.len() as u32)
+    );
+    f.incoming.send(body).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), calls.recv())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert!(f.tx.send(PeerCmd::Close));
+    f.task.await.unwrap().unwrap();
+    assert_eq!(calls.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn overdue_tick_drains_queued_bytes_without_a_readiness_event() {
+    let (called, mut calls) = mpsc::channel(4);
+    let lowat =
+        RecvLowat::with_setter(move |bytes| called.try_send(bytes).map_err(io::Error::other));
+    let mut setup = Setup::new(true, Some(lowat)).await;
+    let peer = &mut setup.peer;
+    peer.process_buffer().await.unwrap();
+    let body = Bytes::from_static(&[0; 128]);
+    encode_piece_header(PieceIndex(0), 0, body.len() as u32, &mut peer.rbuf);
+    peer.read_sizing.prepare(&mut peer.rbuf, &peer.decoder);
+    peer.set_recv_lowat(piece_recv_lowat(&peer.decoder, &peer.rbuf))
+        .unwrap();
+    assert_eq!(calls.try_recv().unwrap(), body.len() as u32);
+
+    let second_tick = Instant::now();
+    let first_tick = second_tick - Duration::from_secs(1);
+    peer.last_recv = first_tick - peer.ctx.shared.cfg.peer_timeout - Duration::from_millis(1);
+    setup.incoming.try_send(body.clone()).unwrap();
+    peer.check_inactivity(first_tick, peer.rbuf.len())
+        .await
+        .unwrap();
+    assert_eq!(calls.try_recv().unwrap(), 1);
+    assert!(peer.recv_lowat.is_suspended());
+    assert_eq!(setup.ctx.unrequested.load(Ordering::Relaxed), 0);
+
+    // Let the next tick run before any async read sees the queued body.
+    peer.check_inactivity(second_tick, peer.rbuf.len())
+        .await
+        .unwrap();
+    assert_eq!(
+        setup.ctx.unrequested.load(Ordering::Relaxed),
+        body.len() as u64
+    );
+    assert!(peer.rbuf.is_empty());
+    assert!(peer.last_recv >= second_tick);
+    assert!(peer.recv_lowat.should_batch());
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_block_resets_the_watermark_until_the_grant() {
+    let (called, mut calls) = mpsc::channel(4);
+    let lowat =
+        RecvLowat::with_setter(move |bytes| called.try_send(bytes).map_err(io::Error::other));
+    let f = Fixture::with_lowat(true, Some(lowat)).await;
+    let mut header = BytesMut::new();
+    encode_piece_header(PieceIndex(0), 0, 128, &mut header);
+    f.incoming.send(header.freeze()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), calls.recv())
+            .await
+            .unwrap(),
+        Some(128)
+    );
+
+    f.session.set_limits(None, Some(0));
+    // The read completes the first Piece and includes a second Piece header. Without the
+    // limiter the next read would use 64; while blocked the old 128 must be reset to one.
+    let mut first_body_and_next_header = BytesMut::zeroed(128);
+    encode_piece_header(PieceIndex(1), 0, 64, &mut first_body_and_next_header);
+    f.incoming
+        .send(first_body_and_next_header.freeze())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), calls.recv())
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert!(calls.try_recv().is_err());
+
+    f.session.set_limits(None, None);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), calls.recv())
+            .await
+            .unwrap(),
+        Some(64)
+    );
+    assert!(f.tx.send(PeerCmd::Close));
+    f.task.await.unwrap().unwrap();
+    assert_eq!(calls.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_receive_watermark_reset_exits_the_peer_loop() {
+    let (called, mut calls) = mpsc::channel(4);
+    let lowat = RecvLowat::with_setter(move |bytes| {
+        called.try_send(bytes).map_err(io::Error::other)?;
+        if bytes == 1 {
+            Err(io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(())
+        }
+    });
+    let f = Fixture::with_lowat(true, Some(lowat)).await;
+    let body = Bytes::from_static(&[0; 128]);
+    let mut header = BytesMut::new();
+    encode_piece_header(PieceIndex(0), 0, body.len() as u32, &mut header);
+    f.incoming.send(header.freeze()).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), calls.recv())
+            .await
+            .unwrap(),
+        Some(body.len() as u32)
+    );
+    f.incoming.send(body).await.unwrap();
+    let exit = tokio::time::timeout(Duration::from_secs(1), f.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect_err("the peer must exit after a failed restore");
+    assert!(matches!(exit, Exit::Io(err) if err.kind() == io::ErrorKind::PermissionDenied));
+    assert_eq!(calls.try_recv().unwrap(), 1);
+    assert_eq!(calls.try_recv().unwrap(), 1);
+    assert_eq!(calls.recv().await, None);
 }
 
 fn decode(write: Bytes) -> Vec<Message> {

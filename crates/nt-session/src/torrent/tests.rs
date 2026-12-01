@@ -6,6 +6,8 @@ use crate::session::{layout_for, stat_fn};
 use crate::trackers::Trackers;
 use crate::{Session, SessionConfig, UtpPolicy};
 
+mod verify_write;
+
 fn metainfo() -> Arc<Metainfo> {
     let info = OwnedValue::dict()
         .with("name", "payload")
@@ -16,17 +18,21 @@ fn metainfo() -> Arc<Metainfo> {
     Arc::new(Metainfo::from_bytes(&encoded).expect("test metainfo"))
 }
 
-async fn session() -> Session {
-    Session::new(SessionConfig {
+pub(super) fn session_config() -> SessionConfig {
+    SessionConfig {
         listen_addr: None,
         enable_trackers: false,
         enable_dht: false,
         enable_portmap: false,
         utp: UtpPolicy::Disabled,
         ..SessionConfig::default()
-    })
-    .await
-    .expect("session without listeners")
+    }
+}
+
+async fn session() -> Session {
+    Session::new(session_config())
+        .await
+        .expect("session without listeners")
 }
 
 fn actor(
@@ -38,8 +44,20 @@ fn actor(
     mpsc::UnboundedReceiver<IoEvent>,
     watch::Receiver<TorrentStats>,
 ) {
+    actor_with_metainfo(session, dir, metainfo())
+}
+
+pub(super) fn actor_with_metainfo(
+    session: &Session,
+    dir: &Path,
+    meta: Arc<Metainfo>,
+) -> (
+    Actor,
+    mpsc::Receiver<TorrentMsg>,
+    mpsc::UnboundedReceiver<IoEvent>,
+    watch::Receiver<TorrentStats>,
+) {
     let shared = &session.shared;
-    let meta = metainfo();
     let ih = meta.info_hash.wire_id();
     let symlinks = SymlinkPolicy::Skip;
     let preallocation = Preallocation::Sparse;
@@ -88,7 +106,7 @@ fn rates(stats: &watch::Receiver<TorrentStats>) -> (u64, u64) {
     (stats.download_rate, stats.upload_rate)
 }
 
-fn spawn_peer_without_transport(actor: &mut Actor) -> u32 {
+pub(super) fn spawn_peer_without_transport(actor: &mut Actor) -> u32 {
     let permit = actor.shared.admission.try_conn().expect("peer slot");
     // The empty transport plan reports Disconnected without opening a socket.
     actor.spawn_peer(

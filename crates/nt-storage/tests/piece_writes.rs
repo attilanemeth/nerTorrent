@@ -3,11 +3,14 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{fs, path::Path, sync::Arc};
+use std::{sync::mpsc, thread, time::Duration};
 
 use bytes::Bytes;
 use nt_core::{BLOCK_SIZE, PieceIndex};
 use nt_storage::bound::{BoundFilePool, BoundFileStorage, SaveDirectory};
-use nt_storage::{LayoutFile, Storage, StorageLayout};
+use nt_storage::{
+    DiskJob, DiskPool, LayoutFile, Storage, StorageLayout, StoreBuffer, VerifyWriteResult,
+};
 use proptest::prelude::*;
 
 fn bind(root: &Path, files: Vec<LayoutFile>, piece_len: u32) -> BoundFileStorage {
@@ -23,6 +26,66 @@ fn file(name: &str, len: usize, pad: bool) -> LayoutFile {
         path: name.into(),
         length: len as u64,
         pad,
+    }
+}
+
+#[test]
+fn verify_write_uses_one_disk_worker_and_returns_original_rejected_blocks() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("payload");
+    let storage = Arc::new(bind(root.path(), vec![file("payload", 4, false)], 4));
+    let disk = DiskPool::new(1, 1);
+    let store = StoreBuffer::new(4);
+    let caller = thread::current().id();
+    let blocks = vec![Bytes::from_static(b"ab"), Bytes::from_static(b"cd")];
+    let piece = PieceIndex(0);
+
+    for valid in [false, true] {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let store_during_verify = store.clone();
+        let expected = blocks.clone();
+        disk.try_submit(DiskJob::VerifyWrite {
+            storage: storage.clone(),
+            piece,
+            blocks: blocks.clone(),
+            permit: Some(store.try_reserve(4).unwrap()),
+            verify: Box::new(move |blocks| {
+                assert_eq!(thread::current().name().unwrap(), "nt-disk-0");
+                assert_ne!(thread::current().id(), caller);
+                assert_eq!(store_during_verify.reserved_bytes(), 4);
+                assert_eq!(blocks, expected);
+                valid
+            }),
+            on_done: Box::new(move |result, permit| {
+                assert_eq!(thread::current().name().unwrap(), "nt-disk-0");
+                tx.send((result, permit)).unwrap();
+            }),
+        })
+        .unwrap();
+        let (result, permit) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        if valid {
+            assert!(matches!(result, VerifyWriteResult::Written(Ok(()))));
+            assert!(permit.is_none());
+            let (calls, bytes) = storage.write_counts();
+            assert!(calls > 0);
+            assert_eq!(bytes, 4);
+            assert_eq!(fs::read(&path).unwrap(), b"abcd");
+            assert_eq!(store.reserved_bytes(), 0);
+        } else {
+            let VerifyWriteResult::HashFailed(returned) = result else {
+                panic!("unexpected result: {result:?}");
+            };
+            for (left, right) in returned.iter().zip(&blocks) {
+                assert_eq!(left.as_ptr(), right.as_ptr());
+            }
+            assert_eq!(returned, blocks);
+            assert_eq!(storage.write_counts(), (0, 0));
+            assert!(!path.exists());
+            assert_eq!(store.reserved_bytes(), 4);
+            drop(returned);
+            drop(permit);
+            assert_eq!(store.reserved_bytes(), 0);
+        }
     }
 }
 

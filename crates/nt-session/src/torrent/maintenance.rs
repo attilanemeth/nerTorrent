@@ -43,15 +43,12 @@ impl Actor {
             && !self.links.busy()
             && !self.flush_retry
             && self.range_reads == 0
-            && self.read_wait.is_empty()
-            && self.read_permits.is_empty()
-            && self.retry_reads.is_empty()
+            && self.reads.idle()
             && self.pending_disk.is_empty()
             && self.pending_checks.is_empty()
             && self.pending_hash.is_empty()
             && self.pending_v2.is_empty()
             && self.background_hash_replies == 0
-            && self.readback.is_empty()
             && self.web.active() == 0
             // A final sample (for example after a web seed ends) must decay at active cadence.
             && self.rates.down.bytes_per_second() == 0
@@ -67,7 +64,9 @@ impl Actor {
             && self.pieces.values().all(|piece| match piece {
                 PieceState::Mem(_) => true,
                 PieceState::Spill(spill) => spill.pending == 0 && !spill.hashing,
-                PieceState::Hashing { .. } | PieceState::Writing => false,
+                PieceState::Hashing { .. }
+                | PieceState::Writing
+                | PieceState::VerifyWriting { .. } => false,
             })
             && self.state_writes.iter().all(|write| write.is_finished())
     }

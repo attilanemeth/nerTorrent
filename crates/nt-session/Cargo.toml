@@ -8,6 +8,9 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+mse-bench = []
+
 [dependencies]
 bytes.workspace = true
 nt-core.workspace = true
@@ -19,6 +22,7 @@ nt-net.workspace = true
 nt-picker.workspace = true
 nt-portmap.workspace = true
 nt-resume.workspace = true
+nt-sockopt.workspace = true
 nt-storage.workspace = true
 nt-tracker.workspace = true
 nt-utp.workspace = true

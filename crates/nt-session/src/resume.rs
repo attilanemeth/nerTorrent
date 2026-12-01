@@ -583,7 +583,7 @@ pub(crate) fn load_info(dir: &Path, wire_id: Id20, max: u32) -> Option<(Bytes, I
     info!(bytes = bytes.len(), "saved metadata found");
     let sha1 = nt_hash::sha1(&bytes);
     let sha256 = nt_hash::sha256(&bytes);
-    Some((Bytes::from(bytes), sha1, sha256))
+    Some((Bytes::from(bytes.into_boxed_slice()), sha1, sha256))
 }
 
 #[cfg(test)]

@@ -128,6 +128,8 @@ pub struct EngineSettings {
     pub upload_slots: usize,
     /// Message stream encryption policy.
     pub encryption: Encryption,
+    /// Reduce TCP wakeups while receiving Piece bodies on Linux and Android (default on).
+    pub tcp_recv_lowat: bool,
     /// uTP policy.
     pub utp: Utp,
     /// Use the Mainline DHT (BEP 5) for non-private torrents.
@@ -194,6 +196,7 @@ impl Default for EngineSettings {
             connects_per_second: d.connects_per_second,
             upload_slots: d.upload_slots,
             encryption: Encryption::Enabled,
+            tcp_recv_lowat: d.tcp_recv_lowat,
             utp: Utp::Enabled,
             enable_dht: d.enable_dht,
             enable_pex: d.enable_pex,
@@ -316,6 +319,7 @@ impl EngineSettings {
                 Encryption::Enabled => EncryptionPolicy::Enabled,
                 Encryption::Required => EncryptionPolicy::Required,
             },
+            tcp_recv_lowat: self.tcp_recv_lowat,
             utp: match self.utp {
                 Utp::Disabled => UtpPolicy::Disabled,
                 Utp::Enabled => UtpPolicy::Enabled,
@@ -382,6 +386,15 @@ impl EngineSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tcp_recv_lowat_defaults_on_and_preserves_opt_out() {
+        let old: EngineSettings = serde_json::from_str(r#"{"listen_port":7000}"#).unwrap();
+        assert!(old.session_config(None).tcp_recv_lowat);
+
+        let disabled: EngineSettings = serde_json::from_str(r#"{"tcp_recv_lowat":false}"#).unwrap();
+        assert!(!disabled.session_config(None).tcp_recv_lowat);
+    }
 
     #[test]
     fn proxy_settings_map_and_redact() {

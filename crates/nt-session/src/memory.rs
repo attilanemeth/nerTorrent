@@ -9,14 +9,16 @@ pub struct SessionMemoryStats {
     pub store_reserved_bytes: u64,
     /// Maximum store budget.
     pub store_limit_bytes: u64,
-    /// Download payload held by in-memory pieces before the hash verdict.
+    /// Download payload retained by in-memory pieces for verification. Includes combined
+    /// verify/write buffers through the write or the failed attempt's smart-ban hashing.
     pub piece_buffer_bytes: u64,
-    /// Write-through payload queued for disk or held for the read-back verdict.
+    /// Write-through payload queued for disk or held in exact-sized verification ranges,
+    /// plus active spill attempts' block fingerprints.
     pub spill_buffer_bytes: u64,
-    /// Logical input bytes in pending, queued and running session hash jobs. Overlaps
-    /// `piece_buffer_bytes` and `spill_buffer_bytes` (same payload), and for v2 torrents
-    /// per-block leaf hashing is not charged at all; only digests of the fold, read-back
-    /// piece checks, layer and metadata hashing are.
+    /// Logical input bytes in pending, queued and running session hash jobs, including
+    /// verification on disk workers. Overlaps `piece_buffer_bytes` and `spill_buffer_bytes`.
+    /// v2 per-block leaf hashing is excluded. The fold, read-back piece checks, layer and
+    /// metadata hashing are counted.
     pub hash_job_bytes: u64,
     /// Sum of the read buffer capacities of established peer connections as last seen by
     /// each peer task. Sampled when a peer emits an event, flushes, or reserves read space,

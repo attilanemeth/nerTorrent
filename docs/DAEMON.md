@@ -120,6 +120,7 @@ interval_hours = 24                # 1 to 168 hours
 
 [engine]                           # nt_engine::EngineSettings, every field optional (serde default)
 listen_port = 6881
+tcp_recv_lowat = true              # reduce TCP Piece read wakeups on Linux and Android
 ```
 
 Validation at start (refuse to run with a clear message):
@@ -317,7 +318,7 @@ objects. Row = `TorrentRow`, cache = `cache.rs`.
 | `fileCount`, `file-count` | cache (from detail once metadata is known), 0 before |
 | `labels` | `row.labels` (new) |
 | `queuePosition` | `queue_position` or −1 |
-| `peersConnected`, `peersSendingToUs`, `peersGettingFromUs` | `peers`; finer counts 0 for now |
+| `peersConnected`, `peersSendingToUs`, `peersGettingFromUs` | `peers`, `peers_sending`, `peers_receiving` |
 | `metadataPercentComplete` | 0 while `FetchingMetadata`, else 1 |
 | `isPrivate`, `files`, `fileStats`, `peers`, `trackers`, `trackerStats` | phase 2 (remotes), from detail |
 

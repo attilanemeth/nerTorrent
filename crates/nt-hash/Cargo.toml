@@ -15,7 +15,6 @@ nt-wire.workspace = true
 bytes.workspace = true
 sha1.workspace = true
 sha2.workspace = true
-crossbeam-channel.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

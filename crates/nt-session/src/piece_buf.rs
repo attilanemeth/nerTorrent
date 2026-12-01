@@ -13,10 +13,11 @@
 //! *admitted* when its first block arrives (its whole length is reserved, so an admitted
 //! piece can always finish in memory); if the cap is reached the piece is written through
 //! block by block instead (the M1 path: write on arrival, read back to hash). Everything
-//! else that holds permits (complete pieces being hashed or written, write-through blocks,
-//! blocks in the actor's channel) is released by finite internal work that needs no further
-//! input from the network, so at least `capacity - cap` bytes are always eventually free,
-//! and peers never ask for more than that in one reservation (see `chunk_limit`).
+//! else that holds permits releases them through finite work that needs no further store
+//! reservation. This includes write-through blocks, complete pieces being hashed or written,
+//! and web-seed blocks whose remaining HTTP ranges use their existing reservations. At least
+//! `capacity - cap` bytes are eventually freed, and peers never ask for more than that in
+//! one reservation (see `chunk_limit`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -72,7 +73,7 @@ impl PartialBudget {
 
     /// Store-buffer headroom that incomplete pieces can never occupy, so a read reserving
     /// at most this much is eventually admitted (its competitors release without needing
-    /// network input). Checks split larger pieces; write-through keeps its whole-piece read-back.
+    /// network input). Both initial checks and spill read-back stay within this headroom.
     pub(crate) fn read_limit(&self, capacity: usize) -> usize {
         capacity.saturating_sub(self.cap).max(BLOCK_SIZE as usize)
     }

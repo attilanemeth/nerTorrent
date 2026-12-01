@@ -395,7 +395,7 @@ impl Actor {
         f.digests = (seq, None, None);
         f.dl_attempt = attempt;
         // Both digests on the hasher pool: the matching one verifies the dict, and together
-        // they let `Metainfo::from_verified_info_bytes` parse a hybrid without re-hashing.
+        // they let `Metainfo::from_verified_info_buffer` parse a hybrid without re-hashing.
         for algo in [HashAlgo::Sha1, HashAlgo::Sha256] {
             let io = self.ctx.io.clone();
             let charge = self.shared.memory.charge(Gauge::Hash, info.len());
@@ -478,10 +478,12 @@ impl Actor {
     /// copy in the state dir so the next run needs no peers for it.
     fn on_metadata(&mut self, info: Bytes, save: bool) {
         // Verified on the hasher pool; parse without hashing again on the actor.
+        // Peers detach their metadata payloads before sending them to the actor, so retaining
+        // even a single-piece dictionary here does not pin a socket buffer.
         let verified = self.fetch.as_ref().and_then(|f| f.verified);
         let parsed = match verified {
             Some((sha1, sha256)) => match info_hash_variant(&info, sha1, sha256) {
-                Some(ih) => Metainfo::from_verified_info_bytes(&info, ih),
+                Some(ih) => Metainfo::from_verified_info_buffer(&info, ih),
                 None => Err(nt_metainfo::MetainfoError::NoMetadata),
             },
             None => Err(nt_metainfo::MetainfoError::NoMetadata),
@@ -790,10 +792,12 @@ mod tests {
     /// with the hybrid identity, and its wire id is still the magnet's v1 hash.
     #[test]
     fn hybrid_dict_parses_verified_for_a_v1_magnet() {
-        let info = v1_info()
-            .with("meta version", 2)
-            .with("file tree", tree())
-            .to_bytes();
+        let info = Bytes::from(
+            v1_info()
+                .with("meta version", 2)
+                .with("file tree", tree())
+                .to_bytes(),
+        );
         let (sha1, sha256) = (nt_hash::sha1(&info), nt_hash::sha256(&info));
         let ih = info_hash_variant(&info, sha1, sha256).unwrap();
         assert_eq!(
@@ -803,10 +807,11 @@ mod tests {
                 v2: sha256
             }
         );
-        let meta = Metainfo::from_verified_info_bytes(&info, ih).unwrap();
+        let meta = Metainfo::from_verified_info_buffer(&info, ih).unwrap();
         assert_eq!(meta.info_hash, ih);
         assert_eq!(meta.info_hash.wire_id(), sha1);
-        assert!(meta.piece_hashes_v1.is_some());
+        assert!(meta.piece_hashes_v1().is_some());
+        assert_eq!(meta.raw_info().as_ptr(), info.as_ptr());
     }
 
     /// A hybrid magnet needs both digests to match; one alone is rejected.

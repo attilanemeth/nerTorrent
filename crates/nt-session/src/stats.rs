@@ -52,6 +52,10 @@ pub struct TorrentStats {
     pub seeds: usize,
     /// Connected peers that currently unchoke us (they serve our block requests).
     pub unchoked_by_remote: usize,
+    /// Connected peers we currently receive payload from (nonzero per-peer download rate).
+    pub peers_sending_to_us: usize,
+    /// Connected peers we currently send payload to (nonzero per-peer upload rate).
+    pub peers_getting_from_us: usize,
     /// Block requests we sent that are not answered yet, summed over the connected peers.
     /// Peer tasks report the count about once a second, so it can lag by that much.
     pub requests_outstanding: usize,
@@ -78,14 +82,15 @@ pub struct TorrentStats {
     pub pieces_admitted_memory: u64,
     /// Piece attempts assigned to write-through storage this run, including restored partials.
     pub pieces_spilled: u64,
-    /// Logical bytes requested by completed spill read-back jobs this run, including failed
-    /// reads and virtual padding. A read repeated after descriptor exhaustion counts once.
+    /// Logical piece bytes per terminal spill read-back attempt, including failed reads and
+    /// virtual padding. Ranges retried after descriptor exhaustion are counted once.
     pub spill_readback_bytes: u64,
     /// In-memory partial pieces currently waiting for more blocks.
     pub partials_memory: usize,
     /// Write-through partial pieces currently waiting for more blocks.
     pub partials_spill: usize,
-    /// Payload write jobs accepted by the disk pool this run, including jobs that later failed.
+    /// Payload write jobs this run, including write errors. Combined verify/write jobs count
+    /// on completion if they reached the write.
     pub write_jobs: u64,
     /// Logical payload bytes in those jobs, including any virtual padding.
     pub write_bytes: u64,
@@ -99,8 +104,8 @@ pub struct TorrentStats {
     /// Pieces the initial check read and hashed: all of them without a usable resume record,
     /// only those touching changed files with one.
     pub pieces_rechecked: u32,
-    /// High-water mark of store-buffer bytes this torrent held for whole-piece reads
-    /// (initial check, recheck, spill read-back) awaiting or undergoing hashing.
+    /// High-water mark of this torrent's simultaneously held verification range permits,
+    /// including the full slot charge with a zero-byte store.
     pub read_bytes_peak: u64,
     /// Peer addresses the DHT has handed this torrent so far.
     pub dht_peers: u64,
@@ -166,6 +171,8 @@ impl TorrentStats {
             peers: 0,
             seeds: 0,
             unchoked_by_remote: 0,
+            peers_sending_to_us: 0,
+            peers_getting_from_us: 0,
             requests_outstanding: 0,
             peers_encrypted: 0,
             peers_plaintext: 0,

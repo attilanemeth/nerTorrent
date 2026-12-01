@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(all.len() as u64, layout.total());
         for (i, chunk) in all.chunks(piece as usize).enumerate() {
             let want = m.piece_hash_v1((i as u32).into()).unwrap();
-            assert_eq!(&nt_hash::sha1(chunk), want, "piece {i}");
+            assert_eq!(nt_hash::sha1(chunk).as_bytes(), want, "piece {i}");
         }
     }
 

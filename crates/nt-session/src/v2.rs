@@ -15,13 +15,13 @@ use nt_storage::{LayoutError, LayoutFile, StorageLayout};
 
 /// True for a torrent with no v1 piece hashes, which uses v2-only piece geometry.
 pub(crate) fn is_v2_only(meta: &Metainfo) -> bool {
-    meta.piece_hashes_v1.is_none()
+    meta.piece_hashes_v1().is_none()
 }
 
 /// Why the session cannot run this torrent at all, if it cannot (missing piece layers are
 /// not checked here: a magnet fetches them, see [`missing_layers`]).
 pub(crate) fn geometry_error(meta: &Metainfo) -> Option<&'static str> {
-    if meta.piece_hashes_v1.is_some() {
+    if !is_v2_only(meta) {
         return None;
     }
     nt_storage::v2::V2Layout::new(meta)

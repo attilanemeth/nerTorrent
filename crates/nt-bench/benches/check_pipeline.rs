@@ -100,9 +100,11 @@ fn run_reads(
     let submit = |i| {
         let piece = PieceIndex(i);
         let tx = tx.clone();
-        disk.submit_blocking(DiskJob::ReadPiece {
+        disk.submit_blocking(DiskJob::VerifyRead {
             storage: Arc::clone(storage),
             piece,
+            offset: 0,
+            len: PIECE_LEN,
             on_done: Box::new(move |result| {
                 let _ = tx.send(Event::Read(piece, result));
             }),
@@ -150,7 +152,9 @@ fn check_pipeline(c: &mut Criterion) {
                     let (root, layout, hashes) = fixture.get_or_init(|| {
                         let (root, layout, meta) = payload(files, PIECE_LEN);
                         let hashes = (0..PIECES)
-                            .map(|i| *meta.piece_hash_v1(PieceIndex(i)).expect("v1 piece hash"))
+                            .map(|i| {
+                                Id20(*meta.piece_hash_v1(PieceIndex(i)).expect("v1 piece hash"))
+                            })
                             .collect::<Vec<_>>();
                         (root, layout, hashes)
                     });
@@ -212,7 +216,7 @@ fn check_bound_warm(c: &mut Criterion) {
                 let (root, layout, meta) = payload(1, PIECE_LEN);
                 let directory = SaveDirectory::open(root.path()).expect("bind save root");
                 let hashes = (0..PIECES)
-                    .map(|i| *meta.piece_hash_v1(PieceIndex(i)).expect("v1 piece hash"))
+                    .map(|i| Id20(*meta.piece_hash_v1(PieceIndex(i)).expect("v1 piece hash")))
                     .collect::<Vec<_>>();
                 (root, directory, layout, hashes)
             });

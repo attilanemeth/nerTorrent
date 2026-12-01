@@ -1,7 +1,7 @@
-//! Core types: info hashes, piece indices, block refs, bitfields, constants.
+//! Shared types and utilities for the engine.
 //!
-//! Shared vocabulary for every other crate. No I/O, no allocation on hot paths
-//! beyond the bitfield's backing storage.
+//! Core types have no I/O. The work queue synchronizes dedicated pool threads
+//! without depending on an async runtime.
 
 #![forbid(unsafe_code)]
 
@@ -9,6 +9,7 @@ mod bitfield;
 mod hash;
 mod ids;
 pub mod net;
+pub mod workq;
 
 pub use bitfield::Bitfield;
 pub use hash::{HexError, Id20, Id32, InfoHash, InfoHashV1, InfoHashV2, SwarmKind};
