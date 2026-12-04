@@ -137,21 +137,6 @@ impl Actor {
             }
         }
     }
-
-    /// The torrent turned out to be private: forget peers that only PEX told us about.
-    pub(super) fn drop_pex_sources(&mut self) {
-        let gone = self.known.drop_open_discovery();
-        self.candidates.retain(|a| !gone.contains(a));
-        let keys: Vec<u32> = self
-            .peers
-            .iter()
-            .filter(|(_, p)| gone.contains(&p.addr))
-            .map(|(&k, _)| k)
-            .collect();
-        for key in keys {
-            self.mark_closing(key);
-        }
-    }
 }
 
 fn visible_contacts(

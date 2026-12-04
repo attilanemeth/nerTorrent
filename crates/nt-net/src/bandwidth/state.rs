@@ -196,6 +196,7 @@ pub(super) struct Receipt {
 pub(super) struct Bucket {
     rate: u64,
     tokens: u64,
+    debt: u64,
     fraction: u32,
     refreshed_at: u128,
     pub(super) enabled_at: u64,
@@ -206,6 +207,7 @@ impl Bucket {
         Self {
             rate,
             tokens,
+            debt: 0,
             fraction: 0,
             refreshed_at: now,
             enabled_at,
@@ -233,9 +235,14 @@ impl Bucket {
         }
         let elapsed = now - self.refreshed_at;
         self.refreshed_at = now;
-        let earned = elapsed
+        let mut earned = elapsed
             .saturating_mul(u128::from(self.rate))
             .saturating_add(u128::from(self.fraction));
+        if self.debt != 0 {
+            let paid = (earned / NANOS_PER_SECOND).min(u128::from(self.debt));
+            self.debt -= paid as u64;
+            earned -= paid * NANOS_PER_SECOND;
+        }
         let capacity = self.capacity();
         let room = capacity - self.tokens;
         if earned >= u128::from(room) * NANOS_PER_SECOND {
@@ -254,8 +261,18 @@ impl Bucket {
 
     pub(super) fn refund(&mut self, bytes: u32, now: u128) {
         self.refresh(now);
-        self.tokens += u64::from(bytes);
+        let bytes = u64::from(bytes);
+        let paid = self.debt.min(bytes);
+        self.debt -= paid;
+        self.tokens += bytes - paid;
         self.clamp();
+    }
+
+    pub(super) fn charge_extra(&mut self, bytes: u64, now: u128) {
+        self.refresh(now);
+        let paid = self.tokens.min(bytes);
+        self.tokens -= paid;
+        self.debt = self.debt.saturating_add(bytes - paid);
     }
 }
 

@@ -121,6 +121,7 @@ mod tests {
                 Snapshot {
                     info_hash: ih,
                     save_path: temp.path().to_owned(),
+                    save_volume: None,
                     have,
                     hybrid_verified: false,
                     bans,
@@ -130,6 +131,7 @@ mod tests {
                     file_priorities: Vec::new(),
                     sequential: false,
                 },
+                &std::sync::atomic::AtomicBool::new(false),
             )
             .unwrap();
             let record = load_record(temp.path(), ih).unwrap().unwrap();

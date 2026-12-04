@@ -3,13 +3,18 @@
 use std::path::PathBuf;
 
 use nt_api::command::{DetailParts, FilePriority, Preallocation, QueueMove, SeedingGoalAction};
-use nt_api::{FileIndex, TorrentId};
+use nt_api::{FileIndex, TorrentId, TrackerRevision};
 use serde::{Deserialize, Serialize};
 
 /// Arguments for a full snapshot request.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnapshotArgs {}
+
+/// Arguments for reading the session-wide transfer-rate history.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionRateHistoryArgs {}
 
 /// Arguments for an operation on a single torrent.
 #[derive(Debug, Serialize, Deserialize)]
@@ -35,7 +40,7 @@ pub struct DetailArgs {
     pub id: TorrentId,
     /// Whether to include general torrent data.
     pub general: bool,
-    /// Which detail tables to sample. Omitted selections default to false.
+    /// Which detail parts to sample. Omitted selections default to false.
     #[serde(with = "DetailPartsWire")]
     pub parts: DetailParts,
 }
@@ -51,6 +56,9 @@ struct DetailPartsWire {
     peers: bool,
     trackers: bool,
     files: bool,
+    pieces: bool,
+    #[serde(alias = "rate_history")]
+    rate_history: bool,
 }
 
 /// Arguments for adding a torrent from metainfo bytes.
@@ -65,6 +73,9 @@ pub struct AddTorrentFileArgs {
     pub paused: bool,
     /// Disk allocation override. An omitted value uses the engine default.
     pub preallocation: Option<Preallocation>,
+    /// Initial per-file priorities by zero-based metainfo index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_priorities: Vec<(FileIndex, FilePriority)>,
     /// Initial labels, if any.
     #[serde(default)]
     pub labels: Vec<String>,
@@ -82,6 +93,9 @@ pub struct AddMagnetArgs {
     pub paused: bool,
     /// Disk allocation override. An omitted value uses the engine default.
     pub preallocation: Option<Preallocation>,
+    /// Initial per-file priorities by zero-based metainfo index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_priorities: Vec<(FileIndex, FilePriority)>,
 }
 
 /// Arguments for removing torrents.
@@ -92,6 +106,18 @@ pub struct RemoveArgs {
     pub ids: Vec<TorrentId>,
     /// Whether removal should also delete their payload files.
     pub delete_files: bool,
+}
+
+/// Arguments for saving a torrent's edited tracker list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplaceTrackersArgs {
+    /// Torrent to edit.
+    pub id: TorrentId,
+    /// Ordered announce tiers. An empty list clears the torrent's trackers.
+    pub tiers: Vec<Vec<String>>,
+    /// Optional tracker revision read by the caller before editing, to detect concurrent updates.
+    pub if_current: Option<TrackerRevision>,
 }
 
 /// Arguments for moving one torrent's storage.
@@ -183,6 +209,18 @@ pub struct SetFilePrioritiesArgs {
     pub id: TorrentId,
     /// Pairs of metainfo file index and new priority.
     pub files: Vec<(FileIndex, FilePriority)>,
+}
+
+/// Arguments for releasing a held magnet.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConfirmFileSelectionArgs {
+    /// The held torrent.
+    pub id: TorrentId,
+    /// Priorities by metainfo index. Unlisted files start at normal priority.
+    pub files: Vec<(FileIndex, FilePriority)>,
+    /// Whether to start paused after confirming.
+    pub paused: bool,
 }
 
 /// Arguments for replacing the labels of torrents.

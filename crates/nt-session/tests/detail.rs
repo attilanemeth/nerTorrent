@@ -24,6 +24,7 @@ const ALL: DetailInclude = DetailInclude {
     peers: true,
     trackers: true,
     files: true,
+    pieces: false,
 };
 
 fn data(len: usize, seed: u64) -> Vec<u8> {

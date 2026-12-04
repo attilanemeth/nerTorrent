@@ -279,13 +279,42 @@ impl Picker {
         let Some(info) = self.info.get(piece.get()) else {
             return;
         };
-        match info.state {
-            PState::Have => return,
-            PState::Hashing => self.hashing -= 1,
-            _ => {}
+        if info.state == PState::Have {
+            return;
         }
         let priority = info.priority;
-        if let Some(part) = self.partials[priority.index()].get(info.slot as usize) {
+        self.clear_piece_attempt(piece);
+        self.info[piece.get()].state = PState::Have;
+        self.mark_verified(piece, priority);
+    }
+
+    /// Forget verified data and partial blocks for a piece whose backing storage changed.
+    /// Call after draining work for the piece. Storage invalidation carries no peer verdict.
+    pub fn invalidate_piece(&mut self, piece: PieceIndex) {
+        let Some(info) = self.info.get(piece.get()) else {
+            return;
+        };
+        if info.state == PState::Open && !self.parole.contains_key(&piece) {
+            return;
+        }
+        if self.we_have.clear(piece.0) && info.priority != Priority::Skip {
+            self.remaining += 1;
+            self.remaining_bytes += u64::from(info.len);
+            if info.raw != 0 {
+                self.offered_bytes += u64::from(info.len);
+            }
+        }
+        self.clear_piece_attempt(piece);
+        self.info[piece.get()].state = PState::Open;
+        self.relist(piece.0);
+    }
+
+    fn clear_piece_attempt(&mut self, piece: PieceIndex) {
+        let info = &self.info[piece.get()];
+        if info.state == PState::Hashing {
+            self.hashing -= 1;
+        }
+        if let Some(part) = self.partials[info.priority.index()].get(info.slot as usize) {
             if let Some(speculation) = self.endgame.speculation_mut() {
                 speculation.forget_piece(piece);
             }
@@ -302,13 +331,16 @@ impl Picker {
         self.parole.remove(&piece);
         self.unlist(piece.0);
         self.remove_partial(piece.0);
-        self.info[piece.get()].state = PState::Have;
-        self.mark_verified(piece, priority);
     }
 
     fn mark_verified(&mut self, piece: PieceIndex, priority: Priority) {
         if priority != Priority::Skip {
             self.remaining -= 1;
+            let info = &self.info[piece.get()];
+            self.remaining_bytes -= u64::from(info.len);
+            if info.raw != 0 {
+                self.offered_bytes -= u64::from(info.len);
+            }
         }
         self.we_have.set(piece.0);
     }

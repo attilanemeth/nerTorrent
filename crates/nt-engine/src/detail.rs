@@ -4,7 +4,12 @@
 //! [`Engine::status`](crate::Engine::status). Unlike the `nt_api` types these come straight
 //! from the engine's own metainfo and statistics, and are not versioned.
 
-use nt_api::TorrentId;
+use std::collections::HashMap;
+use std::net::IpAddr;
+
+use nt_api::command::Limits;
+use nt_api::snapshot::SeedingGoalsView;
+use nt_api::{TorrentId, TrackerRevision};
 use nt_metainfo::Metainfo;
 use nt_session::TorrentStats;
 use serde::{Deserialize, Serialize};
@@ -113,6 +118,9 @@ pub struct TorrentDetail {
     pub save_path: String,
     /// False for a magnet link whose metadata has not arrived.
     pub has_metadata: bool,
+    /// Whether this magnet is waiting for confirmation before starting payload work.
+    #[serde(default)]
+    pub awaiting_file_selection: bool,
     /// BitTorrent v1 info hash (SHA-1, hex), if the torrent has one.
     pub info_hash_v1: Option<String>,
     /// BitTorrent v2 info hash (SHA-256, hex), if the torrent has one.
@@ -136,7 +144,10 @@ pub struct TorrentDetail {
     /// Files in metainfo order (index = [`nt_api::FileIndex`]).
     pub files: Vec<FileDetail>,
     /// Announce tiers.
+    /// An edited list reflects the persisted override, including an explicit empty list.
     pub trackers: Vec<Vec<String>>,
+    /// Opaque revision to pass to `ReplaceTrackers::if_current` for concurrent edit protection.
+    pub tracker_revision: TrackerRevision,
     /// Web seed URLs (BEP 19).
     pub web_seeds: Vec<String>,
     /// Latest counters; `None` before the torrent has run.
@@ -153,11 +164,27 @@ pub(crate) fn format_name(meta: &Metainfo) -> &'static str {
     }
 }
 
+/// The identity of the engine's configured network restriction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkBindingStatus {
+    /// The resolved or configured name, or the last resolved name for an IP during an outage.
+    /// An unavailable IP may have no known interface name.
+    pub interface: Option<String>,
+    /// The active source (IPv4 first), or the configured IP when address binding is unavailable.
+    pub address: Option<IpAddr>,
+}
+
 /// Status of the engine as a whole, for the status bar and settings.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EngineStatus {
     /// Local TCP/UDP listen port; `None` if not listening (for example with `force_proxy`).
     pub listen_port: Option<u16>,
+    /// Torrent networking is suspended until the configured network binding is available.
+    #[serde(default)]
+    pub network_interface_unavailable: bool,
+    /// The running engine's binding, including during an outage. Absent for normal OS routing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_binding: Option<NetworkBindingStatus>,
     /// External TCP port assigned by the router, if any.
     pub mapped_port: Option<u16>,
     /// Protocol that mapped the port (for example `UPnP`, `NAT-PMP` or `PCP`).
@@ -168,4 +195,41 @@ pub struct EngineStatus {
     pub utp_connections: u64,
     /// Good (recently answering) nodes in the DHT routing table.
     pub dht_nodes: u64,
+}
+
+/// Read-only peer networking settings and active discovery services for this engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionNetworkStatus {
+    /// Global peer connection cap after applying the file descriptor budget.
+    pub peer_limit_global: usize,
+    /// Connection ceiling shared by all torrents.
+    pub peer_limit_per_torrent: usize,
+    /// Number of merged ranges in the active IP filter.
+    pub blocked_ip_ranges: usize,
+    /// Whether a DHT service is running.
+    pub dht_enabled: bool,
+    /// Whether a Local Service Discovery service is running.
+    pub lsd_enabled: bool,
+    /// Whether a uTP service is running.
+    pub utp_enabled: bool,
+    /// Whether automatic router port mapping is running.
+    pub port_forwarding_enabled: bool,
+}
+
+/// Effective settings for one torrent, as sampled by the engine actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TorrentSettings {
+    /// Per-torrent rate caps, in bytes per second. Global caps also apply.
+    pub limits: Limits,
+    /// Seeding thresholds after applying per-torrent overrides and session defaults.
+    pub seeding_goals: SeedingGoalsView,
+}
+
+/// The settings returned by [`Engine::torrent_settings`](crate::Engine::torrent_settings).
+#[derive(Debug)]
+pub struct TorrentSettingsSnapshot {
+    /// Settings for the requested torrents found in the library.
+    pub torrents: HashMap<TorrentId, TorrentSettings>,
+    /// Maximum peer connections shared by all torrents.
+    pub peer_limit_per_torrent: usize,
 }

@@ -12,8 +12,8 @@ use hyper::header::{CONTENT_LENGTH, COOKIE, ETAG, IF_NONE_MATCH, ORIGIN, WWW_AUT
 use serde_json::Value;
 
 use super::*;
-use crate::api::MAX_TORRENT_BYTES;
 use crate::request::{BODY_READ_TIMEOUT, read_body};
+use ntops::MAX_TORRENT_BYTES;
 
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -75,6 +75,62 @@ fn assert_headers(reply: &Reply, cache: &str) {
     assert_eq!(reply.headers()[REFERRER_POLICY], "no-referrer");
     assert_eq!(reply.headers()[CACHE_CONTROL], cache);
     assert!(!reply.headers().contains_key("access-control-allow-origin"));
+}
+
+#[tokio::test]
+async fn torrent_preview_validates_uploads_without_needing_a_running_engine() {
+    const PREVIEW: &str = "/api/v1/torrents/preview";
+    let web = Web::new(config());
+    let request = |bytes| {
+        let mut req = post(PREVIEW, Full::new(Bytes::from_static(bytes)));
+        req.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-bittorrent"),
+        );
+        req
+    };
+    let denied = web.handle(PEER, request(b"invalid")).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let cookie = issued_cookie(&web).await;
+    let mut missing_csrf = with_cookie(request(b"invalid"), &cookie);
+    missing_csrf.headers_mut().remove("X-NT-Request");
+    assert_eq!(
+        web.handle(PEER, missing_csrf).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let metainfo = b"d4:infod5:filesld6:lengthi2e4:pathl5:a.txteed4:attr1:p6:lengthi1e4:pathl4:.pad1:1eed6:lengthi4e4:pathl3:sub5:b.txteee4:name4:pack12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
+    let reply = web
+        .handle(PEER, with_cookie(request(metainfo), &cookie))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body(reply).await).unwrap();
+    assert_eq!(value["name"], "pack");
+    assert_eq!(value["total_size"], 6);
+    assert_eq!(value["info_hash"].as_str().unwrap().len(), 40);
+    assert_eq!(
+        value["files"],
+        serde_json::json!([
+            {"index": "0", "path": ["pack", "a.txt"], "size": 2},
+            {"index": "2", "path": ["pack", "sub", "b.txt"], "size": 4}
+        ])
+    );
+
+    let invalid = web
+        .handle(PEER, with_cookie(request(b"invalid"), &cookie))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let mut oversized = with_cookie(request(b""), &cookie);
+    oversized
+        .headers_mut()
+        .insert(CONTENT_LENGTH, (MAX_TORRENT_BYTES + 1).into());
+    assert_eq!(
+        web.handle(PEER, oversized).await.unwrap().status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
 }
 
 async fn body(reply: Reply) -> Bytes {

@@ -9,18 +9,21 @@ export function trackerIssueMessages(row, previous) {
     .map(({ origin, reason }) => `${row.name} — ${origin}: ${reason}`);
 }
 
-export function fmtBytes(n) {
-  if (n == null) return '—';
-  let v = Number(n);
+function formatBytes(n, unitFrom = n) {
+  let v = Number(n), basis = Number(unitFrom);
   let u = 0;
-  while (v >= 1024 && u < UNITS.length - 1) { v /= 1024; u++; }
+  while (basis >= 1024 && u < UNITS.length - 1) { basis /= 1024; v /= 1024; u++; }
   if (u === 0) return `${v} B`;
-  return `${v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v)} ${UNITS[u]}`;
+  return `${v === 0 ? 0 : v < 10 ? v.toFixed(2) : v < 100 ? v.toFixed(1) : Math.round(v)} ${UNITS[u]}`;
 }
 
-/** Bytes per second; null for zero, so the table shows an em dash. */
-export function fmtRate(n) {
-  return n > 0 ? `${fmtBytes(n)}/s` : null;
+export function fmtBytes(n) {
+  return n == null ? '—' : formatBytes(n);
+}
+
+/** Bytes per second. A reference rate shares its unit with the whole chart axis, including zero. */
+export function fmtRate(n, unitFrom) {
+  return n > 0 || unitFrom != null ? `${formatBytes(n, unitFrom)}/s` : null;
 }
 
 export function fmtEta(s) {

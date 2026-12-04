@@ -6,7 +6,7 @@ use nt_api::TorrentId;
 use nt_api::snapshot::{Progress, TorrentRow, TorrentState};
 use nt_session::{TorrentState as EngineState, TorrentStats};
 
-use crate::store::StoredTotals;
+use crate::store::{StoredSelection, StoredTotals};
 
 /// The numbers a row needs, from live stats or (for a stopped torrent) remembered values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,9 @@ pub(crate) struct Sample<'a> {
     pub pieces_total: u32,
     pub verified_bytes: u64,
     pub total_bytes: u64,
+    pub wanted_bytes: u64,
+    pub wanted_verified_bytes: u64,
+    pub seeding_goal_reached: bool,
     pub downloaded: u64,
     pub uploaded: u64,
     pub download_rate: u64,
@@ -50,6 +53,9 @@ impl<'a> Sample<'a> {
             pieces_total: s.pieces_total,
             verified_bytes: s.verified_bytes,
             total_bytes: s.total_bytes,
+            wanted_bytes: s.wanted_bytes,
+            wanted_verified_bytes: s.wanted_verified_bytes,
+            seeding_goal_reached: s.seeding_goal_reached,
             downloaded: s.downloaded,
             uploaded: s.uploaded,
             download_rate: s.download_rate,
@@ -62,7 +68,7 @@ impl<'a> Sample<'a> {
             error: s.error.as_deref(),
             moving: s.moving,
             sequential: s.sequential,
-            totals: display_totals(StoredTotals::from_stats(s)),
+            totals: StoredTotals::from_settled_stats(s),
         }
     }
 
@@ -71,9 +77,14 @@ impl<'a> Sample<'a> {
         pieces_total: u32,
         total_bytes: u64,
         verified_bytes: u64,
+        selection: Option<&StoredSelection>,
         totals: StoredTotals,
     ) -> Self {
         let verified_bytes = verified_bytes.min(total_bytes);
+        let wanted_bytes = selection.map_or(total_bytes, |s| s.wanted_bytes.min(total_bytes));
+        let wanted_verified_bytes = selection
+            .map_or(verified_bytes, |s| s.wanted_verified_bytes)
+            .min(wanted_bytes.min(verified_bytes));
         let pieces_have = if total_bytes == 0 {
             0
         } else {
@@ -92,6 +103,9 @@ impl<'a> Sample<'a> {
             pieces_total,
             verified_bytes,
             total_bytes,
+            wanted_bytes,
+            wanted_verified_bytes,
+            seeding_goal_reached: false,
             downloaded: 0,
             uploaded: 0,
             download_rate: 0,
@@ -104,20 +118,9 @@ impl<'a> Sample<'a> {
             error: None,
             moving: false,
             sequential: false,
-            totals: display_totals(totals),
+            totals,
         }
     }
-}
-
-/// Rounds a duration down to whole minutes, so a row only changes once a minute.
-fn whole_minutes(secs: u64) -> u64 {
-    secs / 60 * 60
-}
-
-fn display_totals(mut totals: StoredTotals) -> StoredTotals {
-    totals.active_secs = whole_minutes(totals.active_secs);
-    totals.seeding_secs = whole_minutes(totals.seeding_secs);
-    totals
 }
 
 fn progress(s: &Sample<'_>) -> Progress {
@@ -172,8 +175,11 @@ pub(crate) fn torrent_row(
     row.pieces_total = s.pieces_total;
     row.verified_bytes = s.verified_bytes;
     row.total_bytes = s.total_bytes;
+    row.wanted_bytes = s.wanted_bytes;
+    row.wanted_verified_bytes = s.wanted_verified_bytes;
+    row.seeding_goal_reached = state == TorrentState::Paused && s.seeding_goal_reached;
     row.eta_secs = (state == TorrentState::Downloading && s.download_rate > 0)
-        .then(|| s.total_bytes.saturating_sub(s.verified_bytes) / s.download_rate);
+        .then(|| s.wanted_bytes.saturating_sub(s.wanted_verified_bytes) / s.download_rate);
     row.ratio_milli = (s.downloaded > 0).then(|| {
         u64::try_from(u128::from(s.uploaded) * 1000 / u128::from(s.downloaded)).unwrap_or(u64::MAX)
     });
@@ -199,6 +205,9 @@ mod tests {
             pieces_total: 10,
             verified_bytes: 500,
             total_bytes: 1000,
+            wanted_bytes: 1000,
+            wanted_verified_bytes: 500,
+            seeding_goal_reached: false,
             downloaded: 600,
             uploaded: 300,
             download_rate: 50,
@@ -211,19 +220,19 @@ mod tests {
             error: None,
             moving: false,
             sequential: false,
-            totals: display_totals(StoredTotals {
+            totals: StoredTotals {
                 uploaded: 9_000,
                 downloaded: 4_000,
                 active_secs: 3_725,
                 seeding_secs: 119,
                 added_at: Some(1_700_000_000),
                 completed_at: None,
-            }),
+            },
         }
     }
 
     #[test]
-    fn totals_and_times_map_with_minute_rounding() {
+    fn totals_and_times_map_with_second_precision() {
         let r = torrent_row(
             TorrentId(1),
             "n".into(),
@@ -235,23 +244,38 @@ mod tests {
         assert_eq!((r.total_uploaded, r.total_downloaded), (9_000, 4_000));
         // Run-scoped counters are untouched.
         assert_eq!((r.uploaded, r.downloaded), (300, 600));
-        assert_eq!((r.active_secs, r.seeding_secs), (3_720, 60));
+        assert_eq!((r.active_secs, r.seeding_secs), (3_725, 119));
         assert_eq!((r.added_at, r.completed_at), (Some(1_700_000_000), None));
-        assert_eq!(whole_minutes(59), 0);
-        assert_eq!(whole_minutes(60), 60);
-        assert_eq!(whole_minutes(u64::MAX) % 60, 0);
     }
 
     #[test]
     fn idle_row_reports_remembered_totals() {
         let totals = sample().totals;
-        let s = Sample::idle(10, 1000, 1000, totals);
+        let s = Sample::idle(10, 1000, 1000, None, totals);
         let r = torrent_row(TorrentId(1), "n".into(), Path::new("/d"), true, None, &s);
         assert_eq!(r.state, TorrentState::Paused);
         assert_eq!((r.uploaded, r.downloaded), (0, 0));
         assert_eq!((r.total_uploaded, r.total_downloaded), (9_000, 4_000));
-        assert_eq!(r.seeding_secs, 60);
+        assert_eq!(r.seeding_secs, 119);
         assert_eq!(r.added_at, Some(1_700_000_000));
+    }
+
+    #[test]
+    fn idle_row_reports_remembered_file_selection_and_goal_stop() {
+        let selection = StoredSelection {
+            pieces_total: 10,
+            total_bytes: 1000,
+            wanted_bytes: 500,
+            wanted_verified_bytes: 500,
+        };
+        let s = Sample {
+            seeding_goal_reached: true,
+            ..Sample::idle(10, 1000, 600, Some(&selection), StoredTotals::default())
+        };
+        let r = torrent_row(TorrentId(1), "n".into(), Path::new("/d"), true, None, &s);
+        assert_eq!(r.progress.as_ppm(), 600_000);
+        assert_eq!((r.wanted_bytes, r.wanted_verified_bytes), (500, 500));
+        assert!(r.seeding_goal_reached);
     }
 
     #[test]
@@ -355,7 +379,7 @@ mod tests {
             (r.state, r.error.as_deref()),
             (TorrentState::Error, Some("boom"))
         );
-        let m = Sample::idle(0, 0, 0, StoredTotals::default());
+        let m = Sample::idle(0, 0, 0, None, StoredTotals::default());
         let r = torrent_row(TorrentId(2), "n".into(), Path::new("/d"), false, None, &m);
         assert_eq!(r.state, TorrentState::FetchingMetadata);
         assert_eq!(r.progress, Progress::ZERO);
@@ -380,7 +404,7 @@ mod tests {
 
     #[test]
     fn idle_clamps_verified() {
-        let s = Sample::idle(10, 1000, 5000, StoredTotals::default());
+        let s = Sample::idle(10, 1000, 5000, None, StoredTotals::default());
         assert_eq!((s.verified_bytes, s.pieces_have), (1000, 10));
     }
 }

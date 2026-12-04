@@ -3,19 +3,22 @@
 
 mod seeding;
 mod service;
+pub(super) mod trackers;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-use nt_api::TorrentId;
-use nt_api::command::{Command, MetainfoSource, QueueMove};
+use nt_api::command::{Command, FilePriority, MetainfoSource, QueueMove};
 use nt_api::labels::normalize_labels;
+use nt_api::{FileIndex, TorrentId};
 use nt_engine::{Engine, TorrentSettingsUpdate};
 use serde_json::{Map, Value, json};
 
 use super::arguments::{invalid, opt_bool, opt_str, opt_u64};
+use super::files;
 use super::ids::{self, Identity};
 use crate::cache::{Entry, RateLimit};
 use crate::state::LiveSettings;
@@ -52,41 +55,71 @@ fn add_download_dir(args: &Map<String, Value>, default_dir: PathBuf) -> Result<P
     Ok(opt_str(args, "download-dir")?.map_or(default_dir, PathBuf::from))
 }
 
-fn add_command(
+fn add_file_priorities(
     args: &Map<String, Value>,
-    save_path: PathBuf,
-) -> Result<(Command, Option<&str>), String> {
+) -> Result<Vec<(FileIndex, FilePriority)>, String> {
+    let mut files = BTreeMap::<FileIndex, (FilePriority, bool)>::new();
+    // Transmission 4's constructor applies low, normal, high in that order. Wanted
+    // status is independent of priority, and files-wanted wins over files-unwanted.
+    for key in [
+        "priority-low",
+        "priority-normal",
+        "priority-high",
+        "files-unwanted",
+        "files-wanted",
+    ] {
+        let Some(value) = args.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let list = value.as_array().ok_or_else(|| invalid(key))?;
+        for index in list {
+            let index = FileIndex(index.as_u64().ok_or_else(|| invalid(key))?);
+            let (priority, skip) = files.entry(index).or_default();
+            match key {
+                "priority-low" => *priority = FilePriority::Low,
+                "priority-normal" => *priority = FilePriority::Normal,
+                "priority-high" => *priority = FilePriority::High,
+                "files-unwanted" => *skip = true,
+                _ => *skip = false,
+            }
+        }
+    }
+    Ok(files
+        .into_iter()
+        .map(|(index, (priority, skip))| (index, if skip { FilePriority::Skip } else { priority }))
+        .collect())
+}
+
+fn add_command(args: &Map<String, Value>, save_path: PathBuf) -> Result<Command, String> {
     let paused = opt_bool(args, "paused")?.unwrap_or(false);
     let labels = labels(args)?.unwrap_or_default();
+    let file_priorities = add_file_priorities(args)?;
     if let Some(metainfo) = opt_str(args, "metainfo")? {
         let bytes = METAINFO_BASE64
             .decode(metainfo)
             .map_err(|_| "invalid base64 metainfo")?;
-        return Ok((
-            Command::AddTorrent {
-                source: MetainfoSource::Bytes(bytes),
-                save_path,
-                paused,
-                preallocation: None,
-                labels,
-            },
-            None,
-        ));
+        return Ok(Command::AddTorrent {
+            source: MetainfoSource::Bytes(bytes),
+            save_path,
+            paused,
+            preallocation: None,
+            file_priorities,
+            labels,
+        });
     }
     let uri = opt_str(args, "filename")?.ok_or("missing metainfo or filename")?;
     if !uri.starts_with("magnet:") {
         return Err("unsupported filename".into());
     }
-    Ok((
-        Command::AddMagnet {
-            uri: uri.to_owned(),
-            save_path,
-            paused,
-            preallocation: None,
-            labels,
-        },
-        Some(uri),
-    ))
+    Ok(Command::AddMagnet {
+        uri: uri.to_owned(),
+        save_path,
+        paused,
+        preallocation: None,
+        select_files_before_download: false,
+        file_priorities,
+        labels,
+    })
 }
 
 fn identity_reply(identity: &Identity) -> Value {
@@ -96,19 +129,43 @@ fn identity_reply(identity: &Identity) -> Value {
 #[derive(Debug, Clone)]
 struct Set {
     labels: Option<Vec<String>>,
+    files: files::Edits,
     seeding: Option<seeding::Update>,
     download: RateUpdate,
     upload: RateUpdate,
+    peer_limit: Option<u64>,
+    honors_session_limits: Option<bool>,
 }
 
 impl Set {
     fn parse(args: &Map<String, Value>) -> Result<Self, String> {
         Ok(Self {
             labels: labels(args)?,
+            files: files::Edits::parse(args)?,
             seeding: seeding::Update::parse(args)?,
             download: RateUpdate::parse(args, "downloadLimit", "downloadLimited")?,
             upload: RateUpdate::parse(args, "uploadLimit", "uploadLimited")?,
+            peer_limit: opt_u64(args, "peer-limit")?,
+            honors_session_limits: opt_bool(args, "honorsSessionLimits")?,
         })
+    }
+
+    fn validate_read_only(&self, peer_limit: Option<usize>) -> Result<(), String> {
+        let mut unsupported = Vec::new();
+        if self.honors_session_limits == Some(false) {
+            unsupported.push("honorsSessionLimits");
+        }
+        if self
+            .peer_limit
+            .is_some_and(|limit| Some(limit) != peer_limit.map(|n| n as u64))
+        {
+            unsupported.push("peer-limit");
+        }
+        if unsupported.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("unsupported arguments: {}", unsupported.join(", ")))
+        }
     }
 
     async fn apply(
@@ -128,6 +185,7 @@ impl Set {
             )
             .await?;
         }
+        self.files.apply(engine, id).await?;
         if self.seeding.is_none() && self.download.is_empty() && self.upload.is_empty() {
             return Ok(());
         }
@@ -211,15 +269,18 @@ pub fn parse_untrusted_arguments(arguments: &Value) {
     let _ =
         add_download_dir(args, PathBuf::from("/downloads")).and_then(|dir| add_command(args, dir));
     let _ = Set::parse(args);
-    let _ = ids::parse_arg(args.get("ids"));
-    let row = nt_api::snapshot::TorrentRow::new(
-        TorrentId(1),
-        "fuzz".into(),
-        PathBuf::from("/downloads"),
-        nt_api::snapshot::TorrentState::Paused,
-    );
-    let values = super::fields::Values::new(None, nt_api::snapshot::SeedingGoalsView::default());
-    let _ = super::fields::render(args, std::iter::once((&row, values)));
+    trackers::fuzz_arguments(args);
+    let _ = ids::parse_args(args);
+    if let Ok(projection) = super::fields::Projection::parse(args) {
+        let row = nt_api::snapshot::TorrentRow::new(
+            TorrentId(1),
+            "fuzz".into(),
+            PathBuf::from("/downloads"),
+            nt_api::snapshot::TorrentState::Paused,
+        );
+        let values = super::fields::Values::new(None, Default::default(), Default::default());
+        let _ = projection.render(std::iter::once((&row, values)));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,11 +316,14 @@ impl Action {
         };
         let ids = ctx
             .torrent_service()
-            .resolve(ids::parse_arg(args.get("ids"))?)
+            .resolve(ids::parse_args(args)?)
             .await?;
         for id in ids {
             let cmd = match self {
-                Self::Remove => Command::Remove { id, delete_files },
+                Self::Remove => {
+                    ctx.remove_torrent(id, delete_files).await?;
+                    continue;
+                }
                 Self::Start => Command::Resume { id },
                 Self::Stop => Command::Pause { id },
                 Self::Verify => Command::Recheck { id },
@@ -278,17 +342,9 @@ impl Action {
             } else {
                 command(&ctx.engine, cmd).await?;
             }
-            if matches!(self, Self::Remove) {
-                ctx.torrent_service().forget(id).await;
-            }
         }
         Ok(json!({}))
     }
-}
-
-pub(super) fn free_space(args: &Map<String, Value>) -> Reply {
-    let path = opt_str(args, "path")?.ok_or("missing path")?;
-    Ok(json!({"path": path, "size-bytes": -1}))
 }
 
 async fn command(engine: &Engine, command: Command) -> Result<(), String> {
@@ -304,13 +360,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn torrent_set_validates_read_only_peer_and_session_limits() {
+        for (args, expected) in [
+            (json!({"downloadLimit": 30}), Ok(())),
+            (
+                json!({"peer-limit": 64.0, "honorsSessionLimits": true}),
+                Ok(()),
+            ),
+            (
+                json!({"peer-limit": 63}),
+                Err("unsupported arguments: peer-limit".to_owned()),
+            ),
+            (
+                json!({"honorsSessionLimits": false}),
+                Err("unsupported arguments: honorsSessionLimits".to_owned()),
+            ),
+            (
+                json!({"peer-limit": 65, "honorsSessionLimits": false}),
+                Err("unsupported arguments: honorsSessionLimits, peer-limit".to_owned()),
+            ),
+        ] {
+            let update = Set::parse(args.as_object().unwrap()).unwrap();
+            assert_eq!(update.validate_read_only(Some(64)), expected, "{args}");
+        }
+    }
+
+    #[test]
     fn metainfo_decodes_with_optional_padding_and_labels_are_normalized() {
         let directory = std::env::temp_dir();
         for encoded in ["eA==", "eA"] {
             let args = json!({"metainfo": encoded, "paused": true, "labels": ["TV", "tv"]});
-            let (command, magnet) =
-                add_command(args.as_object().expect("arguments"), directory.clone())
-                    .expect("add command");
+            let command = add_command(args.as_object().expect("arguments"), directory.clone())
+                .expect("add command");
             assert_eq!(
                 command,
                 Command::AddTorrent {
@@ -318,10 +399,10 @@ mod tests {
                     save_path: directory.clone(),
                     paused: true,
                     preallocation: None,
+                    file_priorities: Vec::new(),
                     labels: vec!["TV".into()],
                 }
             );
-            assert!(magnet.is_none());
         }
         for filename in ["show.torrent", "https://example.test/show.torrent"] {
             let args = json!({"filename": filename});

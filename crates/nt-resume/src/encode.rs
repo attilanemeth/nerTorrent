@@ -8,7 +8,7 @@ use nt_hash::sha256;
 
 use crate::{
     BanMetadata, FILE_STATE_BYTES, FORMAT_VERSION, MAX_BANNED_PEERS, MISSING_MTIME_NANOS,
-    ResumeData, Stats, save_path,
+    ResumeData, SaveVolume, Stats, save_path,
 };
 
 pub(crate) fn encode(data: &ResumeData, metadata: &BTreeMap<IpAddr, BanMetadata>) -> Vec<u8> {
@@ -59,6 +59,9 @@ pub(crate) fn encode(data: &ResumeData, metadata: &BTreeMap<IpAddr, BanMetadata>
     if let Some(v2) = data.info_hash.v2() {
         bytes(&mut out, b"info_v2", v2.as_bytes());
     }
+    if data.needs_revalidation {
+        integer(&mut out, b"needs_revalidation", 1);
+    }
     if !data.partial_pieces.is_empty() {
         encode_bytes(&mut out, b"partial");
         out.push(b'd');
@@ -96,6 +99,31 @@ pub(crate) fn encode(data: &ResumeData, metadata: &BTreeMap<IpAddr, BanMetadata>
     bytes(&mut out, b"save_path", &path);
     if let Some(encoding) = encoding {
         integer(&mut out, b"save_path_encoding", encoding);
+    }
+    match &data.save_volume {
+        Some(SaveVolume::UnixMount(path)) => {
+            let (path, encoding) = save_path::encode(path);
+            let mut packed = Vec::with_capacity(2 + path.len());
+            packed.extend([
+                3,
+                encoding
+                    .and_then(|id| u8::try_from(id).ok())
+                    .unwrap_or_default(),
+            ]);
+            packed.extend_from_slice(&path);
+            bytes(&mut out, b"save_volume", &packed);
+        }
+        Some(SaveVolume::Unix(id) | SaveVolume::Windows(id)) => {
+            let tag = if matches!(data.save_volume, Some(SaveVolume::Unix(_))) {
+                1
+            } else {
+                2
+            };
+            let mut packed = [tag; 9];
+            packed[1..].copy_from_slice(&id.to_be_bytes());
+            bytes(&mut out, b"save_volume", &packed);
+        }
+        None => {}
     }
     if data.sequential {
         integer(&mut out, b"sequential", 1);

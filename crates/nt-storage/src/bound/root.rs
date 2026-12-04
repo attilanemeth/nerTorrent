@@ -7,7 +7,36 @@ use std::path::{Component, Path};
 
 use super::platform;
 
+#[cfg(unix)]
+pub(super) fn mount_root(
+    path: &Path,
+    device: u64,
+    stat_device: impl Fn(&Path) -> io::Result<u64>,
+) -> io::Result<&Path> {
+    if stat_device(path)? != device {
+        return Err(io::Error::other(
+            "save directory changed devices while opening it",
+        ));
+    }
+    let mut mount = path;
+    for parent in path.ancestors().skip(1) {
+        if stat_device(parent)? != device {
+            break;
+        }
+        mount = parent;
+    }
+    Ok(mount)
+}
+
 pub(crate) fn open_local(path: &Path, create: bool) -> io::Result<(File, usize)> {
+    open_local_checking_parent(path, create, &|_, _| Ok(()))
+}
+
+pub(super) fn open_local_checking_parent(
+    path: &Path,
+    create: bool,
+    check_parent: &impl Fn(&Path, &File) -> io::Result<()>,
+) -> io::Result<(File, usize)> {
     match platform::open_root(path) {
         Err(error) if create && error.kind() == io::ErrorKind::NotFound => {}
         result => {
@@ -34,7 +63,7 @@ pub(crate) fn open_local(path: &Path, create: bool) -> io::Result<(File, usize)>
     };
     for name in missing.iter().rev() {
         resolved.push(name);
-        handle = open_child(&handle, name, &resolved, true)?.0;
+        handle = open_child(&handle, name, &resolved, true, check_parent)?.0;
     }
     Ok((handle, missing.len()))
 }
@@ -43,7 +72,29 @@ pub(super) fn open_confined(
     path: &Path,
     allowed: &Path,
     create: bool,
+    check_parent: &impl Fn(&Path, &File) -> io::Result<()>,
 ) -> io::Result<(File, usize)> {
+    let (volume, tail) = confined_tail(path, allowed)?;
+    let mut current = volume.to_path_buf();
+    let mut handle = platform::open_root(volume)?;
+    let mut created = 0;
+    for part in tail.components() {
+        let name = part.as_os_str();
+        current.push(name);
+        let (child, new) = open_child(&handle, name, &current, create, check_parent)?;
+        handle = child;
+        created = if new || created != 0 { created + 1 } else { 0 };
+    }
+    // Compare the pathname and the bound directory. Later payload opens are
+    // relative to this handle and reject links at every descent.
+    verify_directory(path, path, &handle)?;
+    Ok((handle, created))
+}
+
+pub(super) fn confined_tail<'a>(
+    path: &'a Path,
+    allowed: &Path,
+) -> io::Result<(&'a Path, &'a Path)> {
     if !path.is_absolute()
         || !allowed.is_absolute()
         || !path.starts_with(allowed)
@@ -57,23 +108,14 @@ pub(super) fn open_confined(
     // Walk from the filesystem root. The allowed root itself might have been
     // missing at authorization time, or one of its parents might have changed.
     let volume = path.ancestors().last().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut current = volume.to_path_buf();
-    let mut handle = platform::open_root(volume)?;
-    let mut created = 0;
     let tail = path.strip_prefix(volume).map_err(io::Error::other)?;
-    for part in tail.components() {
-        let Component::Normal(name) = part else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        current.push(name);
-        let (child, new) = open_child(&handle, name, &current, create)?;
-        handle = child;
-        created = if new || created != 0 { created + 1 } else { 0 };
+    if tail
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    // Compare the pathname and the bound directory. Later payload opens are
-    // relative to this handle and reject links at every descent.
-    verify_directory(path, path, &handle)?;
-    Ok((handle, created))
+    Ok((volume, tail))
 }
 
 pub(super) fn verify_directory(path: &Path, root: &Path, handle: &File) -> io::Result<()> {
@@ -90,24 +132,35 @@ pub(super) fn verify_directory(path: &Path, root: &Path, handle: &File) -> io::R
     Ok(())
 }
 
-fn open_child(parent: &File, name: &OsStr, path: &Path, create: bool) -> io::Result<(File, bool)> {
+fn open_child(
+    parent: &File,
+    name: &OsStr,
+    path: &Path,
+    create: bool,
+    check_parent: &impl Fn(&Path, &File) -> io::Result<()>,
+) -> io::Result<(File, bool)> {
     let open = || {
         let metadata = fs::symlink_metadata(path)?;
         if metadata.is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "symbolic links are not allowed",
+                format!("symbolic links are not allowed in a save directory component: {path:?}"),
             ));
         }
         if !metadata.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("save directory component is not a directory: {path:?}"),
+            ));
         }
         platform::open_dir(parent, name)
     };
-    let result = match open() {
+    // Keep native error codes so callers can distinguish device loss from unsafe paths.
+    match open() {
         Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
             let parent_path = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
             verify_directory(parent_path, parent_path, parent)?;
+            check_parent(parent_path, parent)?;
             let created = match platform::create_dir(parent, name) {
                 Ok(()) => true,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
@@ -116,11 +169,55 @@ fn open_child(parent: &File, name: &OsStr, path: &Path, create: bool) -> io::Res
             open().map(|handle| (handle, created))
         }
         result => result.map(|handle| (handle, false)),
-    };
-    result.map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot use save directory component {path:?}: {error}"),
-        )
-    })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confined_creation_checks_the_bound_parent_before_creating_a_directory() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let scope = temp.path().canonicalize()?;
+        let missing = scope.join("missing");
+        let save = missing.join("downloads");
+        let check_parent = |path: &Path, handle: &File| {
+            assert_eq!(path, scope);
+            assert_eq!(
+                platform::directory_identity(handle)?,
+                platform::directory_identity(&platform::open_root(&scope)?)?,
+            );
+            Err(io::Error::other("save volume changed"))
+        };
+
+        let error = open_confined(&save, &scope, true, &check_parent).unwrap_err();
+        assert_eq!(error.to_string(), "save volume changed");
+        assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mount_binding_survives_device_renumbering_and_rejects_an_empty_mountpoint() -> io::Result<()>
+    {
+        let mount = Path::new("/media/torrents");
+        let save = mount.join("downloads");
+        let observed_root = |device, mounted| {
+            mount_root(&save, device, |path| {
+                Ok(if mounted && path.starts_with(mount) {
+                    device
+                } else {
+                    1
+                })
+            })
+        };
+        let recorded = observed_root(42, true)?;
+        assert_eq!(recorded, mount);
+        assert_eq!(observed_root(99, true)?, recorded);
+        let leftover = observed_root(1, false)?;
+        assert_eq!(leftover, Path::new("/"));
+        assert_ne!(leftover, recorded);
+        Ok(())
+    }
 }

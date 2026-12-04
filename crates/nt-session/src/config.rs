@@ -84,15 +84,45 @@ impl MoveGate {
     }
 }
 
+/// A library's durable binding for the save path supplied at add time.
+#[derive(Debug, Default, Clone)]
+pub enum SaveLocation {
+    /// No library binding was provided. Session checkpoints still apply.
+    #[default]
+    Unspecified,
+    /// The library owns this path. An entry without a pin needs checkpoint evidence.
+    Library {
+        /// Independently persisted binding for the save path.
+        volume: Option<nt_resume::SaveVolume>,
+        /// Whether the library recorded a path that had yet to be created.
+        create_missing: bool,
+    },
+}
+
 /// Options applied when adding either a torrent file or a magnet.
 #[derive(Debug, Default, Clone)]
 pub struct AddTorrentOptions {
+    /// The binding saved alongside the path by the caller's torrent library.
+    pub save_location: SaveLocation,
     /// Overrides [`SessionConfig::preallocation`] for this torrent.
     pub preallocation: Option<Preallocation>,
     /// Overrides [`SessionConfig::symlinks`] for this torrent.
     pub symlinks: Option<SymlinkPolicy>,
+    /// Initial priorities by zero-based metainfo file index, applied in order before payload
+    /// checking or transfer. Overrides a magnet's `so=` at the named indices. A saved
+    /// resume selection takes precedence when reopening a torrent.
+    pub file_priorities: Vec<(usize, crate::FilePriority)>,
+    /// For magnets, fetch and publish metadata before binding or checking the payload.
+    /// Release the hold with `TorrentHandle::confirm_file_selection`.
+    pub select_files_before_download: bool,
+    /// Reopens an explicitly confirmed magnet with the library's priorities and paused flag.
+    /// The library selection takes precedence over BEP 53 and checkpoint priorities.
+    pub confirmed_magnet_start_paused: Option<bool>,
     /// Recorded canonical allowed root for an externally authorized save directory.
     pub allowed_save_root: Option<std::path::PathBuf>,
+    /// Tracker tiers configured by the library. An empty override clears the source trackers.
+    /// Use [crate::validate_tracker_tiers] for user-supplied values.
+    pub tracker_override: Option<Vec<Vec<String>>>,
 }
 
 #[cfg(test)]
@@ -106,6 +136,9 @@ pub struct SessionConfig {
     pub peer_id: PeerId,
     /// Address for incoming peer connections; `None` disables the listener.
     pub listen_addr: Option<SocketAddr>,
+    /// Network restriction for all torrent traffic. Defaults to normal OS routing.
+    /// Restricted modes require Linux or macOS.
+    pub network_interface: nt_net::binding::NetworkInterface,
     /// Dual stack: when `listen_addr` is an unspecified IPv4 address (`0.0.0.0`), also listen
     /// on `[::]` (IPV6_V6ONLY) on the same port, TCP and UDP (own uTP and DHT per family).
     /// If IPv6 is unavailable the session runs IPv4-only. A specific `listen_addr` (loopback,
@@ -268,6 +301,10 @@ pub struct SessionConfig {
     pub ip_filter_path: Option<PathBuf>,
     /// Contact trackers.
     pub enable_trackers: bool,
+    /// Public torrents announce to every tracker tier independently. Defaults to true.
+    pub announce_to_all_tiers: bool,
+    /// Public torrents announce to every tracker in each selected tier. Defaults to false.
+    pub announce_to_all_trackers: bool,
     /// Our own floor between two announces to one tracker; a tracker's `min_interval` and
     /// `interval` can only raise it.
     pub tracker_min_interval: Duration,
@@ -335,6 +372,7 @@ impl Default for SessionConfig {
         let tuning = Tuning::detect();
         Self {
             peer_id: crate::generate_peer_id(),
+            network_interface: nt_net::binding::NetworkInterface::Any,
             listen_addr: Some(SocketAddr::from(([0, 0, 0, 0], 6881))),
             listen_ipv6: true,
             announce_port: None,
@@ -390,6 +428,8 @@ impl Default for SessionConfig {
             lsd_extra_dests: Vec::new(),
             ip_filter_path: None,
             enable_trackers: true,
+            announce_to_all_tiers: true,
+            announce_to_all_trackers: false,
             tracker_min_interval: Duration::from_secs(60),
             tracker_scrape_interval: Duration::from_secs(3600),
             allow_local_trackers: false,

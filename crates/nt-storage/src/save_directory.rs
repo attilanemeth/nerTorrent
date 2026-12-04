@@ -200,6 +200,23 @@ mod platform {
     }
 }
 
+/// `fs_at` reports `ERROR_DIRECTORY` from `open_at` as `AlreadyExists` (it expects that code
+/// only for a directory symlink opened as a file). Our callers ask for a directory, so a file
+/// at that name is `NotADirectory`, as on Unix.
+#[cfg(windows)]
+pub(crate) fn fs_at_not_a_directory(error: io::Error) -> io::Error {
+    const ERROR_DIRECTORY: i32 = 267;
+    let inner = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<io::Error>())
+        .and_then(io::Error::raw_os_error);
+    if error.kind() == io::ErrorKind::AlreadyExists && inner == Some(ERROR_DIRECTORY) {
+        io::Error::from_raw_os_error(ERROR_DIRECTORY)
+    } else {
+        error
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ffi::OsStr;
@@ -252,7 +269,8 @@ mod platform {
             .create_options(FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE)
             .object_attributes(OBJ_CASE_INSENSITIVE)
             .create(create)
-            .open_at(parent, name)?;
+            .open_at(parent, name)
+            .map_err(super::fs_at_not_a_directory)?;
         check_directory(file)
     }
 

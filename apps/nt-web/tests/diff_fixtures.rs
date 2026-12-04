@@ -66,6 +66,12 @@ fn snapshot_diff_fixtures() {
     prev.session.download_rate = 4_096;
     prev.torrents.insert(removed, torrent(removed, "Removed"));
     let mut row = torrent(retained, "Updated");
+    row.row.pieces_total = 2;
+    row.row.pieces_have = 1;
+    row.row.progress = Progress::try_from(500_000).unwrap();
+    row.row.wanted_bytes = 16_384;
+    row.row.total_bytes = 32_768;
+    row.row.verified_bytes = 16_384;
     row.row.error = Some("Storage error".into());
     row.row.tracker_issues.push(TrackerIssue {
         key: u64::MAX,
@@ -86,6 +92,8 @@ fn snapshot_diff_fixtures() {
     row.eta_secs = Some(0);
     row.tracker_issues.clear();
     row.labels.push("Linux".into());
+    row.wanted_bytes = 32_768;
+    row.wanted_verified_bytes = 16_384;
     write_or_check("torrents-session", prev, next);
 
     let mut prev = Snapshot {

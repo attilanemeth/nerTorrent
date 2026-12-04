@@ -225,7 +225,7 @@ impl Actor {
     fn holepunch_on(&self) -> bool {
         self.shared.cfg.enable_holepunch
             && !self.private
-            && self.shared.has_utp()
+            && self.network.as_ref().is_some_and(|n| n.has_utp())
             && !self.paused
             && matches!(
                 self.state,
@@ -236,7 +236,12 @@ impl Actor {
     /// Whether a dial of ours to `endpoint` may use the simultaneous open: the uTP driver of
     /// its family is up and the policies allow plaintext uTP.
     fn can_punch(&self, endpoint: SocketAddr) -> bool {
-        punch_dial_allowed(&self.shared.cfg, self.shared.utp_for(endpoint).is_some())
+        punch_dial_allowed(
+            &self.shared.cfg,
+            self.network
+                .as_ref()
+                .is_some_and(|n| !n.cancel.is_cancelled() && n.utp_for(endpoint).is_some()),
+        )
     }
 
     /// A BEP 55 message from a connected peer that negotiated the extension.

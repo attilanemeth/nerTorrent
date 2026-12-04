@@ -16,7 +16,6 @@
 //!   stay open and are upgraded with the real context once the check has finished.
 
 use std::collections::HashMap;
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,17 +24,16 @@ use bytes::Bytes;
 use nt_core::{Bitfield, Id20, Id32, InfoHash};
 use nt_hash::{HashAlgo, HashJob, HashOutput};
 use nt_metainfo::Metainfo;
-use nt_storage::bound::{BoundFileStorage, OutputPathKey, SaveDirectory};
 use nt_wire::ut_metadata::{
     DownloadConfig, DownloadEvent, MetadataDownload, MetadataError, MetadataHash,
 };
 use tracing::{debug, info, warn};
 
 use super::{Actor, Adoption, IoEvent, make_ctx};
-use crate::config::SessionConfig;
+use crate::config::{AddTorrentOptions, SessionConfig};
 use crate::memory::Gauge;
 use crate::peer::PeerCmd;
-use crate::session::{layout_for, wants_links};
+use crate::session::{AddTorrentError, BoundAdd, bind_add};
 use crate::stats::TorrentState;
 
 const SLOW_PEER_PAUSE: Duration = Duration::from_secs(60);
@@ -216,9 +214,9 @@ impl Actor {
         {
             let listen = SocketAddr::new(p.addr.ip(), port);
             p.listen = Some(listen);
-            // An incoming peer is dialled back (after it is gone) at its listen address,
-            // never at the ephemeral port it connected from.
-            if port != 0 && !self.banned.contains(&super::BanKey::of(listen)) {
+            // For a public torrent the listen address can become a candidate after
+            // this connection closes.
+            if !self.private && port != 0 && !self.banned.contains(&super::BanKey::of(listen)) {
                 self.known
                     .insert(listen, super::Source::Incoming, p.swarm_id);
             }
@@ -467,6 +465,8 @@ impl Actor {
         let ok = f.hash.matches_digests(sha1, sha256);
         if !ok {
             warn!("ignoring the saved metadata: it does not match the info hash");
+            // A corrupt cache says nothing about privacy.
+            self.privacy_unknown = !self.private;
             return;
         }
         f.verified = Some((sha1, sha256));
@@ -509,16 +509,33 @@ impl Actor {
             self.fail("metadata describes a different torrent".to_owned());
             return;
         }
+        // The authenticated info dictionary determines privacy even when the rest of the
+        // validation below rejects it: stop DHT and LSD before anything can fail.
+        if meta.private {
+            self.enable_private_discovery();
+            self.save_private_marker();
+        }
         if let Some(why) = crate::v2::geometry_error(&meta) {
             self.fetch = None;
             self.fail(format!("unsupported torrent: {why}"));
             return;
         }
-        // The authenticated info dictionary determines privacy even while the piece layers
-        // or output paths are being prepared.
-        self.private = meta.private;
-        if self.private {
-            self.stop_discovery();
+        if let Err(e) = super::validate_initial(meta.files.len(), &self.magnet_file_priorities) {
+            self.fetch = None;
+            self.fail_add_metadata(e);
+            return;
+        }
+        if !meta.private {
+            self.ctl_tx.send_modify(|ctl| ctl.private = Some(false));
+            if std::mem::take(&mut self.privacy_unknown) {
+                self.start_discovery();
+            }
+        }
+        self.privacy_unknown = false;
+        if self.trackers_started
+            && let Some(trackers) = self.network.as_ref().and_then(|n| n.trackers.as_ref())
+        {
+            trackers.sync_registration(self.ctx.info_hash);
         }
         self.fetch = None;
         let meta = Arc::new(meta);
@@ -530,64 +547,132 @@ impl Actor {
         self.adopt_metadata(meta, save);
     }
 
-    /// The metadata is complete (with piece layers where needed): build storage and reserve
-    /// the output paths.
+    /// Publishes verified metadata for a held magnet. Other magnets bind storage and reserve
+    /// the output paths at this point.
     pub(super) fn adopt_metadata(&mut self, meta: Arc<Metainfo>, save: bool) {
-        let layout = match layout_for(&meta, self.symlinks) {
-            Ok(l) => l,
-            Err(e) => {
-                self.fetch = None;
-                self.fail(format!("invalid layout: {e}"));
-                return;
+        if self.awaiting_file_selection {
+            if save {
+                self.save_verified_metadata(&meta);
             }
-        };
-        // No payload file is touched before the output paths are reserved: binding the save
-        // root and preparing the layout run on a blocking thread, `on_output_keys` continues.
+            self.held_metadata = Some(Arc::clone(&meta));
+            self.meta_tx.send_replace(Some(meta));
+            self.apply_pause();
+            return;
+        }
+        // Check the library's claims on the disk pool before binding storage.
+        // Payload I/O starts after on_output_keys reserves the session's paths.
         self.fetch = None;
         let root = self.save_dir.clone();
-        let allowed_save_root = self.allowed_save_root.clone();
         let io = self.ctx.io.clone();
         let shared = Arc::clone(&self.shared);
-        let preallocation = self.preallocation;
-        let links = wants_links(&meta, self.symlinks);
-        let info_hash = self.ctx.info_hash;
+        let options = AddTorrentOptions {
+            preallocation: Some(self.preallocation),
+            symlinks: Some(self.symlinks),
+            allowed_save_root: self.allowed_save_root.clone(),
+            save_location: self.magnet_save_location.clone(),
+            file_priorities: std::mem::take(&mut self.magnet_file_priorities),
+            ..AddTorrentOptions::default()
+        };
+        let select_only = std::mem::take(&mut self.magnet_select_only);
         let output_check = self.magnet_output_check.take();
+        let wire_id = self.ctx.info_hash;
+        self.metadata_binding = true;
         let pending = Adoption { meta, save };
-        tokio::task::spawn_blocking(move || {
-            // Binding the storage and restoring the recorded link ownership read the disk:
-            // both stay on this blocking thread.
-            let checked = output_check.map_or(Ok(()), |check| check(&pending.meta, &root));
-            let prepared = checked
-                .and_then(|()| {
-                    SaveDirectory::open_within(&root, allowed_save_root.as_deref(), true)
-                        .and_then(|root| layout.output_path_keys_in(&root))
-                        .map_err(|e| {
-                            io::Error::other(format!("cannot resolve the save directory: {e}"))
-                        })
-                })
-                .map(|prepared| {
-                    let keys: Vec<OutputPathKey> = prepared.keys().cloned().collect();
-                    let storage = shared.bound_storage(prepared, preallocation);
-                    if links {
-                        shared.import_links(&storage, info_hash);
-                    }
-                    (keys, storage)
-                });
+        let confirmed = self.confirmed_file_selection;
+        tokio::spawn(async move {
+            let checked = if let Some(check) = output_check {
+                let meta = Arc::clone(&pending.meta);
+                let root = root.clone();
+                shared
+                    .run_disk_maintenance(root.capacity(), move || check(&meta, &root))
+                    .await
+            } else {
+                Ok(())
+            };
+            let prepared = match checked {
+                Err(error) => Err(AddTorrentError::Output(error)),
+                Ok(()) => {
+                    let meta = Arc::clone(&pending.meta);
+                    tokio::task::spawn_blocking(move || {
+                        bind_add(
+                            &shared,
+                            &meta,
+                            &root,
+                            options,
+                            &select_only,
+                            wire_id,
+                            !confirmed,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        Err(AddTorrentError::Output(std::io::Error::other(error)))
+                    })
+                }
+            };
             let _ = io.send(IoEvent::OutputKeys { pending, prepared });
         });
+    }
+
+    pub(super) fn confirm_file_selection(
+        &mut self,
+        priorities: Vec<(usize, crate::FilePriority)>,
+        paused: bool,
+    ) -> Result<(), crate::FilePriorityError> {
+        use crate::FilePriorityError;
+        if !self.awaiting_file_selection {
+            return Err(FilePriorityError::NotAwaitingSelection);
+        }
+        if !priorities.is_empty() {
+            let meta = self
+                .held_metadata
+                .as_ref()
+                .ok_or(FilePriorityError::NoMetadata)?;
+            super::validate_initial(meta.files.len(), &priorities)
+                .map_err(|_| FilePriorityError::BadIndex)?;
+        }
+        self.awaiting_file_selection = false;
+        self.confirmed_file_selection = true;
+        self.magnet_select_only.clear();
+        self.magnet_file_priorities = priorities;
+        if let Some(meta) = self.held_metadata.take() {
+            self.adopt_metadata(meta, false);
+        }
+        if paused {
+            self.pause();
+        } else {
+            // An explicit choice also overrides the paused bit of a saved resume record.
+            self.resume();
+            self.apply_pause();
+        }
+        Ok(())
+    }
+
+    fn fail_add_metadata(&mut self, error: AddTorrentError) {
+        if let AddTorrentError::InvalidFileIndex { index, .. } = error {
+            self.invalid_file_index = Some(index);
+        }
+        self.fail(error.to_string());
     }
 
     /// The save root is resolved: reserve the output paths, then start checking.
     pub(super) fn on_output_keys(
         &mut self,
         pending: Adoption,
-        prepared: io::Result<(Vec<OutputPathKey>, Arc<BoundFileStorage>)>,
+        prepared: Result<BoundAdd, AddTorrentError>,
     ) {
+        self.metadata_binding = false;
         let Adoption { meta, save } = pending;
-        let (keys, storage) = match prepared {
+        let BoundAdd {
+            keys,
+            storage,
+            initial_priorities,
+            binding,
+            ..
+        } = match prepared {
             Ok(p) => p,
             Err(e) => {
-                self.fail(format!("output paths unavailable: {e}"));
+                self.fail_add_metadata(e);
                 return;
             }
         };
@@ -595,8 +680,7 @@ impl Actor {
             self.fail(format!("output paths unavailable: {e}"));
             return;
         }
-        // Extending the routes is the last fallible step: nothing after it can fail, so a
-        // registered route is never left behind by an aborted adoption.
+        // Register the second route only after both swarms have their output reservation.
         let mut join_second = false;
         if meta.info_hash != self.swarm_hash {
             match self
@@ -632,7 +716,7 @@ impl Actor {
             Arc::new(crate::guard::GuardedStorage::new(selective, guard));
         self.released = Some(released);
         info!(name = %meta.name, pieces = meta.num_pieces(), "metadata received; checking existing data");
-        self.ctx = make_ctx(
+        let ctx = make_ctx(
             &self.shared,
             self.ctx.info_hash,
             Some(&meta),
@@ -641,22 +725,50 @@ impl Actor {
             self.ctx.events.clone(),
             self.ctx.io.clone(),
         );
+        self.install_storage_context(ctx);
         self.picker = super::make_picker(&self.ctx);
         self.reset_picker_modes();
         self.init_file_prio();
         for p in self.peers.values_mut() {
             p.bitfield = Bitfield::new(self.ctx.num_pieces);
             p.seed = false;
-            p.registered = p.connected;
+            p.registered = p.connected && !p.closing;
+            if p.registered {
+                self.picker.add_peer_bitfield(&p.bitfield);
+            }
             p.meta = PeerMeta::default();
-        }
-        if self.private {
-            self.drop_pex_sources();
         }
         if join_second {
             self.join_hybrid_swarm(meta.info_hash);
         }
-        if save && let Some(dir) = self.ckpt.dir.clone() {
+        if save {
+            self.save_verified_metadata(&meta);
+        }
+        self.v2 = crate::v2::is_v2_only(&meta);
+        self.meta = Some(Arc::clone(&meta));
+        self.meta_tx.send_replace(Some(meta));
+        self.upgrade_peers = true;
+        self.set_state(TorrentState::Checking);
+        self.check_deferred = self.confirmed_file_selection && self.user_paused;
+        self.stage_initial_priorities(initial_priorities);
+        self.start_save_binding(binding, super::rebind::BindingStart::Magnet);
+    }
+
+    /// Remembers that this torrent is private, apart from the metadata cache.
+    fn save_private_marker(&mut self) {
+        if let Some(dir) = self.ckpt.dir.clone() {
+            let wire_id = self.ctx.info_hash;
+            self.state_writes.retain(|w| !w.is_finished());
+            self.state_writes.push(tokio::task::spawn_blocking(move || {
+                if let Err(e) = crate::resume::save_private_marker(&dir, wire_id) {
+                    warn!(error = %e, "cannot save the private flag for the next run");
+                }
+            }));
+        }
+    }
+
+    fn save_verified_metadata(&mut self, meta: &Metainfo) {
+        if let Some(dir) = self.ckpt.dir.clone() {
             let wire_id = self.ctx.info_hash;
             let raw = meta.raw_info_bytes();
             self.state_writes.retain(|w| !w.is_finished());
@@ -666,14 +778,6 @@ impl Actor {
                 }
             }));
         }
-        self.v2 = crate::v2::is_v2_only(&meta);
-        self.meta = Some(Arc::clone(&meta));
-        self.meta_tx.send_replace(Some(meta));
-        self.apply_select_only();
-        self.upgrade_peers = true;
-        self.set_state(TorrentState::Checking);
-        self.publish();
-        self.start_check();
     }
 }
 

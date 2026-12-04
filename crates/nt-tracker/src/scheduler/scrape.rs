@@ -270,6 +270,30 @@ impl Scrapes {
         });
     }
 
+    pub fn remap_subscriptions<'a>(
+        &mut self,
+        hash: Id20,
+        moves: impl Iterator<Item = (&'a Url, TrackerKey, TrackerKey)>,
+    ) {
+        // Vacate every old index before inserting, so retained URLs can swap indices.
+        // Moving the entries directly preserves the hash's counts and scrape schedule.
+        let moved: Vec<_> = moves
+            .filter_map(|(url, from, to)| {
+                let schedule = self.endpoints.get_mut(url)?.hashes.get_mut(&hash)?;
+                let subscription = schedule.subscribers.remove(&from)?;
+                Some((url, to, subscription))
+            })
+            .collect();
+        for (url, to, subscription) in moved {
+            let schedule = self
+                .endpoints
+                .get_mut(url)
+                .and_then(|endpoint| endpoint.hashes.get_mut(&hash))
+                .expect("remap retains the scrape schedule");
+            schedule.subscribers.insert(to, subscription);
+        }
+    }
+
     pub fn suspend(&mut self, url: &Arc<Url>, hash: Id20, key: TrackerKey) {
         self.update(url, |endpoint| endpoint.deactivate(hash, key, false));
     }
@@ -352,6 +376,7 @@ impl AnnounceScheduler {
                             let tracker = self
                                 .torrents
                                 .get(&key.swarm.torrent)?
+                                .swarms
                                 .get(key.swarm.index)?
                                 .trackers
                                 .get(key.index)?;
@@ -364,7 +389,11 @@ impl AnnounceScheduler {
     /// Iterate over the primary swarm's trackers and cached counts, keyed by announce URL.
     /// An unknown torrent yields an empty iterator.
     pub fn scrape_state(&self, id: Id20) -> impl Iterator<Item = ScrapeView<'_>> {
-        self.scrape_views(self.torrents.get(&id).and_then(|swarms| swarms.first()))
+        self.scrape_views(
+            self.torrents
+                .get(&id)
+                .and_then(|torrent| torrent.swarms.first()),
+        )
     }
 
     /// Iterate over the cached tracker counts for one swarm of a torrent registered
@@ -377,7 +406,7 @@ impl AnnounceScheduler {
         self.scrape_views(
             self.torrents
                 .get(&id)
-                .and_then(|swarms| swarms.iter().find(|swarm| swarm.kind == Some(kind))),
+                .and_then(|torrent| torrent.swarms.iter().find(|swarm| swarm.kind == Some(kind))),
         )
     }
 
@@ -443,7 +472,7 @@ impl AnnounceScheduler {
                     let Some(tracker) = self
                         .torrents
                         .get_mut(&key.swarm.torrent)
-                        .and_then(|swarms| swarms.get_mut(key.swarm.index))
+                        .and_then(|torrent| torrent.swarms.get_mut(key.swarm.index))
                         .and_then(|swarm| swarm.trackers.get_mut(key.index))
                     else {
                         continue;

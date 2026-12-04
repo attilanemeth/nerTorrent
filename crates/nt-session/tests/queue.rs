@@ -676,63 +676,106 @@ async fn a_move_in_progress_defers_the_queues_decisions() {
 /// paused must wait for a fresh grant: it does not dial anyone in the meantime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resume_waits_for_a_fresh_grant_before_dialing() {
-    let fx: Vec<Fixture> = (41..=42).map(fixture).collect();
     let leech = Session::new(cfg(
         false,
         QueueConfig {
             active_downloads: 1,
+            active_limit: 1,
             ..QueueConfig::default()
         },
     ))
     .await
     .unwrap();
-    let saves: Vec<_> = fx.iter().map(|_| tempfile::tempdir().unwrap()).collect();
-    let hs: Vec<TorrentHandle> = fx
-        .iter()
-        .zip(&saves)
-        .map(|(f, d)| leech.add_torrent(meta(f), d.path()).unwrap())
-        .collect();
-    let [a, b] = [&hs[0], &hs[1]];
-    until(20, "A running, B queued", || {
-        !a.stats().queued && is_queued(&b.stats())
-    })
-    .await;
-
-    // Listeners that count the connections A makes (they never answer). Many of them, so
-    // that a wrongful burst of dials is seen even if it is cut short a moment later.
-    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut addrs = Vec::new();
-    let mut accepting = Vec::new();
-    for _ in 0..60 {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        addrs.push(listener.local_addr().unwrap());
-        let count = std::sync::Arc::clone(&accepted);
-        accepting.push(tokio::spawn(async move {
-            let mut held = Vec::new();
-            while let Ok((s, _)) = listener.accept().await {
-                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                held.push(s);
+    let [(_a_save, mut a), (_b_save, mut b)] = [41, 42].map(|n| {
+        let save = tempfile::tempdir().unwrap();
+        let torrent = leech.add_torrent(meta(&fixture(n)), save.path()).unwrap();
+        (save, torrent)
+    });
+    let downloading =
+        |s: TorrentStats, queued| s.state == TorrentState::Downloading && s.queued == queued;
+    timeout(Duration::from_secs(20), async {
+        while !downloading(a.stats(), false) || !downloading(b.stats(), true) {
+            tokio::select! {
+                changed = a.changed() => assert!(changed, "A stopped"),
+                changed = b.changed() => assert!(changed, "B stopped"),
             }
-        }));
-    }
+        }
+    })
+    .await
+    .expect("A never held the download slot with B waiting");
 
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     a.pause().await.unwrap();
-    until(10, "B takes A's slot", || !b.stats().queued).await;
-    a.add_peers(addrs).await;
+    timeout(Duration::from_secs(10), async {
+        while !downloading(b.stats(), false) {
+            assert!(b.changed().await, "B stopped");
+        }
+    })
+    .await
+    .expect("B never took the download slot");
+    a.add_peers(vec![listener.local_addr().unwrap()]).await;
     // Behind B in the queue, so that B keeps its slot when A rejoins.
     a.queue_bottom().await.unwrap();
+    assert_eq!((b.queue_position(), a.queue_position()), (Some(0), Some(1)));
     a.resume().await.unwrap();
-    // B keeps its slot (A is behind it), so A must stay held back and quiet.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let (sa, sb) = (a.stats(), b.stats());
-    assert!(is_queued(&sa), "{sa:?}");
-    assert!(!sb.queued, "{sb:?}");
-    assert_eq!(
-        accepted.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "A dialed before it had a slot: {sa:?}"
+    // The move is acknowledged after a queue step that can see the resumed state.
+    a.queue_bottom().await.unwrap();
+    assert!(
+        downloading(a.stats(), true),
+        "A was not held: {:?}",
+        a.stats()
     );
-    for t in accepting {
-        t.abort();
-    }
+    assert!(
+        downloading(b.stats(), false),
+        "B lost its slot: {:?}",
+        b.stats()
+    );
+
+    // A connection already in the TCP backlog cannot count as a dial after release.
+    let before_release = listener.accept();
+    assert!(
+        matches!(&before_release, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "A dialed before B released the slot: {before_release:?}"
+    );
+    b.pause().await.unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    timeout(Duration::from_secs(10), async {
+        while !downloading(a.stats(), false) {
+            assert!(a.changed().await, "A stopped");
+        }
+        listener.accept().await.unwrap()
+    })
+    .await
+    .expect("A never dialed after B released the download slot");
+}
+
+/// With no checking slot at all, a torrent that has existing data waits for one, while a new
+/// torrent without any data on disk has nothing to read and finishes its check regardless.
+#[tokio::test]
+async fn a_torrent_without_data_does_not_wait_for_a_checking_slot() {
+    let with_data = fixture(40);
+    let without = fixture(41);
+    let existing = tempfile::tempdir().unwrap();
+    std::fs::write(existing.path().join(&with_data.name), &with_data.bytes).unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    let session = Session::new(cfg(
+        false,
+        QueueConfig {
+            active_checking: 0,
+            ..unlimited()
+        },
+    ))
+    .await
+    .unwrap();
+    let waiting = session
+        .add_torrent(meta(&with_data), existing.path())
+        .unwrap();
+    let fresh = session.add_torrent(meta(&without), empty.path()).unwrap();
+    until(10, "the empty torrent to leave checking", || {
+        fresh.stats().state == TorrentState::Downloading
+    })
+    .await;
+    assert_eq!(fresh.stats().pieces_have, 0);
+    assert_eq!(waiting.stats().state, TorrentState::Checking);
 }

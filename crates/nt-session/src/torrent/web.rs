@@ -26,10 +26,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use super::{Actor, TorrentState};
-use crate::webseed::{self, WebCmd, WebCtx, WebEnd, WebEvent};
-
-/// Most `url-list` entries a torrent uses.
-const MAX_WEB_URLS: usize = 16;
+use crate::webseed::{self, MAX_WEB_URLS, WebCmd, WebCtx, WebEnd, WebEvent};
 
 /// The address that stands for web seed number `idx` wherever a block's sender is recorded.
 pub(super) fn synthetic_addr(idx: usize) -> SocketAddr {
@@ -133,7 +130,11 @@ impl Actor {
         if self.web.seeds.is_empty() {
             return;
         }
-        let wanted = self.shared.cfg.enable_webseeds
+        let wanted = self
+            .network
+            .as_ref()
+            .is_some_and(|n| !n.cancel.is_cancelled())
+            && self.shared.cfg.enable_webseeds
             && !self.paused
             && self.state == TorrentState::Downloading
             && !self.picker.is_complete()
@@ -179,7 +180,7 @@ impl Actor {
         }
         let built = (|| {
             let meta = Arc::clone(self.meta.as_ref()?);
-            let fetcher = self.shared.webseed_fetcher()?;
+            let fetcher = self.network.as_ref()?.webseed_fetcher(&self.shared)?;
             match TorrentPaths::from_metainfo(&meta) {
                 Ok(paths) => Some(Arc::new(WebCtx {
                     meta,
@@ -202,6 +203,13 @@ impl Actor {
     }
 
     fn web_start(&mut self, idx: usize) {
+        let Some(network) = &self.network else {
+            return;
+        };
+        let Ok(task) = network.admit_http() else {
+            return;
+        };
+        let cancel = network.cancel.clone();
         let Some(wctx) = self.web_ctx() else {
             return;
         };
@@ -211,8 +219,16 @@ impl Actor {
         let key = self.alloc_key();
         let (tx, rx) = mpsc::unbounded_channel();
         // A web seed has every piece.
-        self.picker.peer_has_all();
-        tokio::spawn(webseed::run(Arc::clone(&self.ctx), wctx, key, seed, rx));
+        self.picker.add_web_seed();
+        tokio::spawn(webseed::run(
+            task,
+            Arc::clone(&self.ctx),
+            wctx,
+            key,
+            seed,
+            rx,
+            cancel,
+        ));
         let seed = &mut self.web.seeds[idx];
         seed.task = Some(tx);
         seed.closing = false;
@@ -265,7 +281,7 @@ impl Actor {
         // Whatever the seed still owes goes back to the picker; a parole retry it owned
         // restarts from scratch.
         self.abort_key(key);
-        self.picker.peer_lost_all();
+        self.picker.remove_web_seed();
         self.web.by_key.remove(&key);
         let seed = &mut self.web.seeds[idx];
         seed.task = None;
@@ -299,6 +315,11 @@ impl Actor {
             seed.closing = true;
             let _ = tx.send(WebCmd::Close);
         }
+    }
+
+    pub(super) fn web_network_changed(&mut self) {
+        self.web_close_all();
+        self.web.ctx = None;
     }
 
     pub(super) fn web_close_all(&mut self) {

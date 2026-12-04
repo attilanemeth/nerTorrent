@@ -86,12 +86,17 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let config = Config::load(&path, required, home.as_deref())?;
     config.validate(nt_engine::default_state_dir().as_deref())?;
     config.prepare()?;
-    let live = state::load(&state::path(&config.state_dir))?
-        .unwrap_or_else(|| LiveSettings::initial(&config.engine));
-
+    let mut settings = config.engine.clone();
+    // Load the tracker policy before the engine can restore and announce torrents.
+    if let Some(live) = state::load(&state::path(&config.state_dir))? {
+        (
+            settings.announce_to_all_tiers,
+            settings.announce_to_all_trackers,
+        ) = live.tracker_announce_policy(&config.engine);
+    }
     let engine = Engine::start(EngineConfig {
         state_dir: config.state_dir.clone(),
-        settings: config.engine.clone(),
+        settings,
     })
     .map_err(|e| format!("cannot start the engine: {e}"))?;
 
@@ -101,28 +106,25 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         .thread_name("ntd-http")
         .enable_all()
         .build()?;
-    runtime.block_on(daemon(config, Arc::new(engine), live))
+    runtime.block_on(daemon(config, Arc::new(engine)))
 }
 
-async fn daemon(
-    config: Config,
-    engine: Arc<Engine>,
-    live: LiveSettings,
-) -> Result<(), Box<dyn Error>> {
-    let result = serve(&config, &engine, live).await;
+async fn daemon(config: Config, engine: Arc<Engine>) -> Result<(), Box<dyn Error>> {
+    let result = serve(&config, &engine).await;
     // Whatever happened, let every torrent write its resume data.
     engine.shutdown().await;
     tracing::info!("stopped");
     result
 }
 
-async fn serve(
-    config: &Config,
-    engine: &Arc<Engine>,
-    live: LiveSettings,
-) -> Result<(), Box<dyn Error>> {
+async fn serve(config: &Config, engine: &Arc<Engine>) -> Result<(), Box<dyn Error>> {
+    // Reload under the engine's state-directory lock in case an exiting daemon saved an edit.
+    let state_file = state::path(engine.state_dir());
+    let live = tokio::task::spawn_blocking(move || state::load(&state_file))
+        .await??
+        .unwrap_or_else(|| LiveSettings::initial(&config.engine));
     if let Err(e) = state::apply(engine, &live, &config.engine).await {
-        tracing::warn!("cannot apply the saved limits and queue settings: {e}");
+        tracing::warn!("cannot apply the saved live settings: {e}");
     }
     let listener = TcpListener::bind(config.rpc.bind)
         .await
@@ -136,7 +138,7 @@ async fn serve(
     let ctx = Context::new(
         Arc::clone(engine),
         config.engine.clone(),
-        config.state_dir.clone(),
+        engine.state_dir().to_path_buf(),
         config.download_dir.clone(),
         config.web.allowed_dirs.clone(),
         live,
@@ -147,7 +149,7 @@ async fn serve(
              addresses, localhost or in rpc.host_whitelist are served"
         );
     }
-    let rpc = Rpc::new(ctx);
+    let rpc = Rpc::new(Arc::clone(&ctx));
     if config.rpc.enabled {
         rpc.warm_torrent_cache().await;
     }
@@ -179,6 +181,7 @@ async fn serve(
     if let Some(updates) = updates {
         updates.abort();
     }
+    ctx.drain_settings_writes().await;
     result?;
     Ok(())
 }

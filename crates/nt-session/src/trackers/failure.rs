@@ -79,6 +79,25 @@ pub(super) struct FailureReporter {
 }
 
 impl FailureReporter {
+    pub(super) fn remove_issues(
+        &self,
+        issues: &watch::Sender<Issues>,
+        urls: &[std::sync::Arc<Url>],
+    ) {
+        if urls.is_empty() {
+            return;
+        }
+        let removed: Vec<_> = urls
+            .iter()
+            .map(|url| self.hasher.hash_one(url.as_ref()))
+            .collect();
+        issues.send_if_modified(|issues| {
+            let before = issues.0.len();
+            issues.0.retain(|(_, url, _), _| !removed.contains(url));
+            issues.0.len() != before
+        });
+    }
+
     pub(super) fn update_issues<'a>(
         &self,
         issues: &watch::Sender<Issues>,

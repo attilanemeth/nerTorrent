@@ -200,7 +200,23 @@ impl UdpTrackerHandle {
         endpoint: SocketAddr,
         request: AnnounceRequest,
     ) -> Result<AnnounceResponse, UdpTrackerError> {
-        self.announce_with_request_string(endpoint, "", request)
+        self.announce_with_request_string(endpoint, "", request, None)
+            .await
+    }
+
+    /// Like [Self::announce], with a receipt for the admitted command's lifetime.
+    ///
+    /// Pass an empty slot. Once the command is admitted, the slot contains a receiver
+    /// that closes after the actor releases the command, its permit and its pending send.
+    /// To cancel and wait for that boundary, first drop the announce future, then await
+    /// the receipt if present. Datagrams already admitted to the mux can still be sent.
+    pub async fn announce_with_receipt(
+        &self,
+        endpoint: SocketAddr,
+        request: AnnounceRequest,
+        receipt: &mut Option<oneshot::Receiver<()>>,
+    ) -> Result<AnnounceResponse, UdpTrackerError> {
+        self.announce_with_request_string(endpoint, "", request, Some(receipt))
             .await
     }
 
@@ -214,11 +230,34 @@ impl UdpTrackerHandle {
         url: &Url,
         request: AnnounceRequest,
     ) -> Result<AnnounceResponse, UdpTrackerError> {
+        self.announce_url(endpoint, url, request, None).await
+    }
+
+    /// Announces with BEP 41 URLData as in [Self::announce_with_url] and reports command
+    /// admission and release through a receipt as in [Self::announce_with_receipt].
+    pub async fn announce_with_url_and_receipt(
+        &self,
+        endpoint: SocketAddr,
+        url: &Url,
+        request: AnnounceRequest,
+        receipt: &mut Option<oneshot::Receiver<()>>,
+    ) -> Result<AnnounceResponse, UdpTrackerError> {
+        self.announce_url(endpoint, url, request, Some(receipt))
+            .await
+    }
+
+    async fn announce_url(
+        &self,
+        endpoint: SocketAddr,
+        url: &Url,
+        request: AnnounceRequest,
+        receipt: Option<&mut Option<oneshot::Receiver<()>>>,
+    ) -> Result<AnnounceResponse, UdpTrackerError> {
         if url.scheme() != "udp" {
             return Err(TrackerError::UnsupportedScheme(url.scheme().to_owned()).into());
         }
         let request_string = announce_request_string(url)?;
-        self.announce_with_request_string(endpoint, &request_string, request)
+        self.announce_with_request_string(endpoint, &request_string, request, receipt)
             .await
     }
 
@@ -227,6 +266,7 @@ impl UdpTrackerHandle {
         endpoint: SocketAddr,
         request_string: &str,
         mut request: AnnounceRequest,
+        receipt: Option<&mut Option<oneshot::Receiver<()>>>,
     ) -> Result<AnnounceResponse, UdpTrackerError> {
         announce_packet_len(request_string.len(), endpoint.is_ipv6())?;
         // HTTP-only and unbounded. Never retain it in the command queue.
@@ -238,6 +278,7 @@ impl UdpTrackerHandle {
                     request,
                     request_string: request_string.into(),
                 },
+                receipt,
             )
             .await?
         {
@@ -258,7 +299,7 @@ impl UdpTrackerHandle {
         for batch in hashes.chunks(scrape_batch_size(endpoint.is_ipv6())) {
             let wire_hashes = batch.iter().map(InfoHash::wire_id).collect();
             let entries = self
-                .exchange(endpoint, Operation::Scrape(wire_hashes))
+                .exchange(endpoint, Operation::Scrape(wire_hashes), None)
                 .await?
                 .into_scrape_entries(batch.len())?;
             result.extend(batch.iter().copied().zip(entries));
@@ -270,6 +311,7 @@ impl UdpTrackerHandle {
         &self,
         endpoint: SocketAddr,
         operation: Operation,
+        receipt: Option<&mut Option<oneshot::Receiver<()>>>,
     ) -> Result<UdpResponse, UdpTrackerError> {
         if self.commands.is_closed() {
             return Err(UdpTrackerError::Closed);
@@ -282,17 +324,27 @@ impl UdpTrackerHandle {
             .try_acquire_owned()
             .map_err(|_| UdpTrackerError::Busy)?;
         let (reply, result) = oneshot::channel();
+        let (lifetime, receipt) = if let Some(receipt) = receipt {
+            let (sender, receiver) = oneshot::channel();
+            (Some(sender), Some((receipt, receiver)))
+        } else {
+            (None, None)
+        };
         self.commands
             .try_send(Command {
                 endpoint,
                 operation,
                 reply,
                 _slot: slot,
+                _lifetime: lifetime,
             })
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => UdpTrackerError::Busy,
                 mpsc::error::TrySendError::Closed(_) => UdpTrackerError::Closed,
             })?;
+        if let Some((receipt, receiver)) = receipt {
+            *receipt = Some(receiver);
+        }
         result.await.map_err(|_| UdpTrackerError::Closed)?
     }
 }
@@ -302,12 +354,15 @@ struct Command {
     operation: Operation,
     reply: oneshot::Sender<Result<UdpResponse, UdpTrackerError>>,
     _slot: OwnedSemaphorePermit,
+    // Drop last, after releasing the command's slot.
+    _lifetime: Option<oneshot::Sender<()>>,
 }
 
 impl Command {
     fn finish(self, result: Result<UdpResponse, UdpTrackerError>) {
         // The caller may immediately submit another request after waking.
         drop(self._slot);
+        drop(self._lifetime);
         let _ = self.reply.send(result);
     }
 }

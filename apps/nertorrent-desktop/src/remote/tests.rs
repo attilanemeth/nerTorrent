@@ -1,11 +1,129 @@
-use nt_engine::{EngineConfig, EngineSettings};
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use nt_engine::{EngineConfig, EngineSettings, ProxyKind, ProxySettings};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::time::{Duration, timeout};
 
 use super::*;
-use crate::settings;
+use crate::{drain_services, finish_shutdown, settings};
+
+fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    future.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+fn fake_listener(server: &RemoteServer, events: &Arc<Mutex<Vec<&'static str>>>) {
+    let (stop, stopped) = oneshot::channel();
+    let events = Arc::clone(events);
+    let task = tokio::spawn(async move {
+        stopped.await.expect("listener stop signal");
+        lock(&events).push("remote stopped");
+        Ok(())
+    });
+    lock(&server.runtime).running = Some(Running {
+        task,
+        stop,
+        port: 1,
+    });
+}
+
+async fn installer_and_exit_share_shutdown(installer_first: bool) {
+    let server = RemoteServer::default();
+    let edits = Semaphore::new(1);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    fake_listener(&server, &events);
+
+    let engine = Mutex::new(Some(()));
+    let (taken, taking_engine) = oneshot::channel();
+    let (release, drain) = oneshot::channel();
+    let mut first = pin!(drain_services(&server, &edits, async {
+        lock(&engine).take().expect("take engine once");
+        taken.send(()).expect("signal engine taken");
+        drain.await.expect("release engine drain");
+        lock(&events).push("engine drain completed");
+    }));
+    tokio::select! {
+        _ = &mut first => panic!("shutdown finished before the engine drain"),
+        result = taking_engine => result.expect("engine taken before completion"),
+    }
+
+    let mut second = pin!(async {
+        if let Some(operation) = drain_services(&server, &edits, async {
+            panic!("second caller must not drain services");
+        })
+        .await
+        {
+            finish_shutdown(&server, operation, || panic!("log joined twice"));
+        }
+        if !installer_first {
+            lock(&events).push("installer launched");
+        }
+    });
+    let mut restart = pin!(async {
+        let _operation = server.operation().await?;
+        lock(&events).push("engine restarted");
+        Ok::<(), String>(())
+    });
+    assert!(poll_once(first.as_mut()).is_pending());
+    assert!(poll_once(second.as_mut()).is_pending());
+    assert!(poll_once(restart.as_mut()).is_pending());
+    assert_eq!(*lock(&events), ["remote stopped"]);
+    assert!(lock(&engine).is_none());
+    assert_eq!(
+        edits.try_acquire().unwrap_err(),
+        tokio::sync::TryAcquireError::Closed
+    );
+
+    release.send(()).expect("release engine drain");
+    let operation = first.await.expect("first caller owns shutdown");
+    finish_shutdown(&server, operation, || {
+        assert!(poll_once(second.as_mut()).is_pending());
+        assert!(poll_once(restart.as_mut()).is_pending());
+        lock(&events).push("log joined");
+    });
+    if installer_first {
+        lock(&events).push("installer launched");
+    }
+    assert!(poll_once(second.as_mut()).is_ready());
+    assert!(matches!(poll_once(restart.as_mut()), Poll::Ready(Err(_))));
+    assert_eq!(
+        *lock(&events),
+        [
+            "remote stopped",
+            "engine drain completed",
+            "log joined",
+            "installer launched",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn installer_finishes_shutdown_before_launch_when_it_arrives_first() {
+    installer_and_exit_share_shutdown(true).await;
+}
+
+#[tokio::test]
+async fn installer_waits_for_exit_to_finish_shutdown_and_rejects_queued_restart() {
+    installer_and_exit_share_shutdown(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_stops_listener_and_log_even_without_an_engine() {
+    let server = RemoteServer::default();
+    let edits = Semaphore::new(1);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    fake_listener(&server, &events);
+
+    let operation = drain_services(&server, &edits, async {})
+        .await
+        .expect("shutdown owns the operation");
+    finish_shutdown(&server, operation, || lock(&events).push("log joined"));
+    assert_eq!(*lock(&events), ["remote stopped", "log joined"]);
+    assert!(!server.is_running());
+    assert!(server.operation().await.is_err());
+}
 
 fn update_json() -> Value {
     json!({
@@ -99,9 +217,16 @@ fn session_settings_use_web_units_and_preserve_native_precision() {
     assert_eq!(web.seed_ratio_limit, Some(1.25));
     assert_eq!(web.idle_seeding_limit, Some(4));
     assert_eq!(web.allowed_dirs, Some(vec![dir.path().to_owned()]));
+    assert_eq!(web.network_interface_editable, Some(true));
     update_session(&mut settings, web).unwrap();
     assert_eq!(settings.app.limits.download_kib, Some(1000));
     assert_eq!(settings.app.seeding.seed_time_secs, Some(251));
+    assert!(
+        serde_json::to_value(&settings)
+            .unwrap()
+            .get("implicit_remote_root")
+            .is_none()
+    );
 
     update_session(
         &mut settings,
@@ -132,10 +257,14 @@ fn offline_engine(dir: &Path) -> Arc<Engine> {
         Engine::start(EngineConfig {
             state_dir: dir.join("state"),
             settings: EngineSettings {
-                listen_port: 0,
-                enable_dht: false,
-                enable_lsd: false,
-                enable_portmap: false,
+                // Force-proxy mode disables engine sockets. The empty test session never dials.
+                proxy: ProxySettings {
+                    kind: ProxyKind::Http,
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    force_proxy: true,
+                    ..ProxySettings::default()
+                },
                 enable_trackers: false,
                 worker_threads: Some(2),
                 ..EngineSettings::default()
@@ -173,7 +302,7 @@ async fn starts_reports_bind_failure_restarts_and_releases_ports() {
     config.port = 0;
     let settings = Arc::new(SettingsStore::new(
         dir.path().join("settings.json"),
-        SavedSettings::default(),
+        Ok(SavedSettings::default()),
     ));
     let (toasts, _) = broadcast::channel(TOAST_CAPACITY);
     let server = RemoteServer::default();
@@ -185,7 +314,7 @@ async fn starts_reports_bind_failure_restarts_and_releases_ports() {
     };
     restart(config.clone()).await;
     let status = server.status(&config).await;
-    assert!(status.running);
+    assert!(status.running, "{:?}", status.error);
     assert!(status.error.is_none());
     let first_port = active_port(&lock(&server.runtime)).unwrap();
     let status = serde_json::to_value(status).unwrap();
@@ -250,10 +379,11 @@ async fn host_checks_paths_and_persists_live_updates() {
     let dir = tempfile::tempdir().unwrap();
     let engine = offline_engine(dir.path());
     let path = dir.path().join("settings.json");
+    let root = dir.path().join("downloads");
     let mut initial = SavedSettings::default();
-    initial.app.download_dir = dir.path().join("downloads");
-    let download_dir = initial.app.download_dir.join("subdir");
-    let store = Arc::new(SettingsStore::new(path.clone(), initial));
+    initial.app.download_dir = root.clone();
+    let download_dir = root.join("inbox");
+    let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
         engine: Arc::clone(&engine),
         settings: store,
@@ -269,19 +399,90 @@ async fn host_checks_paths_and_persists_live_updates() {
         speed_limit_down: Some(1024),
         idle_seeding_limit_enabled: Some(true),
         idle_seeding_limit: Some(7),
+        announce_to_all_tiers: Some(false),
+        announce_to_all_trackers: Some(true),
         ..SessionSettings::default()
     })
     .await
     .unwrap();
     assert!(download_dir.is_dir());
-    let saved = settings::load(&path);
+    let saved = settings::load(&path).unwrap();
     assert_eq!(saved.app.download_dir, download_dir);
     assert_eq!(saved.app.limits.download_kib, Some(1000));
     assert_eq!(saved.app.seeding.seed_time_secs, Some(420));
+    assert!(!saved.app.engine.announce_to_all_tiers);
+    assert!(saved.app.engine.announce_to_all_trackers);
+    let tracker_settings = host.get_session_settings();
+    assert_eq!(tracker_settings.announce_to_all_tiers, Some(false));
+    assert_eq!(tracker_settings.announce_to_all_trackers, Some(true));
+
+    let reloaded_host = DesktopHost {
+        engine: Arc::clone(&engine),
+        settings: Arc::new(SettingsStore::new(path, Ok(saved))),
+    };
+    let sibling = root.join("other");
+    let canonical_root = root.canonicalize().unwrap();
+    for (state, host) in [("live", host), ("reloaded", reloaded_host)] {
+        let reported = host.get_session_settings();
+        assert_eq!(reported.download_dir, Some(download_dir.clone()), "{state}");
+        assert_eq!(reported.allowed_dirs, Some(vec![root.clone()]), "{state}");
+        assert_eq!(
+            host.check_save_path(&sibling).unwrap().scope.allowed_root,
+            canonical_root,
+            "{state}"
+        );
+        assert!(host.check_save_path(dir.path()).is_err(), "{state}");
+    }
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_download_dir_link_cannot_extend_the_allowed_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = offline_engine(dir.path());
+    let path = dir.path().join("settings.json");
+    let root = dir.path().join("downloads");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let mut initial = SavedSettings::default();
+    initial.app.download_dir = root.clone();
+    let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
+    let host = DesktopHost {
+        engine: Arc::clone(&engine),
+        settings: Arc::clone(&store),
+    };
+    let inbox = root.join("inbox");
+    host.set_session_settings(SessionSettings {
+        download_dir: Some(inbox.clone()),
+        ..SessionSettings::default()
+    })
+    .await
+    .unwrap();
+    let saved = std::fs::read(&path).unwrap();
+    let snapshot = store.snapshot();
+
+    std::fs::remove_dir(&inbox).unwrap();
+    std::os::unix::fs::symlink(&outside, &inbox).unwrap();
+    let destination = inbox.join("new");
+    let expected_error = ntweb::paths::PathError::OutsideAllowedDirs.to_string();
     assert_eq!(
-        host.get_session_settings().allowed_dirs,
-        Some(vec![download_dir])
+        host.check_save_path(&destination).unwrap_err(),
+        expected_error
     );
+    assert_eq!(
+        host.set_session_settings(SessionSettings {
+            download_dir: Some(destination),
+            ..SessionSettings::default()
+        })
+        .await
+        .unwrap_err(),
+        expected_error
+    );
+    assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    assert_eq!(store.snapshot(), snapshot);
     engine.shutdown().await;
 }
 
@@ -290,10 +491,11 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
     let dir = tempfile::tempdir().unwrap();
     let engine = offline_engine(dir.path());
     let path = dir.path().join("settings.json");
+    let root = dir.path().join("downloads");
     let mut initial = SavedSettings::default();
-    initial.app.download_dir = dir.path().join("downloads");
-    let download_dir = initial.app.download_dir.join("remote");
-    let store = Arc::new(SettingsStore::new(path.clone(), initial));
+    initial.app.download_dir = root.clone();
+    let download_dir = root.join("remote");
+    let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
         engine: Arc::clone(&engine),
         settings: Arc::clone(&store),
@@ -324,7 +526,10 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
             .unwrap(),
         None
     );
-    let saved = crate::settings::load(&path).app;
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.allowed_dirs(), std::slice::from_ref(&root));
+    assert_eq!(host.get_session_settings().allowed_dirs, Some(vec![root]));
+    let saved = saved.app;
     assert!(saved.start_paused);
     assert_eq!(saved.download_dir, download_dir);
     assert_eq!(saved.limits.download_kib, Some(1000));
@@ -333,6 +538,80 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
     assert_eq!(saved.queue.active_checking, 4);
     assert_eq!(saved.seeding.seed_time_secs, Some(420));
     assert_eq!(saved.seeding.ratio_milli, Some(1900));
+
+    let baseline = store.app();
+    let mut draft = baseline.clone();
+    let local_root = dir.path().join("local");
+    std::fs::create_dir(&local_root).unwrap();
+    draft.download_dir = local_root.clone();
+    assert_eq!(
+        store.update_app(|| None, baseline, draft).await.unwrap(),
+        None
+    );
+    let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.app.download_dir, local_root);
+    assert_eq!(saved.allowed_dirs(), std::slice::from_ref(&local_root));
+    assert_eq!(
+        host.check_save_path(&local_root)
+            .unwrap()
+            .scope
+            .allowed_root,
+        local_root.canonicalize().unwrap()
+    );
+    assert!(host.check_save_path(&download_dir).is_err());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn clearing_explicit_allowed_dirs_restores_the_original_desktop_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = offline_engine(dir.path());
+    let path = dir.path().join("settings.json");
+    let root = dir.path().join("desktop");
+    let explicit = dir.path().join("shared");
+    let mut initial = SavedSettings::default();
+    initial.app.download_dir = root.clone();
+    initial.remote_access.allowed_dirs = vec![explicit.clone()];
+    let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
+    let host = DesktopHost {
+        engine: Arc::clone(&engine),
+        settings: Arc::clone(&store),
+    };
+
+    for name in ["first", "second"] {
+        let download_dir = explicit.join(name);
+        host.set_session_settings(SessionSettings {
+            download_dir: Some(download_dir.clone()),
+            ..SessionSettings::default()
+        })
+        .await
+        .unwrap();
+        let reported = host.get_session_settings();
+        assert_eq!(reported.download_dir, Some(download_dir));
+        assert_eq!(reported.allowed_dirs, Some(vec![explicit.clone()]));
+        assert!(host.check_save_path(&root).is_err());
+    }
+
+    let mut local_update = update_json();
+    local_update["enabled"] = json!(false);
+    store
+        .update_live(
+            || None,
+            move |next| {
+                next.remote_access = update(local_update).apply(&next.remote_access)?;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    let saved = settings::load(&path).unwrap();
+    assert!(saved.remote_access.allowed_dirs.is_empty());
+    assert_eq!(saved.allowed_dirs(), std::slice::from_ref(&root));
+    let reported = host.get_session_settings();
+    assert_eq!(reported.allowed_dirs, Some(vec![root.clone()]));
+    assert_eq!(reported.download_dir, Some(explicit.join("second")));
+    assert!(host.check_save_path(&root).is_ok());
+    assert!(host.check_save_path(&explicit.join("second")).is_err());
     engine.shutdown().await;
 }
 
@@ -344,11 +623,14 @@ fn desktop_draft_merges_individual_fields_into_current_web_settings() {
     let baseline = current.app.clone();
     let mut draft = baseline.clone();
     draft.seeding.ratio_milli = Some(1800);
+    draft.engine.listen_port = 51413;
+    let binding = nt_engine::NetworkInterface::Interface("wg0".into());
     let remote_folder = dir.path().join("remote");
     update_session(
         &mut current,
         SessionSettings {
             download_dir: Some(remote_folder.clone()),
+            network_interface: Some(binding.clone()),
             speed_limit_down: Some(1024),
             speed_limit_down_enabled: Some(true),
             download_queue_size: Some(8),
@@ -361,6 +643,8 @@ fn desktop_draft_merges_individual_fields_into_current_web_settings() {
 
     current.app.apply_edits(&baseline, draft);
     assert_eq!(current.app.download_dir, remote_folder);
+    assert_eq!(current.app.engine.listen_port, 51413);
+    assert_eq!(current.app.engine.network_interface, binding);
     assert_eq!(current.app.limits.download_kib, Some(1000));
     assert_eq!(current.app.queue.active_downloads, 8);
     assert_eq!(current.app.seeding.seed_time_secs, Some(420));

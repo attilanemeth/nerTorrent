@@ -258,6 +258,10 @@ pub(super) enum PeerPieces {
 }
 
 impl Streaming {
+    pub(super) fn scheduler(&self) -> &DeadlineScheduler {
+        &self.sched
+    }
+
     fn new(ctx: &super::TorrentCtx, now: Instant) -> Self {
         let nominal = u64::from(ctx.num_pieces) * u64::from(ctx.piece_length);
         Self {
@@ -454,6 +458,7 @@ impl Actor {
     }
 
     fn set_sequential(&mut self, on: bool) {
+        self.sequential_decided = true;
         if self.sequential != on {
             self.sequential = on;
             self.picker.set_sequential(on);
@@ -496,9 +501,9 @@ impl Actor {
             return Err(StreamError::BadRange);
         }
         let len = len.min(file_len - offset).min(MAX_WINDOW_BYTES);
-        if self.paused {
-            // Nothing can arrive now: deadlines taken from the clock would age in the dark and
-            // be spent on resume. Keep the request and schedule it when the torrent runs.
+        if self.paused || self.state == TorrentState::Checking {
+            // Checking and queue holds can outlast the playback deadlines. Keep the
+            // request and start its clock when the torrent can transfer data.
             self.deferred_window = Some(Window {
                 file,
                 offset,
@@ -765,7 +770,9 @@ impl Actor {
     pub(super) fn stream_poll_at(&self) -> Option<Instant> {
         self.stream
             .as_ref()
-            .filter(|st| self.state == TorrentState::Downloading && !st.scheduled.is_empty())
+            .filter(|st| {
+                !self.paused && self.state == TorrentState::Downloading && !st.scheduled.is_empty()
+            })
             .map(|st| st.next_poll)
     }
 
@@ -792,15 +799,18 @@ impl Actor {
         }
     }
 
-    pub(super) fn stream_tick(&mut self, now: Instant) {
+    /// Start deferred deadlines before peers can request blocks after a check or pause.
+    pub(super) fn activate_deferred_window(&mut self) {
         if !self.paused
+            && self.state != TorrentState::Checking
             && let Some(w) = self.deferred_window.take()
+            && let Err(e) = self.set_streaming_range(w.file, w.offset, w.len, w.bytes_per_sec)
         {
-            // Activation: the deadlines start now.
-            if let Err(e) = self.set_streaming_range(w.file, w.offset, w.len, w.bytes_per_sec) {
-                debug!(error = %e, "deferred streaming window dropped");
-            }
+            debug!(error = %e, "deferred streaming window dropped");
         }
+    }
+
+    pub(super) fn stream_tick(&mut self, now: Instant) {
         if let Some(mut st) = self.stream.take() {
             st.poll_missed(now);
             self.grow_stream_window(&mut st, now);
@@ -857,9 +867,11 @@ impl Actor {
     /// Starts the reads of every waiting range whose pieces are verified and whose bytes the
     /// store buffer admits; drops ranges whose caller went away.
     pub(super) fn pump_readers(&mut self) {
-        // A storage move is under way: the files are about to change place, so no new read
-        // starts. The calls keep waiting and are served from the new storage afterwards.
-        if self.readers.is_empty() || self.mv.is_some() {
+        // Wait for storage to settle after a move or prepared removal. While storage is
+        // lost, answer with an error without submitting any read.
+        let storage_lost = self.storage_lost.is_some();
+        if self.readers.is_empty() || self.removal.is_some() || (self.mv.is_some() && !storage_lost)
+        {
             return;
         }
         let waiting = std::mem::take(&mut self.readers);
@@ -867,10 +879,10 @@ impl Actor {
             if r.reply.is_closed() {
                 continue;
             }
-            if !r.pieces.clone().all(|p| self.picker.have(PieceIndex(p))) {
+            if storage_lost || !r.pieces.clone().all(|p| self.picker.have(PieceIndex(p))) {
                 // Missing pieces that will never be downloaded (the selection changed) or a
                 // torrent that cannot continue: answer now instead of waiting forever.
-                if self.state == TorrentState::Error {
+                if storage_lost || self.state == TorrentState::Error {
                     let _ = r.reply.send(Err(StreamError::Io(
                         "the torrent stopped with an error".into(),
                     )));
@@ -916,6 +928,11 @@ impl Actor {
                 offset: off,
                 len: take,
                 on_done: Box::new(move |res| {
+                    if let Err(e) = &res
+                        && crate::fdlimit::storage_unavailable(e)
+                    {
+                        let _ = io.send(IoEvent::StorageUnavailable(e.to_string()));
+                    }
                     let _ = tx.send((index, res));
                     let _ = io.send(IoEvent::RangeReadDone);
                 }),
@@ -967,7 +984,86 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::torrent::tests::{actor_with_metainfo, session_config};
+    use nt_bencode::OwnedValue;
     use nt_core::Bitfield;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checking_magnet_keeps_its_window_until_the_download_grant() {
+        assert_window_on_download_grant(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_download_activates_its_window_on_the_grant() {
+        assert_window_on_download_grant(false).await;
+    }
+
+    async fn assert_window_on_download_grant(magnet: bool) {
+        let session = crate::Session::new(session_config())
+            .await
+            .expect("session without listeners");
+        let dir = tempfile::tempdir().expect("save directory");
+        let piece_len = u64::from(BLOCK_SIZE);
+        let info = OwnedValue::dict()
+            .with("name", "movie")
+            .with("length", i64::from(BLOCK_SIZE) * 4)
+            .with("piece length", i64::from(BLOCK_SIZE))
+            .with("pieces", vec![0_u8; 20 * 4]);
+        let bytes = OwnedValue::dict().with("info", info).to_bytes();
+        let meta = Arc::new(nt_metainfo::Metainfo::from_bytes(&bytes).expect("test metainfo"));
+        let (mut actor, _rx, _io, stats) = actor_with_metainfo(&session, dir.path(), meta);
+        if magnet {
+            // Model a magnet with installed metadata and an active checking grant.
+            actor.slot_pending = false;
+            actor.upgrade_peers = true;
+            actor.set_queued(false);
+            assert_eq!(actor.state, TorrentState::Checking);
+            assert!(!actor.paused);
+        } else {
+            actor.finish_check();
+            assert_eq!(actor.state, TorrentState::Downloading);
+            assert!(actor.queued && actor.paused);
+        }
+
+        actor
+            .set_streaming_range(0, piece_len, 2 * piece_len, piece_len)
+            .expect("streaming request");
+        assert!(stats.borrow().streaming);
+        if magnet {
+            actor.finish_check();
+            assert_eq!(actor.state, TorrentState::Downloading);
+            assert!(actor.queued && actor.paused);
+            assert!(stats.borrow().streaming, "the check discarded the window");
+        }
+        assert!(actor.stream.is_none(), "deadlines started before the grant");
+        tokio::time::advance(Duration::from_secs(10)).await;
+
+        let granted_at = crate::torrent::maintenance::now();
+        let (reply, ack) = oneshot::channel();
+        actor
+            .on_msg(crate::torrent::TorrentMsg::Control(
+                crate::torrent::Ctl::Queue {
+                    held: false,
+                    generation: actor.queue_generation,
+                },
+                reply,
+            ))
+            .await;
+        ack.await.expect("download grant acknowledged");
+        assert!(!actor.queued && !actor.paused);
+        let stream = actor.stream.as_mut().expect("window active on grant");
+        assert_eq!(stream.scheduled, [1, 2].into());
+        let after_window = granted_at + Duration::from_secs(2);
+        for (piece, delay) in [(1, 0), (2, 1)] {
+            let missed = stream
+                .sched
+                .poll_missed_deadline(after_window)
+                .expect("streaming deadline");
+            assert_eq!(missed.piece, PieceIndex(piece));
+            assert_eq!(missed.deadline, granted_at + Duration::from_secs(delay));
+        }
+        assert_eq!(stream.sched.poll_missed_deadline(after_window), None);
+    }
 
     #[test]
     fn latency_estimate_uses_the_first_sample_and_smooths_at_one_eighth() {

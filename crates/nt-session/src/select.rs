@@ -18,8 +18,8 @@
 //!   of a diverted file (a piece that was in flight when the file was skipped, so it can only
 //!   be a leftover) creates the file the same way: the real file then exists and the file is
 //!   no longer diverted.
-//! * A skipped file that already exists on disk is never diverted: it keeps serving reads and
-//!   writes like any other file, skipping only stops new requests for its pieces.
+//! * A skipped file that already exists on disk keeps serving reads and writes. Writes
+//!   extend it only as far as the written bytes, regardless of the preallocation mode.
 //! * Only wanted zero-length files are created. A zero-length file is created when
 //!   unskipped, with no need for the parts store.
 //!
@@ -27,7 +27,7 @@
 //! never an async worker); [`Selection::apply`] takes the write lock, so a divert or merge is
 //! atomic with respect to reads and writes. Nothing here holds a lock across an `.await`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -124,6 +124,32 @@ pub(crate) fn byte_priority(b: u8) -> Priority {
     }
 }
 
+pub(crate) fn saved_priorities(layout: &StorageLayout, bytes: &[u8]) -> Option<Vec<Priority>> {
+    (bytes.len() == layout.files().len())
+        .then(|| bytes.iter().copied().map(byte_priority).collect())
+}
+
+/// Applies the sparse add overrides on top of BEP 53, then maps to the storage layout.
+pub(crate) fn add_priorities(
+    meta: &Metainfo,
+    layout: &StorageLayout,
+    select_only: Option<Vec<Priority>>,
+    overrides: &[(usize, Priority)],
+) -> Option<Vec<Priority>> {
+    if select_only.is_none() && overrides.is_empty() {
+        return None;
+    }
+    let mut by_meta = select_only.unwrap_or_else(|| vec![Priority::Normal; meta.files.len()]);
+    for &(index, priority) in overrides {
+        *by_meta.get_mut(index)? = priority;
+    }
+    let mut priorities = vec![Priority::Normal; layout.files().len()];
+    for (index, priority) in meta_to_layout(meta, layout).into_iter().zip(by_meta) {
+        priorities[index] = priority;
+    }
+    Some(priorities)
+}
+
 /// Shared selection state of one torrent: which files are skipped and which are diverted.
 pub(crate) struct Selection {
     inner: Arc<BoundFileStorage>,
@@ -131,9 +157,19 @@ pub(crate) struct Selection {
     parts: Mutex<Option<Parts>>,
     /// `<state_dir>/parts` and the file stem, or `None` for in-memory parts.
     parts_at: Option<(PathBuf, String)>,
-    /// Test seam: the next sync of merged files fails.
+    /// Test seams for payload errors during a selection change.
     #[cfg(test)]
-    fail_sync: std::sync::atomic::AtomicBool,
+    fail_stat: Mutex<Option<io::Error>>,
+    #[cfg(test)]
+    fail_sync: Mutex<Option<io::Error>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ApplyError {
+    #[error("{0}")]
+    Payload(io::Error),
+    #[error("{0}")]
+    Parts(io::Error),
 }
 
 impl std::fmt::Debug for Selection {
@@ -148,9 +184,10 @@ struct State {
     /// Per layout file: skipped and absent from disk; its boundary bytes are in the parts.
     diverted: Vec<bool>,
     ndiverted: usize,
-    /// A merge wrote boundary bytes into real files that are not yet synced; the parts store
-    /// is the only durable copy until they are.
-    unsynced: bool,
+    /// Files whose merged boundary bytes have yet to be synced.
+    unsynced_merges: BTreeSet<usize>,
+    /// A new binding must rewrite these bytes before its flush can make them durable.
+    replay_merges: bool,
 }
 
 impl Selection {
@@ -165,18 +202,21 @@ impl Selection {
                 skipped: vec![false; n],
                 diverted: vec![false; n],
                 ndiverted: 0,
-                unsynced: false,
+                unsynced_merges: BTreeSet::new(),
+                replay_merges: false,
             }),
             parts: Mutex::new(None),
             parts_at,
             #[cfg(test)]
-            fail_sync: std::sync::atomic::AtomicBool::new(false),
+            fail_stat: Mutex::new(None),
+            #[cfg(test)]
+            fail_sync: Mutex::new(None),
         })
     }
 
-    /// A selection over `inner` (the same files after a move) that takes over this one's
-    /// skipped and diverted sets and its parts store. Call it while no I/O is running; `self`
-    /// must not be used afterwards.
+    /// A selection over `inner` (after a move or recovery) that takes over the selection
+    /// state, unsynced merges and parts store. Call it while no I/O is running. Use the
+    /// returned selection for subsequent I/O.
     pub(crate) fn rebind(&self, inner: Arc<BoundFileStorage>) -> Arc<Self> {
         let st = self.read();
         let parts = self
@@ -190,18 +230,25 @@ impl Selection {
                 skipped: st.skipped.clone(),
                 diverted: st.diverted.clone(),
                 ndiverted: st.ndiverted,
-                unsynced: st.unsynced,
+                unsynced_merges: st.unsynced_merges.clone(),
+                replay_merges: !st.unsynced_merges.is_empty(),
             }),
             parts: Mutex::new(parts),
             parts_at: self.parts_at.clone(),
             #[cfg(test)]
-            fail_sync: std::sync::atomic::AtomicBool::new(false),
+            fail_stat: Mutex::new(None),
+            #[cfg(test)]
+            fail_sync: Mutex::new(None),
         })
     }
 
     /// The selective storage over this selection.
     pub(crate) fn storage(self: &Arc<Self>) -> Arc<SelectiveStorage> {
         Arc::new(SelectiveStorage::new(Arc::clone(self)))
+    }
+
+    pub(crate) fn needs_merge_replay(&self) -> bool {
+        self.read().replay_merges
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {
@@ -235,8 +282,14 @@ impl Selection {
     ///
     /// # Errors
     /// I/O errors while inspecting a file, reading the parts or writing the real file.
-    pub(crate) fn apply(&self, skipped: &[bool]) -> io::Result<()> {
+    pub(crate) fn apply(&self, skipped: &[bool]) -> Result<(), ApplyError> {
         let mut st = self.write();
+        if st.replay_merges {
+            for &file in &st.unsynced_merges {
+                self.copy_boundaries(file)?;
+            }
+            st.replay_merges = false;
+        }
         let layout = self.inner.layout();
         for (i, f) in layout.files().iter().enumerate() {
             let now = skipped.get(i).copied().unwrap_or(false);
@@ -247,10 +300,26 @@ impl Selection {
             }
             if f.length == 0 {
                 if was && !now {
-                    self.inner.create_empty_file(i)?;
+                    self.inner
+                        .create_empty_file(i)
+                        .map_err(ApplyError::Payload)?;
                 }
             } else if now && !was {
-                if self.inner.file_stat(i)?.is_none() {
+                #[cfg(test)]
+                if let Some(error) = self
+                    .fail_stat
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    return Err(ApplyError::Payload(error));
+                }
+                if self
+                    .inner
+                    .file_stat(i)
+                    .map_err(ApplyError::Payload)?
+                    .is_none()
+                {
                     st.diverted[i] = true;
                     st.ndiverted += 1;
                 }
@@ -259,28 +328,44 @@ impl Selection {
             }
             st.skipped[i] = now;
         }
-        self.finish_merges(&mut st)
+        self.finish_merges(&mut st).map_err(ApplyError::Payload)
     }
 
-    /// With no diverted file left, syncs the real files the merges wrote and only then drops
-    /// the parts store: until the sync succeeded, the store holds the only durable copy of
-    /// the boundary bytes, so it stays (and the sync is retried) if the sync fails.
+    #[cfg(test)]
+    pub(crate) fn fail_next_selection_stat(&self, error: io::Error) {
+        *self
+            .fail_stat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_merge_sync(&self, error: io::Error) {
+        *self
+            .fail_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    /// Sync each batch before later writes can replace its boundary bytes. Drop the parts
+    /// store only once all merges are durable and no file still uses it.
     fn finish_merges(&self, st: &mut State) -> io::Result<()> {
-        if st.ndiverted != 0 {
-            return Ok(());
-        }
-        if st.unsynced {
+        if !st.unsynced_merges.is_empty() {
             #[cfg(test)]
-            if self
+            if let Some(error) = self
                 .fail_sync
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
             {
-                return Err(io::Error::other("injected sync failure"));
+                return Err(error);
             }
             self.inner.flush()?;
-            st.unsynced = false;
+            st.unsynced_merges.clear();
         }
-        self.drop_parts();
+        if st.ndiverted == 0 {
+            self.drop_parts();
+        }
         Ok(())
     }
 
@@ -290,16 +375,33 @@ impl Selection {
         self.read().ndiverted
     }
 
+    /// Layout files whose reads come from the retained parts store.
+    pub(crate) fn diverted_files(&self) -> Option<Vec<bool>> {
+        let st = self.read();
+        (st.ndiverted != 0).then(|| st.diverted.clone())
+    }
+
     /// Copies the parts of diverted file `file` into the real file and ends the diversion.
-    fn merge(&self, st: &mut State, file: usize) -> io::Result<()> {
+    fn merge(&self, st: &mut State, file: usize) -> Result<(), ApplyError> {
         if !st.diverted[file] {
             return Ok(());
         }
+        if self.copy_boundaries(file)? {
+            st.unsynced_merges.insert(file);
+        }
+        st.diverted[file] = false;
+        st.ndiverted -= 1;
+        Ok(())
+    }
+
+    /// Returns whether any boundary bytes were written.
+    fn copy_boundaries(&self, file: usize) -> Result<bool, ApplyError> {
         let layout = self.inner.layout();
         let pl = u64::from(layout.piece_length());
         let start: u64 = layout.files()[..file].iter().map(|f| f.length).sum();
         let end = start + layout.files()[file].length;
         let (first, last) = (start / pl, (end - 1) / pl);
+        let mut copied = false;
         for piece in [first, last] {
             let p_start = piece * pl;
             let a = start.max(p_start);
@@ -310,23 +412,24 @@ impl Selection {
             // Offsets and lengths are inside one piece, so they fit `u32`.
             let (off, len) = ((a - p_start) as u32, (b - a) as usize);
             let mut buf = vec![0; len];
-            let found = self.with_parts(|p| match p.read(piece as u32, off, &mut buf) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(e),
-            })?;
+            let found = self
+                .with_parts(|p| match p.read(piece as u32, off, &mut buf) {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(e),
+                })
+                .map_err(ApplyError::Parts)?;
             if found {
                 self.inner
-                    .write(PieceIndex(piece as u32), off, &[Bytes::from(buf)])?;
+                    .write(PieceIndex(piece as u32), off, &[Bytes::from(buf)])
+                    .map_err(ApplyError::Payload)?;
+                copied = true;
             }
             if first == last {
                 break;
             }
         }
-        st.diverted[file] = false;
-        st.ndiverted -= 1;
-        st.unsynced = true;
-        Ok(())
+        Ok(copied)
     }
 
     fn drop_parts(&self) {
@@ -342,12 +445,14 @@ impl Selection {
     /// Ends the diversion of `file` because something is written into its interior.
     fn materialize(&self, file: usize) -> io::Result<()> {
         let mut st = self.write();
-        self.merge(&mut st, file)?;
+        self.merge(&mut st, file).map_err(|error| match error {
+            ApplyError::Payload(e) | ApplyError::Parts(e) => e,
+        })?;
         self.finish_merges(&mut st)
     }
 
     /// True if `piece` lies inside one real file (no other file shares it).
-    fn interior(layout: &StorageLayout, piece: PieceIndex) -> bool {
+    pub(crate) fn interior(layout: &StorageLayout, piece: PieceIndex) -> bool {
         let Some(len) = layout.piece_len(piece) else {
             return true;
         };
@@ -441,7 +546,10 @@ impl Storage for SelectiveStorage {
         loop {
             let st = self.sel.read();
             let Some(slices) = self.plan(&st, piece, offset, total)? else {
-                return self.sel.inner.write(piece, offset, blocks);
+                return self
+                    .sel
+                    .inner
+                    .write_with_skipped(piece, offset, blocks, &st.skipped);
             };
             let layout = self.sel.inner.layout();
             // Data for the interior of a skipped file: it belongs in the real file.
@@ -459,7 +567,12 @@ impl Storage for SelectiveStorage {
                 if !s.pad && st.diverted[s.file] {
                     if pos > run {
                         let part = cut(blocks, run as usize, (pos - run) as usize);
-                        self.sel.inner.write(piece, offset + run, &part)?;
+                        self.sel.inner.write_with_skipped(
+                            piece,
+                            offset + run,
+                            &part,
+                            &st.skipped,
+                        )?;
                     }
                     let mut at = offset + pos;
                     let part = cut(blocks, pos as usize, s.len as usize);
@@ -476,7 +589,9 @@ impl Storage for SelectiveStorage {
             }
             if pos > run {
                 let part = cut(blocks, run as usize, (pos - run) as usize);
-                self.sel.inner.write(piece, offset + run, &part)?;
+                self.sel
+                    .inner
+                    .write_with_skipped(piece, offset + run, &part, &st.skipped)?;
             }
             return Ok(());
         }
@@ -792,7 +907,7 @@ impl crate::session::Shared {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use nt_storage::LayoutFile;
+    use nt_storage::{LayoutFile, Preallocation};
 
     fn lf(name: &str, length: u64, pad: bool) -> LayoutFile {
         LayoutFile {
@@ -828,6 +943,14 @@ mod tests {
 
     /// Layout: a = 15 bytes, b = 22, c = 8; pieces of 10.
     fn storage(root: &Path, state: Option<&Path>) -> (Arc<Selection>, SelectiveStorage) {
+        storage_with_preallocation(root, state, Preallocation::default())
+    }
+
+    fn storage_with_preallocation(
+        root: &Path,
+        state: Option<&Path>,
+        mode: Preallocation,
+    ) -> (Arc<Selection>, SelectiveStorage) {
         use nt_storage::bound::{BoundFilePool, SaveDirectory};
         let layout = StorageLayout::new(
             vec![lf("a", 15, false), lf("b", 22, false), lf("c", 8, false)],
@@ -841,7 +964,7 @@ mod tests {
             8,
             Arc::new(nt_storage::FilePool::new(8)),
         ));
-        let inner = Arc::new(BoundFileStorage::new(prepared, pool));
+        let inner = Arc::new(BoundFileStorage::new(prepared, pool).with_preallocation(mode));
         let at = state.map(|d| (parts_dir(d), "t".to_owned()));
         let sel = Selection::new(inner, at);
         (Arc::clone(&sel), SelectiveStorage::new(sel))
@@ -951,6 +1074,25 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_piece_does_not_preallocate_an_existing_skipped_file() {
+        for existing in [b"".as_slice(), &content()[15..18]] {
+            let root = tempfile::tempdir().unwrap();
+            let skipped = root.path().join("b");
+            fs::write(&skipped, existing).unwrap();
+            let (sel, s) = storage_with_preallocation(root.path(), None, Preallocation::Full);
+            sel.apply(&[false, true, false]).unwrap();
+
+            write_all(&s, &[1]);
+            assert_eq!(fs::read(&skipped).unwrap(), &content()[15..20]);
+            assert_eq!(fs::metadata(root.path().join("a")).unwrap().len(), 15);
+            assert_eq!(
+                &s.read_piece(PieceIndex(1)).unwrap()[..],
+                &content()[10..20]
+            );
+        }
+    }
+
+    #[test]
     fn a_failed_sync_of_merged_files_keeps_the_parts_store() {
         let root = tempfile::tempdir().unwrap();
         let st = tempfile::tempdir().unwrap();
@@ -959,8 +1101,7 @@ mod tests {
         sel.apply(&[false, true, false]).unwrap();
         write_all(&s, &[0, 1, 3, 4]);
         assert!(parts.exists());
-        sel.fail_sync
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        sel.fail_next_merge_sync(io::Error::other("injected sync failure"));
         // The merge wrote the boundary bytes, but they are not durable: keep the sidecars.
         assert!(sel.apply(&[false, false, false]).is_err());
         assert!(

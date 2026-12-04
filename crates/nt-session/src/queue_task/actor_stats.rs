@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
 
 use super::Snap;
-use crate::stats::TorrentStats;
+use crate::stats::{TorrentStats, TransferClock};
 
 /// Observe before the cap, leaving headroom for ordinary timer and scheduler latency.
 pub(super) const OBSERVE_INTERVAL: Duration = Duration::from_secs(4);
@@ -49,10 +49,10 @@ pub(super) struct SeedRun {
 
 impl SeedRun {
     pub(super) fn elapsed(self, now: Duration) -> Duration {
-        self.settled
-            + self
-                .since
-                .map_or(Duration::ZERO, |at| now.saturating_sub(at))
+        self.settled.saturating_add(
+            self.since
+                .map_or(Duration::ZERO, |at| now.saturating_sub(at)),
+        )
     }
 
     fn set_running(&mut self, running: bool, now: Duration) {
@@ -71,6 +71,9 @@ pub(crate) struct ActorStats {
     clock: watch::Receiver<Observation>,
     wake: Arc<Notify>,
     seed: SeedRun,
+    /// Actual start instant for peer cleanup deadlines.
+    seeding_since: Option<Instant>,
+    explicit_resume: bool,
 }
 
 impl ActorStats {
@@ -84,6 +87,8 @@ impl ActorStats {
             clock,
             wake,
             seed: SeedRun::default(),
+            seeding_since: None,
+            explicit_resume: false,
         }
     }
 
@@ -100,6 +105,24 @@ impl ActorStats {
             let clock = self.clock.borrow();
             let now = tokio::time::Instant::now().into_std();
             self.seed.set_running(running, clock.elapsed_at(now));
+            self.seeding_since = running.then_some(now);
+        }
+    }
+
+    pub(crate) fn seeding_since(&self) -> Option<Instant> {
+        self.seeding_since
+    }
+
+    pub(crate) fn seeding_clock_at(&self, now: Instant) -> TransferClock {
+        // Project the credited running interval onto the stats sample's monotonic instant.
+        // Live reads use the ledger and observation directly so they account for later gaps.
+        let started_at = self.seed.since.and_then(|since| {
+            let elapsed = self.clock.borrow().elapsed_at(now).saturating_sub(since);
+            now.checked_sub(elapsed)
+        });
+        TransferClock {
+            elapsed: self.seed.settled,
+            started_at,
         }
     }
 
@@ -107,7 +130,17 @@ impl ActorStats {
         Snap {
             seed: self.seed,
             incoming,
+            explicit_resume: self.explicit_resume,
             ..Snap::from(stats)
+        }
+    }
+
+    pub(crate) fn note_explicit_resume(&mut self) {
+        if !self.explicit_resume {
+            self.explicit_resume = true;
+            self.sender()
+                .send_modify(|current| current.explicit_resume = true);
+            self.wake.notify_one();
         }
     }
 

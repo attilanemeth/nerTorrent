@@ -56,6 +56,8 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
             json!({"download-dir": outside, "speed-limit-up": 42}),
             "download-dir",
         ),
+        ("free-space", json!({"path": d.download_dir}), "path"),
+        ("free-space", json!({"path": outside}), "path"),
     ] {
         let body = json!({"method": method, "arguments": args}).to_string();
         let response = d.request("POST", path, &headers, &body).await;
@@ -69,6 +71,11 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
     assert!(!outside.exists());
     assert!(!state::path(&d.state_dir).exists());
 
+    let response = d
+        .request("POST", path, &headers, &rpc_body("session-get"))
+        .await;
+    assert_eq!(response.json()["arguments"]["download-dir-free-space"], -1);
+
     let dir = allowed.path().join("missing/../child");
     let body = json!({"method": "session-set", "arguments": {"download-dir": dir}}).to_string();
     let response = d.request("POST", path, &headers, &body).await;
@@ -76,7 +83,80 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
     let expected = allowed.path().join("child");
     assert!(expected.is_dir());
     let saved = state::load(&state::path(&d.state_dir)).unwrap().unwrap();
-    assert_eq!(saved.download_dir, Some(expected));
+    assert_eq!(saved.download_dir.as_ref(), Some(&expected));
+
+    let response = d
+        .request("POST", path, &headers, &rpc_body("session-get"))
+        .await;
+    let reply = response.json();
+    assert_eq!(
+        reply["arguments"]["download-dir"],
+        expected.to_str().unwrap()
+    );
+    assert!(
+        reply["arguments"]["download-dir-free-space"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
+    d.shutdown().await;
+}
+
+#[tokio::test]
+async fn free_space_reports_capacity_for_existing_and_missing_paths() {
+    let allowed = tempfile::tempdir().unwrap();
+    let config = format!(
+        "[web]\nallowed_dirs = [{:?}]",
+        allowed.path().to_str().unwrap()
+    );
+    let d = start_in_process(&config).await;
+    let rpc = "/transmission/rpc";
+    let challenge = d.request("GET", rpc, &[], "").await;
+    let id = challenge.header("X-Transmission-Session-Id").unwrap();
+    let headers = [("X-Transmission-Session-Id", id.to_owned())];
+    let existing = allowed.path().join("downloads");
+    std::fs::create_dir(&existing).unwrap();
+    let missing = existing.join("new").join("child");
+
+    let mut total_size = None;
+    for path in [&existing, &missing] {
+        let body = json!({"method": "free-space", "arguments": {"path": path}}).to_string();
+        let response = d.request("POST", rpc, &headers, &body).await;
+        assert_eq!(response.status, 200);
+        let reply = response.json();
+        assert_eq!(reply["result"], "success", "{reply}");
+        let args = &reply["arguments"];
+        assert_eq!(args["path"], path.to_str().unwrap());
+        let available = args["size-bytes"].as_u64().expect("available bytes");
+        let total = args["total_size"].as_u64().expect("total bytes");
+        assert!(available > 0 && available <= total, "{args}");
+        assert_eq!(*total_size.get_or_insert(total), total);
+    }
+    assert!(!missing.exists());
+    d.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_get_reports_free_space_for_the_default_download_dir() {
+    let d = start_in_process("").await;
+    let rpc = "/transmission/rpc";
+    let challenge = d.request("GET", rpc, &[], "").await;
+    let id = challenge.header("X-Transmission-Session-Id").unwrap();
+    let headers = [("X-Transmission-Session-Id", id.to_owned())];
+    let body = json!({"method": "session-get", "arguments": {
+        "fields": ["download-dir-free-space"]
+    }})
+    .to_string();
+    let response = d.request("POST", rpc, &headers, &body).await;
+    assert_eq!(response.status, 200);
+    let reply = response.json();
+    assert_eq!(reply["result"], "success");
+    let args = reply["arguments"].as_object().unwrap();
+    assert_eq!(args.len(), 1);
+    assert!(
+        args["download-dir-free-space"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    );
     d.shutdown().await;
 }
 

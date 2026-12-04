@@ -21,6 +21,7 @@ const PEERS: DetailInclude = DetailInclude {
     peers: true,
     trackers: false,
     files: false,
+    pieces: false,
 };
 
 fn data(len: usize) -> Vec<u8> {

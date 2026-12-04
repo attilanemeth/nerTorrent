@@ -8,11 +8,18 @@
 #![warn(missing_docs)]
 
 mod args;
+mod disk_space;
 mod export;
+mod preview;
 mod toasts;
 
 pub use args::*;
+pub use disk_space::{FilesystemSpace, download_disk_space, filesystem_space};
 pub use export::save_torrent_bytes;
+pub use preview::{
+    MAX_TORRENT_BYTES, PreviewFile, TorrentPreview, preview_torrent_bytes, preview_torrent_path,
+    verified_torrent_bytes,
+};
 pub use toasts::RemovalToasts;
 
 use std::collections::HashSet;
@@ -24,7 +31,10 @@ use nt_api::command::{
     Command, CommandError, CommandOutcome, DetailParts, Limits, MetainfoSource, SeedingGoals,
 };
 use nt_api::labels::normalize_labels;
-use nt_api::snapshot::{SeedingGoalsView, Snapshot, TorrentDetail as PartsDetail};
+use nt_api::snapshot::{
+    FileSnapshot, RateHistory, SeedingGoalsSource, SeedingGoalsView, Snapshot,
+    TorrentDetail as PartsDetail,
+};
 use nt_engine::{Engine, EngineStatus, SavePathScope, TorrentDetail, TorrentSettingsUpdate};
 use serde::Serialize;
 
@@ -80,6 +90,14 @@ impl SnapshotReply {
 /// Returns the current snapshot and engine status without sampling individual torrents.
 pub async fn get_snapshot(engine: &Engine, _: SnapshotArgs) -> SnapshotReply {
     SnapshotReply::read(engine)
+}
+
+/// Reads the session-wide history with the same shape as torrent rate histories.
+pub async fn get_session_rate_history(
+    engine: &Engine,
+    _: SessionRateHistoryArgs,
+) -> Result<RateHistory> {
+    Ok(engine.session_rate_history().await?)
 }
 
 /// General data and/or sampled tables for the detail pane.
@@ -181,6 +199,7 @@ pub async fn add_torrent_file_with_scope(
             save_path: args.save_path,
             paused: args.paused,
             preallocation: args.preallocation,
+            file_priorities: args.file_priorities,
             labels: args.labels,
         },
         scope,
@@ -194,7 +213,7 @@ pub async fn add_torrent_file_with_scope(
 
 /// Adds a magnet link. Its metadata and progress become available through snapshots.
 pub async fn add_magnet(engine: &Engine, args: AddMagnetArgs) -> Result<()> {
-    add_magnet_with_scope(engine, args, None).await
+    add_magnet_with_scope(engine, args, None).await.map(|_| ())
 }
 
 /// Adds a magnet subject to the remote host's save scope, when provided.
@@ -202,20 +221,57 @@ pub async fn add_magnet_with_scope(
     engine: &Engine,
     args: AddMagnetArgs,
     scope: Option<SavePathScope>,
-) -> Result<()> {
-    run_with_scope(
+) -> Result<AddedTorrent> {
+    add_magnet_inner(engine, args, scope, false).await
+}
+
+/// Adds a magnet and keeps the payload on hold while acquiring its metadata.
+pub async fn add_magnet_for_selection(
+    engine: &Engine,
+    args: AddMagnetArgs,
+    scope: Option<SavePathScope>,
+) -> Result<AddedTorrent> {
+    add_magnet_inner(engine, args, scope, true).await
+}
+
+async fn add_magnet_inner(
+    engine: &Engine,
+    args: AddMagnetArgs,
+    scope: Option<SavePathScope>,
+    select_files_before_download: bool,
+) -> Result<AddedTorrent> {
+    let outcome = run_with_scope(
         engine,
         Command::AddMagnet {
             uri: args.uri,
             save_path: args.save_path,
             paused: args.paused,
             preallocation: args.preallocation,
+            select_files_before_download,
+            file_priorities: args.file_priorities,
             labels: Vec::new(),
         },
         scope,
     )
     .await?;
-    Ok(())
+    match outcome {
+        CommandOutcome::Added { id } => Ok(AddedTorrent { id }),
+        _ => Err(Error::new("unexpected engine reply")),
+    }
+}
+
+/// Reads the complete verified file table for a magnet, once metadata is available.
+pub async fn get_magnet_files(engine: &Engine, args: TorrentArgs) -> Result<Vec<FileSnapshot>> {
+    let detail = api_detail(
+        engine,
+        args.id,
+        DetailParts {
+            files: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(detail.files)
 }
 
 async fn run_with_scope(
@@ -303,6 +359,21 @@ pub async fn remove(engine: &Engine, args: RemoveArgs) -> Result<()> {
     .await
 }
 
+/// Removes the selected torrents through the host's per-torrent operation, with the
+/// same batch validation and error reporting as [`remove`].
+pub async fn remove_with<F: Future<Output = std::result::Result<(), String>>>(
+    engine: &Engine,
+    args: RemoveArgs,
+    remove: impl Fn(TorrentId, bool) -> F,
+) -> Result<()> {
+    let delete_files = args.delete_files;
+    dispatch_batch(engine, batch_ids(args.ids)?, |id| {
+        let removal = remove(id, delete_files);
+        async move { removal.await.map_err(Error::new) }
+    })
+    .await
+}
+
 /// Requests a data integrity check for each selected torrent.
 pub async fn recheck(engine: &Engine, args: TorrentIdsArgs) -> Result<()> {
     run_each(engine, args.ids, |id| Command::Recheck { id }).await
@@ -311,6 +382,19 @@ pub async fn recheck(engine: &Engine, args: TorrentIdsArgs) -> Result<()> {
 /// Requests a tracker reannounce for each selected torrent.
 pub async fn force_reannounce(engine: &Engine, args: TorrentIdsArgs) -> Result<()> {
     run_each(engine, args.ids, |id| Command::ForceReannounce { id }).await
+}
+
+/// Saves and applies the complete tracker list for a torrent.
+pub async fn replace_trackers(engine: &Engine, args: ReplaceTrackersArgs) -> Result<()> {
+    run(
+        engine,
+        Command::ReplaceTrackers {
+            id: args.id,
+            tiers: args.tiers,
+            if_current: args.if_current,
+        },
+    )
+    .await
 }
 
 /// Moves one torrent's files and waits for the move to finish. During the move its row shows
@@ -416,29 +500,47 @@ pub async fn set_torrent_limits(engine: &Engine, args: SetTorrentLimitsArgs) -> 
 pub async fn set_seeding_goals(engine: &Engine, args: SetSeedingGoalsArgs) -> Result<()> {
     dispatch_batch(engine, batch_ids(args.ids)?, |id| async move {
         engine
-            .update_torrent_settings(id, move |_, current| {
-                let patch = args.goals;
-                if patch == SeedingGoalsPatch::default() {
-                    return TorrentSettingsUpdate::default();
-                }
-                let goals = SeedingGoals {
-                    ratio_milli: patch.ratio_milli.unwrap_or_else(|| {
-                        current
-                            .ratio_milli
-                            .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
-                    }),
-                    seed_time_secs: patch.seed_time_secs.unwrap_or(current.seed_time_secs),
-                    action_on_reach: patch.action_on_reach.unwrap_or(current.action_on_reach),
-                };
-                TorrentSettingsUpdate {
-                    seeding_goals: Some(Some(goals)),
-                    ..Default::default()
-                }
+            .update_torrent_settings(id, move |_, current| TorrentSettingsUpdate {
+                seeding_goals: apply_seeding_patch(args.goals, current).map(Some),
+                ..Default::default()
             })
             .await?;
         Ok(())
     })
     .await
+}
+
+fn apply_seeding_patch(
+    patch: SeedingGoalsPatch,
+    current: SeedingGoalsView,
+) -> Option<SeedingGoals> {
+    if patch == SeedingGoalsPatch::default() {
+        return None;
+    }
+    let inherit_ratio = patch.ratio_milli.is_none()
+        && matches!(
+            current.source,
+            SeedingGoalsSource::Inherited | SeedingGoalsSource::RatioInherited
+        );
+    let inherit_time = patch.seed_time_secs.is_none()
+        && matches!(
+            current.source,
+            SeedingGoalsSource::Inherited | SeedingGoalsSource::TimeInherited
+        );
+    Some(SeedingGoals {
+        ratio_milli: patch.ratio_milli.unwrap_or_else(|| {
+            current
+                .ratio_milli
+                .filter(|_| !inherit_ratio)
+                .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+        }),
+        seed_time_secs: patch
+            .seed_time_secs
+            .unwrap_or(current.seed_time_secs.filter(|_| !inherit_time)),
+        action_on_reach: patch.action_on_reach.unwrap_or(current.action_on_reach),
+        inherit_ratio,
+        inherit_time,
+    })
 }
 
 /// Removes custom seeding goals so the selected torrents follow the session defaults again.
@@ -456,6 +558,24 @@ pub async fn set_file_priorities(engine: &Engine, args: SetFilePrioritiesArgs) -
         },
     )
     .await
+}
+
+/// Installs the selected priorities and releases a held magnet.
+pub async fn confirm_file_selection(engine: &Engine, args: ConfirmFileSelectionArgs) -> Result<()> {
+    run(
+        engine,
+        Command::ConfirmFileSelection {
+            id: args.id,
+            files: args.files,
+            paused: args.paused,
+        },
+    )
+    .await
+}
+
+/// Removes a magnet that is still held for file selection.
+pub async fn cancel_file_selection(engine: &Engine, args: TorrentArgs) -> Result<()> {
+    run(engine, Command::CancelFileSelection { id: args.id }).await
 }
 
 /// Returns the torrent's magnet link, if available.

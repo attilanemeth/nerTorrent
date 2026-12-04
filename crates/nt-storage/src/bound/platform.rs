@@ -1,15 +1,62 @@
-use super::{Access, FileIdentity, FileInfo};
+use super::claim::EntryIdentity;
+use super::{
+    Access, FileIdentity, FileInfo, RemovalAttempt, RemovalEvidence, RemovalKind,
+    reservation_changed,
+};
 
 #[cfg(unix)]
 pub(super) use unix::{
-    create_dir, directory_identity, file_info, open_dir, open_file, open_root, remove_dir,
-    remove_file, sparse_files_supported, stable_file_index,
+    claim_entry_identity, create_dir, directory_identity, entry_evidence, file_info,
+    open_claim_dir, open_claim_root, open_dir, open_file, open_root, remove_dir, remove_file,
+    sparse_files_supported, stable_file_index,
 };
 #[cfg(windows)]
 pub(super) use windows::{
-    create_dir, directory_identity, entry_identity, file_info, open_dir, open_file,
-    open_link_entry, open_root, remove_dir, remove_file, sparse_files_supported, stable_file_index,
+    claim_entry_identity, create_dir, directory_identity, entry_evidence, entry_identity,
+    file_info, open_claim_root, open_dir, open_dir as open_claim_dir, open_file, open_link_entry,
+    open_root, remove_dir, remove_file, sparse_files_supported, stable_file_index,
 };
+
+pub(super) fn remove_payload(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+    expected: Option<RemovalEvidence>,
+    attempt: RemovalAttempt,
+) -> std::io::Result<bool> {
+    let Some(current) = entry_evidence(parent, name)? else {
+        return Ok(false);
+    };
+    expected
+        .ok_or_else(reservation_changed)?
+        .verify(current, attempt)?;
+    let result = if current.kind == RemovalKind::DirectorySymlink {
+        remove_dir(parent, name)
+    } else {
+        remove_file(parent, name)
+    };
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+// These stat layouts expose a filesystem generation. Zero supplies no evidence.
+#[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+#[allow(
+    clippy::useless_conversion,
+    reason = "stat field types vary by Unix target"
+)]
+pub(super) fn directory_generation(file: &std::fs::File) -> Option<u64> {
+    rustix::fs::fstat(file)
+        .ok()
+        .map(|stat| u64::from(stat.st_gen))
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd")))]
+pub(super) fn directory_generation(_file: &std::fs::File) -> Option<u64> {
+    None
+}
 
 /// Filesystem type names (as `statfs` reports them on macOS) whose file inode numbers are
 /// not stable.
@@ -28,14 +75,15 @@ fn sparse_by_name(fstypename: &[u8]) -> bool {
 /// Whether a Linux `statfs` `f_type` magic has sparse files (false for FAT, exFAT, HFS and HFS+).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn sparse_by_magic(f_type: u64) -> bool {
-    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
-    const EXFAT_SUPER_MAGIC: u64 = 0x2011_BAB0;
     const HFS_SUPER_MAGIC: u64 = 0x4244;
     const HFSPLUS_SUPER_MAGIC: u64 = 0x482b;
-    !matches!(
-        f_type,
-        MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC | HFS_SUPER_MAGIC | HFSPLUS_SUPER_MAGIC
-    )
+    !fat_by_magic(f_type) && !matches!(f_type, HFS_SUPER_MAGIC | HFSPLUS_SUPER_MAGIC)
+}
+
+fn fat_by_magic(f_type: u64) -> bool {
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: u64 = 0x2011_BAB0;
+    matches!(f_type, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
 }
 
 /// Whether a Windows volume filesystem name has sparse files. Unknown names default to yes.
@@ -94,7 +142,7 @@ mod unix {
 
     use rustix::fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, unlinkat};
 
-    use super::{Access, FileIdentity, FileInfo};
+    use super::{Access, EntryIdentity, FileIdentity, FileInfo, RemovalEvidence, RemovalKind};
 
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -113,6 +161,37 @@ mod unix {
         Ok(openat(parent, name, DIRECTORY, Mode::empty())?.into())
     }
 
+    #[cfg(target_os = "linux")]
+    const CLAIM_DIRECTORY: OFlags = DIRECTORY.union(OFlags::PATH);
+    #[cfg(target_vendor = "apple")]
+    const CLAIM_DIRECTORY: OFlags = DIRECTORY.union(OFlags::from_bits_retain(libc::O_SEARCH as _));
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    const CLAIM_DIRECTORY: OFlags = DIRECTORY;
+
+    fn open_for_claim(
+        open: impl Fn(OFlags) -> rustix::io::Result<std::os::fd::OwnedFd>,
+    ) -> io::Result<File> {
+        let result = open(CLAIM_DIRECTORY);
+        #[cfg(target_vendor = "apple")]
+        let result = match result {
+            Err(rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP) => open(DIRECTORY),
+            result => result,
+        };
+        Ok(result?.into())
+    }
+
+    pub(crate) fn open_claim_root(path: &Path) -> io::Result<File> {
+        #[cfg(feature = "bench-counters")]
+        crate::bench_counters::record(|c| &mut c.root_opens);
+        open_for_claim(|flags| open(path, flags, Mode::empty()))
+    }
+
+    pub(crate) fn open_claim_dir(parent: &File, name: &OsStr) -> io::Result<File> {
+        #[cfg(feature = "bench-counters")]
+        crate::bench_counters::record(|c| &mut c.dir_opens);
+        open_for_claim(|flags| openat(parent, name, flags, Mode::empty()))
+    }
+
     pub(crate) fn create_dir(parent: &File, name: &OsStr) -> io::Result<()> {
         Ok(mkdirat(parent, name, Mode::from_bits_truncate(0o777))?)
     }
@@ -123,6 +202,298 @@ mod unix {
 
     pub(crate) fn remove_file(parent: &File, name: &OsStr) -> io::Result<()> {
         Ok(unlinkat(parent, name, AtFlags::empty())?)
+    }
+
+    pub(crate) fn entry_evidence(
+        parent: &File,
+        name: &OsStr,
+    ) -> io::Result<Option<RemovalEvidence>> {
+        use rustix::fs::statat;
+
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{StatxFlags, makedev, statx};
+            use std::time::{Duration, UNIX_EPOCH};
+
+            let required = StatxFlags::TYPE | StatxFlags::INO | StatxFlags::SIZE;
+            match statx(
+                parent,
+                name,
+                AtFlags::SYMLINK_NOFOLLOW,
+                required | StatxFlags::BTIME,
+            ) {
+                Ok(stat) if StatxFlags::from_bits_retain(stat.stx_mask).contains(required) => {
+                    let created = StatxFlags::from_bits_retain(stat.stx_mask)
+                        .contains(StatxFlags::BTIME)
+                        .then(|| {
+                            UNIX_EPOCH.checked_add(Duration::new(
+                                u64::try_from(stat.stx_btime.tv_sec).ok()?,
+                                stat.stx_btime.tv_nsec,
+                            ))
+                        })
+                        .flatten();
+                    let identity = FileIdentity {
+                        volume: makedev(stat.stx_dev_major, stat.stx_dev_minor),
+                        index: stat.stx_ino,
+                    };
+                    return leaf_evidence(
+                        parent,
+                        stat.stx_mode.into(),
+                        identity,
+                        stat.stx_size,
+                        created,
+                        None,
+                    )
+                    .map(Some);
+                }
+                Ok(_) | Err(rustix::io::Errno::NOSYS) => {}
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let stat = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "stat field types vary by Unix target"
+        )]
+        let identity = FileIdentity {
+            volume: stat.st_dev as u64,
+            index: stat.st_ino as u64,
+        };
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+        let created = u64::try_from(stat.st_birthtime).ok().and_then(|seconds| {
+            let nanos = u32::try_from(stat.st_birthtime_nsec).ok()?;
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds, nanos))
+        });
+        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd")))]
+        let created = None;
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
+        #[allow(
+            clippy::useless_conversion,
+            reason = "stat field types vary by Unix target"
+        )]
+        let generation = Some(u64::from(stat.st_gen));
+        #[cfg(not(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd")))]
+        let generation = None;
+        #[allow(
+            clippy::useless_conversion,
+            reason = "stat field types vary by Unix target"
+        )]
+        leaf_evidence(
+            parent,
+            stat.st_mode.into(),
+            identity,
+            stat.st_size.try_into().map_err(io::Error::other)?,
+            created,
+            generation,
+        )
+        .map(Some)
+    }
+
+    fn leaf_evidence(
+        parent: &File,
+        mode: rustix::fs::RawMode,
+        identity: FileIdentity,
+        len: u64,
+        created: Option<std::time::SystemTime>,
+        generation: Option<u64>,
+    ) -> io::Result<RemovalEvidence> {
+        use rustix::fs::FileType;
+
+        let kind = match FileType::from_raw_mode(mode) {
+            FileType::RegularFile if len != 0 || stable_file_index(parent) => RemovalKind::File,
+            FileType::RegularFile => {
+                return Err(io::Error::other(
+                    "empty payload has no stable filesystem identity",
+                ));
+            }
+            FileType::Symlink => RemovalKind::Symlink,
+            FileType::Directory => return Err(io::ErrorKind::IsADirectory.into()),
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        RemovalEvidence::new(identity, kind, len, created, generation)
+    }
+
+    pub(crate) fn claim_entry_identity(
+        parent: &File,
+        parent_id: FileIdentity,
+        name: &OsStr,
+    ) -> io::Result<EntryIdentity> {
+        let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(claim_entry_from_stat(
+            parent,
+            parent_id,
+            name,
+            &stat,
+            fat_claim_volume,
+        ))
+    }
+
+    #[allow(clippy::unnecessary_cast)] // stat fields differ across Unix platforms
+    fn claim_entry_from_stat(
+        parent: &File,
+        parent_id: FileIdentity,
+        name: &OsStr,
+        stat: &rustix::fs::Stat,
+        is_fat: impl FnOnce(&File) -> bool,
+    ) -> EntryIdentity {
+        use rustix::fs::FileType;
+        let regular = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile;
+        let id = FileIdentity {
+            volume: stat.st_dev as u64,
+            index: stat.st_ino as u64,
+        };
+        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+        if regular
+            && (cfg!(target_os = "linux") || stat.st_size == 0 || id.index == 0)
+            && id.volume == parent_id.volume
+            && is_fat(parent)
+        {
+            // Linux can reassign an evicted FAT inode even for non-empty files.
+            // FAT has no hard links, so the verified parent's entry name suffices.
+            return EntryIdentity::FatFile(fat_entry_name(parent, name, id.volume).ok().flatten());
+        }
+        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        let _ = (parent, parent_id, name, is_fat);
+        EntryIdentity::Stable { id, regular }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn fat_claim_volume(parent: &File) -> bool {
+        !stable_file_index(parent)
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+    fn fat_claim_volume(_parent: &File) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::unnecessary_fallible_conversions)]
+    fn fat_claim_volume(parent: &File) -> bool {
+        rustix::fs::fstatfs(parent)
+            .is_ok_and(|fs| super::fat_by_magic(u64::try_from(fs.f_type).unwrap_or_default()))
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn fat_entry_name(
+        parent: &File,
+        name: &OsStr,
+        volume: u64,
+    ) -> io::Result<Option<std::ffi::OsString>> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        #[cfg(target_vendor = "apple")]
+        let file = open_file(parent, name, Access::Inspect);
+        #[cfg(target_os = "linux")]
+        let file = openat(
+            parent,
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from);
+        let file = file.ok();
+        let metadata = file.as_ref().map(File::metadata).transpose()?;
+        if metadata
+            .as_ref()
+            .is_some_and(|metadata| !metadata.is_file() || metadata.dev() != volume)
+        {
+            return Ok(None);
+        }
+
+        #[cfg(target_vendor = "apple")]
+        let matches = {
+            use rustix::fs::getpath;
+
+            // Confirm the returned spelling in the bound directory. A path
+            // the kernel reports with an alias is insufficient by itself.
+            let file_name = file.as_ref().and_then(|file| {
+                let path = getpath(file).ok()?;
+                let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+                let directory = getpath(parent).ok()?;
+                if path.parent() != Some(Path::new(OsStr::from_bytes(directory.to_bytes()))) {
+                    return None;
+                }
+                path.file_name().map(OsStr::to_owned)
+            });
+            move |entry: &rustix::fs::DirEntry| {
+                file_name.as_deref() == Some(OsStr::from_bytes(entry.file_name().to_bytes()))
+            }
+        };
+        #[cfg(target_os = "linux")]
+        let matches = |entry: &rustix::fs::DirEntry| {
+            // The open handle pins the in-memory inode during enumeration.
+            metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.ino() != 0 && entry.ino() == metadata.ino())
+        };
+        // The probe's parent may only be open for traversal. Enumeration is
+        // needed here for FAT names, so request listing access on that handle.
+        let listing = openat(parent, ".", DIRECTORY, Mode::empty())?;
+        for entry in rustix::fs::Dir::new(listing)? {
+            let entry = entry?;
+            let spelling = entry.file_name().to_bytes();
+            if matches!(spelling, b"." | b"..") {
+                continue;
+            }
+            let spelling = OsStr::from_bytes(spelling);
+            // An exact directory entry also verifies the name when the file
+            // cannot be opened, for example if it is unreadable.
+            if spelling == name || matches(&entry) {
+                return Ok(Some(spelling.to_owned()));
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "linux")))]
+    #[test]
+    fn fat_entry_name_reads_the_spelling_in_the_bound_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let parent = open_claim_root(&root).unwrap();
+        let volume = directory_identity(&parent).unwrap().volume;
+        let name = OsStr::new("On-Disk Name");
+        File::create(root.join(name)).unwrap();
+        assert_eq!(
+            fat_entry_name(&parent, name, volume).unwrap().as_deref(),
+            Some(name)
+        );
+        assert_eq!(fat_entry_name(&parent, name, volume ^ 1).unwrap(), None);
+        std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            fat_entry_name(&parent, name, volume).unwrap().as_deref(),
+            Some(name)
+        );
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn nonempty_fat_file_uses_its_name_across_inode_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = open_claim_root(temp.path()).unwrap();
+        let parent_id = directory_identity(&parent).unwrap();
+        let name = OsStr::new("Actual Name.bin");
+        std::fs::write(temp.path().join(name), b"payload").unwrap();
+        let mut stat = rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert!(stat.st_size > 0);
+        for magic in [0x4d44, 0x2011_BAB0] {
+            for inode in [41, 96] {
+                stat.st_ino = inode;
+                let observed = claim_entry_from_stat(&parent, parent_id, name, &stat, |_| {
+                    super::fat_by_magic(magic)
+                });
+                assert!(matches!(observed, EntryIdentity::FatFile(Some(actual)) if actual == name));
+            }
+        }
     }
 
     pub(crate) fn open_file(parent: &File, name: &OsStr, access: Access) -> io::Result<File> {
@@ -163,7 +534,8 @@ mod unix {
         })
     }
 
-    /// Linux keeps FAT inode numbers stable while the volume is mounted.
+    /// Keep inode checks for bound payload I/O. Claim probes compare FAT entry
+    /// names separately on Linux, where inode eviction can change file numbers.
     #[cfg(not(target_vendor = "apple"))]
     pub(crate) fn stable_file_index(_file: &File) -> bool {
         true
@@ -236,7 +608,7 @@ mod windows {
     use sysinfo::{DiskRefreshKind, Disks};
     use winapi_util::{HandleRef, file};
 
-    use super::{Access, FileIdentity, FileInfo};
+    use super::{Access, EntryIdentity, FileIdentity, FileInfo, RemovalEvidence, RemovalKind};
 
     const FILE_ATTRIBUTE_DIRECTORY: u64 = 0x0010;
     const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x0400;
@@ -258,6 +630,21 @@ mod windows {
             .open(path)
     }
 
+    pub(crate) fn open_claim_root(path: &Path) -> io::Result<File> {
+        const ERROR_INVALID_DRIVE: i32 = 15;
+        const ERROR_NOT_READY: i32 = 21;
+        open_root(path).map_err(|error| {
+            if matches!(
+                error.raw_os_error(),
+                Some(ERROR_INVALID_DRIVE | ERROR_NOT_READY)
+            ) {
+                io::ErrorKind::NotFound.into()
+            } else {
+                error
+            }
+        })
+    }
+
     fn directory_options() -> AtOptions {
         let mut options = AtOptions::default();
         options
@@ -270,7 +657,9 @@ mod windows {
     pub(crate) fn open_dir(parent: &File, name: &OsStr) -> io::Result<File> {
         #[cfg(feature = "bench-counters")]
         crate::bench_counters::record(|c| &mut c.dir_opens);
-        let directory = directory_options().open_at(parent, name)?;
+        let directory = directory_options()
+            .open_at(parent, name)
+            .map_err(crate::save_directory::fs_at_not_a_directory)?;
         directory_identity(&directory)?;
         Ok(directory)
     }
@@ -292,11 +681,66 @@ mod windows {
             .unlink_at(parent, name)
     }
 
+    pub(crate) fn entry_evidence(
+        parent: &File,
+        name: &OsStr,
+    ) -> io::Result<Option<RemovalEvidence>> {
+        use std::os::windows::fs::{FileTypeExt as _, MetadataExt as _};
+
+        let entry = match open_link_entry(parent, name) {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let metadata = entry.metadata()?;
+        let kind = metadata.file_type();
+        let kind = if kind.is_symlink_dir() {
+            RemovalKind::DirectorySymlink
+        } else if kind.is_symlink_file() {
+            RemovalKind::Symlink
+        } else if kind.is_file()
+            && u64::from(metadata.file_attributes()) & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        {
+            RemovalKind::File
+        } else {
+            return Err(if kind.is_dir() {
+                io::ErrorKind::IsADirectory
+            } else {
+                io::ErrorKind::InvalidData
+            }
+            .into());
+        };
+
+        RemovalEvidence::new(
+            entry_identity(&entry)?,
+            kind,
+            metadata.len(),
+            metadata.created().ok(),
+            None,
+        )
+        .map(Some)
+    }
+
     pub(crate) fn open_link_entry(parent: &File, name: &OsStr) -> io::Result<File> {
         AtOptions::default()
             .desired_access(FILE_READ_ATTRIBUTES)
             .object_attributes(OBJ_CASE_INSENSITIVE)
             .open_path_at(parent, name)
+    }
+
+    pub(crate) fn claim_entry_identity(
+        parent: &File,
+        _: FileIdentity,
+        name: &OsStr,
+    ) -> io::Result<EntryIdentity> {
+        let entry = open_link_entry(parent, name)?;
+        let info = file::information(HandleRef::from_file(&entry))?;
+        Ok(EntryIdentity::Stable {
+            id: identity(&info),
+            regular: info.file_attributes()
+                & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+                == 0,
+        })
     }
 
     pub(crate) fn entry_identity(entry: &File) -> io::Result<FileIdentity> {

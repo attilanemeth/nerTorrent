@@ -8,12 +8,13 @@
 //! only touches those that are due instead of walking the whole table.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use nt_core::Id20;
 
+use crate::trackers::TrackerId;
 use crate::transport::TransportKind;
 
 /// Failed connection attempts before an address is dead: never dialled again, and the
@@ -29,11 +30,13 @@ pub(super) const TOTAL_BUDGET: usize = 3000;
 /// Where an address was learned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
-    Tracker,
+    Tracker(TrackerId),
     Dht,
     Pex,
-    /// Given by the user (`add_peers`, a magnet link's `x.pe`).
+    /// Given by the user through `add_peers`.
     Manual,
+    /// Given in a magnet link's `x.pe`.
+    Magnet,
     /// The listen address (BEP 10 `p`) of a peer that connected to us.
     Incoming,
     /// Local Service Discovery (BEP 14): a peer on the LAN announced the torrent.
@@ -44,23 +47,29 @@ const SOURCES: usize = 6;
 
 impl Source {
     fn idx(self) -> usize {
-        self as usize
+        match self {
+            Self::Tracker(_) => 0,
+            Self::Dht => 1,
+            Self::Pex => 2,
+            Self::Manual | Self::Magnet => 3,
+            Self::Incoming => 4,
+            Self::Lsd => 5,
+        }
     }
 
     /// Addresses this source may hold at once (3000 in all).
     pub(super) const fn budget(self) -> usize {
         match self {
-            Self::Tracker | Self::Dht => 750,
+            Self::Tracker(_) | Self::Dht => 750,
             Self::Pex => 500,
-            Self::Manual => 600,
+            Self::Manual | Self::Magnet => 600,
             Self::Incoming => 300,
             Self::Lsd => 100,
         }
     }
 
-    /// Sources that a private torrent does not use.
-    fn is_open_discovery(self) -> bool {
-        matches!(self, Self::Dht | Self::Pex | Self::Lsd)
+    pub(super) fn is_manual(self) -> bool {
+        matches!(self, Self::Manual | Self::Magnet)
     }
 }
 
@@ -69,6 +78,10 @@ pub(super) struct AddrInfo {
     /// Preferred swarm for the next dial, with one observed alternative on failure.
     pub(super) swarm_id: Id20,
     alternate_swarm: Option<Id20>,
+    // Tracker sightings are independent of the source that owns the address budget.
+    // The two masks follow their respective swarm IDs when a retry swaps them.
+    trackers: u32,
+    alternate_trackers: u32,
     pub(super) fails: u32,
     pub(super) retry_at: Option<Instant>,
     pub(super) active: bool,
@@ -92,9 +105,50 @@ pub(super) struct AddrInfo {
 
 impl AddrInfo {
     pub(super) fn note_swarm(&mut self, swarm_id: Id20) {
-        if swarm_id != self.swarm_id {
+        if swarm_id != self.swarm_id && self.alternate_swarm != Some(swarm_id) {
             self.alternate_swarm = Some(swarm_id);
+            self.alternate_trackers = 0;
         }
+    }
+
+    fn note_source(&mut self, source: Source, swarm_id: Id20) {
+        self.note_swarm(swarm_id);
+        if let Source::Tracker(tracker) = source {
+            let seen = if swarm_id == self.swarm_id {
+                &mut self.trackers
+            } else {
+                &mut self.alternate_trackers
+            };
+            *seen |= tracker.mask();
+        }
+    }
+
+    pub(super) fn supplied_by(&self, tracker: TrackerId, swarm_id: Id20) -> bool {
+        (self.swarm_id == swarm_id && self.trackers & tracker.mask() != 0)
+            || (self.alternate_swarm == Some(swarm_id)
+                && self.alternate_trackers & tracker.mask() != 0)
+    }
+
+    fn restrict_to(&mut self, tracker: TrackerId) -> bool {
+        self.trackers &= tracker.mask();
+        self.alternate_trackers &= tracker.mask();
+        if self.trackers == 0 {
+            let Some(alternate) = self
+                .alternate_swarm
+                .filter(|_| self.alternate_trackers != 0)
+            else {
+                return false;
+            };
+            self.swarm_id = alternate;
+            self.trackers = self.alternate_trackers;
+            self.alternate_trackers = 0;
+        }
+        if self.alternate_trackers == 0 {
+            self.alternate_swarm = None;
+        }
+        self.utp_hint = false;
+        self.holepunch_via = None;
+        true
     }
 
     pub(super) fn is_dead(&self) -> bool {
@@ -158,7 +212,7 @@ impl AddrBook {
     /// Lets every manual peer retry in `swarm_id` too (the torrent just joined a second swarm).
     pub(super) fn add_manual_alternate(&mut self, swarm_id: Id20) {
         for info in self.map.values_mut() {
-            if info.source == Source::Manual {
+            if info.source.is_manual() {
                 info.note_swarm(swarm_id);
             }
         }
@@ -168,14 +222,24 @@ impl AddrBook {
         self.map.get_mut(addr)
     }
 
+    /// Tracker IDs are scoped to a driver registration.
+    pub(super) fn clear_tracker_sightings(&mut self) {
+        for info in self.map.values_mut() {
+            info.trackers = 0;
+            info.alternate_trackers = 0;
+        }
+    }
+
     /// Learns an address. A known one keeps its original source but counts as seen again.
     pub(super) fn insert(&mut self, addr: SocketAddr, source: Source, swarm_id: Id20) -> Insert {
         self.next_seq += 1;
         let seq = self.next_seq;
         if let Some(info) = self.map.get_mut(&addr) {
             let src = info.source;
+            if !info.is_dead() || matches!(source, Source::Tracker(_)) {
+                info.note_source(source, swarm_id);
+            }
             if !info.is_dead() {
-                info.note_swarm(swarm_id);
                 info.seq = seq;
                 self.queues[src.idx()].order.push_back((addr, seq));
                 Self::compact(&self.map, src, &mut self.queues);
@@ -185,23 +249,24 @@ impl AddrBook {
         if self.queues[source.idx()].count >= source.budget() && !self.evict(source) {
             return Insert::Full;
         }
-        self.map.insert(
-            addr,
-            AddrInfo {
-                source,
-                swarm_id,
-                alternate_swarm: None,
-                fails: 0,
-                retry_at: None,
-                active: false,
-                plaintext_only: false,
-                transport: None,
-                utp_hint: false,
-                holepunch_via: None,
-                known_seed: false,
-                seq,
-            },
-        );
+        let mut info = AddrInfo {
+            source,
+            swarm_id,
+            alternate_swarm: None,
+            trackers: 0,
+            alternate_trackers: 0,
+            fails: 0,
+            retry_at: None,
+            active: false,
+            plaintext_only: false,
+            transport: None,
+            utp_hint: false,
+            holepunch_via: None,
+            known_seed: false,
+            seq,
+        };
+        info.note_source(source, swarm_id);
+        self.map.insert(addr, info);
         let q = &mut self.queues[source.idx()];
         q.count += 1;
         q.order.push_back((addr, seq));
@@ -275,6 +340,7 @@ impl AddrBook {
             // on an info hash mismatch.
             if let Some(alternate) = &mut info.alternate_swarm {
                 std::mem::swap(&mut info.swarm_id, alternate);
+                std::mem::swap(&mut info.trackers, &mut info.alternate_trackers);
             }
             if info.is_dead() && !was_dead {
                 Self::bury(&mut self.queues, *addr, info);
@@ -359,19 +425,39 @@ impl AddrBook {
         out
     }
 
-    /// The torrent turned out to be private: forgets what the DHT and PEX told us and
-    /// returns those addresses.
-    pub(super) fn drop_open_discovery(&mut self) -> HashSet<SocketAddr> {
-        let gone: HashSet<SocketAddr> = self
-            .map
-            .iter()
-            .filter(|(_, i)| i.source.is_open_discovery())
-            .map(|(a, _)| *a)
-            .collect();
-        for a in &gone {
-            self.remove(a);
+    /// Forgets removed tracker sightings before their source slots can be reused.
+    /// Public torrents can still use the addresses they already discovered.
+    pub(super) fn retain_tracker_sightings(&mut self, retained: u32) {
+        for info in self.map.values_mut() {
+            info.trackers &= retained;
+            info.alternate_trackers &= retained;
         }
-        gone
+    }
+
+    /// Keeps only addresses and swarm IDs supplied by the selected private tracker.
+    pub(super) fn restrict_to_tracker(&mut self, tracker: Option<TrackerId>) {
+        self.map.retain(|_, info| {
+            if tracker.is_some_and(|id| info.restrict_to(id)) {
+                true
+            } else {
+                self.queues[info.source.idx()].count -= 1;
+                false
+            }
+        });
+        // A privacy transition is rare. Discard stale queue entries before they can
+        // refer to another sighting of the same address.
+        for queue in &mut self.queues {
+            queue
+                .order
+                .retain(|(addr, seq)| self.map.get(addr).is_some_and(|i| i.seq == *seq));
+            queue
+                .dead
+                .retain(|(addr, seq)| self.map.get(addr).is_some_and(|i| i.seq == *seq));
+        }
+        self.retries.retain(|entry| {
+            let (at, addr) = entry.0;
+            self.map.get(&addr).is_some_and(|i| i.retry_at == Some(at))
+        });
     }
 }
 
@@ -381,6 +467,7 @@ mod tests {
 
     use super::*;
 
+    const TRACKER: TrackerId = TrackerId::new(0).unwrap();
     const SWARM: Id20 = Id20([1; 20]);
 
     fn a(n: u32) -> SocketAddr {
@@ -392,22 +479,25 @@ mod tests {
         let mut b = AddrBook::default();
         let alternate = Id20([2; 20]);
         let addr = a(1);
-        assert_eq!(b.insert(addr, Source::Tracker, SWARM), Insert::New);
+        assert_eq!(b.insert(addr, Source::Tracker(TRACKER), SWARM), Insert::New);
         assert_eq!(b.insert(addr, Source::Dht, alternate), Insert::Known);
         assert_eq!(b.len(), 1);
         assert_eq!(b.get(&addr).unwrap().swarm_id, SWARM);
         b.fail(&addr);
         assert_eq!(b.get(&addr).unwrap().swarm_id, alternate);
-        assert_eq!(b.get(&addr).unwrap().source, Source::Tracker);
+        assert_eq!(b.get(&addr).unwrap().source, Source::Tracker(TRACKER));
     }
 
     #[test]
     fn one_source_cannot_fill_the_table() {
         let mut b = AddrBook::default();
         for n in 0..5000 {
-            b.insert(a(n), Source::Tracker, SWARM);
+            b.insert(a(n), Source::Tracker(TRACKER), SWARM);
         }
-        assert_eq!(b.count(Source::Tracker), Source::Tracker.budget());
+        assert_eq!(
+            b.count(Source::Tracker(TRACKER)),
+            Source::Tracker(TRACKER).budget()
+        );
         // The other sources still learn addresses.
         assert_eq!(b.insert(a(9000), Source::Dht, SWARM), Insert::New);
         assert_eq!(b.insert(a(9001), Source::Pex, SWARM), Insert::New);
@@ -437,7 +527,7 @@ mod tests {
     #[test]
     fn budgets_sum_to_the_table_size() {
         let sum: usize = [
-            Source::Tracker,
+            Source::Tracker(TRACKER),
             Source::Dht,
             Source::Pex,
             Source::Manual,
@@ -479,15 +569,15 @@ mod tests {
     #[test]
     fn dead_entries_go_before_stale_ones() {
         let mut b = AddrBook::default();
-        let cap = Source::Tracker.budget() as u32;
+        let cap = Source::Tracker(TRACKER).budget() as u32;
         for n in 0..cap {
-            b.insert(a(n), Source::Tracker, SWARM);
+            b.insert(a(n), Source::Tracker(TRACKER), SWARM);
         }
         for _ in 0..MAX_CONNECT_FAILS {
             b.fail(&a(7));
         }
         assert!(b.get(&a(7)).unwrap().is_dead());
-        b.insert(a(cap), Source::Tracker, SWARM);
+        b.insert(a(cap), Source::Tracker(TRACKER), SWARM);
         assert!(b.get(&a(7)).is_none(), "the dead address is evicted");
         assert!(b.get(&a(0)).is_some(), "the stalest one stays");
     }
@@ -495,11 +585,14 @@ mod tests {
     #[test]
     fn a_dead_address_is_not_revived_by_rediscovery() {
         let mut b = AddrBook::default();
-        b.insert(a(1), Source::Tracker, SWARM);
+        b.insert(a(1), Source::Tracker(TRACKER), SWARM);
         for _ in 0..MAX_CONNECT_FAILS {
             b.fail(&a(1));
         }
-        assert_eq!(b.insert(a(1), Source::Tracker, SWARM), Insert::Known);
+        assert_eq!(
+            b.insert(a(1), Source::Tracker(TRACKER), SWARM),
+            Insert::Known
+        );
         assert!(b.get(&a(1)).unwrap().is_dead());
     }
 
@@ -511,7 +604,7 @@ mod tests {
         let short_base = Duration::from_millis(100);
         let first_failure = Instant::now();
         let mut now = first_failure;
-        b.insert(addr, Source::Tracker, SWARM);
+        b.insert(addr, Source::Tracker(TRACKER), SWARM);
         assert_eq!(b.get(&addr).unwrap().retry_delay(base), base);
         for secs in [2, 10, 30, 60, 60, 60] {
             b.fail(&addr);
@@ -571,8 +664,8 @@ mod tests {
     #[test]
     fn killed_addresses_are_dead_and_not_retried() {
         let mut b = AddrBook::default();
-        b.insert(a(1), Source::Tracker, SWARM);
-        b.insert(a(2), Source::Tracker, SWARM);
+        b.insert(a(1), Source::Tracker(TRACKER), SWARM);
+        b.insert(a(2), Source::Tracker(TRACKER), SWARM);
         b.set_retry(&a(1), Instant::now());
         b.kill_matching(|x| *x == a(1));
         assert!(b.get(&a(1)).unwrap().is_dead() && !b.get(&a(2)).unwrap().is_dead());
@@ -580,16 +673,19 @@ mod tests {
     }
 
     #[test]
-    fn private_torrents_forget_dht_and_pex_addresses() {
+    fn private_torrents_keep_only_tracker_sightings_for_the_selected_swarm() {
         let mut b = AddrBook::default();
+        let other_swarm = Id20([2; 20]);
         b.insert(a(1), Source::Dht, SWARM);
+        b.insert(a(1), Source::Tracker(TRACKER), other_swarm);
         b.insert(a(2), Source::Pex, SWARM);
-        b.insert(a(3), Source::Tracker, SWARM);
+        b.insert(a(3), Source::Tracker(TrackerId::new(1).unwrap()), SWARM);
         b.insert(a(4), Source::Manual, SWARM);
-        let gone = b.drop_open_discovery();
-        assert_eq!(gone, HashSet::from([a(1), a(2)]));
-        assert_eq!(b.len(), 2);
-        assert_eq!(b.count(Source::Dht) + b.count(Source::Pex), 0);
+        b.restrict_to_tracker(Some(TRACKER));
+        assert_eq!(b.len(), 1);
+        let info = b.get(&a(1)).unwrap();
+        assert_eq!(info.swarm_id, other_swarm);
+        assert!(info.alternate_swarm.is_none());
     }
 
     #[test]
@@ -597,9 +693,12 @@ mod tests {
         let mut b = AddrBook::default();
         for _ in 0..50 {
             for n in 0..200 {
-                b.insert(a(n), Source::Tracker, SWARM);
+                b.insert(a(n), Source::Tracker(TRACKER), SWARM);
             }
         }
-        assert!(b.queues[Source::Tracker.idx()].order.len() <= 2 * Source::Tracker.budget() + 200);
+        assert!(
+            b.queues[Source::Tracker(TRACKER).idx()].order.len()
+                <= 2 * Source::Tracker(TRACKER).budget() + 200
+        );
     }
 }

@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 /// Lifecycle of a torrent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TorrentState {
@@ -21,6 +23,42 @@ pub enum TorrentState {
     Error,
 }
 
+/// Lifetime elapsed time for one transfer phase, with a monotonic anchor while running.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TransferClock {
+    /// Time accumulated before the current interval.
+    pub elapsed: Duration,
+    /// Start of the current interval, or none while this phase is inactive.
+    pub started_at: Option<Instant>,
+}
+
+impl TransferClock {
+    /// Elapsed time at the supplied monotonic instant.
+    #[must_use]
+    pub fn elapsed_at(self, now: Instant) -> Duration {
+        self.elapsed.saturating_add(
+            self.started_at
+                .map_or(Duration::ZERO, |start| now.saturating_duration_since(start)),
+        )
+    }
+
+    pub(crate) fn set_running(&mut self, running: bool, now: Instant) {
+        if running {
+            self.started_at.get_or_insert(now);
+        } else {
+            self.elapsed = self.elapsed_at(now);
+            self.started_at = None;
+        }
+    }
+
+    pub(crate) fn with_base(self, secs: u64) -> Self {
+        Self {
+            elapsed: self.elapsed.saturating_add(Duration::from_secs(secs)),
+            ..self
+        }
+    }
+}
+
 /// A snapshot of a torrent's progress. Active torrents publish about once a second.
 /// Settled, peerless torrents publish on changes and at least every ten seconds.
 /// Elapsed active and seeding times advance with these snapshots.
@@ -38,6 +76,14 @@ pub struct TorrentStats {
     pub verified_bytes: u64,
     /// Total size of the piece space.
     pub total_bytes: u64,
+    /// Full lengths of pieces wanted by the file selection, including boundary pieces.
+    pub wanted_bytes: u64,
+    /// Verified bytes in wanted pieces.
+    pub wanted_verified_bytes: u64,
+    /// Missing wanted bytes offered by connected BitTorrent peers in the latest stats publication.
+    pub desired_available: u64,
+    /// The queue paused this torrent because a seeding goal was reached in this registration.
+    pub seeding_goal_reached: bool,
     /// Payload bytes received from peers (including discarded duplicates).
     pub downloaded: u64,
     /// Payload bytes sent to peers.
@@ -101,8 +147,8 @@ pub struct TorrentStats {
     pub write_call_bytes: u64,
     /// Pieces taken from a resume record without reading them (until the initial check ends).
     pub pieces_resumed: u32,
-    /// Pieces the initial check read and hashed: all of them without a usable resume record,
-    /// only those touching changed files with one.
+    /// Pieces submitted by the checker, including relocation verification.
+    /// An explicit recheck resets this count.
     pub pieces_rechecked: u32,
     /// High-water mark of this torrent's simultaneously held verification range permits,
     /// including the full slot charge with a zero-byte store.
@@ -115,6 +161,8 @@ pub struct TorrentStats {
     pub webseed_downloaded: u64,
     /// Last error, if any.
     pub error: Option<String>,
+    /// An initial priority index rejected after magnet metadata arrived.
+    pub invalid_file_index: Option<usize>,
     /// Every verified piece was `fdatasync`ed (a resume checkpoint is only part of it). A
     /// torrent completed in this run turns `Seeding` first and durable once the completion
     /// flush finished.
@@ -131,12 +179,18 @@ pub struct TorrentStats {
     pub total_uploaded: u64,
     /// Payload bytes received over the torrent's whole life (see `total_uploaded`).
     pub total_downloaded: u64,
-    /// Seconds the torrent has run over its whole life: earlier runs (from the resume record,
-    /// when there is a state directory) plus the current one.
+    /// Combined whole seconds spent downloading and seeding, including earlier runs.
     pub active_secs: u64,
     /// Seconds spent finished (seeding) over the torrent's whole life, counted like
     /// `active_secs`.
     pub seeding_secs: u64,
+    /// Downloading clock, excluding verification, queue holds and pauses.
+    pub downloading_clock: TransferClock,
+    /// Seeding clock at publication, including partial seeds and excluding queue holds and
+    /// pauses. The active anchor reflects capped time at publication. For a live sample
+    /// that also accounts for subsequent observation gaps, use
+    /// [`crate::TorrentHandle::transfer_seconds_at`].
+    pub seeding_clock: TransferClock,
     /// Unix seconds when the torrent was first added, once known (after its first check).
     pub added_at: Option<i64>,
     /// Unix seconds when the torrent first completed, if it did.
@@ -164,6 +218,10 @@ impl TorrentStats {
             pieces_remaining: pieces_total,
             verified_bytes: 0,
             total_bytes,
+            wanted_bytes: total_bytes,
+            wanted_verified_bytes: 0,
+            desired_available: 0,
+            seeding_goal_reached: false,
             downloaded: 0,
             uploaded: 0,
             download_rate: 0,
@@ -199,6 +257,7 @@ impl TorrentStats {
             webseeds_active: 0,
             webseed_downloaded: 0,
             error: None,
+            invalid_file_index: None,
             durable: false,
             moving: false,
             queued: false,
@@ -206,6 +265,8 @@ impl TorrentStats {
             total_downloaded: 0,
             active_secs: 0,
             seeding_secs: 0,
+            downloading_clock: TransferClock::default(),
+            seeding_clock: TransferClock::default(),
             added_at: None,
             completed_at: None,
             sequential: false,

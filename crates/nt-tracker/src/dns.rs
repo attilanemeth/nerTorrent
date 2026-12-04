@@ -1,3 +1,5 @@
+use nt_net::binding::Binding;
+
 use std::{
     collections::HashMap,
     fmt, io,
@@ -41,6 +43,7 @@ pub(super) struct Resolver {
 struct Inner {
     slots: Arc<Semaphore>,
     lookup: LookupFn,
+    binding: Option<Binding>,
     state: Mutex<State>,
 }
 
@@ -158,14 +161,28 @@ enum Role {
 
 impl Resolver {
     pub(super) fn new(max_lookups: usize) -> Self {
-        Self::with_lookup(max_lookups, Arc::new(system_lookup))
+        Self::with_binding(max_lookups, None)
     }
 
-    fn with_lookup(max_lookups: usize, lookup: LookupFn) -> Self {
+    #[cfg(test)]
+    pub(super) fn with_lookup(max_lookups: usize, lookup: LookupFn) -> Self {
+        Self::build(max_lookups, lookup, None)
+    }
+
+    pub(super) fn with_binding(max_lookups: usize, binding: Option<Binding>) -> Self {
+        Self::build(max_lookups, Arc::new(system_lookup), binding)
+    }
+
+    pub(super) fn binding(&self) -> Option<&Binding> {
+        self.inner.binding.as_ref()
+    }
+
+    fn build(max_lookups: usize, lookup: LookupFn, binding: Option<Binding>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 slots: Arc::new(Semaphore::new(max_lookups.min(Semaphore::MAX_PERMITS))),
                 lookup,
+                binding,
                 state: Mutex::new(State::default()),
             }),
         }
@@ -214,7 +231,13 @@ impl Resolver {
         };
         let lookup = self.inner.lookup.clone();
         let name = host.to_owned();
-        let result = self.run(move || lookup(&name)).await;
+        let result = match self.binding() {
+            Some(binding) => match self.try_slot() {
+                Ok(_slot) => binding.lookup(&name).await,
+                Err(error) => Err(error),
+            },
+            None => self.run(move || lookup(&name)).await,
+        };
         let outcome: Outcome = match result {
             Ok(mut ips) => {
                 ips.truncate(MAX_RESOLVED_ADDRESSES);
@@ -235,13 +258,19 @@ impl Resolver {
         outcome
     }
 
+    fn try_slot(&self) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
+        self.inner
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "tracker DNS budget exhausted"))
+    }
+
     async fn run<T: Send + 'static>(
         &self,
         resolve: impl FnOnce() -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
-        let slot = self.inner.slots.clone().try_acquire_owned().map_err(|_| {
-            io::Error::new(io::ErrorKind::WouldBlock, "tracker DNS budget exhausted")
-        })?;
+        let slot = self.try_slot()?;
         // Cancelling the waiting request cannot cancel getaddrinfo. Charge the
         // slot until the blocking worker actually exits.
         tokio::task::spawn_blocking(move || {

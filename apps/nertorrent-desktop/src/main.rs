@@ -4,6 +4,7 @@
 // No console window on Windows release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod download_notifications;
 mod logging;
 #[cfg(target_os = "macos")]
 #[path = "../../shared/macos_startup.rs"]
@@ -14,16 +15,18 @@ mod settings_store;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod updates;
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use download_notifications::DownloadNotifications;
 use nt_api::command::{
     Command, DetailParts, FilePriority, MetainfoSource, Preallocation, QueueMove,
 };
-use nt_api::{FileIndex, TorrentId};
+use nt_api::{FileIndex, TorrentId, TrackerRevision};
 use nt_engine::create::{CancelToken, CreateFormat, CreateOptions, create_torrent, parse_tiers};
-use nt_engine::{Engine, EngineConfig, EngineSettings};
+use nt_engine::{Engine, EngineConfig, EngineSettings, NetworkInterface, StartError};
 use remote::{RemoteAccessStatus, RemoteAccessUpdate, RemoteServer};
 use serde::{Deserialize, Serialize};
 use settings::AppSettings;
@@ -32,7 +35,8 @@ use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
-use tokio::sync::broadcast;
+use tauri_plugin_notification::{NotificationExt, PermissionState};
+use tokio::sync::{Semaphore, SemaphorePermit, broadcast};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -81,6 +85,49 @@ impl AppState {
                 .unwrap_or_else(|| "the engine is not running".into())
         })
     }
+
+    fn shutdown_blocking(&self) {
+        let operation = tauri::async_runtime::block_on(drain_services(
+            &self.remote,
+            &self.settings.edits,
+            async {
+                let engine = lock(&self.engine).engine.take();
+                if let Some(engine) = engine {
+                    engine.shutdown().await;
+                }
+            },
+        ));
+        if let Some(operation) = operation {
+            finish_shutdown(&self.remote, operation, || {
+                if let Some(file) = &self.log_file {
+                    file.stop();
+                }
+            });
+        }
+    }
+}
+
+async fn drain_services<'a>(
+    remote: &'a RemoteServer,
+    edits: &Semaphore,
+    drain_engine: impl Future<Output = ()>,
+) -> Option<SemaphorePermit<'a>> {
+    let operation = remote.operation().await.ok()?;
+    remote.stop().await;
+    let _edit = edits.acquire().await;
+    edits.close();
+    drain_engine.await;
+    Some(operation)
+}
+
+fn finish_shutdown(
+    remote: &RemoteServer,
+    _operation: SemaphorePermit<'_>,
+    stop_log: impl FnOnce(),
+) {
+    stop_log();
+    // Close admission only when both the async drain and synchronous log join are complete.
+    remote.close_operations();
 }
 
 /// Starts the engine. If the listen port is taken, falls back to a random one.
@@ -90,6 +137,11 @@ fn start_engine(state_dir: &Path, settings: &EngineSettings) -> Result<Engine, S
         settings,
     };
     Engine::start(config(settings.clone())).or_else(|first| {
+        if matches!(first, StartError::StateDirInUse { .. })
+            || matches!(&first, StartError::Io(error) if error.kind() == std::io::ErrorKind::Unsupported)
+        {
+            return Err(format!("cannot start the engine: {first}"));
+        }
         tracing::warn!("engine start failed ({first}); retrying with a random port");
         let retry = EngineSettings {
             listen_port: 0,
@@ -158,19 +210,56 @@ async fn get_detail(
 }
 
 #[tauri::command]
+async fn get_session_rate_history(
+    state: State<'_, AppState>,
+) -> Res<nt_api::snapshot::RateHistory> {
+    ntops::get_session_rate_history(&*state.engine()?, ntops::SessionRateHistoryArgs {})
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn preview_torrent(path: PathBuf) -> Res<ntops::TorrentPreview> {
+    ntops::preview_torrent_path(path)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn download_disk_space(path: PathBuf) -> Option<u64> {
+    ntops::download_disk_space(path)
+        .await
+        .ok()
+        .map(|space| space.available)
+}
+
+#[tauri::command]
 async fn add_torrent_file(
     state: State<'_, AppState>,
     path: String,
     save_path: String,
     paused: bool,
     preallocation: Option<Preallocation>,
+    file_priorities: Option<Vec<(nt_api::FileIndex, nt_api::command::FilePriority)>>,
+    preview_info_hash: Option<String>,
 ) -> Res<()> {
     let preallocation = preallocation.or_else(|| Some(state.settings.preallocation()));
+    let path = PathBuf::from(path);
+    let source = if let Some(info_hash) = preview_info_hash {
+        MetainfoSource::Bytes(
+            ntops::verified_torrent_bytes(path, info_hash)
+                .await
+                .map_err(|e| e.message)?,
+        )
+    } else {
+        MetainfoSource::Path(path)
+    };
     let cmd = Command::AddTorrent {
-        source: MetainfoSource::Path(PathBuf::from(path)),
+        source,
         save_path: PathBuf::from(save_path),
         paused,
         preallocation,
+        file_priorities: file_priorities.unwrap_or_default(),
         labels: Vec::new(),
     };
     state
@@ -188,6 +277,7 @@ async fn add_magnet(
     save_path: String,
     paused: bool,
     preallocation: Option<Preallocation>,
+    file_priorities: Option<Vec<(nt_api::FileIndex, nt_api::command::FilePriority)>>,
 ) -> Res<()> {
     let preallocation = preallocation.or_else(|| Some(state.settings.preallocation()));
     ntops::add_magnet(
@@ -197,10 +287,65 @@ async fn add_magnet(
             save_path: PathBuf::from(save_path),
             paused,
             preallocation,
+            file_priorities: file_priorities.unwrap_or_default(),
         },
     )
     .await
     .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn add_magnet_for_selection(
+    state: State<'_, AppState>,
+    uri: String,
+    save_path: PathBuf,
+    paused: bool,
+) -> Res<ntops::AddedTorrent> {
+    ntops::add_magnet_for_selection(
+        &*state.engine()?,
+        ntops::AddMagnetArgs {
+            uri,
+            save_path,
+            paused,
+            preallocation: Some(state.settings.preallocation()),
+            file_priorities: Vec::new(),
+        },
+        None,
+    )
+    .await
+    .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn get_magnet_files(
+    state: State<'_, AppState>,
+    id: TorrentId,
+) -> Res<Vec<nt_api::snapshot::FileSnapshot>> {
+    ntops::get_magnet_files(&*state.engine()?, ntops::TorrentArgs { id })
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn confirm_file_selection(
+    state: State<'_, AppState>,
+    id: TorrentId,
+    files: Vec<(FileIndex, FilePriority)>,
+    paused: bool,
+) -> Res<()> {
+    ntops::confirm_file_selection(
+        &*state.engine()?,
+        ntops::ConfirmFileSelectionArgs { id, files, paused },
+    )
+    .await
+    .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn cancel_file_selection(state: State<'_, AppState>, id: TorrentId) -> Res<()> {
+    ntops::cancel_file_selection(&*state.engine()?, ntops::TorrentArgs { id })
+        .await
+        .map_err(|e| e.message)
 }
 
 #[tauri::command]
@@ -236,6 +381,25 @@ async fn force_reannounce(state: State<'_, AppState>, ids: Vec<TorrentId>) -> Re
     ntops::force_reannounce(&*state.engine()?, ntops::TorrentIdsArgs { ids })
         .await
         .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn replace_trackers(
+    state: State<'_, AppState>,
+    id: TorrentId,
+    tiers: Vec<Vec<String>>,
+    if_current: Option<TrackerRevision>,
+) -> Res<()> {
+    ntops::replace_trackers(
+        &*state.engine()?,
+        ntops::ReplaceTrackersArgs {
+            id,
+            tiers,
+            if_current,
+        },
+    )
+    .await
+    .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -365,9 +529,27 @@ fn reveal(save_path: String, name: String) -> Res<()> {
     tauri_plugin_opener::reveal_item_in_dir(target).map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+struct SettingsView {
+    #[serde(flatten)]
+    settings: AppSettings,
+    network_interface_supported: bool,
+}
+
 #[tauri::command]
-fn get_settings(state: State<'_, AppState>) -> AppSettings {
-    state.settings.app()
+fn get_settings(state: State<'_, AppState>) -> SettingsView {
+    SettingsView {
+        settings: state.settings.app(),
+        network_interface_supported: NetworkInterface::is_supported(),
+    }
+}
+
+#[tauri::command]
+async fn get_network_interfaces() -> Res<Vec<nt_engine::NetworkInterfaceInfo>> {
+    tokio::task::spawn_blocking(nt_engine::network_interfaces)
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 /// Result of `set_settings`: the settings are saved either way.
@@ -375,7 +557,7 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 struct SettingsReply {
     /// The engine needs a restart to apply them.
     restart: bool,
-    /// The live limit/queue settings could not be applied to the running engine.
+    /// The live settings could not be applied to the running engine.
     warning: Option<String>,
 }
 
@@ -391,7 +573,8 @@ async fn set_settings(
         .settings
         .update_app(|| state.engine().ok(), baseline, settings)
         .await?;
-    let restart = state.settings.app().engine != *lock(&state.active);
+    let restart =
+        AppSettings::engine_restart_needed(&state.settings.app().engine, &lock(&state.active));
     Ok(SettingsReply { restart, warning })
 }
 
@@ -448,6 +631,7 @@ async fn set_remote_access(
 
 #[tauri::command]
 async fn restart_engine(state: State<'_, AppState>) -> Res<()> {
+    state.settings.require_loaded()?;
     let server = &state.remote;
     let _operation = server.operation().await?;
     server.stop().await;
@@ -466,7 +650,7 @@ async fn restart_engine(state: State<'_, AppState>) -> Res<()> {
         Ok(engine) => {
             let engine = Arc::new(engine);
             if let Err(e) = apply_live(&engine, &app_settings.app).await {
-                tracing::warn!("cannot apply the limits and queue settings: {e}");
+                tracing::warn!("cannot apply live settings: {e}");
             }
             {
                 let mut slot = lock(&state.engine);
@@ -697,11 +881,46 @@ impl SnapshotPublisher {
     }
 }
 
-fn push_snapshots(app: AppHandle) {
+fn notify_finished_downloads<'a>(
+    app: &AppHandle,
+    permission_granted: &mut bool,
+    titles: impl Iterator<Item = &'a str>,
+) {
+    let mut titles = titles.peekable();
+    if titles.peek().is_none() {
+        return;
+    }
+    let native = app.notification();
+    if !*permission_granted {
+        // The plugin delegates desktop authorization to the OS on first delivery.
+        *permission_granted = match native.request_permission() {
+            Ok(state) => state == PermissionState::Granted,
+            Err(error) => {
+                tracing::warn!(%error, "could not request notification permission");
+                false
+            }
+        };
+    }
+    // Consume every completion, even if permission isn't available.
+    for title in titles {
+        if *permission_granted
+            && let Err(error) = native
+                .builder()
+                .title(title)
+                .body("Download finished")
+                .show()
+        {
+            tracing::warn!(%error, "could not show download notification");
+        }
+    }
+}
+
+fn push_snapshots(app: AppHandle, mut notifications: DownloadNotifications) {
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut publisher = SnapshotPublisher::default();
+        let mut notification_permission = false;
         loop {
             tick.tick().await;
             let state = app.state::<AppState>();
@@ -712,6 +931,15 @@ fn push_snapshots(app: AppHandle) {
             // earlier ticks, so a torrent removed since still has one.
             let alerts = engine.drain_alerts(256).await;
             let reply = ntops::SnapshotReply::read(&engine);
+            notify_finished_downloads(
+                &app,
+                &mut notification_permission,
+                notifications.finished(
+                    &reply.snapshot,
+                    &alerts,
+                    state.settings.notify_download_finished(),
+                ),
+            );
             let (snapshot, messages) = publisher.sample(generation, reply, &alerts);
             for message in messages {
                 let _ = app.emit("toast-error", &message);
@@ -745,7 +973,8 @@ fn main() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init());
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -756,9 +985,11 @@ fn main() {
             get_app_info,
             get_snapshot,
             get_detail,
+            get_session_rate_history,
             get_torrent_settings,
             recheck,
             force_reannounce,
+            replace_trackers,
             move_storage,
             set_sequential,
             set_labels,
@@ -768,8 +999,14 @@ fn main() {
             set_seeding_goals,
             clear_seeding_goals,
             set_file_priorities,
+            preview_torrent,
+            download_disk_space,
             add_torrent_file,
             add_magnet,
+            add_magnet_for_selection,
+            get_magnet_files,
+            confirm_file_selection,
+            cancel_file_selection,
             pause,
             resume,
             remove,
@@ -777,6 +1014,7 @@ fn main() {
             magnet_uri,
             reveal,
             get_settings,
+            get_network_interfaces,
             set_settings,
             get_remote_access,
             set_remote_access,
@@ -806,15 +1044,22 @@ fn main() {
             }
             let config_dir = app.path().app_config_dir()?;
             let settings_path = config_dir.join("settings.json");
-            let settings = settings::load(&settings_path);
+            let loaded = settings::load(&settings_path).map_err(|error| {
+                format!("Cannot load desktop settings at {}: {error}. Repair the file and relaunch nerTorrent.", settings_path.display())
+            });
+            let store = Arc::new(SettingsStore::new(settings_path, loaded));
+            let settings = store.snapshot();
             let state_dir =
                 nt_engine::default_state_dir().unwrap_or_else(|| config_dir.join("state"));
-            let (engine, error) = match start_engine(&state_dir, &settings.app.engine) {
+            let mut notifications = DownloadNotifications::default();
+            let start = store.require_loaded().and_then(|()| start_engine(&state_dir, &settings.app.engine));
+            let (engine, error) = match start {
                 Ok(e) => {
+                    notifications = DownloadNotifications::from_startup(&e.snapshot());
                     let e = Arc::new(e);
                     if let Err(err) = tauri::async_runtime::block_on(apply_live(&e, &settings.app))
                     {
-                        tracing::warn!("cannot apply the limits and queue settings: {err}");
+                        tracing::warn!("cannot apply live settings: {err}");
                     }
                     (Some(e), None)
                 }
@@ -829,7 +1074,7 @@ fn main() {
                     generation: 0,
                 }),
                 active: Mutex::new(settings.app.engine.clone()),
-                settings: Arc::new(SettingsStore::new(settings_path, settings)),
+                settings: store,
                 remote: RemoteServer::default(),
                 removal_toasts: broadcast::channel(remote::TOAST_CAPACITY).0,
                 state_dir,
@@ -854,7 +1099,7 @@ fn main() {
                     )
                     .await;
             });
-            push_snapshots(app.handle().clone());
+            push_snapshots(app.handle().clone(), notifications);
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             updates::schedule(app.handle());
 
@@ -898,22 +1143,7 @@ fn main() {
                 api.prevent_exit();
             }
         }
-        RunEvent::Exit => {
-            let state = app.state::<AppState>();
-            tauri::async_runtime::block_on(async {
-                let server = &state.remote;
-                let _operation = server.operation().await;
-                server.stop().await;
-                let _permit = state.settings.edits.acquire().await;
-                let engine = lock(&state.engine).engine.take();
-                if let Some(engine) = engine {
-                    engine.shutdown().await;
-                }
-            });
-            if let Some(file) = &state.log_file {
-                file.stop();
-            }
-        }
+        RunEvent::Exit => app.state::<AppState>().shutdown_blocking(),
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => show_main(app),
         #[cfg(target_os = "macos")]
@@ -929,6 +1159,59 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preview_command_reads_local_metainfo_and_checks_size() {
+        let dir = tempfile::tempdir().expect("preview directory");
+        let path = dir.path().join("test.torrent");
+        let torrent = b"d4:infod6:lengthi1e4:name8:tiny.txt12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
+        std::fs::write(&path, torrent).expect("write torrent");
+        let preview = preview_torrent(path.clone())
+            .await
+            .expect("preview valid torrent");
+        assert_eq!(preview.name, "tiny.txt");
+        assert_eq!(preview.total_size, 1);
+        assert_eq!(preview.files[0].index, FileIndex(0));
+        assert_eq!(preview.files[0].path, ["tiny.txt"]);
+        assert_eq!(preview.files[0].size, 1);
+
+        std::fs::write(&path, b"invalid").expect("write invalid torrent");
+        assert!(
+            preview_torrent(path.clone())
+                .await
+                .expect_err("reject invalid torrent")
+                .contains("not a valid torrent")
+        );
+
+        std::fs::File::create(&path)
+            .expect("open oversized file")
+            .set_len(ntops::MAX_TORRENT_BYTES as u64 + 1)
+            .expect("extend sparse file");
+        assert_eq!(
+            preview_torrent(path)
+                .await
+                .expect_err("reject oversized torrent"),
+            "Torrent file exceeds 32 MiB."
+        );
+    }
+
+    #[test]
+    fn start_engine_reports_a_locked_state_directory_once() {
+        let dir = tempfile::tempdir().expect("state directory");
+        let lock = std::fs::File::create(dir.path().join(".lock")).expect("lock file");
+        lock.try_lock().expect("exclusive state directory lock");
+
+        assert_eq!(
+            start_engine(dir.path(), &EngineSettings::default()).expect_err("directory in use"),
+            format!(
+                "cannot start the engine: state directory {} is in use by another nertorrent instance",
+                dir.path()
+                    .canonicalize()
+                    .expect("canonical state directory")
+                    .display()
+            )
+        );
+    }
 
     #[test]
     fn open_arg_handles_utf8_crossing_the_magnet_prefix_boundary() {
@@ -1007,6 +1290,18 @@ mod tests {
         assert_eq!(wire["snapshot"]["version"], "1");
         assert_eq!(wire["status"]["utp_connections"], 0);
         assert!(publisher.sample(2, sample(1, 0), &[]).0.is_none());
+    }
+
+    #[tokio::test]
+    async fn disk_space_uses_the_download_path_and_rejects_files() {
+        let path = std::env::temp_dir();
+        assert!(
+            download_disk_space(path.join("future/subdirectory"))
+                .await
+                .is_some()
+        );
+        let file = std::env::current_exe().unwrap();
+        assert!(download_disk_space(file).await.is_none());
     }
 
     #[test]

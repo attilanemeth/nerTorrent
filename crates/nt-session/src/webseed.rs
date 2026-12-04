@@ -7,10 +7,10 @@
 //! (picker claim, in-memory or write-through pieces, hashing, blame). Nothing a web seed
 //! sends is trusted before the piece hash matches.
 //!
-//! Blocks connected by HTTP ranges share a single store reservation taken before any of
-//! those ranges are fetched. Continuation ranges use that reservation even when the store
-//! buffer is full. The actor receives the blocks with their permits and releases those
-//! permits as the pieces are written.
+//! Blocks connected by HTTP ranges share a byte reservation. Unlimited downloads take it
+//! from the store before issuing requests. Limited downloads assemble blocks in a separate
+//! staging budget and take the store reservation when the whole group is ready. The actor
+//! receives the blocks with their store permits and releases them as pieces are written.
 //!
 //! The task ends on the first failure and reports it; backoff and bans are the actor's.
 
@@ -18,7 +18,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::error::Error as _;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -32,6 +31,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::bandwidth::WebDownload;
+use crate::session::network::TaskGuard;
 use crate::torrent::{TorrentCtx, TorrentMsg};
 
 pub(crate) use nt_webseed::fetch::{BlockChunk, FetchConfig, FetchError, Fetcher};
@@ -41,10 +42,18 @@ mod tests;
 
 /// Maximum total block size for one HTTP range request, also capped by the store's chunk limit.
 const REQUEST_BYTES: u32 = 1024 * 1024;
+/// Session-wide byte budget for rate-limited groups outside the store.
+pub(crate) const STAGING_BYTES: usize = 8 * REQUEST_BYTES as usize;
 /// Range requests of one web seed in flight: the limit on concurrent requests per seed.
 const LANES: usize = 2;
+/// Most url-list entries used by a torrent.
+pub(crate) const MAX_WEB_URLS: usize = 16;
 /// Pause before asking again after the actor had nothing to give.
 const IDLE_POLL: Duration = Duration::from_millis(500);
+
+pub(crate) fn max_bandwidth_lanes(max_webseeds: usize) -> usize {
+    max_webseeds.min(MAX_WEB_URLS) * LANES
+}
 
 /// What the tasks of one torrent share.
 pub(crate) struct WebCtx {
@@ -249,26 +258,53 @@ fn plan_downloads(
 
 /// Runs one web seed until it is closed or fails, then reports [`WebEvent::Ended`].
 pub(crate) async fn run(
+    task: TaskGuard,
     ctx: Arc<TorrentCtx>,
     web: Arc<WebCtx>,
     key: u32,
     seed: Arc<Seed>,
-    mut rx: mpsc::UnboundedReceiver<WebCmd>,
+    rx: mpsc::UnboundedReceiver<WebCmd>,
+    cancel: tokio_util::sync::CancellationToken,
 ) {
+    let end = task.run(run_lanes(&ctx, web, key, seed, rx, cancel)).await;
+    // Ended returns the picker claims. A full actor inbox must not hold up rebinding.
+    let _ = emit(&ctx, key, WebEvent::Ended(end)).await;
+}
+
+async fn run_lanes(
+    ctx: &Arc<TorrentCtx>,
+    web: Arc<WebCtx>,
+    key: u32,
+    seed: Arc<Seed>,
+    mut rx: mpsc::UnboundedReceiver<WebCmd>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> WebEnd {
     let mut slots = BTreeMap::new();
     let mut lanes = JoinSet::new();
-    let result = drive(&ctx, &web, key, &seed, &mut rx, &mut lanes, &mut slots).await;
+    let hub = &ctx.shared.bandwidth;
+    let epoch = tokio::select! {
+        biased;
+        () = cancel.cancelled() => None,
+        _ = rx.recv() => None,
+        epoch = hub.wait_download_running(&ctx.info_hash) => Some(epoch),
+    };
+    let result = if let Some(epoch) = epoch {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(()),
+            () = hub.wait_download_interrupted(&ctx.info_hash, epoch) => Ok(()),
+            result = drive(ctx, &web, key, &seed, &mut rx, &mut lanes, &mut slots) => result,
+        }
+    } else {
+        Ok(())
+    };
     // Drop any in-flight response bytes before releasing the reservations that cover them.
     lanes.shutdown().await;
     drop(slots);
-    let end = match result {
+    match result {
         Ok(()) => WebEnd::Closed,
         Err(end) => end,
-    };
-    let _ = ctx
-        .events
-        .send(TorrentMsg::Web(key, WebEvent::Ended(end)))
-        .await;
+    }
 }
 
 /// The torrent actor is gone.
@@ -289,6 +325,7 @@ fn failed(why: String, permanent: bool) -> WebEnd {
 enum LaneResult {
     Admitted(Download, Permit),
     Fetched(Result<Vec<BlockChunk>, FetchError>),
+    Staged(Result<BTreeMap<BlockRef, Slot>, WebEnd>),
 }
 
 /// Drives the HTTP lanes and hands off completed blocks as they become available.
@@ -319,13 +356,23 @@ async fn drive(
             // Give admitted blocks every lane they still need before starting new
             // admissions. A lane waiting in the FIFO can never strand a continuation.
             if let Some(req) = ready.pop_front() {
+                let ctx = Arc::clone(ctx);
                 let web = Arc::clone(web);
                 let seed = Arc::clone(seed);
-                lanes.spawn(async move {
-                    LaneResult::Fetched(web.fetcher.fetch_range(&seed, &web.paths, &req).await)
-                });
+                lanes.spawn(
+                    async move { LaneResult::Fetched(fetch(&ctx, &web, &seed, &req).await) },
+                );
             } else if let Some(download) = pending.pop_front() {
-                if let Some(permit) = ctx.shared.store.try_reserve(download.bytes) {
+                if !download.plan.requests.is_empty()
+                    && ctx.shared.bandwidth.download_limited(&ctx.info_hash)
+                {
+                    let ctx = Arc::clone(ctx);
+                    let web = Arc::clone(web);
+                    let seed = Arc::clone(seed);
+                    lanes.spawn(async move {
+                        LaneResult::Staged(fetch_staged(&ctx, &web, &seed, download).await)
+                    });
+                } else if let Some(permit) = ctx.shared.store.try_reserve(download.bytes) {
                     let has_padding = !download.plan.padding.is_empty();
                     ready.extend(download.admit(permit, slots));
                     if has_padding && deliver(ctx, key, slots).await.is_err() {
@@ -369,8 +416,10 @@ async fn drive(
                     Ok(LaneResult::Admitted(download, permit)) => {
                         ready.extend(download.admit(permit, slots));
                     }
-                    Ok(LaneResult::Fetched(Ok(chunks))) => receive(ctx, slots, chunks)?,
-                    Ok(LaneResult::Fetched(Err(e))) => return Err(failed(describe(&e), !e.is_retryable())),
+                    Ok(LaneResult::Fetched(result)) => {
+                        receive(slots, result.map_err(fetch_failure)?)?;
+                    }
+                    Ok(LaneResult::Staged(result)) => slots.extend(result?),
                     Err(e) => return Err(failed(format!("request task failed: {e}"), false)),
                 }
                 if deliver(ctx, key, slots).await.is_err() {
@@ -394,15 +443,58 @@ async fn drive(
     }
 }
 
-/// Records fetched bytes and places each fragment in its already reserved block.
-fn receive(
+async fn fetch(
     ctx: &TorrentCtx,
-    slots: &mut BTreeMap<BlockRef, Slot>,
-    chunks: Vec<BlockChunk>,
-) -> Result<(), WebEnd> {
-    let bytes: u64 = chunks.iter().map(|c| c.bytes.len() as u64).sum();
-    ctx.downloaded.fetch_add(bytes, Ordering::Relaxed);
-    ctx.webseed_downloaded.fetch_add(bytes, Ordering::Relaxed);
+    web: &WebCtx,
+    seed: &Seed,
+    request: &RangeRequest,
+) -> Result<Vec<BlockChunk>, FetchError> {
+    let quota = WebDownload::new(&ctx.shared.bandwidth, ctx.info_hash)
+        .with_counters(&ctx.downloaded, &ctx.webseed_downloaded);
+    web.fetcher
+        .fetch_range_throttled(seed, &web.paths, request, quota)
+        .await
+}
+
+fn fetch_failure(error: FetchError) -> WebEnd {
+    if matches!(error, FetchError::NetworkClosed) {
+        return WebEnd::Closed;
+    }
+    failed(describe(&error), !error.is_retryable())
+}
+
+/// Completes the connected group under a separate byte budget. The transition to the
+/// store needs no further network reads or quota, even for blocks spanning files.
+async fn fetch_staged(
+    ctx: &TorrentCtx,
+    web: &WebCtx,
+    seed: &Seed,
+    download: Download,
+) -> Result<BTreeMap<BlockRef, Slot>, WebEnd> {
+    let bytes = download.bytes;
+    let staging = ctx.shared.webseed_staging.reserve(bytes).await;
+    let mut slots = BTreeMap::new();
+    for request in download.admit(staging, &mut slots) {
+        let chunks = fetch(ctx, web, seed, &request)
+            .await
+            .map_err(fetch_failure)?;
+        receive(&mut slots, chunks)?;
+    }
+    if slots.values().any(|slot| !slot.is_complete()) {
+        return Err(failed(
+            "web seed responses do not cover the requested blocks".to_owned(),
+            true,
+        ));
+    }
+    let mut store = ctx.shared.store.reserve(bytes).await;
+    for (&block, slot) in &mut slots {
+        slot.permit = store.split(block.len as usize);
+    }
+    Ok(slots)
+}
+
+/// Places each fragment in its already reserved block.
+fn receive(slots: &mut BTreeMap<BlockRef, Slot>, chunks: Vec<BlockChunk>) -> Result<(), WebEnd> {
     for c in chunks {
         if !slots
             .get_mut(&c.span.block)

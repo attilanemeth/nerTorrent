@@ -28,6 +28,8 @@ pub struct DetailInclude {
     pub trackers: bool,
     /// The content files.
     pub files: bool,
+    /// The packed piece map.
+    pub pieces: bool,
 }
 
 /// What the torrent's detail was sampled from.
@@ -42,6 +44,17 @@ pub struct TorrentDetailData {
     pub trackers: Vec<TrackerDetail>,
     /// The non-padding files, in metainfo order.
     pub files: Vec<FileDetail>,
+    /// The piece map, when requested and available.
+    pub pieces: Option<PieceMap>,
+}
+
+/// Two bits per piece, in the order documented by `Picker::packed_piece_states`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PieceMap {
+    /// Number of pieces in the map.
+    pub piece_count: u32,
+    /// Up to 512 KiB, from the metainfo limit of 2 Mi pieces.
+    pub packed: Vec<u8>,
 }
 
 /// What a peer connection runs over.

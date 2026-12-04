@@ -77,18 +77,45 @@ pub(crate) fn is_fd_exhaustion(e: &io::Error) -> bool {
     e.raw_os_error().is_some_and(|c| CODES.contains(&c))
 }
 
+/// The storage the torrent writes through is gone, not merely failing one operation: the
+/// save volume was unmounted or remounted under the running process, the device was
+/// unplugged, or a network share went stale. Every later operation through the bound
+/// directory fails the same way, so a check or a write that hits one of these must not be
+/// counted as "this piece is bad" or retried: the torrent stops with an error instead and
+/// keeps its last resume record. `NotFound` is not here: a missing file is an ordinary
+/// state of a torrent that has not downloaded it yet.
+pub(crate) fn storage_unavailable(e: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const CODES: &[i32] = &[6, 9, 19, 20, 116]; // ENXIO, EBADF, ENODEV, ENOTDIR, ESTALE
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    const CODES: &[i32] = &[6, 9, 19, 20, 70]; // same; ESTALE is 70 on macOS and the BSDs
+    // ERROR_NOT_READY, ERROR_INVALID_HANDLE, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED
+    #[cfg(windows)]
+    const CODES: &[i32] = &[21, 6, 55, 1167];
+    #[cfg(not(any(unix, windows)))]
+    const CODES: &[i32] = &[];
+    let cause = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<nt_storage::bound::PrepareFileError>())
+        .map_or(e, nt_storage::bound::PrepareFileError::io_error);
+    cause.raw_os_error().is_some_and(|c| CODES.contains(&c))
+}
+
 /// A failed disk job, classified where the `io::Error` is still available.
 #[derive(Debug, Clone)]
 pub(crate) struct DiskErr {
     pub(crate) msg: String,
     /// Out of file descriptors: back off and retry, do not count as a disk fault.
     pub(crate) transient: bool,
+    /// The save location is gone ([`storage_unavailable`]): fail the torrent at once.
+    pub(crate) unavailable: bool,
 }
 
 impl From<io::Error> for DiskErr {
     fn from(e: io::Error) -> Self {
         Self {
             transient: is_fd_exhaustion(&e),
+            unavailable: storage_unavailable(&e),
             msg: e.to_string(),
         }
     }
@@ -116,6 +143,42 @@ mod tests {
             assert!(!DiskErr::from(io::Error::from_raw_os_error(code)).transient);
         }
         assert!(!DiskErr::from(io::Error::from(io::ErrorKind::NotFound)).transient);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gone_storage_is_unavailable_but_ordinary_faults_are_not() {
+        // ENXIO, EBADF, ENODEV, ENOTDIR
+        for code in [6, 9, 19, 20] {
+            let e = io::Error::from_raw_os_error(code);
+            assert!(storage_unavailable(&e), "{code}");
+            assert!(DiskErr::from(e).unavailable, "{code}");
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(storage_unavailable(&io::Error::from_raw_os_error(116)));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert!(storage_unavailable(&io::Error::from_raw_os_error(70)));
+        // EIO (a bad sector fails one piece), ENOSPC, EACCES, EMFILE: real faults or
+        // transient, handled elsewhere.
+        for code in [5, 28, 13, 24] {
+            assert!(
+                !storage_unavailable(&io::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        assert!(!storage_unavailable(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        assert!(!storage_unavailable(&io::Error::other("no os code")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_device_gone_codes_are_unavailable() {
+        for code in [21, 1167] {
+            assert!(storage_unavailable(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!storage_unavailable(&io::Error::from_raw_os_error(5)));
     }
 
     #[test]

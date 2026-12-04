@@ -32,9 +32,13 @@ fn config() -> SessionConfig {
 }
 
 fn metainfo() -> Metainfo {
+    metainfo_with_byte(1)
+}
+
+fn metainfo_with_byte(byte: u8) -> Metainfo {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(PAYLOAD);
-    fs::write(&file, vec![1; LENGTH]).unwrap();
+    fs::write(&file, vec![byte; LENGTH]).unwrap();
     let built = build_torrent(
         BuildInput::Path(file),
         BuildOptions {
@@ -126,7 +130,11 @@ async fn none_allows_partial_writes_and_still_checks_exact_lengths() {
     assert_eq!(fs::metadata(&file).unwrap().len(), 0);
 
     // Supply deterministic pieces on the disk pool so this test needs no peer sockets.
-    let prepared = prepare_add(&meta, root.path(), None, SymlinkPolicy::Skip).unwrap();
+    let bound = SaveDirectory::open(root.path()).unwrap();
+    let prepared = layout_for(&meta, SymlinkPolicy::Skip)
+        .unwrap()
+        .output_path_keys_in(&bound)
+        .unwrap();
     let storage: Arc<dyn Storage> = session.shared.bound_storage(prepared, Preallocation::None);
     for (piece, expected) in [(0, PIECE), (1, LENGTH)] {
         let (done, result) = oneshot::channel();
@@ -271,6 +279,14 @@ async fn full_magnet_promotion_relocation_and_resume_keep_the_mode() {
     let relocated = dest.path().join(PAYLOAD);
     assert!(!root.path().join(PAYLOAD).exists());
     assert_eq!(fs::metadata(&relocated).unwrap().len(), LENGTH as u64);
+    let moved = nt_resume::load(&crate::resume::dir(state.path()), meta.info_hash)
+        .unwrap()
+        .unwrap();
+    let dest_volume =
+        crate::resume::save_volume(&SaveDirectory::open(dest.path()).unwrap(), dest.path())
+            .unwrap();
+    assert_eq!(moved.save_path, crate::resume::absolute(dest.path()));
+    assert_eq!(moved.save_volume, Some(dest_volume));
     fs::File::create(&relocated).unwrap();
     handle.recheck().await.unwrap();
     wait_for(&mut handle, TorrentState::Downloading).await;
@@ -284,4 +300,384 @@ async fn full_magnet_promotion_relocation_and_resume_keep_the_mode() {
     wait_for(&mut resumed, TorrentState::Downloading).await;
     assert_eq!(fs::metadata(&relocated).unwrap().len(), LENGTH as u64);
     resumed.shutdown().await;
+}
+
+static VOLUME_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+fn volume_config(state: &Path) -> SessionConfig {
+    SessionConfig {
+        state_dir: Some(state.to_path_buf()),
+        preallocation: Preallocation::Full,
+        test_full_allocator: Some(|file, length| {
+            VOLUME_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            file.set_len(length)
+        }),
+        ..config()
+    }
+}
+
+fn save_volume_checkpoint(
+    dir: &Path,
+    meta: &Metainfo,
+    root: &Path,
+    have: nt_core::Bitfield,
+    volume: Option<SaveVolume>,
+) {
+    fs::create_dir_all(dir).unwrap();
+    let mut record = nt_resume::ResumeData::new(
+        meta.info_hash,
+        crate::resume::absolute(root),
+        have,
+        vec![nt_resume::FileState::default(); meta.files.len()],
+    );
+    record.save_volume = volume;
+    nt_resume::write_atomic(dir, meta.info_hash, &record.encode()).unwrap();
+}
+
+fn other_volume(volume: &SaveVolume) -> SaveVolume {
+    match volume {
+        SaveVolume::UnixMount(_) | SaveVolume::Unix(_) => SaveVolume::Windows(u64::MAX),
+        SaveVolume::Windows(id) => SaveVolume::Windows(id ^ (1 << 63)),
+    }
+}
+
+fn boundary_metainfo() -> Metainfo {
+    use nt_bencode::OwnedValue as V;
+
+    let file = |name| {
+        V::dict()
+            .with("path", V::List(vec![V::from(name)]))
+            .with("length", (PIECE / 2) as i64)
+    };
+    let info = V::dict()
+        .with("name", "boundary")
+        .with("piece length", PIECE as i64)
+        .with("pieces", nt_hash::sha1(&vec![1; PIECE]).0.to_vec())
+        .with("files", V::List(vec![file("a"), file("b")]));
+    Metainfo::from_bytes(&V::dict().with("info", info).to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn save_volume_blocks_full_allocation_for_cold_file_and_restored_magnet() {
+    VOLUME_ALLOCATIONS.store(0, Ordering::Relaxed);
+    for magnet in [false, true] {
+        let meta = if magnet {
+            boundary_metainfo()
+        } else {
+            metainfo()
+        };
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let dir = crate::resume::dir(state.path());
+        let volume =
+            crate::resume::save_volume(&SaveDirectory::open(root.path()).unwrap(), root.path())
+                .unwrap();
+        let expected = other_volume(&volume);
+        let have = if magnet {
+            // The one verified piece crosses both files, so neither wholly owns it.
+            nt_core::Bitfield::full(meta.num_pieces())
+        } else {
+            nt_core::Bitfield::new(meta.num_pieces())
+        };
+        let id = meta.info_hash.wire_id();
+        crate::resume::save_info(&dir, id, meta.raw_info()).unwrap();
+        let session = Session::new(volume_config(state.path())).await.unwrap();
+        for (pin, want) in [
+            (expected, TorrentState::Error),
+            (volume, TorrentState::Downloading),
+        ] {
+            save_volume_checkpoint(&dir, &meta, root.path(), have.clone(), Some(pin.clone()));
+            let before = VOLUME_ALLOCATIONS.load(Ordering::Relaxed);
+            let mut handle = if magnet {
+                let link = Magnet::parse(&format!("magnet:?xt=urn:btih:{}", id.to_hex())).unwrap();
+                session.add_magnet(link, root.path()).unwrap()
+            } else {
+                session.add_torrent(meta.clone(), root.path()).unwrap()
+            };
+            let stats = tokio::time::timeout(
+                TIMEOUT,
+                handle.stats.wait_for(|stats| {
+                    matches!(stats.state, TorrentState::Error | TorrentState::Downloading)
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .clone();
+            assert_eq!(stats.state, want, "{stats:?}");
+            if want == TorrentState::Error {
+                assert!(stats.error.unwrap().contains("different volume"));
+                assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+                assert_eq!(VOLUME_ALLOCATIONS.load(Ordering::Relaxed), before);
+            } else {
+                assert!(VOLUME_ALLOCATIONS.load(Ordering::Relaxed) > before);
+            }
+            handle.shutdown().await;
+            assert_eq!(
+                nt_resume::load(&dir, meta.info_hash)
+                    .unwrap()
+                    .unwrap()
+                    .save_volume,
+                Some(pin)
+            );
+        }
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn damaged_checkpoint_cannot_authorize_full_allocation_at_an_empty_mountpoint() {
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+    let meta = metainfo_with_byte(41);
+    let damaged_state = tempfile::tempdir().unwrap();
+    let dir = crate::resume::dir(damaged_state.path());
+    fs::create_dir(&dir).unwrap();
+    let session = Session::new(SessionConfig {
+        state_dir: Some(damaged_state.path().to_path_buf()),
+        preallocation: Preallocation::Full,
+        test_full_allocator: Some(|file, length| {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            file.set_len(length)
+        }),
+        ..config()
+    })
+    .await
+    .unwrap();
+    let mountpoint = tempfile::tempdir().unwrap();
+    let path = mountpoint.path();
+    let actual = crate::save_volume(&SaveDirectory::open(path).unwrap(), path).unwrap();
+
+    for (saved, want) in [
+        (None, TorrentState::Error),
+        (Some(other_volume(&actual)), TorrentState::Error),
+        (Some(actual.clone()), TorrentState::Downloading),
+    ] {
+        nt_resume::write_atomic(&dir, meta.info_hash, b"truncated").unwrap();
+        let mut handle = session
+            .add_torrent_with_options(
+                meta.clone(),
+                path,
+                AddTorrentOptions {
+                    save_location: SaveLocation::Library {
+                        volume: saved,
+                        create_missing: false,
+                    },
+                    ..AddTorrentOptions::default()
+                },
+            )
+            .unwrap();
+        let reached = tokio::time::timeout(
+            TIMEOUT,
+            handle.stats.wait_for(|stats| {
+                matches!(stats.state, TorrentState::Error | TorrentState::Downloading)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .state;
+        handle.shutdown().await;
+        if want == TorrentState::Error {
+            assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 0);
+            assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+            assert!(matches!(
+                nt_resume::load(&dir, meta.info_hash),
+                Err(nt_resume::LoadError::Corrupt(_))
+            ));
+        } else {
+            assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 1);
+            let saved = nt_resume::load(&dir, meta.info_hash).unwrap().unwrap();
+            assert_eq!(saved.save_volume.as_ref(), Some(&actual));
+        }
+        assert_eq!(reached, want);
+    }
+    session.shutdown().await;
+}
+
+async fn wait_for_gate(gate: &crate::torrent::write_gate::Gate) {
+    let reached = tokio::time::timeout(TIMEOUT, async {
+        while gate.entered() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    if reached.is_err() {
+        gate.open();
+    }
+    reached.expect("blocking job did not reach the gate");
+}
+
+#[tokio::test]
+async fn save_volume_is_recorded_after_gated_start_and_before_full_allocation() {
+    use crate::torrent::write_gate::{Point, install};
+
+    static RECORD: std::sync::Mutex<Option<(PathBuf, nt_core::InfoHash, SaveVolume)>> =
+        std::sync::Mutex::new(None);
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = crate::resume::dir(state.path());
+    let meta = Arc::new(metainfo_with_byte(29));
+    let expected =
+        crate::resume::save_volume(&SaveDirectory::open(root.path()).unwrap(), root.path())
+            .unwrap();
+    *RECORD.lock().unwrap() = Some((dir.clone(), meta.info_hash, expected.clone()));
+    let session = Session::new(SessionConfig {
+        state_dir: Some(state.path().into()),
+        preallocation: Preallocation::Full,
+        test_full_allocator: Some(|file, length| {
+            let (dir, hash, volume) = RECORD.lock().unwrap().take().unwrap();
+            let saved = nt_resume::load(&dir, hash).unwrap().unwrap();
+            assert_eq!(saved.save_volume, Some(volume));
+            file.set_len(length)
+        }),
+        ..config()
+    })
+    .await
+    .unwrap();
+    let gate = install(Point::RecordBinding, meta.info_hash.wire_id());
+    let (start, pending) = oneshot::channel();
+    let mut handle = session
+        .add_shared_torrent_gated(
+            Arc::clone(&meta),
+            root.path(),
+            AddTorrentOptions::default(),
+            pending,
+        )
+        .await
+        .unwrap();
+    assert!(nt_resume::load(&dir, meta.info_hash).unwrap().is_none());
+    assert_eq!(gate.entered(), 0);
+    let (ack, started) = oneshot::channel();
+    start.send(ack).unwrap();
+    started.await.unwrap();
+    wait_for_gate(&gate).await;
+    let payload_before_pin = root.path().join(PAYLOAD).exists();
+    gate.open();
+    assert!(!payload_before_pin);
+    wait_for(&mut handle, TorrentState::Downloading).await;
+    let saved = nt_resume::load(&dir, meta.info_hash).unwrap().unwrap();
+    assert_eq!(saved.save_volume, Some(expected));
+    assert!(saved.have.none());
+    assert!(root.path().join(PAYLOAD).is_file());
+    handle.shutdown().await;
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn pause_during_binding_checks_existing_files_and_saves_priorities() {
+    use crate::torrent::write_gate::{Point, install};
+
+    let meta = metainfo_with_byte(79);
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    fs::write(root.path().join(PAYLOAD), vec![79; LENGTH]).unwrap();
+    let session = Session::new(SessionConfig {
+        state_dir: Some(state.path().into()),
+        queue: crate::queue::QueueConfig {
+            active_checking: 0,
+            ..crate::queue::QueueConfig::default()
+        },
+        ..config()
+    })
+    .await
+    .unwrap();
+    let gate = install(Point::RecordBinding, meta.info_hash.wire_id());
+    let mut handle = session
+        .add_torrent_async(meta.clone(), root.path())
+        .await
+        .unwrap();
+    wait_for_gate(&gate).await;
+
+    // Both commands reach the torrent actor while the binding write is blocked.
+    let commands = tokio::time::timeout(TIMEOUT, async {
+        handle.pause().await?;
+        let (reply, result) = oneshot::channel();
+        let budget = handle.reserve_priority_bytes(0).unwrap();
+        handle
+            .tx
+            .send(TorrentMsg::Select(
+                torrent::Change::One(0, FilePriority::High),
+                budget,
+                reply,
+            ))
+            .await
+            .map_err(|_| TorrentStopped)?;
+        handle.pause().await?;
+        Ok::<_, TorrentStopped>(result)
+    })
+    .await;
+    gate.open();
+    let applied = commands
+        .expect("pause and priority commands should arrive")
+        .unwrap();
+    tokio::time::timeout(TIMEOUT, applied)
+        .await
+        .expect("queued priority should be applied")
+        .unwrap()
+        .unwrap();
+
+    let stats = tokio::time::timeout(TIMEOUT, handle.wait_complete())
+        .await
+        .expect("the paused torrent should check its files without a queue slot");
+    assert_eq!(stats.state, TorrentState::Paused);
+    assert_eq!(stats.pieces_have, meta.num_pieces());
+    handle.shutdown().await;
+    let saved = nt_resume::load(&crate::resume::dir(state.path()), meta.info_hash)
+        .unwrap()
+        .unwrap();
+    assert!(saved.paused);
+    assert_eq!(saved.have.count_ones(), meta.num_pieces());
+    assert_eq!(
+        saved.file_priorities,
+        [crate::select::priority_byte(FilePriority::High)]
+    );
+    session.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn save_volume_validation_and_layout_use_the_same_open_directory() {
+    use crate::torrent::write_gate::{Point, install};
+
+    let meta = metainfo_with_byte(31);
+    let state = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let root = parent.path().join("save");
+    let original = parent.path().join("original");
+    fs::create_dir(&root).unwrap();
+    let volume = crate::resume::save_volume(&SaveDirectory::open(&root).unwrap(), &root).unwrap();
+    save_volume_checkpoint(
+        &crate::resume::dir(state.path()),
+        &meta,
+        &root,
+        nt_core::Bitfield::new(meta.num_pieces()),
+        Some(volume),
+    );
+    let gate = install(Point::BoundRoot, meta.info_hash.wire_id());
+    let session = Session::new(SessionConfig {
+        state_dir: Some(state.path().into()),
+        preallocation: Preallocation::Full,
+        test_full_allocator: Some(|file, length| file.set_len(length)),
+        ..config()
+    })
+    .await
+    .unwrap();
+
+    let add = session.add_torrent_async(meta, &root);
+    tokio::pin!(add);
+    let mut handle = tokio::select! {
+        _ = &mut add => panic!("the bind finished before the pathname swap"),
+        () = wait_for_gate(&gate) => {
+            let replaced = fs::rename(&root, &original).and_then(|()| fs::create_dir(&root));
+            gate.open();
+            replaced.unwrap();
+            add.await.unwrap()
+        }
+    };
+    wait_for(&mut handle, TorrentState::Downloading).await;
+    assert!(original.join(PAYLOAD).is_file());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    handle.shutdown().await;
+    session.shutdown().await;
 }

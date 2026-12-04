@@ -331,6 +331,13 @@ impl DeadlineScheduler {
         }
     }
 
+    /// Pieces with outstanding streaming requests (a piece can occur more than once).
+    pub(crate) fn requested_pieces(&self) -> impl Iterator<Item = PieceIndex> + '_ {
+        self.peers
+            .values()
+            .flat_map(|peer| peer.queue.iter().map(|block| block.piece))
+    }
+
     /// Register a peer. Returns false for a duplicate ID, the reserved ID, or the wrong
     /// bitfield length.
     pub fn add_peer(&mut self, peer: PeerKey, pieces: Bitfield, estimate: PeerEstimate) -> bool {

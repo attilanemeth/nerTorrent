@@ -24,6 +24,7 @@ impl RelocateJournal {
     /// journal to resume, including when a previous attempt stopped during an
     /// undo operation. Calling again after success is also safe.
     pub fn undo(&mut self) -> io::Result<PreparedLayout> {
+        self.completed = false;
         let mut creation = self
             .source
             .creation
@@ -32,7 +33,7 @@ impl RelocateJournal {
         let temp_conflicts = temp_conflicts(&self.source);
         while let Some(action) = self.actions.last_mut() {
             match action {
-                RelocateAction::Renamed(file) => undo_payload(
+                RelocateAction::Renamed { file, .. } => undo_payload(
                     &self.source,
                     &self.destination,
                     &mut creation.directories,

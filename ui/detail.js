@@ -1,18 +1,23 @@
-// Bottom detail pane: General, Files, Trackers, Peers for the selected torrent.
+// Bottom detail pane for the selected torrent.
 
 import { ctx, errText, invoke } from './api.js';
+import { PieceMapView } from './detail-pieces.js';
+import { DEFAULT_SPEED_RANGE, isSpeedRange, SpeedHistory, SpeedView } from './detail-speed.js';
 import { openMenu } from './menu.js';
+import { editTrackersSheet } from './sheets.js';
 import { STATES, fmtBytes, fmtDate, fmtEta, fmtGoals, fmtInt, fmtRate, h, setText, toast } from './util.js';
 
-const TABS = [['general', 'General'], ['files', 'Files'], ['trackers', 'Trackers'], ['peers', 'Peers']];
+const TABS = [['general', 'General'], ['speed', 'Speed'], ['files', 'Files'], ['trackers', 'Trackers'], ['peers', 'Peers']];
 // Trackers also shows web seeds and Peers shows a summary from the torrent stats.
 const DETAIL_REQUEST = {
   general: { general: true, parts: {} },
+  speed: { general: false, parts: { rateHistory: true } },
   files: { general: false, parts: { files: true } },
   trackers: { general: true, parts: { trackers: true } },
   peers: { general: true, parts: { peers: true } },
 };
 const MAX_ROWS = 2000;
+const PIECE_POLL_MS = 2000, HISTORY_POLL_MS = 10_000;
 
 const mod = (e) => (ctx.isMac ? e.metaKey : e.ctrlKey);
 const na = (el, text) => { setText(el, text ?? '—'); el.classList.toggle('na', text == null); };
@@ -210,16 +215,32 @@ const compareBy = (get, dir) => (a, b) => {
 /** A torrent's own cap in bytes per second; null (no cap) reads "No limit". */
 const fmtLimit = (bytes) => (bytes == null ? 'No limit' : bytes === 0 ? 'Stopped' : `${fmtBytes(bytes)}/s`);
 
-const goalsText = (g) => `${fmtGoals(g) ?? 'None'}${fmtGoals(g) ? (g.source === 'custom' ? ' (custom)' : ' (default)') : ''}`;
+const goalsText = (g) => {
+  const goals = fmtGoals(g);
+  if (!goals) return 'None';
+  const source = {
+    custom: 'custom',
+    ratio_inherited: 'default ratio',
+    time_inherited: 'default time',
+  }[g.source] ?? 'default';
+  return `${goals} (${source})`;
+};
 
 class GeneralView {
-  constructor() { this.el = h('div', { class: 'view' }); this.kv = new KV(this.el); }
+  constructor() {
+    this.pieces = new PieceMapView();
+    this.el = h('div', { class: 'view' }, this.pieces.el);
+    this.kv = new KV(this.el);
+  }
 
-  update({ detail: d, api }, r) {
+  destroy() { this.pieces.destroy(); }
+
+  update({ detail: d, api, pieces }, r) {
+    this.pieces.update(pieces, d.has_metadata);
     const s = d.stats;
     const rows = [
       ['name', 'Name', d.name, { wide: true }],
-      ['status', 'Status', r ? (STATES[r.state]?.label ?? r.state) : null],
+      ['status', 'Status', r?.awaiting_file_selection ? 'Choose files…' : r ? (STATES[r.state]?.label ?? r.state) : null],
       ['format', 'Format', d.format ?? null],
     ];
     if (d.info_hash_v1) rows.push(['h1', 'Info hash (v1)', d.info_hash_v1, { wide: true, mono: true }]);
@@ -296,6 +317,7 @@ class FilesView {
         prog.set(f.progress);
         this.prio.set(key, f.priority);
         select.setAttribute('aria-label', `Priority of ${f.path}`);
+        select.disabled = this.awaitingSelection;
         if (document.activeElement !== select && select.value !== f.priority) select.value = f.priority;
       },
     };
@@ -321,12 +343,14 @@ class FilesView {
   }
 
   menu(keys, x, y) {
+    if (this.awaitingSelection) return;
     openMenu(['high', 'normal', 'low', 'skip'].map((p) => ({
       label: PRIORITIES.find(([v]) => v === p)[1], on: true, check: keys.every((k) => this.prio.get(k) === p), run: () => this.apply(keys[0], p, keys),
     })), x, y);
   }
 
   update({ files, filesTotal }, row) {
+    this.awaitingSelection = !!row?.awaiting_file_selection;
     const list = files ?? [];
     const hidden = (filesTotal ?? list.length) - Math.min(list.length, MAX_ROWS);
     const none = list.length === 0;
@@ -363,8 +387,11 @@ class TrackersView {
     this.seedsEl = h('div', { class: 'wseeds' });
     this.seedsKey = null;
     this.msg = h('div', { class: 'quiet', hidden: true }, 'No trackers or web seeds');
-    this.top = h('div', { class: 'viewbar' }, this.reannounce);
-    this.el = h('div', { class: 'view' }, this.msg, this.top, this.grid.el, this.seedsEl);
+    const edit = h('button', { class: 'tbtn', type: 'button', onclick: () => {
+      editTrackersSheet(this.pane.data.detail, () => this.pane.poll());
+    } }, 'Edit trackers…');
+    this.top = h('div', { class: 'viewbar tracker-actions' }, this.reannounce, edit);
+    this.el = h('div', { class: 'view' }, this.top, this.msg, this.grid.el, this.seedsEl);
   }
 
   async again() {
@@ -408,9 +435,8 @@ class TrackersView {
     const seeds = detail.web_seeds ?? [];
     const none = !list.length && !seeds.length;
     this.msg.hidden = !none;
-    this.top.hidden = !list.length;
     this.grid.el.hidden = !list.length;
-    this.reannounce.disabled = row?.state === 'paused';
+    this.reannounce.disabled = !list.length || row?.state === 'paused';
     this.grid.sync(list.map((t) => ({ key: `${t.tier}|${t.url}`, data: t })));
     const key = seeds.join('\n');
     if (key !== this.seedsKey) {
@@ -512,6 +538,7 @@ class PeersView {
 
 const VIEWS = {
   general: () => new GeneralView(),
+  speed: (pane) => new SpeedView((range) => pane.selectSpeedRange(range)),
   files: (pane) => new FilesView(pane),
   trackers: (pane) => new TrackersView(pane),
   peers: () => new PeersView(),
@@ -524,13 +551,16 @@ export class DetailPane {
     this.tab = 'general';
     this.id = null;
     this.row = null;
-    this.data = {}; // latest sample per part: detail, files, trackers, peers
+    this.data = {}; // latest sample per detail part
     this.view = null;
     this.viewKey = '';
     this.open = true;
     this.timer = null;
     this.busy = false;
     this.again = false;
+    this.piecesRequestedAt = -Infinity;
+    this.speedRange = DEFAULT_SPEED_RANGE;
+    this.resetSpeed();
     tabs.replaceChildren(...TABS.map(([id, label]) =>
       h('button', { class: 'tab', role: 'tab', id: `tab-${id}`, type: 'button', 'data-tab': id, onclick: () => this.select(id) }, label)));
     tabs.addEventListener('keydown', (e) => {
@@ -556,13 +586,16 @@ export class DetailPane {
   }
 
   select(tab) {
+    if (tab === this.tab) return;
     this.tab = tab;
+    if (tab === 'speed') this.resetSpeed();
     this.markTabs();
     this.render();
     this.poll();
   }
 
   quiet(text) {
+    this.view?.destroy?.();
     this.viewKey = `quiet:${text}`;
     this.view = null;
     this.panel.replaceChildren(h('div', { class: 'quiet' }, text));
@@ -570,13 +603,14 @@ export class DetailPane {
 
   /** The pane polls once a second while it is open and a torrent is selected. */
   setOpen(open) {
+    if (open && !this.open && this.tab === 'speed') this.resetSpeed();
     this.open = open;
     this.schedule();
   }
 
   schedule() {
     const want = this.open && this.id != null;
-    if (want && !this.timer) this.timer = setInterval(() => { if (!document.hidden) this.poll(); }, 1000);
+    if (want && !this.timer) this.timer = setInterval(() => this.poll(), 1000);
     else if (!want && this.timer) { clearInterval(this.timer); this.timer = null; }
   }
 
@@ -587,8 +621,7 @@ export class DetailPane {
     if (id !== this.id) {
       this.id = id;
       this.data = {};
-      this.viewKey = '';
-      this.view = null;
+      this.resetSpeed();
     }
     this.row = row;
     this.schedule();
@@ -598,28 +631,75 @@ export class DetailPane {
 
   /** The selected row changed (state, queue position…): redraw from the last sample. */
   setRow(row) {
+    if (row?.id !== this.id) return;
     this.row = row;
-    this.render();
+    if (this.tab !== 'speed') this.render();
   }
 
-  async poll() {
-    if (!this.open || this.id == null) return;
+  resetSpeed() {
+    this.speed = new SpeedHistory();
+    this.historyRequestedAt = -Infinity;
+    this.speedMessage = 'Loading speed history…';
+  }
+
+  pauseSpeed() {
+    this.snapshotPausedAt ??= performance.now();
+    // Invalidate any outstanding history request and refresh after the new snapshot.
+    this.historyRequestedAt = -Infinity;
+  }
+
+  resumeSpeed() {
+    if (this.snapshotPausedAt == null) return;
+    this.speed.addGap(this.snapshotPausedAt, performance.now());
+    this.snapshotPausedAt = null;
+  }
+
+  selectSpeedRange(range) {
+    if (this.tab !== 'speed' || range === this.speedRange || !isSpeedRange(range)) return;
+    this.speedRange = range;
+    this.historyRequestedAt = -Infinity;
+    this.poll();
+  }
+
+  async poll(now = performance.now()) {
+    if (!this.open || this.id == null || document.hidden) return;
+    const { id, tab, data, speed } = this;
+    if (tab === 'speed') {
+      speed.sample(this.snapshotPausedAt == null ? this.row : null, now);
+      this.render();
+      if (this.snapshotPausedAt != null || now - this.historyRequestedAt < HISTORY_POLL_MS) return;
+    }
     if (this.busy) { this.again = true; return; }
+    let request = DETAIL_REQUEST[tab];
+    if (tab === 'general' && this.row?.pieces_total > 0 && now - this.piecesRequestedAt >= PIECE_POLL_MS) {
+      request = { ...request, parts: { pieces: true } };
+      this.piecesRequestedAt = now;
+    }
+    if (tab === 'speed') this.historyRequestedAt = now;
     this.busy = true;
-    const id = this.id, tab = this.tab;
     let reply = null;
     try {
-      reply = await invoke('get_detail', { id, ...DETAIL_REQUEST[tab] });
+      reply = await invoke('get_detail', { id, ...request });
     } catch { /* the torrent is gone or the engine is busy: keep the old sample */ }
     this.busy = false;
-    if (reply && id === this.id) {
-      if (reply.detail) this.data.detail = reply.detail;
-      if (reply.parts) {
-        this.data.api = reply.parts;
-        this.data[tab] = reply.parts[tab];
-        if (tab === 'files') this.data.filesTotal = reply.files_total;
+    if (data === this.data) {
+      if (tab === 'speed') {
+        if (speed === this.speed && now === this.historyRequestedAt) {
+          const history = reply?.parts?.rate_history;
+          if (history) speed.receive(history, performance.now());
+          this.speedMessage = history ? 'No speed history yet' : 'Speed history unavailable. Retrying…';
+        }
+      } else {
+        if (reply?.detail) data.detail = reply.detail;
+        if (reply?.parts) {
+          const { pieces, ...parts } = reply.parts;
+          data.api = parts;
+          if (request.parts.pieces) data.pieces = pieces ?? null;
+          if (tab !== 'general') data[tab] = parts[tab];
+          if (tab === 'files') data.filesTotal = reply.files_total;
+        }
       }
-      this.render();
+      if (this.open && !document.hidden && tab === this.tab) this.render();
     }
     if (this.again) { this.again = false; this.poll(); }
   }
@@ -628,6 +708,7 @@ export class DetailPane {
     const d = this.data;
     switch (this.tab) {
       case 'general': return !!d.detail;
+      case 'speed': return true;
       case 'files': return d.files !== undefined;
       default: return d[this.tab] !== undefined && !!d.detail;
     }
@@ -642,10 +723,15 @@ export class DetailPane {
     if (!this.ready()) { if (this.viewKey !== 'quiet:Loading…') this.quiet('Loading…'); return; }
     const key = `${this.id}:${this.tab}`;
     if (this.viewKey !== key) {
+      this.view?.destroy?.();
       this.view = VIEWS[this.tab](this);
       this.viewKey = key;
       this.panel.replaceChildren(this.view.el);
     }
-    this.view.update(this.data, this.row);
+    if (this.tab === 'speed') {
+      const paused = this.snapshotPausedAt != null;
+      const chart = this.speed.chart(this.speedRange, paused ? null : this.row);
+      this.view.update(chart, this.speedRange, paused ? 'Waiting for a fresh snapshot…' : this.speedMessage);
+    } else this.view.update(this.data, this.row);
   }
 }

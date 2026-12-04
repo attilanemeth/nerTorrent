@@ -251,7 +251,7 @@ async fn a_paused_torrent_keeps_its_output_reservation_and_info_hash() {
 async fn recheck_drops_a_corrupted_piece_and_fetches_it_again() {
     let all = files(30);
     let torrent = make_torrent(&all);
-    let (_s, _sh, _sd, addr) = seeder(&all, &torrent).await;
+    let (first_seed, _sh, _sd, addr) = seeder(&all, &torrent).await;
 
     let save = tempfile::tempdir().unwrap();
     let leech = Session::new(cfg(false, None)).await.unwrap();
@@ -265,6 +265,11 @@ async fn recheck_drops_a_corrupted_piece_and_fetches_it_again() {
     assert_eq!(first.state, TorrentState::Seeding);
     let total = first.pieces_total;
 
+    // Bind the replacement while the first port is still in use, but offer it only
+    // after observing the missing piece. The first seed could otherwise repair it at once.
+    let (_s2, _sh2, _sd2, addr2) = seeder(&all, &torrent).await;
+    first_seed.try_shutdown().await.unwrap();
+
     // Corrupt piece 3 in place (same length) while the torrent is seeding.
     let path = save.path().join("control-test").join("a.bin");
     let mut bytes = std::fs::read(&path).unwrap();
@@ -275,20 +280,20 @@ async fn recheck_drops_a_corrupted_piece_and_fetches_it_again() {
 
     h.recheck().await.unwrap();
     h.recheck().await.unwrap(); // a recheck already waiting is that recheck
-    // The check finds exactly one piece missing and the torrent downloads again.
-    let mid = wait_state(&h, 60, |s| {
-        s.state == TorrentState::Downloading && s.pieces_have == total - 1
-    })
+    let mid = wait_for_stats(
+        &h,
+        Duration::from_secs(60),
+        "rechecked piece missing",
+        |s| s.state == TorrentState::Downloading && !s.queued && s.pieces_have == total - 1,
+    )
     .await;
     assert_eq!(mid.pieces_rechecked, total, "{mid:?}");
+    assert_eq!(mid.downloaded, first.downloaded, "{mid:?}");
     assert!(!mid.durable);
-    // A peer that has it (a tracker or the DHT would tell us about one).
-    let (_s2, _sh2, _sd2, addr2) = seeder(&all, &torrent).await;
+
     h.add_peers(vec![addr2]).await;
-    let st = wait_state(&h, 60, |s| {
-        s.state == TorrentState::Seeding
-            && s.durable
-            && s.downloaded >= first.downloaded + PIECE as u64
+    let st = wait_for_stats(&h, Duration::from_secs(60), "repaired torrent", |s| {
+        s.state == TorrentState::Seeding && s.durable
     })
     .await;
     assert_eq!(st.pieces_have, total);
@@ -296,8 +301,9 @@ async fn recheck_drops_a_corrupted_piece_and_fetches_it_again() {
         st.pieces_rechecked, total,
         "every piece is read again: {st:?}"
     );
-    assert!(
-        st.downloaded <= first.downloaded + 3 * PIECE as u64,
+    assert_eq!(
+        st.downloaded,
+        first.downloaded + PIECE as u64,
         "only the damaged piece is fetched again: {st:?}"
     );
     assert_same(save.path(), &all);

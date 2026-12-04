@@ -33,11 +33,16 @@ pub(super) struct Socket {
 }
 
 impl Socket {
-    pub(super) fn bind(addr: SocketAddr, buffer_bytes: usize) -> io::Result<Self> {
+    pub(super) fn bind(
+        addr: SocketAddr,
+        buffer_bytes: usize,
+        configure: impl FnOnce(&RawSocket) -> io::Result<()>,
+    ) -> io::Result<Self> {
         let raw = RawSocket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
         if addr.is_ipv6() {
             raw.set_only_v6(true)?;
         }
+        configure(&raw)?;
         raw.bind(&addr.into())?;
         raw.set_nonblocking(true)?;
         let socket: StdUdpSocket = raw.into();
@@ -760,7 +765,7 @@ mod tests {
         let peer = UdpSocket::bind(local).await.expect("UDP peer");
         let source = peer.local_addr().expect("peer address");
         for err in failures {
-            let socket = Socket::bind(local, 256 * 1024).expect("UDP receiver");
+            let socket = Socket::bind(local, 256 * 1024, |_| Ok(())).expect("UDP receiver");
             let mut pool = ReceivePool::new();
             let mut failure = Some(err);
             for payload in [b"da", b"db"] {

@@ -1,10 +1,11 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
-use std::num::NonZeroU16;
+use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nt_core::{BLOCK_SIZE, Id20, InfoHash};
@@ -12,21 +13,24 @@ use nt_hash::HasherPool;
 use nt_metainfo::{Magnet, Metainfo};
 use nt_net::bandwidth::Limits;
 use nt_net::udp::{self, UdpMux};
+use nt_resume::SaveVolume;
 use nt_storage::bound::{
-    BoundFilePool, BoundFileStorage, OutputPathKey, PreparedLayout, SaveDirectory,
+    BoundFilePool, BoundFileStorage, FileIdentity, OutputPathKey, OwnedDirectory, PreparedLayout,
+    RemovalEvidence, SaveDirectory,
 };
 use nt_storage::{
-    DiskPool, FilePool, FileStorage, LayoutFile, Preallocation, StorageLayout, StoreBuffer,
-    SymlinkPolicy,
+    DiskPool, FilePool, FileStorage, LayoutFile, Preallocation, Storage, StorageLayout,
+    StoreBuffer, SymlinkPolicy,
 };
 use nt_tracker::udp_client::{UdpTrackerClient, UdpTrackerConfig};
 use nt_tracker::{ClientConfig, TrackerClient, TrackerPolicy};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::admission::{Admission, ConnPermit, HandshakeSlot};
 use crate::bandwidth::BandwidthHub;
-use crate::config::{AddTorrentOptions, SessionConfig, UtpPolicy};
+use crate::config::{AddTorrentOptions, SaveLocation, SessionConfig, UtpPolicy};
 use crate::crypt::{self, MsePool, SkeyLookup};
 use crate::detail::{DetailInclude, TorrentDetailData};
 use crate::dht::{self, DhtHandle, DhtStats};
@@ -40,26 +44,33 @@ use crate::piece_buf::PartialBudget;
 use crate::portmap::{Params as PortmapParams, Portmap, PortmapState};
 use crate::queue_task::{self, Move, Msg as QueueMsg, QueueHandle};
 use crate::stats::{TorrentState, TorrentStats};
-use crate::torrent::{self, Ctl, MoveError, Origin, StreamError, TorrentMsg, check::VerifyBudget};
+use crate::torrent::{
+    self, Ctl, MoveError, Origin, PendingStorageMove, StreamError, TorrentMsg, check::VerifyBudget,
+};
 use crate::trackers::{Issues, Params as TrackerParams, TrackerIssue, Trackers};
 use crate::transport::Transport;
 use crate::utp::{self, UtpHandle, UtpStats, UtpStream};
 use nt_picker::Priority as FilePriority;
 
+pub(crate) mod network;
 mod registry;
+
+use network::Network;
 
 use registry::Registry;
 
 /// State shared by every torrent of a session. Read-only after construction except the
 /// torrent registry, whose lock is never held across an `.await`.
 pub(crate) struct Shared {
+    control_mailbox: Arc<Semaphore>,
     pub(crate) cfg: SessionConfig,
     pub(crate) disk: DiskPool,
     pub(crate) hasher: HasherPool,
     pub(crate) store: StoreBuffer,
+    /// Bounds web seed groups waiting for download credit before entering the shared store.
+    pub(crate) webseed_staging: StoreBuffer,
     pub(crate) verify: VerifyBudget,
     pub(crate) memory: Arc<MemoryCounters>,
-    udp_stats: [Option<udp::Stats>; 2],
     /// Cap on bytes of incomplete pieces held in memory (see `piece_buf`).
     pub(crate) partial: Arc<PartialBudget>,
     /// Largest store-buffer reservation a peer task makes at once.
@@ -74,26 +85,16 @@ pub(crate) struct Shared {
     pub(crate) bandwidth: Arc<BandwidthHub>,
     /// Dedicated workers and admission permits for MSE Diffie-Hellman steps.
     pub(crate) mse: MsePool,
-    pub(crate) trackers: Option<Trackers>,
-    /// The uTP driver; `None` when uTP is disabled or there is no UDP socket.
-    /// With a dual-stack listener this is the IPv4 one; see `utp6`.
-    pub(crate) utp: Option<UtpHandle>,
-    /// The IPv6 uTP driver of a dual-stack session (`utp` is the IPv4 one then).
-    pub(crate) utp6: Option<UtpHandle>,
-    /// The DHT task; `None` when the DHT is disabled or there is no UDP socket. With a
-    /// dual-stack listener this is the IPv4 node; see `dht6`.
-    pub(crate) dht: Option<DhtHandle>,
-    /// The IPv6 DHT node (BEP 32) of a dual-stack session.
-    pub(crate) dht6: Option<DhtHandle>,
-    /// The LSD task; `None` when LSD is disabled, there is no usable listener or the multicast
-    /// socket could not be bound.
-    pub(crate) lsd: Option<LsdHandle>,
+    pub(crate) network: watch::Sender<Option<Arc<Network>>>,
+    network_outages: AtomicU64,
+    network_stop: CancellationToken,
+    network_drained: CancellationToken,
     /// The IP filter (swappable at runtime) and its blocked counter.
     pub(crate) ip_filter: SharedFilter,
     /// Port announced to trackers; follows the router's external port when one is mapped.
     pub(crate) announce_port: Arc<watch::Sender<u16>>,
-    /// HTTP client of the web seeds, built when the first one starts.
-    webseed: OnceLock<Option<Arc<crate::webseed::Fetcher>>>,
+    /// Live public tracker policy, retained across binding outages and socket replacement.
+    tracker_announce_policy: watch::Sender<(bool, bool)>,
     /// The configured proxy (`None`: all connections are direct).
     pub(crate) proxy: Option<Arc<crate::proxy::Proxy>>,
     torrents: Arc<Mutex<Registry>>,
@@ -108,6 +109,9 @@ pub(crate) struct Shared {
 
 /// Torrent groups the bandwidth manager can hold (the session's practical torrent count).
 const MAX_BANDWIDTH_TORRENTS: usize = 8192;
+
+/// Session-wide budget for caller-owned priority and tracker batches in torrent mailboxes.
+const CONTROL_MAILBOX_BYTES: usize = 16 * 1024 * 1024;
 
 impl fmt::Debug for Shared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -148,37 +152,8 @@ impl Shared {
         self.torrents.lock().ok().and_then(|m| m.sender(ih))
     }
 
-    /// The shared web seed fetcher (connection pool, in-flight byte budget and the SSRF
-    /// address filter), built on first use; `None` if the HTTP client cannot be constructed.
-    pub(crate) fn webseed_fetcher(&self) -> Option<Arc<crate::webseed::Fetcher>> {
-        self.webseed
-            .get_or_init(|| {
-                let allow_local = self.cfg.webseed_allow_local || self.cfg.local_only();
-                let config = crate::webseed::FetchConfig {
-                    // The store buffer reservation made before each request is the real
-                    // memory bound; the fetcher's own budget must never be the one waited on.
-                    max_in_flight_bytes: 1 << 30,
-                    address_filter: if allow_local {
-                        nt_webseed::fetch::AddressFilter::AllowLocal
-                    } else {
-                        nt_webseed::fetch::AddressFilter::PublicOnly
-                    },
-                    request_timeout: self.cfg.webseed_request_timeout,
-                    ..crate::webseed::FetchConfig::default()
-                };
-                let fetcher = match self.proxy.as_ref().filter(|p| p.web_seeds) {
-                    Some(p) => crate::webseed::Fetcher::with_proxy(config, p.reqwest()),
-                    None => crate::webseed::Fetcher::new(config),
-                };
-                match fetcher {
-                    Ok(f) => Some(Arc::new(f)),
-                    Err(e) => {
-                        tracing::warn!(error = %e, "web seeds disabled: no HTTP client");
-                        None
-                    }
-                }
-            })
-            .clone()
+    pub(crate) fn network(&self) -> Option<Arc<Network>> {
+        self.network.borrow().clone()
     }
 
     /// The proxy outgoing peer connections must use, if any.
@@ -285,32 +260,6 @@ impl Shared {
         })
     }
 
-    /// Whether any family has a uTP driver.
-    pub(crate) fn has_utp(&self) -> bool {
-        self.utp.is_some() || self.utp6.is_some()
-    }
-
-    /// The uTP driver whose socket serves `addr`'s address family.
-    pub(crate) fn utp_for(&self, addr: SocketAddr) -> Option<&UtpHandle> {
-        [self.utp.as_ref(), self.utp6.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|u| u.is_v6() == addr.is_ipv6())
-    }
-
-    /// The DHT nodes of the session, one per address family.
-    pub(crate) fn dhts(&self) -> impl Iterator<Item = &DhtHandle> {
-        [self.dht.as_ref(), self.dht6.as_ref()]
-            .into_iter()
-            .flatten()
-    }
-
-    /// The DHT node that serves `addr`'s address family.
-    pub(crate) fn dht_for(&self, addr: SocketAddr) -> Option<&DhtHandle> {
-        self.dhts().find(|d| d.is_v6() == addr.is_ipv6())
-    }
-
-    /// Forgets the torrent and releases its output reservation.
     pub(crate) fn unregister(&self, ih: &Id20) {
         if let Ok(mut m) = self.torrents.lock() {
             m.remove(ih);
@@ -335,6 +284,14 @@ pub enum AddTorrentError {
     /// The torrent cannot be run yet (e.g. a v2 torrent without piece layers).
     #[error("unsupported torrent: {0}")]
     Unsupported(&'static str),
+    /// An initial priority names a file outside the metainfo.
+    #[error("file index {index} is out of range ({files} files)")]
+    InvalidFileIndex {
+        /// The supplied zero-based metainfo index.
+        index: usize,
+        /// The number of metainfo files.
+        files: usize,
+    },
     /// The file layout is invalid.
     #[error("invalid layout: {0}")]
     Layout(#[from] nt_storage::LayoutError),
@@ -356,10 +313,6 @@ pub enum AddTorrentError {
 /// plain drop aborts its tasks and asks the torrents to stop, but cannot wait for them.
 pub struct Session {
     pub(crate) shared: Arc<Shared>,
-    local_addr: Option<SocketAddr>,
-    local_addr_v6: Option<SocketAddr>,
-    udp_addr: Option<SocketAddr>,
-    udp_addr_v6: Option<SocketAddr>,
     portmap: Option<Portmap>,
     /// The accept loops (each owns an `Arc<Shared>`), the UDP socket tasks, the DHT nodes and
     /// the LSD task: they never end on their own, so shutdown (or drop) aborts them to release
@@ -373,14 +326,21 @@ const SHUTDOWN_TORRENTS_TIMEOUT: Duration = Duration::from_secs(60);
 const SHUTDOWN_TASKS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Asks one torrent to shut down and waits for its answer.
-async fn stop_torrent(tx: mpsc::Sender<TorrentMsg>) {
+async fn stop_torrent(tx: mpsc::Sender<TorrentMsg>) -> io::Result<()> {
     let (reply, done) = oneshot::channel();
-    if tx
-        .send_timeout(TorrentMsg::Shutdown(reply), SHUTDOWN_TASKS_TIMEOUT)
+    match tx
+        .send_timeout(
+            TorrentMsg::Shutdown(torrent::ShutdownRequest::Plain(reply)),
+            SHUTDOWN_TASKS_TIMEOUT,
+        )
         .await
-        .is_ok()
     {
-        let _ = done.await;
+        Ok(()) => done.await.map_err(io::Error::other)?,
+        Err(mpsc::error::SendTimeoutError::Closed(_)) => Ok(()),
+        Err(mpsc::error::SendTimeoutError::Timeout(_)) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out requesting torrent shutdown",
+        )),
     }
 }
 
@@ -398,6 +358,11 @@ impl Drop for Session {
         {
             t.abort();
         }
+        if let Some(network) = self.shared.network()
+            && network.binding.is_some()
+        {
+            network.retire();
+        }
         if self.shared.close()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
@@ -411,7 +376,7 @@ impl Drop for Session {
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
-            .field("local_addr", &self.local_addr)
+            .field("local_addr", &self.local_addr())
             .finish_non_exhaustive()
     }
 }
@@ -449,13 +414,29 @@ impl Session {
     /// waits for the torrents to release their files.
     ///
     /// # Errors
-    /// Invalid configuration, or a failure binding the listen socket or building the HTTP client.
-    pub async fn new(mut cfg: SessionConfig) -> io::Result<Self> {
+    /// Invalid configuration, an unsupported network binding mode, or a failure binding the
+    /// listen socket or building the HTTP client.
+    pub async fn new(cfg: SessionConfig) -> io::Result<Self> {
+        Self::new_with_resolver(cfg, network::SystemResolver).await
+    }
+
+    async fn new_with_resolver(
+        mut cfg: SessionConfig,
+        resolver: impl network::Resolver,
+    ) -> io::Result<Self> {
+        cfg.network_interface.validate()?;
         let mse = MsePool::new(cfg.max_concurrent_mse)?;
         if cfg.mse_key_timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "mse_key_timeout must be greater than zero",
+            ));
+        }
+        let restricted = cfg.network_interface != crate::NetworkInterface::Any;
+        if restricted && (cfg.proxy.kind != crate::ProxyKind::None || cfg.proxy.force_proxy) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "network interface binding and proxy settings cannot be combined",
             ));
         }
         // Validate the proxy and apply its restrictions before opening any sockets.
@@ -493,128 +474,6 @@ impl Session {
             }
             None => nt_net::ipfilter::IpFilter::default(),
         };
-        let (listener, listener6) = bind_listeners(&cfg).await?;
-        let local_addr = listener.as_ref().and_then(|l| l.local_addr().ok());
-        let local_addr_v6 = listener6.as_ref().and_then(|l| l.local_addr().ok());
-        let udp = bind_udp(&cfg, local_addr);
-        // The IPv6 half of a dual-stack session: same port, own socket (IPV6_V6ONLY).
-        let udp6 = local_addr_v6.and_then(|a| bind_udp_v6(&cfg, a.port()));
-        let udp_stats = [udp.as_ref(), udp6.as_ref()].map(|u| u.map(|u| u.mux.stats()));
-        let udp_addr = udp.as_ref().map(|u| u.local_addr);
-        let udp_addr_v6 = udp6.as_ref().map(|u| u.local_addr);
-        let announce_port = cfg
-            .announce_port
-            .or(local_addr.map(|a| a.port()))
-            .unwrap_or(6881);
-        let announce_port = Arc::new(watch::channel(announce_port).0);
-        // Nothing to forward for a loopback listener; an explicit announce port wins over the
-        // router's external one.
-        let portmap = match local_addr {
-            Some(addr) if cfg.enable_portmap && !addr.ip().is_loopback() => {
-                Some(Portmap::start(PortmapParams {
-                    tcp_port: addr.port(),
-                    udp_port: (cfg.portmap_udp && cfg.utp != UtpPolicy::Disabled)
-                        .then(|| udp.as_ref().map(|u| u.local_addr.port()))
-                        .flatten(),
-                    lease_secs: cfg.portmap_lease_secs,
-                    gateway: cfg.portmap_gateway,
-                    announce: cfg
-                        .announce_port
-                        .is_none()
-                        .then(|| Arc::clone(&announce_port)),
-                    announce_default: *announce_port.borrow(),
-                }))
-            }
-            _ => None,
-        };
-        // Each UDP socket serves uTP (when enabled), the DHT and UDP trackers: one mux, one
-        // receiver per use.
-        let svc = udp.map(|u| spawn_udp_services(u, &cfg, &announce_port));
-        let svc6 = udp6.map(|u| spawn_udp_services(u, &cfg, &announce_port));
-        let mut utp_handle = None;
-        let mut utp6_handle = None;
-        let mut dht_handle = None;
-        let mut dht6_handle = None;
-        let mut udp_trackers = Vec::new();
-        let mut accepts = Vec::new();
-        let mut tasks = Vec::new();
-        for (i, s) in [svc, svc6].into_iter().flatten().enumerate() {
-            if let Some((h, accept)) = s.utp {
-                if i == 0 {
-                    utp_handle = Some(h);
-                } else {
-                    utp6_handle = Some(h);
-                }
-                accepts.push(accept);
-            }
-            if let Some((d, task)) = s.dht {
-                tasks.push(task);
-                if i == 0 {
-                    dht_handle = Some(d);
-                } else {
-                    dht6_handle = Some(d);
-                }
-            }
-            udp_trackers.extend(s.tracker);
-            tasks.push(s.mux);
-        }
-        // LSD announces the TCP listen port, so it needs a listener; a loopback listener is
-        // unreachable from the LAN (the test knobs lift that).
-        let test_lsd = cfg.lsd_bind_addr.is_some() || !cfg.lsd_extra_dests.is_empty();
-        let lsd_handle = match local_addr {
-            Some(addr)
-                if cfg.enable_lsd
-                    && (test_lsd || !addr.ip().is_loopback())
-                    && NonZeroU16::new(addr.port()).is_some() =>
-            {
-                let listen_port = NonZeroU16::new(addr.port()).unwrap_or(NonZeroU16::MIN);
-                match lsd::spawn(lsd::Params {
-                    listen_port,
-                    bind: cfg.lsd_bind_addr,
-                    extra_dests: cfg.lsd_extra_dests.clone(),
-                }) {
-                    Ok((h, task)) => {
-                        tasks.push(task);
-                        Some(h)
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "LSD not started");
-                        None
-                    }
-                }
-            }
-            _ => None,
-        };
-        let trackers = if cfg.enable_trackers {
-            // The policy checks tracker destinations, DNS answers and redirects.
-            let policy = TrackerPolicy {
-                allow_local_trackers: cfg.allow_local_trackers,
-            };
-            let tracker_proxy = proxy.as_ref().is_some_and(|p| p.trackers);
-            let client = match proxy.as_ref().filter(|p| p.trackers) {
-                Some(p) => {
-                    TrackerClient::new_with_proxy(ClientConfig::default(), policy, p.reqwest())
-                }
-                None => TrackerClient::new_with_policy(ClientConfig::default(), policy),
-            }
-            .map_err(io::Error::other)?;
-            Some(Trackers::spawn(TrackerParams {
-                client,
-                udp: udp_trackers,
-                // Under `force_proxy` neither announces nor scrapes may use UDP.
-                block_udp: cfg.proxy.force_proxy,
-                // A dual-stack session announces over both families, so that the tracker
-                // knows both of our addresses and returns peers of both.
-                http_dual: !tracker_proxy
-                    && local_addr.is_some_and(|a| !a.ip().is_loopback())
-                    && local_addr_v6.is_some_and(|a| !a.ip().is_loopback()),
-                min_interval: cfg.tracker_min_interval,
-                scrape_interval: cfg.tracker_scrape_interval,
-                port: announce_port.subscribe(),
-            }))
-        } else {
-            None
-        };
         // Size the disk queue so that writes admitted by the store buffer always fit.
         let disk_queue = cfg.store_buffer_bytes / BLOCK_SIZE as usize + 4096;
         let memory = Arc::new(MemoryCounters::default());
@@ -635,12 +494,13 @@ impl Session {
         })
         .await;
         let shared = Arc::new(Shared {
+            control_mailbox: Arc::new(Semaphore::new(CONTROL_MAILBOX_BYTES)),
             disk: DiskPool::new(cfg.disk_threads, disk_queue),
             hasher: HasherPool::new(cfg.hasher_threads, 1024),
             store,
+            webseed_staging: StoreBuffer::new(crate::webseed::STAGING_BYTES),
             verify,
             memory,
-            udp_stats,
             partial,
             chunk_limit,
             files,
@@ -654,36 +514,39 @@ impl Session {
                 Limits::new(cfg.upload_limit, cfg.download_limit),
                 cfg.max_connections.max(1),
                 MAX_BANDWIDTH_TORRENTS,
+                crate::webseed::max_bandwidth_lanes(cfg.max_webseeds),
             ),
             mse,
-            trackers,
-            utp: utp_handle,
-            utp6: utp6_handle,
-            dht: dht_handle,
-            dht6: dht6_handle,
-            lsd: lsd_handle,
+            network: watch::channel(None).0,
+            network_outages: AtomicU64::new(0),
+            network_stop: CancellationToken::new(),
+            network_drained: CancellationToken::new(),
             ip_filter: SharedFilter::new(ip_filter),
-            announce_port: Arc::clone(&announce_port),
+            announce_port: Arc::new(watch::channel(cfg.announce_port.unwrap_or(6881)).0),
+            tracker_announce_policy: watch::channel((
+                cfg.announce_to_all_tiers,
+                cfg.announce_to_all_trackers,
+            ))
+            .0,
             torrents: Arc::new(Mutex::new(Registry::default())),
             queue,
             outputs: Arc::new(Mutex::new(OutputTable::default())),
             closed: AtomicBool::new(false),
-            webseed: OnceLock::new(),
             proxy,
             cfg,
         });
-        for l in [listener, listener6].into_iter().flatten() {
-            tasks.push(tokio::spawn(accept_loop(l, Arc::clone(&shared))));
-        }
-        for rx in accepts {
-            tasks.push(tokio::spawn(utp_accept_loop(rx, Arc::clone(&shared))));
-        }
+        let (portmap, tasks) = if restricted {
+            (
+                None,
+                vec![network::monitor(Arc::clone(&shared), resolver).await],
+            )
+        } else {
+            let (network, portmap, tasks) = network::start(&shared, None, None).await?;
+            shared.network.send_replace(Some(network));
+            (portmap, tasks)
+        };
         Ok(Self {
             shared,
-            local_addr,
-            local_addr_v6,
-            udp_addr,
-            udp_addr_v6,
             portmap,
             tasks: Mutex::new(tasks),
         })
@@ -708,26 +571,33 @@ impl Session {
     /// Address of the UDP socket shared by uTP and UDP trackers, if one is open.
     #[must_use]
     pub fn udp_addr(&self) -> Option<SocketAddr> {
-        self.udp_addr
+        self.shared
+            .network()
+            .and_then(|network| network.udp_addr.or(network.udp_addr_v6))
     }
 
     /// Address of the IPv6 TCP listener of a dual-stack session (see
     /// [`SessionConfig::listen_ipv6`]); `None` when there is none.
     #[must_use]
     pub fn local_addr_v6(&self) -> Option<SocketAddr> {
-        self.local_addr_v6
+        self.shared
+            .network()
+            .and_then(|network| network.local_addr_v6)
     }
 
     /// Address of the IPv6 UDP socket of a dual-stack session, if one is open.
     #[must_use]
     pub fn udp_addr_v6(&self) -> Option<SocketAddr> {
-        self.udp_addr_v6
+        self.shared
+            .network()
+            .and_then(|network| network.udp_addr_v6)
     }
 
     /// Samples the session's live memory gauges. See the field descriptions for coverage.
     #[must_use]
     pub fn memory_stats(&self) -> SessionMemoryStats {
         let shared = &self.shared;
+        let network = shared.network();
         SessionMemoryStats {
             store_reserved_bytes: shared.store.reserved_bytes() as u64,
             store_limit_bytes: shared.store.capacity() as u64,
@@ -736,42 +606,83 @@ impl Session {
             hash_job_bytes: shared.memory.get(Gauge::Hash),
             peer_read_capacity_bytes: shared.memory.get(Gauge::PeerRead),
             peer_write_pending_bytes: shared.memory.get(Gauge::PeerWrite),
-            dht_table_bytes: shared.dhts().map(DhtHandle::table_bytes).sum(),
+            dht_table_bytes: network
+                .as_ref()
+                .map_or(0, |n| n.dhts().map(DhtHandle::table_bytes).sum()),
             pex_queue_bytes: shared.memory.get(Gauge::Pex),
             upload_read_cache_bytes: shared.files.upload_read_cache_bytes() as u64,
-            udp_receive_slab_bytes: shared
-                .udp_stats
-                .iter()
-                .flatten()
-                .map(udp::Stats::receive_slab_bytes)
-                .sum(),
+            udp_receive_slab_bytes: network.as_ref().map_or(0, |n| {
+                n.udp_stats
+                    .iter()
+                    .flatten()
+                    .map(udp::Stats::receive_slab_bytes)
+                    .sum()
+            }),
         }
+    }
+
+    /// Connection ceilings for the whole session and for each torrent, in that order.
+    /// The session ceiling includes any reduction made to fit the file descriptor budget.
+    #[must_use]
+    pub fn peer_connection_limits(&self) -> (usize, usize) {
+        (
+            self.shared.cfg.max_connections,
+            self.shared.cfg.max_peers_per_torrent,
+        )
     }
 
     /// Counters of the uTP driver (`None` when uTP is disabled or there is no UDP socket).
     #[must_use]
     pub fn utp_stats(&self) -> Option<UtpStats> {
         self.shared
-            .utp
-            .as_ref()
-            .or(self.shared.utp6.as_ref())
-            .map(UtpHandle::stats)
+            .network()
+            .and_then(|n| n.utps.iter().flatten().next().map(UtpHandle::stats))
     }
 
-    /// Counters of the DHT task (`None` when the DHT is disabled or there is no UDP socket).
+    /// Counters of the DHT task, if a DHT socket is running.
     #[must_use]
     pub fn dht_stats(&self) -> Option<DhtStats> {
         self.shared
-            .dht
-            .as_ref()
-            .or(self.shared.dht6.as_ref())
-            .map(DhtHandle::stats)
+            .network()
+            .and_then(|n| n.dhts().next().map(DhtHandle::stats))
     }
 
-    /// Counters of the LSD task (`None` when LSD is not running).
+    /// Counters of the LSD task, if it is running.
     #[must_use]
     pub fn lsd_stats(&self) -> Option<LsdStats> {
-        self.shared.lsd.as_ref().map(LsdHandle::stats)
+        self.shared
+            .network()
+            .and_then(|n| n.lsd.as_ref().map(LsdHandle::stats))
+    }
+
+    /// Whether the configured network restriction currently prevents all torrent traffic.
+    #[must_use]
+    pub fn network_interface_unavailable(&self) -> bool {
+        self.shared.cfg.network_interface != crate::NetworkInterface::Any
+            && self.shared.network().is_none()
+    }
+
+    /// The configured network selection for this session.
+    #[must_use]
+    pub fn network_interface(&self) -> &crate::NetworkInterface {
+        &self.shared.cfg.network_interface
+    }
+
+    /// The active restricted interface and one of its source addresses (IPv4 first).
+    #[must_use]
+    pub fn network_binding(&self) -> Option<(String, IpAddr)> {
+        let network = self.shared.network()?;
+        let binding = network.binding.as_ref()?;
+        let address = binding
+            .local_addr(false, 0)
+            .or_else(|| binding.local_addr(true, 0))?;
+        Some((binding.name().to_owned(), address.ip()))
+    }
+
+    /// Counts transitions into the unavailable state, including startup without the binding.
+    #[must_use]
+    pub fn network_interface_outages(&self) -> u64 {
+        self.shared.network_outages.load(Ordering::Acquire)
     }
 
     /// Replaces the IP filter with the one in `path` (eMule `.dat`, PeerGuardian, CIDR; see
@@ -841,16 +752,30 @@ impl Session {
     /// port mappings are removed (best effort, a couple of seconds at most), the DHT's routing
     /// table is written to [`SessionConfig::state_dir`] if one is set, and the accept loops,
     /// the UDP sockets, the DHT nodes and LSD stop. The MSE workers drain admitted steps and exit.
-    /// The whole call is bounded: a torrent that
-    /// does not answer within [`SHUTDOWN_TORRENTS_TIMEOUT`] is left to be aborted with its
-    /// handle, and a warning says so. Calling it again is harmless.
+    /// A torrent that does not answer within [`SHUTDOWN_TORRENTS_TIMEOUT`] is left to be
+    /// aborted with its handle, and a warning says so. With a selected network interface,
+    /// shutdown waits for the tracker's and web seeds' network work to drain. Calling it
+    /// again is harmless.
     ///
     /// The session must not be used afterwards (adding a torrent fails). This is the supported
     /// way to stop a session; merely dropping it stops the tasks too, but without waiting.
     ///
-    /// Peer TCP sockets belong to the peer tasks, which are not joined: they close a few
-    /// scheduler turns after this returns.
+    /// Peer TCP sockets belong to the peer tasks, which are not joined. They close a few
+    /// scheduler turns after this returns. Use [`Session::try_shutdown`] to receive errors.
     pub async fn shutdown(&self) {
+        if let Err(error) = self.try_shutdown().await {
+            tracing::warn!(%error, "torrent shutdown reported an error");
+        }
+    }
+
+    /// Stops the session as in [`Session::shutdown`] and reports torrent shutdown errors.
+    ///
+    /// Session teardown continues even when a torrent reports an error.
+    ///
+    /// # Errors
+    /// Returns the first torrent shutdown error, including failure to record storage loss,
+    /// or a timeout if the session cannot obtain all shutdown replies within its deadline.
+    pub async fn try_shutdown(&self) -> io::Result<()> {
         self.shared.close();
         // Stop every torrent: the queue task keeps each mailbox open, so without this the
         // actors, their storages and payload handles live as long as the process.
@@ -858,7 +783,14 @@ impl Session {
         for tx in self.shared.mailboxes() {
             stops.spawn(stop_torrent(tx));
         }
-        let all_stopped = async { while stops.join_next().await.is_some() {} };
+        let mut stop_error = None;
+        let all_stopped = async {
+            while let Some(stopped) = stops.join_next().await {
+                if let Err(error) = stopped.map_err(io::Error::other).and_then(|result| result) {
+                    stop_error.get_or_insert(error);
+                }
+            }
+        };
         if tokio::time::timeout(SHUTDOWN_TORRENTS_TIMEOUT, all_stopped)
             .await
             .is_err()
@@ -868,13 +800,30 @@ impl Session {
                 "torrents did not stop in time; shutting the session down anyway"
             );
             stops.abort_all();
+            stop_error.get_or_insert_with(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for torrents to stop",
+                )
+            });
         }
         if let Some(pm) = &self.portmap {
             pm.shutdown().await;
         }
         // The snapshot goes last, so it includes what the teardown did to the routing table.
-        for dht in self.shared.dhts() {
-            let _ = tokio::time::timeout(SHUTDOWN_TASKS_TIMEOUT, dht.save()).await;
+        if let Some(network) = self.shared.network() {
+            for dht in network.dhts() {
+                let _ = tokio::time::timeout(SHUTDOWN_TASKS_TIMEOUT, dht.save()).await;
+            }
+        }
+        let restricted = self.shared.cfg.network_interface != crate::NetworkInterface::Any;
+        if restricted {
+            // The monitor closes admission and joins every retiring generation. Wait for
+            // its shared completion even if another shutdown caller is already waiting.
+            self.shared.network_stop.cancel();
+            self.shared.network_drained.cancelled().await;
+        } else if let Some(network) = self.shared.network() {
+            network.cancel.cancel();
         }
         let tasks = std::mem::take(
             &mut *self
@@ -882,8 +831,10 @@ impl Session {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for t in &tasks {
-            t.abort();
+        if !restricted {
+            for task in &tasks {
+                task.abort();
+            }
         }
         // An aborted task releases its sockets when it is dropped: wait for that, so a caller
         // who saw the shutdown finish has no session socket left.
@@ -913,11 +864,34 @@ impl Session {
         {
             tracing::warn!("the queue task did not end in time");
         }
+        stop_error.map_or(Ok(()), Err)
     }
 
     /// Replaces the queue limits (see [`SessionConfig::queue`]); applied at once.
     pub fn set_queue_limits(&self, limits: crate::queue::QueueConfig) {
         self.shared.queue.set_config(limits);
+    }
+
+    /// Replans announces for public torrents. Omitted values retain the current policy.
+    /// Private torrents use BEP 12 fallback. Updates made during an interface outage apply
+    /// when the tracker driver restarts.
+    pub async fn set_tracker_announce_policy(
+        &self,
+        all_tiers: Option<bool>,
+        all_trackers: Option<bool>,
+    ) {
+        if all_tiers.is_none() && all_trackers.is_none() {
+            return;
+        }
+        self.shared.tracker_announce_policy.send_modify(|policy| {
+            policy.0 = all_tiers.unwrap_or(policy.0);
+            policy.1 = all_trackers.unwrap_or(policy.1);
+        });
+        if let Some(network) = self.shared.network()
+            && let Some(trackers) = &network.trackers
+        {
+            trackers.sync_public_announce_policy().await;
+        }
     }
 
     /// Replaces the session-wide seeding goals (see [`SessionConfig::share_ratio_limit`] and
@@ -940,6 +914,14 @@ impl Session {
             })
     }
 
+    /// Whether the persisted queue record stopped a torrent for a reached seeding goal.
+    /// Use for offline torrents restored from a list that did not record the stop cause.
+    /// A torrent with a running handle reports its stop cause in its live stats instead.
+    #[must_use]
+    pub fn saved_seeding_goal_reached(&self, info_hash: Id20) -> bool {
+        self.shared.queue.saved_goal_pause(&info_hash)
+    }
+
     /// Drops what the queue remembers about a torrent that was removed for good (its position,
     /// auto-managed flag and goals in `queue.state`). Shutting a torrent down keeps them, so a
     /// restart finds them again; call this when the user removes the torrent.
@@ -951,6 +933,85 @@ impl Session {
     #[must_use]
     pub fn state_dir(&self) -> Option<&Path> {
         self.shared.cfg.state_dir.as_deref()
+    }
+
+    /// Runs filesystem maintenance on the session's disk pool. Supply the `heap_bytes`
+    /// of owned allocations captured by `work`. Queue backpressure waits off the async workers.
+    ///
+    /// # Errors
+    /// Returns the filesystem error or an error if the job could not finish.
+    pub async fn run_disk_maintenance<T: Send + 'static>(
+        &self,
+        heap_bytes: usize,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        self.shared.run_disk_maintenance(heap_bytes, work).await
+    }
+
+    /// Removes verified BEP 47 links by their ownership record on the disk pool.
+    ///
+    /// # Errors
+    /// Returns the first filesystem error after attempting to remove all owned links.
+    pub async fn remove_saved_symlinks(
+        &self,
+        meta: Arc<Metainfo>,
+        wire_id: Id20,
+        save_dir: PathBuf,
+        allowed_root: Option<PathBuf>,
+    ) -> io::Result<usize> {
+        if !wants_links(&meta, SymlinkPolicy::Create) {
+            return Ok(0);
+        }
+        let Some(state_dir) = self.shared.cfg.state_dir.clone() else {
+            return Ok(0);
+        };
+        let heap_bytes = state_dir.capacity()
+            + save_dir.capacity()
+            + allowed_root.as_ref().map_or(0, PathBuf::capacity);
+        self.run_disk_maintenance(heap_bytes, move || {
+            crate::torrent::links::remove_recorded_for_wire_id(
+                &state_dir,
+                meta,
+                wire_id,
+                &save_dir,
+                allowed_root.as_deref(),
+            )
+        })
+        .await
+    }
+
+    /// Maximum byte charge for one queued disk maintenance job.
+    #[must_use]
+    pub fn disk_maintenance_budget(&self) -> usize {
+        self.shared.disk.maintenance_budget()
+    }
+
+    /// Resolve saved BEP 47 ownership against the bound root before journaling a
+    /// deletion. Call on the session's disk pool.
+    ///
+    /// # Errors
+    /// A recorded link or the validated layout could not be inspected.
+    pub fn capture_removal_links(
+        state_dir: Option<&Path>,
+        meta: &Metainfo,
+        wire_id: Id20,
+        root: &SaveDirectory,
+    ) -> io::Result<std::collections::BTreeMap<PathBuf, FileIdentity>> {
+        crate::torrent::links::capture_removal_links(state_dir, meta, wire_id, root)
+    }
+
+    /// Remove journaled BEP 47 links under the same verified root used for the
+    /// payload pass. Call on the session's disk pool.
+    ///
+    /// # Errors
+    /// A link changed or could not be safely removed or synced.
+    pub fn remove_journaled_links(
+        meta: &Metainfo,
+        root: &SaveDirectory,
+        expected: impl Fn(&Path) -> Option<RemovalEvidence>,
+        attempt: nt_storage::bound::RemovalAttempt,
+    ) -> io::Result<()> {
+        crate::torrent::links::remove_journaled_links(meta, root, expected, attempt)
     }
 
     /// Deletes every per-torrent file of `info_hash` from the state directory: the resume
@@ -969,18 +1030,45 @@ impl Session {
         info_hash: nt_core::InfoHash,
         keep_links: bool,
     ) -> io::Result<()> {
+        self.remove_torrent_state_for(
+            info_hash.wire_id(),
+            Some(info_hash),
+            HashSet::new(),
+            keep_links,
+        )
+        .await
+    }
+
+    /// Like [`Self::remove_torrent_state`], using the original registration ID for
+    /// metadata, piece layers, symlinks and parts. The optional full hash identifies
+    /// the checkpoint. Hybrid checkpoints matched by another active registration's
+    /// wire ID are preserved, including when only one half of the removed hash is known.
+    ///
+    /// # Errors
+    /// The first I/O error other than a missing file.
+    pub async fn remove_torrent_state_for(
+        &self,
+        wire_id: Id20,
+        info_hash: Option<InfoHash>,
+        active: HashSet<Id20>,
+        keep_links: bool,
+    ) -> io::Result<()> {
         let Some(dir) = self.shared.cfg.state_dir.clone() else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || crate::resume::remove_all(&dir, info_hash, keep_links))
-            .await
-            .map_err(|e| io::Error::other(e.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            crate::resume::remove_all(&dir, wire_id, info_hash, &active, keep_links)
+        })
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))?
     }
 
     /// Address the listener is bound to.
     #[must_use]
     pub fn local_addr(&self) -> Option<SocketAddr> {
-        self.local_addr
+        self.shared
+            .network()
+            .and_then(|network| network.local_addr.or(network.local_addr_v6))
     }
 
     /// Adds a torrent whose files live (or will live) under `save_dir`, checks existing
@@ -1027,8 +1115,8 @@ impl Session {
         save_dir: impl AsRef<Path>,
         options: AddTorrentOptions,
     ) -> Result<TorrentHandle, AddTorrentError> {
-        let bound = bind_add(&self.shared, &meta, save_dir.as_ref(), options)?;
-        self.finish_add(meta, bound, save_dir.as_ref().to_path_buf())
+        let bound = bind_new_add(&self.shared, &meta, save_dir.as_ref(), options)?;
+        self.finish_add(meta, bound, save_dir.as_ref().to_path_buf(), None)
     }
 
     /// Like [`Session::add_torrent`] with identical results and errors, but the blocking
@@ -1071,16 +1159,46 @@ impl Session {
         save_dir: impl AsRef<Path>,
         options: AddTorrentOptions,
     ) -> Result<TorrentHandle, AddTorrentError> {
-        let save_dir = save_dir.as_ref().to_path_buf();
+        self.add_shared_torrent_async_inner(meta, save_dir.as_ref(), options, None)
+            .await
+    }
+
+    /// Validates storage and reserves the torrent, then waits for `start` before starting
+    /// checks, allocation or transfers. Send an acknowledgement channel through `start`
+    /// to be notified once the queue registration is submitted. Dropping the start sender
+    /// cancels the reservation, as does shutting down the returned handle before
+    /// the start signal. Other commands are unavailable until the gate opens.
+    ///
+    /// # Errors
+    /// See [`Self::add_shared_torrent_async_with_options`].
+    pub async fn add_shared_torrent_gated(
+        &self,
+        meta: Arc<Metainfo>,
+        save_dir: &Path,
+        options: AddTorrentOptions,
+        start: oneshot::Receiver<oneshot::Sender<()>>,
+    ) -> Result<TorrentHandle, AddTorrentError> {
+        self.add_shared_torrent_async_inner(meta, save_dir, options, Some(start))
+            .await
+    }
+
+    async fn add_shared_torrent_async_inner(
+        &self,
+        meta: Arc<Metainfo>,
+        save_dir: &Path,
+        options: AddTorrentOptions,
+        start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
+    ) -> Result<TorrentHandle, AddTorrentError> {
+        let save_dir = save_dir.to_path_buf();
         let dir = save_dir.clone();
         let shared = Arc::clone(&self.shared);
         let (meta, bound) = tokio::task::spawn_blocking(move || {
-            let bound = bind_add(&shared, &meta, &dir, options)?;
+            let bound = bind_new_add(&shared, &meta, &dir, options)?;
             Ok::<_, AddTorrentError>((meta, bound))
         })
         .await
         .map_err(|e| AddTorrentError::Output(std::io::Error::other(e)))??;
-        self.finish_add(meta, bound, save_dir)
+        self.finish_add(meta, bound, save_dir, start)
     }
 
     /// The non-blocking rest of an add: reserves the info hash and outputs and spawns the
@@ -1090,6 +1208,7 @@ impl Session {
         meta: Arc<Metainfo>,
         bound: BoundAdd,
         save_dir: PathBuf,
+        start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
     ) -> Result<TorrentHandle, AddTorrentError> {
         let ih = meta.info_hash.wire_id();
         let BoundAdd {
@@ -1097,6 +1216,10 @@ impl Session {
             storage,
             preallocation,
             symlinks,
+            initial_priorities,
+            tracker_override,
+            allowed_save_root,
+            binding,
         } = bound;
         let stat = stat_fn(&storage);
         let (selection, selective) = self.shared.selective(ih, Arc::clone(&storage));
@@ -1118,7 +1241,7 @@ impl Session {
         stats.queued = true;
         let (stats_tx, stats_rx) = watch::channel(stats);
         let (meta_tx, meta_rx) = watch::channel(Some(Arc::clone(&meta)));
-        let tracker_issues = torrent::spawn(
+        let (tracker_issues, queue_stats) = torrent::spawn(
             Arc::clone(&self.shared),
             Origin::Torrent {
                 meta,
@@ -1129,19 +1252,25 @@ impl Session {
                 bound,
                 preallocation,
                 symlinks,
+                initial_priorities,
+                tracker_override,
+                allowed_save_root,
+                binding,
             },
             save_dir,
-            tx.clone(),
-            rx,
+            (tx.clone(), rx),
             stats_tx,
             meta_tx,
+            start,
         );
         Ok(TorrentHandle {
             info_hash: ih,
             tx,
+            control_mailbox: Arc::clone(&self.shared.control_mailbox),
             stats: stats_rx,
             meta: meta_rx,
             tracker_issues,
+            queue_stats,
             bandwidth: Arc::clone(&self.shared.bandwidth),
             queue: self.shared.queue.clone(),
         })
@@ -1160,8 +1289,8 @@ impl Session {
     /// # Errors
     /// [`AddTorrentError::Duplicate`] if the torrent is already in the session. Problems
     /// with the metadata itself (v2 torrent needing piece layers, unsafe paths, output paths
-    /// that conflict with another torrent of the session) show up later as
-    /// [`TorrentState::Error`].
+    /// that conflict with another torrent of the session) and invalid initial file indices
+    /// show up later as [`TorrentState::Error`].
     pub fn add_magnet(
         &self,
         magnet: Magnet,
@@ -1180,7 +1309,7 @@ impl Session {
         save_dir: impl AsRef<Path>,
         options: AddTorrentOptions,
     ) -> Result<TorrentHandle, AddTorrentError> {
-        self.add_magnet_inner(magnet, save_dir.as_ref(), options, None)
+        self.add_magnet_inner(magnet, save_dir.as_ref(), options, None, None)
     }
 
     /// Adds a magnet and lets the caller claim its verified output path before storage
@@ -1196,7 +1325,52 @@ impl Session {
         options: AddTorrentOptions,
         check: impl FnOnce(&Metainfo, &Path) -> io::Result<()> + Send + 'static,
     ) -> Result<TorrentHandle, AddTorrentError> {
-        self.add_magnet_inner(magnet, save_dir.as_ref(), options, Some(Box::new(check)))
+        self.add_magnet_with_shared_output_check(magnet, save_dir, options, move |meta, root| {
+            check(meta, root)
+        })
+    }
+
+    /// Like [`Self::add_magnet_with_output_check`], with shared access to verified metadata.
+    ///
+    /// # Errors
+    /// See [`Self::add_magnet_with_options`].
+    pub fn add_magnet_with_shared_output_check(
+        &self,
+        magnet: Magnet,
+        save_dir: impl AsRef<Path>,
+        options: AddTorrentOptions,
+        check: impl FnOnce(&Arc<Metainfo>, &Path) -> io::Result<()> + Send + 'static,
+    ) -> Result<TorrentHandle, AddTorrentError> {
+        self.add_magnet_inner(
+            magnet,
+            save_dir.as_ref(),
+            options,
+            Some(Box::new(check)),
+            None,
+        )
+    }
+
+    /// Reserves the magnet registration immediately and waits for `start` before fetching
+    /// metadata or opening storage. Uses the same start and acknowledgement protocol as
+    /// [`Self::add_shared_torrent_gated`].
+    ///
+    /// # Errors
+    /// See [`Self::add_magnet_with_shared_output_check`].
+    pub fn add_magnet_gated(
+        &self,
+        magnet: Magnet,
+        save_dir: &Path,
+        options: AddTorrentOptions,
+        check: impl FnOnce(&Arc<Metainfo>, &Path) -> io::Result<()> + Send + 'static,
+        start: oneshot::Receiver<oneshot::Sender<()>>,
+    ) -> Result<TorrentHandle, AddTorrentError> {
+        self.add_magnet_inner(
+            magnet,
+            save_dir,
+            options,
+            Some(Box::new(check)),
+            Some(start),
+        )
     }
 
     /// Reads and verifies the cached info dictionary of a magnet. Call on a blocking worker.
@@ -1205,8 +1379,13 @@ impl Session {
     pub fn cached_magnet_metainfo(&self, magnet: &Magnet) -> Option<Metainfo> {
         let dir = crate::resume::dir(self.shared.cfg.state_dir.as_deref()?);
         let hash = magnet.info_hash;
-        let (info, sha1, sha256) =
-            crate::resume::load_info(&dir, hash.wire_id(), self.shared.cfg.max_metadata_size)?;
+        let (info, sha1, sha256) = crate::resume::load_info(
+            &dir,
+            hash.wire_id(),
+            hash,
+            self.shared.cfg.max_metadata_size,
+        )
+        .info?;
         let actual = torrent::info_hash_variant(&info, sha1, sha256)?;
         if hash.v1().is_some_and(|v1| actual.v1() != Some(v1))
             || hash.v2().is_some_and(|v2| actual.v2() != Some(v2))
@@ -1216,12 +1395,94 @@ impl Session {
         Metainfo::from_verified_info_buffer(&info, actual).ok()
     }
 
+    /// Reads the last durable selection and progress for a stopped torrent. Call on a
+    /// blocking worker. This reports what was verified at checkpoint time. Starting the
+    /// torrent separately validates the payload against the resume record.
+    #[must_use]
+    pub fn checkpoint_progress(
+        &self,
+        meta: &Metainfo,
+        save_dir: &Path,
+    ) -> Option<crate::CheckpointProgress> {
+        let selection = self.stopped_selection(meta, save_dir, &[], &[])?;
+        selection.checkpointed.then_some(selection.progress)
+    }
+
+    /// Resolves a stopped torrent's file priorities and piece totals. Checkpoint priorities
+    /// take precedence over the add overrides and BEP 53 selection. Call on a blocking worker
+    /// for the resume record read. This does not inspect or create the payload files.
+    #[must_use]
+    pub fn stopped_selection(
+        &self,
+        meta: &Metainfo,
+        save_dir: &Path,
+        ranges: &[std::ops::RangeInclusive<u32>],
+        overrides: &[(usize, FilePriority)],
+    ) -> Option<crate::StoppedSelection> {
+        self.stopped_selection_impl(meta, save_dir, ranges, overrides, true)
+    }
+
+    /// Reports stopped progress with the library's confirmed priorities, ignoring priorities
+    /// from a checkpoint. Call on a blocking worker.
+    #[must_use]
+    pub fn stopped_confirmed_selection(
+        &self,
+        meta: &Metainfo,
+        save_dir: &Path,
+        priorities: &[(usize, FilePriority)],
+    ) -> Option<crate::StoppedSelection> {
+        self.stopped_selection_impl(meta, save_dir, &[], priorities, false)
+    }
+
+    fn stopped_selection_impl(
+        &self,
+        meta: &Metainfo,
+        save_dir: &Path,
+        ranges: &[std::ops::RangeInclusive<u32>],
+        overrides: &[(usize, FilePriority)],
+        resume_priorities: bool,
+    ) -> Option<crate::StoppedSelection> {
+        let dir = self.state_dir().map(crate::resume::dir);
+        crate::resume::stopped_selection(
+            dir.as_deref(),
+            meta,
+            save_dir,
+            self.shared.cfg.symlinks,
+            ranges,
+            overrides,
+            resume_priorities,
+        )
+    }
+
+    /// Credits a legacy goal stop with the first second beyond its old time boundary.
+    /// Call on a blocking worker, before registering the torrent with this session.
+    ///
+    /// # Errors
+    /// Returns I/O errors reading or replacing the checkpoint.
+    pub fn migrate_legacy_seed_stop(
+        &self,
+        meta: &Metainfo,
+        save_dir: &Path,
+        boundary: u64,
+    ) -> io::Result<()> {
+        if let Some(dir) = self.state_dir() {
+            crate::resume::migrate_legacy_seed_stop(
+                &crate::resume::dir(dir),
+                meta,
+                save_dir,
+                boundary,
+            )?;
+        }
+        Ok(())
+    }
+
     fn add_magnet_inner(
         &self,
         magnet: Magnet,
         save_dir: &Path,
         options: AddTorrentOptions,
         output_check: Option<torrent::MagnetOutputCheck>,
+        start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
     ) -> Result<TorrentHandle, AddTorrentError> {
         let ih = magnet.info_hash.wire_id();
         // Storage over no files stands in until the metadata is known.
@@ -1235,7 +1496,7 @@ impl Session {
         let (stats_tx, stats_rx) =
             watch::channel(TorrentStats::new(TorrentState::FetchingMetadata, 0, 0));
         let (meta_tx, meta_rx) = watch::channel(None);
-        let tracker_issues = torrent::spawn(
+        let (tracker_issues, queue_stats) = torrent::spawn(
             Arc::clone(&self.shared),
             Origin::Magnet {
                 magnet,
@@ -1246,19 +1507,26 @@ impl Session {
                 symlinks: options.symlinks.unwrap_or(self.shared.cfg.symlinks),
                 output_check,
                 allowed_save_root: options.allowed_save_root,
+                save_location: options.save_location,
+                file_priorities: options.file_priorities,
+                select_files_before_download: options.select_files_before_download,
+                confirmed_magnet_start_paused: options.confirmed_magnet_start_paused,
+                tracker_override: options.tracker_override,
             },
             save_dir.to_path_buf(),
-            tx.clone(),
-            rx,
+            (tx.clone(), rx),
             stats_tx,
             meta_tx,
+            start,
         );
         Ok(TorrentHandle {
             info_hash: ih,
             tx,
+            control_mailbox: Arc::clone(&self.shared.control_mailbox),
             stats: stats_rx,
             meta: meta_rx,
             tracker_issues,
+            queue_stats,
             bandwidth: Arc::clone(&self.shared.bandwidth),
             queue: self.shared.queue.clone(),
         })
@@ -1266,6 +1534,28 @@ impl Session {
 }
 
 impl Shared {
+    pub(crate) async fn run_disk_maintenance<T: Send + 'static>(
+        self: &Arc<Self>,
+        heap_bytes: usize,
+        work: impl FnOnce() -> io::Result<T> + Send + 'static,
+    ) -> io::Result<T> {
+        let (reply, result) = oneshot::channel();
+        let shared = Arc::clone(self);
+        let submitted = tokio::task::spawn_blocking(move || {
+            shared.disk.submit_maintenance(heap_bytes, move || {
+                let _ = reply.send(work());
+            })
+        })
+        .await
+        .map_err(io::Error::other)?;
+        if !submitted {
+            return Err(io::Error::other(
+                "the disk pool is unavailable or the maintenance job exceeds its byte budget",
+            ));
+        }
+        result.await.map_err(io::Error::other)?
+    }
+
     /// Restores the symlink ownership recorded in the state directory into `storage`
     /// (blocking: reads the record, stats the recorded links). Call before any link is
     /// created, removed or moved. A missing, unreadable or stale record owns nothing, and an
@@ -1301,60 +1591,215 @@ impl Shared {
 
 /// A storage ready for the torrent actor: output keys to reserve, the bound storage with its
 /// symlink ownership already imported, and the resolved per-torrent modes.
-struct BoundAdd {
-    keys: Vec<OutputPathKey>,
-    storage: Arc<BoundFileStorage>,
+#[derive(Debug)]
+pub(crate) struct BoundAdd {
+    pub(crate) keys: Vec<OutputPathKey>,
+    pub(crate) storage: Arc<BoundFileStorage>,
     preallocation: Preallocation,
     symlinks: SymlinkPolicy,
+    pub(crate) initial_priorities: Option<Vec<FilePriority>>,
+    tracker_override: Option<Vec<Vec<String>>>,
+    /// The confinement the save path was bound under (re-binding the location later keeps it).
+    allowed_save_root: Option<PathBuf>,
+    pub(crate) binding: SaveBinding,
 }
 
-/// The blocking part of an add: prepares the layout (see [`prepare_add`]), binds the storage
-/// and imports the torrent's recorded symlink ownership (a small read of the state
-/// directory), so a later removal or move knows which links are ours. Runs on the caller's
-/// thread or a blocking worker, never on a tokio worker.
-fn bind_add(
+#[derive(Debug)]
+pub(crate) enum SaveBinding {
+    Ready(SaveVolume),
+    /// The real root was bound, but its identity must be recorded before payload I/O.
+    Unrecorded(SaveVolume),
+    /// Storage over a scratch root. It must never be used for payload I/O.
+    Waiting {
+        expected: Option<SaveVolume>,
+        create_missing: bool,
+        record_binding: bool,
+        reason: String,
+    },
+}
+
+/// Prepares the bound layout and imports recorded link ownership on a blocking thread.
+/// A checkpoint for the same path always requires a non-creating open.
+pub(crate) fn bind_add(
+    shared: &Shared,
+    meta: &Metainfo,
+    save_dir: &Path,
+    options: AddTorrentOptions,
+    select_only: &[RangeInclusive<u32>],
+    wire_id: Id20,
+    resume_priorities: bool,
+) -> Result<BoundAdd, AddTorrentError> {
+    use crate::resume;
+
+    torrent::validate_initial(meta.files.len(), &options.file_priorities)?;
+    if let Some(why) = crate::v2::unsupported(meta) {
+        return Err(AddTorrentError::Unsupported(why));
+    }
+    let preallocation = options.preallocation.unwrap_or(shared.cfg.preallocation);
+    let symlinks = options.symlinks.unwrap_or(shared.cfg.symlinks);
+    let layout = layout_for(meta, symlinks)?;
+    let path = resume::absolute(save_dir);
+    let (record, damaged) = match shared.cfg.state_dir.as_deref() {
+        Some(dir) => match nt_resume::load_record(&resume::dir(dir), meta.info_hash) {
+            Ok(record) => (record, false),
+            Err(nt_resume::LoadError::Io(error)) => return Err(AddTorrentError::Output(error)),
+            Err(_) => (None, true),
+        },
+        None => (None, false),
+    };
+    let saved = record.as_ref().map(|record| &record.data);
+    let at_path = saved.filter(|data| data.save_path == path);
+    let checkpoint_volume = at_path
+        .and_then(|data| data.save_volume.as_ref())
+        .filter(|volume| volume.is_durable());
+    let (library_volume, create_missing) = match &options.save_location {
+        SaveLocation::Library {
+            volume,
+            create_missing,
+        } => (
+            volume.as_ref().filter(|volume| volume.is_durable()),
+            *create_missing && at_path.is_none() && !damaged,
+        ),
+        SaveLocation::Unspecified => (None, false),
+    };
+    let expected = library_volume.or(checkpoint_volume);
+    let reopening = at_path.is_some()
+        || damaged
+        || matches!(options.save_location, SaveLocation::Library { .. });
+    let allowed = options.allowed_save_root.as_deref();
+    let opened = if reopening {
+        resume::open_save_location(&path, allowed, expected, create_missing)
+    } else {
+        SaveDirectory::open_within(&path, allowed, true)
+    };
+    let prepared = opened.and_then(|root| {
+        let volume = resume::save_volume(&root, &path)?;
+        if expected.is_some_and(|expected| *expected != volume) {
+            return Ok(Err("a different volume is mounted at the save path".into()));
+        }
+        if reopening && expected.is_none() && at_path.is_none() {
+            return Ok(Err(
+                "no readable binding or payload evidence for the save path".into(),
+            ));
+        }
+        #[cfg(test)]
+        torrent::write_gate::pass(torrent::write_gate::Point::BoundRoot, wire_id);
+
+        // Inspect and reserve files through exactly the handle whose volume was checked.
+        let prepared = layout.output_path_keys_in(&root)?;
+        let keys = prepared.keys().cloned().collect();
+        let storage = shared.bound_storage(prepared, preallocation);
+        if let Some(legacy) = at_path.filter(|_| expected.is_none())
+            && !resume::legacy_payload_matches(legacy, storage.layout(), &stat_fn(&storage))
+        {
+            return Ok(Err(
+                "the checkpoint has no matching payload evidence on this volume".into(),
+            ));
+        }
+        let binding = if checkpoint_volume == Some(&volume) || shared.cfg.state_dir.is_none() {
+            SaveBinding::Ready(volume)
+        } else {
+            SaveBinding::Unrecorded(volume)
+        };
+        Ok(Ok((storage, binding, keys)))
+    });
+    let outcome = match prepared {
+        Ok(outcome) => outcome,
+        Err(error) if reopening && save_root_unavailable(&error) => Err(error.to_string()),
+        Err(error) => return Err(AddTorrentError::Output(error)),
+    };
+    let (storage, binding, keys) = match outcome {
+        Ok((storage, binding, keys)) => {
+            if wants_links(meta, symlinks) {
+                shared.import_links(&storage, wire_id);
+            }
+            (storage, binding, keys)
+        }
+        Err(reason) => {
+            let placeholder = prepare_placeholder(shared, meta, wire_id, symlinks)?;
+            let keys = placeholder.keys().cloned().collect();
+            (
+                shared.bound_storage(placeholder, preallocation),
+                SaveBinding::Waiting {
+                    expected: expected.cloned(),
+                    create_missing,
+                    record_binding: checkpoint_volume.is_none() || checkpoint_volume != expected,
+                    reason,
+                },
+                keys,
+            )
+        }
+    };
+    let initial_priorities = if resume_priorities {
+        torrent::initial_priorities(
+            meta,
+            storage.layout(),
+            select_only,
+            options.file_priorities,
+            saved.map(|data| data.file_priorities.as_slice()),
+        )
+    } else {
+        crate::select::add_priorities(meta, storage.layout(), None, &options.file_priorities)
+            .or_else(|| Some(vec![FilePriority::Normal; storage.layout().files().len()]))
+    };
+    Ok(BoundAdd {
+        tracker_override: options.tracker_override,
+        initial_priorities,
+        keys,
+        storage,
+        preallocation,
+        symlinks,
+        allowed_save_root: options.allowed_save_root,
+        binding,
+    })
+}
+
+pub(crate) fn bind_new_add(
     shared: &Shared,
     meta: &Metainfo,
     save_dir: &Path,
     options: AddTorrentOptions,
 ) -> Result<BoundAdd, AddTorrentError> {
-    let preallocation = options.preallocation.unwrap_or(shared.cfg.preallocation);
-    let symlinks = options.symlinks.unwrap_or(shared.cfg.symlinks);
-    let prepared = prepare_add(
+    bind_add(
+        shared,
         meta,
         save_dir,
-        options.allowed_save_root.as_deref(),
-        symlinks,
-    )?;
-    let keys: Vec<OutputPathKey> = prepared.keys().cloned().collect();
-    let storage = shared.bound_storage(prepared, preallocation);
-    if wants_links(meta, symlinks) {
-        shared.import_links(&storage, meta.info_hash.wire_id());
-    }
-    Ok(BoundAdd {
-        keys,
-        storage,
-        preallocation,
-        symlinks,
-    })
+        options,
+        &[],
+        meta.info_hash.wire_id(),
+        true,
+    )
 }
 
-/// The blocking part of an add: validates the metainfo, binds the save root (creating it if
-/// missing) and inspects the payload paths that exist (each existing payload is opened once
-/// to read its identity). Writes nothing to any payload.
-fn prepare_add(
+fn save_root_unavailable(error: &io::Error) -> bool {
+    // O_NOFOLLOW can report ENOTDIR for a symlink. A path conflict is an output
+    // error even though ENOTDIR on an already-open binding can indicate loss.
+    error.kind() == io::ErrorKind::NotFound
+        || (error.kind() != io::ErrorKind::NotADirectory && fdlimit::storage_unavailable(error))
+}
+
+/// Storage for a torrent whose save root is missing: the layout over a scratch directory
+/// (under the state directory, removed again at once when the platform allows) that
+/// nothing ever reads or writes. It only gives the actor something to hold until the real
+/// location is bound (`torrent/rebind.rs`), and cannot clash with any other torrent's files.
+fn prepare_placeholder(
+    shared: &Shared,
     meta: &Metainfo,
-    save_dir: &Path,
-    allowed_save_root: Option<&Path>,
+    wire_id: Id20,
     symlinks: SymlinkPolicy,
 ) -> Result<PreparedLayout, AddTorrentError> {
-    if let Some(why) = crate::v2::unsupported(meta) {
-        return Err(AddTorrentError::Unsupported(why));
-    }
     let layout = layout_for(meta, symlinks)?;
-    SaveDirectory::open_within(save_dir, allowed_save_root, true)
+    let scratch = shared
+        .cfg
+        .state_dir
+        .as_deref()
+        .map(|d| d.join("unavailable-root").join(wire_id.to_string()))
+        .ok_or_else(|| AddTorrentError::Output(io::Error::other("no state directory")))?;
+    let prepared = SaveDirectory::open_within(&scratch, None, true)
         .and_then(|root| layout.output_path_keys_in(&root))
-        .map_err(AddTorrentError::Output)
+        .map_err(AddTorrentError::Output);
+    let _ = std::fs::remove_dir(&scratch);
+    prepared
 }
 
 /// Maps metainfo files to the storage layout: multi-file torrents live in a directory
@@ -1468,12 +1913,15 @@ fn plain_layout(meta: &Metainfo) -> Result<StorageLayout, nt_storage::LayoutErro
 /// Why [`TorrentHandle::set_file_priorities`] or [`TorrentHandle::set_file_priority`] failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FilePriorityError {
-    /// The torrent was shut down before the change could be applied.
+    /// The torrent or tracker driver stopped before confirming the change.
     #[error("the torrent has stopped")]
     Stopped,
     /// A magnet torrent has no file list before its metadata arrives.
     #[error("the torrent has no metadata yet")]
     NoMetadata,
+    /// The torrent is not waiting for file selection.
+    #[error("the torrent is not waiting for file selection")]
+    NotAwaitingSelection,
     /// The list must have one entry per file of the torrent.
     #[error("expected {expected} file priorities")]
     BadLength {
@@ -1486,7 +1934,7 @@ pub enum FilePriorityError {
     /// Moving data of a file that became wanted failed.
     #[error("storage error: {0}")]
     Storage(String),
-    /// Too many changes are already waiting for the torrent (a storage move holds them back).
+    /// The batch exceeds the mailbox byte budget or too many changes are already waiting.
     #[error("too many file priority changes are waiting")]
     Busy,
 }
@@ -1503,17 +1951,73 @@ impl std::fmt::Display for TorrentStopped {
 
 impl std::error::Error for TorrentStopped {}
 
+/// Why [`TorrentHandle::replace_trackers`] failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TrackerEditError {
+    /// The replacement tiers failed validation.
+    #[error("{0}")]
+    InvalidInput(String),
+    /// The replacement cannot fit in the available torrent mailbox byte budget.
+    #[error("the torrent mailbox has insufficient bytes for the tracker edit")]
+    Busy,
+    /// The torrent was shut down before the change could be applied.
+    #[error("the torrent has stopped")]
+    Stopped,
+}
+
 /// Handle to a running torrent.
 #[derive(Debug, Clone)]
 pub struct TorrentHandle {
     info_hash: Id20,
     tx: mpsc::Sender<TorrentMsg>,
+    control_mailbox: Arc<Semaphore>,
     stats: watch::Receiver<TorrentStats>,
     meta: watch::Receiver<Option<Arc<Metainfo>>>,
     tracker_issues: Option<watch::Receiver<Issues>>,
+    queue_stats: watch::Receiver<queue_task::Snap>,
     bandwidth: Arc<BandwidthHub>,
     queue: QueueHandle,
 }
+
+/// A magnet confirmation with mailbox capacity reserved. Dropping it leaves the hold intact.
+#[derive(Debug)]
+pub struct PreparedFileSelection<'a> {
+    handle: &'a TorrentHandle,
+    priorities: Vec<(usize, FilePriority)>,
+    paused: bool,
+    budget: OwnedSemaphorePermit,
+}
+
+impl PreparedFileSelection<'_> {
+    /// Sends the prepared confirmation and waits for the torrent actor's reply.
+    ///
+    /// # Errors
+    /// See [`TorrentHandle::confirm_file_selection`].
+    pub async fn apply(self) -> Result<(), FilePriorityError> {
+        let (reply, result) = oneshot::channel();
+        self.handle
+            .tx
+            .send(TorrentMsg::ConfirmSelection {
+                priorities: self.priorities,
+                paused: self.paused,
+                budget: self.budget,
+                reply,
+            })
+            .await
+            .map_err(|_| FilePriorityError::Stopped)?;
+        result.await.map_err(|_| FilePriorityError::Stopped)?
+    }
+}
+
+#[cfg(doctest)]
+/// The handle exposes ownership evidence without exposing writable storage.
+///
+/// ```compile_fail
+/// # async fn access(handle: &nt_session::TorrentHandle) {
+/// let _storage = handle.payload_storage().await;
+/// # }
+/// ```
+struct PayloadStorageIsSessionOwned;
 
 /// Independent, nonblocking cursors over a torrent's published observations.
 ///
@@ -1611,6 +2115,45 @@ impl TorrentHandle {
         self.meta.borrow().clone()
     }
 
+    /// Snapshot the directories created by this torrent's storage. Returns an
+    /// empty snapshot when the torrent has no bound storage or has stopped.
+    pub async fn payload_directory_snapshot(&self) -> Vec<OwnedDirectory> {
+        let Ok(Some(storage)) = self.payload_removal_storage().await else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || storage.owned_directories())
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Snapshot the binding of the live torrent. Inspect its reservations and
+    /// ownership on a disk worker without keeping the torrent actor blocked.
+    ///
+    /// # Errors
+    /// The torrent actor stopped before answering.
+    pub async fn payload_removal_storage(&self) -> io::Result<Option<Arc<BoundFileStorage>>> {
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .send(TorrentMsg::PayloadRemovalStorage(reply))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.await.map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+
+    /// Suspend payload I/O and wait for accepted work before capturing a removal journal.
+    /// Dropping the returned guard restores the torrent's prior running or paused state.
+    ///
+    /// # Errors
+    /// The torrent stopped or another storage operation already owns the barrier.
+    pub async fn prepare_payload_removal(&self) -> io::Result<crate::PreparedPayloadRemoval> {
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .send(TorrentMsg::PreparePayloadRemoval(reply))
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.await.map_err(|_| io::ErrorKind::BrokenPipe)?
+    }
+
     /// Waits until the metadata is known. Returns `None` if the torrent stopped first.
     pub async fn wait_metadata(&mut self) -> Option<Arc<Metainfo>> {
         self.meta
@@ -1643,9 +2186,22 @@ impl TorrentHandle {
         self.stats.borrow().clone()
     }
 
+    /// Whole lifetime seconds spent downloading and seeding, respectively, including
+    /// any running interval at the supplied monotonic instant. Seeding uses the same
+    /// capped elapsed time as seeding time goals.
+    #[must_use]
+    pub fn transfer_seconds_at(&self, now: std::time::Instant) -> (u64, u64) {
+        let downloading = self.stats.borrow().downloading_clock;
+        (
+            downloading.elapsed_at(now).as_secs(),
+            self.queue.seed_seconds_at(&self.queue_stats, now),
+        )
+    }
+
     /// Waits for the next stats update. Active torrents publish about once a second.
     /// Settled, peerless torrents publish on changes and at least every ten seconds.
-    /// Returns `false` once the torrent has stopped.
+    /// Shutdown publishes the final transfer times before closing the stream.
+    /// Returns `false` when the stream is closed and its last observation has been seen.
     pub async fn changed(&mut self) -> bool {
         self.stats.changed().await.is_ok()
     }
@@ -1678,6 +2234,17 @@ impl TorrentHandle {
     /// Adds peer addresses to try (e.g. from the command line or a test).
     pub async fn add_peers(&self, peers: Vec<SocketAddr>) {
         let _ = self.tx.send(TorrentMsg::AddPeers(peers)).await;
+    }
+
+    /// Bytes in missing wanted pieces offered by at least one connected BitTorrent peer.
+    /// Returns the latest published count, including the full length of each qualifying piece.
+    #[must_use]
+    pub fn desired_available(&self) -> u64 {
+        if self.tx.is_closed() {
+            0
+        } else {
+            self.stats.borrow().desired_available
+        }
     }
 
     /// Pauses the torrent and returns once the torrent actor applied it (idempotent).
@@ -1728,6 +2295,36 @@ impl TorrentHandle {
         self.control(Ctl::Reannounce).await
     }
 
+    /// Validates and applies tracker tiers, or clears the trackers if the list is empty.
+    /// Returns after the tracker driver has settled the removed trackers' in-flight announces.
+    /// HTTP requests handed off for transmission and UDP announces already queued in the
+    /// socket mux can still reach the tracker. Known registrations can receive a best-effort
+    /// `stopped` announce.
+    ///
+    /// # Errors
+    /// [`TrackerEditError`] if the tiers are invalid, their allocated capacity exceeds the
+    /// available mailbox byte budget, or the torrent or tracker driver stopped before
+    /// confirming the edit.
+    pub async fn replace_trackers(&self, tiers: Vec<Vec<String>>) -> Result<(), TrackerEditError> {
+        crate::validate_tracker_tiers(&tiers).map_err(TrackerEditError::InvalidInput)?;
+        let mut bytes = tiers.capacity().saturating_mul(size_of::<Vec<String>>());
+        for tier in &tiers {
+            bytes = bytes.saturating_add(tier.capacity().saturating_mul(size_of::<String>()));
+            for url in tier {
+                bytes = bytes.saturating_add(url.capacity());
+            }
+        }
+        let budget = self
+            .reserve_control_bytes(bytes)
+            .ok_or(TrackerEditError::Busy)?;
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .send(TorrentMsg::ReplaceTrackers(tiers, budget, reply))
+            .await
+            .map_err(|_| TrackerEditError::Stopped)?;
+        result.await.map_err(|_| TrackerEditError::Stopped)
+    }
+
     /// Sets the priority of every file, indexed like the metainfo's file list (padding files
     /// included; their entries are ignored), and returns once it is in effect.
     ///
@@ -1742,7 +2339,7 @@ impl TorrentHandle {
     ///
     /// # Errors
     /// [`FilePriorityError`]: no metadata yet, a wrong number of entries, or a disk error
-    /// while preparing a file that became wanted.
+    /// while preparing a file that became wanted, or insufficient mailbox bytes.
     pub async fn set_file_priorities(
         &self,
         priorities: Vec<FilePriority>,
@@ -1762,6 +2359,76 @@ impl TorrentHandle {
         priority: FilePriority,
     ) -> Result<(), FilePriorityError> {
         self.select(torrent::Change::One(file, priority)).await
+    }
+
+    /// Edits sparse metainfo indices in one selection transaction. Later entries win.
+    ///
+    /// # Errors
+    /// As [`Self::set_file_priority`]. An invalid index leaves the selection unchanged.
+    pub async fn update_file_priorities(
+        &self,
+        priorities: Vec<(usize, FilePriority)>,
+    ) -> Result<(), FilePriorityError> {
+        self.select(torrent::Change::Sparse(priorities)).await
+    }
+
+    /// Resolves wanted and priority lists together against the latest selection on the actor.
+    /// The first list with an invalid index applies its valid entries before stopping the batch.
+    /// Set `report_changes` to return the resolved changes for persistence by the caller.
+    ///
+    /// # Errors
+    /// The torrent stopped, the priority mailbox is full, or storage could not apply the change.
+    pub async fn edit_file_selection(
+        &self,
+        edits: Vec<crate::FileSelectionEdit>,
+        report_changes: bool,
+    ) -> Result<crate::FileSelectionResult, FilePriorityError> {
+        let (resolved, result) = oneshot::channel();
+        self.select(torrent::Change::Edit {
+            edits,
+            report_changes,
+            resolved,
+        })
+        .await?;
+        result.await.map_err(|_| FilePriorityError::Stopped)
+    }
+
+    /// Releases a magnet's file selection hold with the given priorities. Unlisted files
+    /// start at normal priority. An empty list can release the hold before metadata arrives.
+    ///
+    /// # Errors
+    /// Returns [`FilePriorityError`] if the hold or metadata is unavailable, an index is
+    /// invalid, the actor has stopped, or the batch exceeds available mailbox bytes.
+    pub async fn confirm_file_selection(
+        &self,
+        priorities: Vec<(usize, FilePriority)>,
+        paused: bool,
+    ) -> Result<(), FilePriorityError> {
+        self.prepare_file_selection(priorities, paused)?
+            .apply()
+            .await
+    }
+
+    /// Reserves mailbox bytes before an external library commits a confirmation.
+    ///
+    /// # Errors
+    /// [`FilePriorityError::Busy`] if the priority vector exceeds the available budget.
+    pub fn prepare_file_selection(
+        &self,
+        priorities: Vec<(usize, FilePriority)>,
+        paused: bool,
+    ) -> Result<PreparedFileSelection<'_>, FilePriorityError> {
+        let budget = self.reserve_priority_bytes(
+            priorities
+                .capacity()
+                .saturating_mul(size_of::<(usize, FilePriority)>()),
+        )?;
+        Ok(PreparedFileSelection {
+            handle: self,
+            priorities,
+            paused,
+            budget,
+        })
     }
 
     /// Requests pieces in ascending order (within each priority) instead of rarest first, so a
@@ -1851,10 +2518,40 @@ impl TorrentHandle {
         rx.await.map_err(|_| StreamError::Stopped)?
     }
 
+    fn reserve_priority_bytes(
+        &self,
+        bytes: usize,
+    ) -> Result<OwnedSemaphorePermit, FilePriorityError> {
+        self.reserve_control_bytes(bytes)
+            .ok_or(FilePriorityError::Busy)
+    }
+
+    fn reserve_control_bytes(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.control_mailbox)
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()
+    }
+
     async fn select(&self, change: torrent::Change) -> Result<(), FilePriorityError> {
+        let budget = match &change {
+            torrent::Change::All(priorities) => self.reserve_priority_bytes(
+                priorities
+                    .capacity()
+                    .saturating_mul(size_of::<FilePriority>()),
+            )?,
+            torrent::Change::Sparse(priorities) => self.reserve_priority_bytes(
+                priorities
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, FilePriority)>()),
+            )?,
+            torrent::Change::Edit { edits, .. } => {
+                self.reserve_priority_bytes(crate::FileSelectionEdit::batch_bytes(edits))?
+            }
+            torrent::Change::One(..) => self.reserve_priority_bytes(0)?,
+        };
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(TorrentMsg::Select(change, tx))
+            .send(TorrentMsg::Select(change, budget, tx))
             .await
             .map_err(|_| FilePriorityError::Stopped)?;
         rx.await.map_err(|_| FilePriorityError::Stopped)?
@@ -1969,7 +2666,8 @@ impl TorrentHandle {
     }
 
     /// This torrent's own seeding time goal (time spent seeding while running, across
-    /// restarts). `None` follows [`SessionConfig::seed_time_limit`]; `Some(Duration::MAX)`
+    /// restarts). It stops at the first whole seeding second past the limit.
+    /// `None` follows [`SessionConfig::seed_time_limit`]; `Some(Duration::MAX)`
     /// means no goal. Otherwise like [`set_share_ratio_limit`](Self::set_share_ratio_limit).
     ///
     /// # Errors
@@ -2022,12 +2720,14 @@ impl TorrentHandle {
     /// Files on the same filesystem are renamed, others are copied and the source removed
     /// (file by file). A torrent still fetching its metadata only changes where its files
     /// will be written. Moving to the directory the torrent already uses succeeds without
-    /// touching anything.
+    /// touching anything. With a state directory, a move before the initial check
+    /// durably invalidates the old record. The deferred check runs on the moved storage
+    /// when the torrent starts and writes its progress checkpoint then. Other moves
+    /// verify uncertain pieces at the chosen location before resuming transfers.
     ///
     /// # Errors
-    /// See [`MoveError`](crate::MoveError). Whatever the error, the torrent's files are
-    /// either where they were, or the error says the torrent had to be left in the error
-    /// state because a failed move could not be undone.
+    /// See [`MoveError`](crate::MoveError) for failures moving, restoring, verifying or
+    /// checkpointing the files.
     pub async fn move_storage(&self, new_save_dir: impl AsRef<Path>) -> Result<(), MoveError> {
         self.move_storage_within(new_save_dir.as_ref(), None, false)
             .await
@@ -2058,12 +2758,67 @@ impl TorrentHandle {
             .send(TorrentMsg::MoveStorage {
                 dir: new_save_dir.to_path_buf(),
                 allowed_save_root,
+                destination: None,
                 before_metadata,
+                ready: None,
                 reply: tx,
             })
             .await
             .map_err(|_| MoveError::Stopped)?;
         rx.await.map_err(|_| MoveError::Stopped)?
+    }
+
+    /// Stages a move for a caller that owns a persistent torrent list. The session
+    /// keeps both locations reserved and payload I/O paused until the caller
+    /// decides whether the new path and [PendingStorageMove::destination_binding] were saved.
+    ///
+    /// # Errors
+    /// Returns a move error if the move cannot be staged.
+    pub async fn prepare_storage_move(
+        &self,
+        new_save_dir: &Path,
+        allowed_save_root: Option<PathBuf>,
+        before_metadata: bool,
+    ) -> Result<PendingStorageMove, MoveError> {
+        // The actor compares the destination with its current path before using
+        // this probe. An unchanged path keeps its binding even if the probe fails.
+        let destination = if before_metadata || self.metainfo().is_none() {
+            let path = new_save_dir.to_path_buf();
+            let allowed = allowed_save_root.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    crate::resume::capture_save_location(&path, allowed.as_deref())
+                })
+                .await
+                .unwrap_or_else(|error| Err(io::Error::other(error))),
+            )
+        } else {
+            None
+        };
+        let (ready, prepared) = oneshot::channel();
+        let (reply, done) = oneshot::channel();
+        self.tx
+            .send(TorrentMsg::MoveStorage {
+                dir: new_save_dir.to_path_buf(),
+                allowed_save_root,
+                destination,
+                before_metadata,
+                ready: Some(ready),
+                reply,
+            })
+            .await
+            .map_err(|_| MoveError::Stopped)?;
+        match prepared.await {
+            Ok((decision, destination)) => Ok(PendingStorageMove {
+                decision,
+                done,
+                destination,
+            }),
+            Err(_) => match done.await {
+                Ok(Err(error)) => Err(error),
+                _ => Err(MoveError::Stopped),
+            },
+        }
     }
 
     /// Removes the BEP 47 symlinks this torrent created (an opt-in feature, see
@@ -2087,13 +2842,14 @@ impl TorrentHandle {
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?
     }
 
-    /// Samples the requested detail tables on the torrent actor and returns them.
+    /// Samples the requested detail on the torrent actor.
     ///
     /// Peers (at most [`MAX_DETAIL_PEERS`](crate::MAX_DETAIL_PEERS), fastest first; the
     /// total is in [`TorrentDetailData::peers_total`]), the trackers with the state of their
     /// last announces, and the content files with their verified bytes and priorities. Only
-    /// the parts set in `include` are computed. Per-peer rates are smoothed over a few
-    /// one-second ticks. A magnet torrent without metadata has no files.
+    /// the parts set in `include` are computed, including the optional packed piece map.
+    /// Per-peer rates are smoothed over a few one-second ticks. Files and pieces
+    /// require the actor to have installed the torrent's metadata.
     ///
     /// # Errors
     /// [`TorrentStopped`] if the torrent has already been shut down.
@@ -2124,16 +2880,72 @@ impl TorrentHandle {
         rx.await.map_err(|_| TorrentStopped)
     }
 
-    /// Stops the torrent: sends `stopped` to trackers, closes peers, flushes files.
-    pub async fn shutdown(&self) {
+    /// Samples a bounded file table in metainfo order, including files used for padding.
+    ///
+    /// # Errors
+    /// The torrent actor stopped.
+    pub async fn file_table(
+        &self,
+        request: crate::FileTableRequest,
+    ) -> Result<crate::FileTable, TorrentStopped> {
         let (tx, rx) = oneshot::channel();
-        if self.tx.send(TorrentMsg::Shutdown(tx)).await.is_ok() {
-            let _ = rx.await;
+        self.tx
+            .send(TorrentMsg::FileTable(request, tx))
+            .await
+            .map_err(|_| TorrentStopped)?;
+        rx.await.map_err(|_| TorrentStopped)
+    }
+
+    /// Stops the torrent: sends `stopped` to trackers, closes peers, flushes files.
+    /// Use [`TorrentHandle::try_shutdown`] to receive errors.
+    pub async fn shutdown(&self) {
+        let _ = self.try_shutdown().await;
+    }
+
+    /// Stops the torrent as in [`TorrentHandle::shutdown`] and reports its result.
+    ///
+    /// # Errors
+    /// Returns an error if shutdown cannot record storage loss, including on timeout,
+    /// or if the actor stops without answering the request.
+    pub async fn try_shutdown(&self) -> io::Result<()> {
+        let (reply, result) = oneshot::channel();
+        let request = torrent::ShutdownRequest::Plain(reply);
+        if self.tx.send(TorrentMsg::Shutdown(request)).await.is_err() {
+            return Ok(());
         }
+        result.await.map_err(io::Error::other)?
+    }
+
+    /// Stops the torrent and returns the storage's directory ownership evidence
+    /// after the shutdown flush. Returns an empty snapshot if already stopped.
+    /// Use [`TorrentHandle::try_shutdown_with_directory_snapshot`] to receive errors.
+    pub async fn shutdown_with_directory_snapshot(&self) -> Vec<OwnedDirectory> {
+        self.shutdown_snapshot()
+            .await
+            .map(|(_, directories)| directories)
+            .unwrap_or_default()
+    }
+
+    /// Stops the torrent and returns directory ownership evidence on success.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`TorrentHandle::try_shutdown`].
+    pub async fn try_shutdown_with_directory_snapshot(&self) -> io::Result<Vec<OwnedDirectory>> {
+        let (result, directories) = self.shutdown_snapshot().await?;
+        result.map(|()| directories)
+    }
+
+    async fn shutdown_snapshot(&self) -> io::Result<(io::Result<()>, Vec<OwnedDirectory>)> {
+        let (reply, result) = oneshot::channel();
+        let request = torrent::ShutdownRequest::WithSnapshot(reply);
+        if self.tx.send(TorrentMsg::Shutdown(request)).await.is_err() {
+            return Ok((Ok(()), Vec::new()));
+        }
+        result.await.map_err(io::Error::other)
     }
 }
 
-async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
+async fn accept_loop(listener: TcpListener, shared: Arc<Shared>, network: Arc<Network>) {
     loop {
         let Ok((stream, addr)) = listener.accept().await else {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2142,21 +2954,36 @@ async fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
         if shared.cfg.nat_simulation {
             continue;
         }
-        admit(&shared, Transport::Tcp(stream), addr);
+        // Linux TCP inherits the listener's SO_BINDTODEVICE. Reapplying it on the
+        // accepted socket would require CAP_NET_RAW.
+        #[cfg(not(target_os = "linux"))]
+        if let Some(binding) = &network.binding
+            && binding
+                .pin(&socket2::SockRef::from(&stream), addr.is_ipv6())
+                .is_err()
+        {
+            network.recheck_binding();
+            continue;
+        }
+        admit(&shared, &network, Transport::Tcp(stream), addr);
     }
 }
 
-async fn utp_accept_loop(mut accept: mpsc::Receiver<UtpStream>, shared: Arc<Shared>) {
+async fn utp_accept_loop(
+    mut accept: mpsc::Receiver<UtpStream>,
+    shared: Arc<Shared>,
+    network: Arc<Network>,
+) {
     while let Some(stream) = accept.recv().await {
         let addr = stream.remote();
-        admit(&shared, Transport::Utp(stream), addr);
+        admit(&shared, &network, Transport::Utp(stream), addr);
     }
 }
 
 /// Admits a new incoming connection to the session budget and starts its handshake, or drops
 /// it (closing the socket) when the budget is spent, the remote IP has too many handshakes in
 /// flight, or descriptors ran out.
-fn admit(shared: &Arc<Shared>, stream: Transport, addr: SocketAddr) {
+fn admit(shared: &Arc<Shared>, network: &Arc<Network>, stream: Transport, addr: SocketAddr) {
     // A v4 peer on a dual-mode `[::]` socket shows up as `::ffff:a.b.c.d`.
     let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
     // Cheapest check first: a filtered address costs no permit, slot or handshake.
@@ -2170,7 +2997,14 @@ fn admit(shared: &Arc<Shared>, stream: Transport, addr: SocketAddr) {
     let Some(slot) = shared.admission.begin_handshake(addr) else {
         return;
     };
-    tokio::spawn(incoming(Arc::clone(shared), stream, addr, permit, slot));
+    tokio::spawn(incoming(
+        Arc::clone(shared),
+        network.cancel.clone(),
+        stream,
+        addr,
+        permit,
+        slot,
+    ));
 }
 
 /// Detects plaintext or MSE on a new incoming connection (either transport), reads the
@@ -2178,14 +3012,16 @@ fn admit(shared: &Arc<Shared>, stream: Transport, addr: SocketAddr) {
 /// held until the torrent's mailbox took the peer; the connection permit travels with it.
 async fn incoming(
     shared: Arc<Shared>,
+    cancel: tokio_util::sync::CancellationToken,
     stream: Transport,
     addr: SocketAddr,
     permit: ConnPermit,
     mut slot: HandshakeSlot,
 ) {
-    let work = incoming_handshake(&shared, stream, addr, permit);
+    let work = incoming_handshake(&shared, cancel.clone(), stream, addr, permit);
     tokio::select! {
         biased;
+        () = cancel.cancelled() => {}
         _ = &mut slot.evicted => {}
         () = work => {}
     }
@@ -2193,6 +3029,7 @@ async fn incoming(
 
 async fn incoming_handshake(
     shared: &Arc<Shared>,
+    cancel: tokio_util::sync::CancellationToken,
     mut stream: Transport,
     addr: SocketAddr,
     permit: ConnPermit,
@@ -2216,6 +3053,7 @@ async fn incoming_handshake(
         let _ = tokio::time::timeout(
             timeout,
             tx.send(TorrentMsg::Incoming(torrent::Incoming {
+                cancel,
                 stream,
                 addr,
                 remote: done.remote,
@@ -2293,12 +3131,17 @@ fn spawn_udp_services(
     u: Udp,
     cfg: &SessionConfig,
     announce_port: &Arc<watch::Sender<u16>>,
+    binding: Option<&nt_net::binding::Binding>,
+    recheck: Option<Arc<tokio::sync::Notify>>,
 ) -> UdpServices {
     let v6 = u.local_addr.is_ipv6();
     let sender = u.mux.sender();
     let mux = tokio::spawn(async move {
         if let Err(e) = u.mux.run().await {
             tracing::warn!(error = %e, "UDP socket stopped");
+            if let Some(recheck) = recheck {
+                recheck.notify_one();
+            }
         }
     });
     let utp = (cfg.utp != UtpPolicy::Disabled).then(|| {
@@ -2322,6 +3165,7 @@ fn spawn_udp_services(
             u.receivers.dht,
             u.local_addr,
             cfg.dht_bootstrap.clone(),
+            binding.cloned(),
             announce_port.subscribe(),
             cfg.state_dir.clone(),
             cfg.dht_unlimited_queries,
@@ -2568,7 +3412,126 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(session.shared.webseed_fetcher().is_some());
+        let network = session.shared.network().unwrap();
+        assert!(network.webseed_fetcher(&session.shared).is_some());
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn tracker_replacements_validate_and_reserve_bytes_before_queueing() {
+        let session = Session::new(SessionConfig {
+            listen_addr: None,
+            utp: crate::UtpPolicy::Disabled,
+            enable_trackers: false,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_portmap: false,
+            ..SessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{}", Id20([1; 20]))).unwrap();
+        let mut handle = session.add_magnet(magnet, root.path()).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        handle.tx = tx;
+        use std::task::{Context, Poll, Waker};
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut invalid = std::pin::pin!(handle.replace_trackers(vec![vec!["invalid".into()]]));
+        assert!(matches!(
+            invalid.as_mut().poll(&mut cx),
+            Poll::Ready(Err(TrackerEditError::InvalidInput(_)))
+        ));
+        assert!(rx.try_recv().is_err());
+
+        let mut url = String::with_capacity(512);
+        url.push_str("https://example.org/announce");
+        let mut tier = Vec::with_capacity(3);
+        tier.push(url);
+        let mut tiers = Vec::with_capacity(4);
+        tiers.push(tier);
+        let bytes = tiers.capacity() * size_of::<Vec<String>>()
+            + tiers[0].capacity() * size_of::<String>()
+            + tiers[0][0].capacity();
+        let available = || handle.control_mailbox.available_permits();
+        let mut edit = std::pin::pin!(handle.replace_trackers(tiers));
+        assert!(edit.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(available(), CONTROL_MAILBOX_BYTES - bytes);
+        let message = rx.try_recv().unwrap();
+
+        // The channel is free, but another caller cannot enqueue more than the remaining bytes.
+        let mut competing = std::pin::pin!(handle.replace_trackers(Vec::with_capacity(
+            CONTROL_MAILBOX_BYTES / size_of::<Vec<String>>()
+        )));
+        assert_eq!(
+            competing.as_mut().poll(&mut cx),
+            Poll::Ready(Err(TrackerEditError::Busy))
+        );
+        assert!(rx.try_recv().is_err());
+
+        drop(message);
+        assert_eq!(available(), CONTROL_MAILBOX_BYTES);
+        assert_eq!(
+            edit.as_mut().poll(&mut cx),
+            Poll::Ready(Err(TrackerEditError::Stopped))
+        );
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn priority_batches_share_a_byte_budget_until_the_mailbox_releases_them() {
+        let session = Session::new(SessionConfig {
+            listen_addr: None,
+            utp: crate::UtpPolicy::Disabled,
+            enable_trackers: false,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_portmap: false,
+            ..SessionConfig::default()
+        })
+        .await
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let magnet = |hash: Id20| Magnet::parse(&format!("magnet:?xt=urn:btih:{hash}")).unwrap();
+        let mut editing = session
+            .add_magnet(magnet(Id20([1; 20])), root.path())
+            .unwrap();
+        let mut confirming = session
+            .add_magnet(magnet(Id20([2; 20])), root.path())
+            .unwrap();
+        let (edit_tx, mut edits) = mpsc::channel(2);
+        let (confirm_tx, mut confirmations) = mpsc::channel(2);
+        editing.tx = edit_tx;
+        confirming.tx = confirm_tx;
+
+        // Reserve the entire budget with spare vector capacity, even though its length is zero.
+        let batch = Vec::with_capacity(CONTROL_MAILBOX_BYTES / size_of::<(usize, FilePriority)>());
+        let reply = tokio::spawn(async move { editing.update_file_priorities(batch).await });
+        let queued = edits.recv().await.unwrap();
+        let competing = tokio::time::timeout(
+            Duration::from_secs(2),
+            confirming.confirm_file_selection(Vec::with_capacity(1), true),
+        )
+        .await;
+        assert_eq!(competing.unwrap(), Err(FilePriorityError::Busy));
+        assert!(confirmations.try_recv().is_err());
+
+        drop(queued);
+        assert_eq!(reply.await.unwrap(), Err(FilePriorityError::Stopped));
+
+        let reply = tokio::spawn(async move {
+            confirming
+                .confirm_file_selection(Vec::with_capacity(1), true)
+                .await
+        });
+        let Some(TorrentMsg::ConfirmSelection {
+            reply: accepted, ..
+        }) = confirmations.recv().await
+        else {
+            panic!("expected confirmation once bytes are available");
+        };
+        accepted.send(Ok(())).unwrap();
+        assert_eq!(reply.await.unwrap(), Ok(()));
         session.shutdown().await;
     }
 

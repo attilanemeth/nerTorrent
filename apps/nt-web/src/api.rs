@@ -5,10 +5,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use hyper::body::{Body, Bytes};
 use hyper::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
-use nt_api::TorrentId;
+use nt_api::command::{Command, FilePriority, Preallocation};
+use nt_api::{FileIndex, TorrentId};
 use nt_engine::Engine;
 use ntops::{AddMagnetArgs, AddTorrentFileArgs, MoveStorageArgs, SnapshotArgs, TorrentArgs};
 use serde::{Deserialize, Serialize};
@@ -21,10 +24,16 @@ use crate::request::{
 use crate::{Reply, error, json_reply, response};
 
 const TORRENT_CONTENT_TYPE: &str = "application/x-bittorrent";
-pub(crate) const MAX_TORRENT_BYTES: usize = 32 * 1024 * 1024;
+use ntops::MAX_TORRENT_BYTES;
+const MAX_TORRENT_BASE64_BYTES: usize = MAX_TORRENT_BYTES.div_ceil(3) * 4;
+const TORRENT_SIZE_ERROR: &str = "Torrent body exceeds 32 MiB.";
+static PREVIEW_UPLOADS: Semaphore = Semaphore::const_new(2);
 const COMMAND_PREFIX: &str = "/api/v1/cmd/";
+// Up to one million compact [index, priority] pairs plus the command envelope.
+const MAX_SELECTION_BYTES: usize = 24 * 1024 * 1024;
+const SELECTION_SIZE_ERROR: &str = "File selection body exceeds 24 MiB.";
 
-/// Live session settings. A read returns every value. On update, omitted and null
+/// Session settings. A read returns every value. On update, omitted and null
 /// fields leave the corresponding settings unchanged.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +64,17 @@ pub struct SessionSettings {
     pub idle_seeding_limit: Option<u64>,
     /// Whether the default seeding time limit applies.
     pub idle_seeding_limit_enabled: Option<bool>,
+    /// Persisted torrent network selection. Desktop applies changes on engine restart.
+    /// The daemon reads this field from its startup config.
+    pub network_interface: Option<nt_engine::NetworkInterface>,
+    /// Host support for strict interface and address binding. Read-only.
+    pub network_interface_supported: Option<bool>,
+    /// Whether this host accepts updates to the setting through the web API. Read-only.
+    pub network_interface_editable: Option<bool>,
+    /// Announce to every tracker tier for public torrents.
+    pub announce_to_all_tiers: Option<bool>,
+    /// Announce to every tracker in each selected tier for public torrents.
+    pub announce_to_all_trackers: Option<bool>,
     /// Directories the host accepts for saving files (absolute paths). Read-only: returned
     /// by `get_session_settings` and ignored by `set_session_settings`.
     pub allowed_dirs: Option<Vec<PathBuf>>,
@@ -80,6 +100,23 @@ pub trait ApiHost: Send + Sync {
         &self,
         settings: SessionSettings,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+
+    /// Removes one torrent. A host can route this through its own service to track
+    /// a confirmed removal.
+    fn remove_torrent<'a>(
+        &'a self,
+        engine: &'a Engine,
+        id: TorrentId,
+        delete_files: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            engine
+                .command(Command::Remove { id, delete_files })
+                .await
+                .map(|_| ())
+                .map_err(|error| error.message)
+        })
+    }
 }
 
 pub(crate) struct Api {
@@ -91,6 +128,7 @@ pub(crate) struct Api {
 pub(crate) enum Route {
     Command,
     Upload,
+    Preview,
     Download(TorrentId),
 }
 
@@ -99,6 +137,9 @@ impl Route {
         const TORRENTS: &str = "/api/v1/torrents";
         if path == TORRENTS {
             return Some(Self::Upload);
+        }
+        if path == "/api/v1/torrents/preview" {
+            return Some(Self::Preview);
         }
         if let Some(name) = path.strip_prefix(COMMAND_PREFIX)
             && !name.is_empty()
@@ -121,7 +162,7 @@ impl Route {
 
     pub(crate) fn method(&self) -> Method {
         match self {
-            Self::Command | Self::Upload => Method::POST,
+            Self::Command | Self::Upload | Self::Preview => Method::POST,
             Self::Download(_) => Method::GET,
         }
     }
@@ -131,13 +172,12 @@ impl Route {
         B: Body,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        let Some(api) = api else {
-            return error(StatusCode::NOT_FOUND, "API unavailable.");
-        };
-        let result = match self {
-            Self::Command => api.command(request).await,
-            Self::Upload => api.upload(request).await,
-            Self::Download(id) => api.download(id).await,
+        let result = match (self, api) {
+            (Self::Preview, _) => preview(request).await,
+            (Self::Command, Some(api)) => api.command(request).await,
+            (Self::Upload, Some(api)) => api.upload(request).await,
+            (Self::Download(id), Some(api)) => api.download(id).await,
+            _ => return error(StatusCode::NOT_FOUND, "API unavailable."),
         };
         result.unwrap_or_else(|ApiError(status, message)| error(status, message))
     }
@@ -167,6 +207,51 @@ fn task_failed(error: tokio::task::JoinError) -> ApiError {
 
 fn op_reply(result: ntops::Result<impl Serialize>) -> Result<Reply, ApiError> {
     Ok(json_reply(StatusCode::OK, result?))
+}
+
+fn content_type(headers: &hyper::HeaderMap) -> Option<&str> {
+    unique_header(headers, CONTENT_TYPE)
+        .ok()
+        .flatten()
+        .map(str::trim)
+}
+
+async fn torrent_body<B>(headers: &hyper::HeaderMap, body: B) -> Result<Vec<u8>, ApiError>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    Ok(read_body(
+        headers,
+        body,
+        MAX_TORRENT_BYTES,
+        TORRENT_SIZE_ERROR,
+        BODY_READ_TIMEOUT,
+    )
+    .await?)
+}
+
+async fn preview<B>(request: Request<B>) -> Result<Reply, ApiError>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, body) = request.into_parts();
+    if !content_type(&parts.headers).is_some_and(|ty| ty.eq_ignore_ascii_case(TORRENT_CONTENT_TYPE))
+    {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/x-bittorrent.".into(),
+        ));
+    }
+    let _permit = PREVIEW_UPLOADS.try_acquire().map_err(|_| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Torrent preview is busy. Try again.".into(),
+        )
+    })?;
+    let bytes = torrent_body(&parts.headers, body).await?;
+    op_reply(ntops::preview_torrent_bytes(bytes).await)
 }
 
 impl Api {
@@ -200,17 +285,16 @@ impl Api {
             .strip_prefix(COMMAND_PREFIX)
             .unwrap_or_default();
         let engine = &self.engine;
+        let (limit, size_error) = match name {
+            "confirm_file_selection" | "set_file_priorities" => {
+                (MAX_SELECTION_BYTES, SELECTION_SIZE_ERROR)
+            }
+            _ => (MAX_JSON_BYTES, "JSON body exceeds 1 MiB."),
+        };
         // Every allow-listed arm reads its own argument type directly from the request.
         macro_rules! args {
             () => {
-                read_json_object(
-                    &parts.headers,
-                    body,
-                    MAX_JSON_BYTES,
-                    "JSON body exceeds 1 MiB.",
-                    BODY_READ_TIMEOUT,
-                )
-                .await?
+                read_json_object(&parts.headers, body, limit, size_error, BODY_READ_TIMEOUT).await?
             };
         }
         macro_rules! run {
@@ -223,18 +307,38 @@ impl Api {
                 json_reply(StatusCode::OK, ntops::get_snapshot(engine, args!()).await)
             }
             "get_detail" => run!(get_detail),
+            "get_session_rate_history" => run!(get_session_rate_history),
             "get_torrent_settings" => run!(get_torrent_settings),
-            "add_magnet" => {
+            "add_magnet" | "add_magnet_for_selection" => {
                 let mut args: AddMagnetArgs = args!();
                 let checked = self.checked_path(args.save_path).await?;
                 args.save_path = checked.path;
-                op_reply(ntops::add_magnet_with_scope(engine, args, Some(checked.scope)).await)?
+                if name == "add_magnet_for_selection" {
+                    op_reply(
+                        ntops::add_magnet_for_selection(engine, args, Some(checked.scope)).await,
+                    )?
+                } else {
+                    op_reply(
+                        ntops::add_magnet_with_scope(engine, args, Some(checked.scope))
+                            .await
+                            .map(|_| ()),
+                    )?
+                }
             }
+            "get_magnet_files" => run!(get_magnet_files),
+            "confirm_file_selection" => run!(confirm_file_selection),
+            "cancel_file_selection" => run!(cancel_file_selection),
             "pause" => run!(pause),
             "resume" => run!(resume),
-            "remove" => run!(remove),
+            "remove" => op_reply(
+                ntops::remove_with(engine, args!(), |id, delete_files| {
+                    self.host.remove_torrent(engine, id, delete_files)
+                })
+                .await,
+            )?,
             "recheck" => run!(recheck),
             "force_reannounce" => run!(force_reannounce),
+            "replace_trackers" => run!(replace_trackers),
             "move_storage" => {
                 let mut args: MoveStorageArgs = args!();
                 let checked = self.checked_path(args.save_path).await?;
@@ -252,11 +356,31 @@ impl Api {
             "magnet_uri" => json_reply(StatusCode::OK, ntops::magnet_uri(engine, args!()).await),
             "get_session_settings" => {
                 let _: SnapshotArgs = args!();
-                json_reply(StatusCode::OK, self.host.get_session_settings())
+                let mut settings = self.host.get_session_settings();
+                settings.network_interface_supported =
+                    Some(nt_engine::NetworkInterface::is_supported());
+                json_reply(StatusCode::OK, settings)
+            }
+            "get_network_interfaces" => {
+                let _: SnapshotArgs = args!();
+                let interfaces = tokio::task::spawn_blocking(nt_engine::network_interfaces)
+                    .await
+                    .map_err(task_failed)?
+                    .map_err(|error| {
+                        ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                    })?;
+                json_reply(StatusCode::OK, interfaces)
             }
             "set_session_settings" => {
                 let mut settings: SessionSettings = args!();
                 settings.allowed_dirs = None;
+                settings.network_interface_supported = None;
+                settings.network_interface_editable = None;
+                if let Some(selection) = &settings.network_interface {
+                    selection.validate().map_err(|error| {
+                        ApiError(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+                    })?;
+                }
                 if settings.seed_ratio_limit.is_some_and(|ratio| ratio < 0.0) {
                     return Err(ApiError(
                         StatusCode::BAD_REQUEST,
@@ -283,37 +407,57 @@ impl Api {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let (parts, body) = request.into_parts();
-        if !unique_header(&parts.headers, CONTENT_TYPE).is_ok_and(|content_type| {
-            content_type
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case(TORRENT_CONTENT_TYPE))
-        }) {
-            return Err(ApiError(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Expected application/x-bittorrent.".into(),
-            ));
-        }
-        let args = UploadQuery::parse(parts.uri.query().unwrap_or_default())?;
-        let save_path = self.checked_path(args.save_path).await?;
-        let bytes = read_body(
-            &parts.headers,
-            body,
-            MAX_TORRENT_BYTES,
-            "Torrent body exceeds 32 MiB.",
-            BODY_READ_TIMEOUT,
-        )
-        .await?;
-        let added = ntops::add_torrent_file_with_scope(
-            &self.engine,
-            AddTorrentFileArgs {
-                bytes,
-                save_path: save_path.path,
-                paused: args.paused,
-                preallocation: None,
-                labels: args.labels,
-            },
-            Some(save_path.scope),
-        )
-        .await?;
+        let content_type = content_type(&parts.headers);
+        let (args, scope) =
+            if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case(TORRENT_CONTENT_TYPE)) {
+                let args = UploadQuery::parse(parts.uri.query().unwrap_or_default())?;
+                let save_path = self.checked_path(args.save_path).await?;
+                let bytes = torrent_body(&parts.headers, body).await?;
+                (
+                    AddTorrentFileArgs {
+                        bytes,
+                        save_path: save_path.path,
+                        paused: args.paused,
+                        preallocation: None,
+                        file_priorities: Vec::new(),
+                        labels: args.labels,
+                    },
+                    save_path.scope,
+                )
+            } else if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case("application/json")) {
+                if parts.uri.query().is_some_and(|query| !query.is_empty()) {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        "Send upload options in the JSON body.".into(),
+                    ));
+                }
+                let args: UploadJson = read_json_object(
+                    &parts.headers,
+                    body,
+                    MAX_TORRENT_BASE64_BYTES + MAX_SELECTION_BYTES,
+                    "JSON torrent upload is too large.",
+                    BODY_READ_TIMEOUT,
+                )
+                .await?;
+                let save_path = self.checked_path(args.save_path).await?;
+                (
+                    AddTorrentFileArgs {
+                        bytes: decode_metainfo(&args.metainfo)?,
+                        save_path: save_path.path,
+                        paused: args.paused,
+                        preallocation: args.preallocation,
+                        file_priorities: args.file_priorities,
+                        labels: args.labels,
+                    },
+                    save_path.scope,
+                )
+            } else {
+                return Err(ApiError(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Expected application/x-bittorrent or application/json.".into(),
+                ));
+            };
+        let added = ntops::add_torrent_file_with_scope(&self.engine, args, Some(scope)).await?;
         Ok(json_reply(StatusCode::OK, added))
     }
 
@@ -352,6 +496,34 @@ impl Api {
         headers.insert(CONTENT_DISPOSITION, filename);
         Ok(reply)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UploadJson {
+    metainfo: String,
+    save_path: PathBuf,
+    #[serde(default)]
+    paused: bool,
+    preallocation: Option<Preallocation>,
+    #[serde(default)]
+    file_priorities: Vec<(FileIndex, FilePriority)>,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
+    let too_large = || ApiError(StatusCode::PAYLOAD_TOO_LARGE, TORRENT_SIZE_ERROR.into());
+    if encoded.len() > MAX_TORRENT_BASE64_BYTES {
+        return Err(too_large());
+    }
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid base64 metainfo.".into()))?;
+    if bytes.len() > MAX_TORRENT_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 struct UploadQuery {

@@ -10,3 +10,6 @@ pub mod ipfilter;
 pub mod lsd;
 pub mod socks5;
 pub mod udp;
+
+/// Interface selection and bound sockets.
+pub mod binding;

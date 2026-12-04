@@ -12,6 +12,7 @@ publish = false
 nt-bencode.workspace = true
 nt-core.workspace = true
 nt-hash.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 url.workspace = true
 

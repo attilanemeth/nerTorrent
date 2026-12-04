@@ -463,3 +463,181 @@ fn a_typed_single_swarm_still_announces_once_under_its_wire_id() {
         assert_eq!(scheduler.next_deadline(), Some(now + seconds(600)));
     }
 }
+
+#[test]
+fn unknown_hybrid_shares_fallback_until_public_metadata() {
+    let now = Instant::now();
+    let mut scheduler = AnnounceScheduler::new(config());
+    assert!(scheduler.add_torrent_with_privacy(
+        HYBRID,
+        vec![vec![url(PRIMARY)], vec![url(OTHER)]],
+        None,
+        0,
+        now,
+    ));
+
+    let first = due(&mut scheduler, now);
+    assert_eq!(first.url.as_str(), PRIMARY);
+    assert_eq!(first.swarm_id(), V1);
+    assert!(scheduler.poll(now).is_none());
+    scheduler.on_response(first, Err(&TIMEOUT), now);
+
+    for id in [V1, V2] {
+        let fallback = due(&mut scheduler, now);
+        assert_eq!(fallback.url.as_str(), OTHER);
+        assert_eq!(fallback.swarm_id(), id);
+        assert!(scheduler.poll(now).is_none());
+        scheduler.on_response(fallback, Ok(&response(600, None)), now);
+    }
+
+    scheduler.set_privacy(V1, false, None);
+    // Public mode can use v2 on the primary immediately, even while v1 is in backoff.
+    let public = due(&mut scheduler, now);
+    assert_eq!(public.url.as_str(), PRIMARY);
+    assert_eq!(public.swarm_id(), V2);
+    assert!(
+        scheduler
+            .tracker_views_for_swarm(V1, SwarmKind::V1)
+            .iter()
+            .find(|tracker| tracker.url.as_str() == OTHER)
+            .is_some_and(|tracker| tracker.registered)
+    );
+}
+
+#[test]
+fn private_hybrid_fails_over_as_a_unit_and_sticks_to_the_working_tracker() {
+    let now = Instant::now();
+    let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+        min_interval: Duration::ZERO,
+        announce_to_all_trackers: true,
+        ..config()
+    });
+    let tiers = vec![vec![url(PRIMARY)], vec![url(OTHER)]];
+    assert!(scheduler.add_torrent_with_info_hash(HYBRID, tiers, 0, now));
+    scheduler.set_privacy(V1, true, None);
+
+    let first = due(&mut scheduler, now);
+    assert_eq!(first.url.as_str(), PRIMARY);
+    assert!(scheduler.poll(now).is_none());
+    scheduler.on_response(first, Ok(&response(10, None)), now);
+    let sibling = due(&mut scheduler, now);
+    assert_eq!(sibling.url.as_str(), PRIMARY);
+    assert_eq!(sibling.swarm_id(), V2);
+    scheduler.on_response(sibling, Ok(&response(10, None)), now);
+
+    let later = now + seconds(10);
+    let failed = due(&mut scheduler, later);
+    scheduler.on_response(failed, Err(&TIMEOUT), later);
+    for id in [V1, V2] {
+        let backup = due(&mut scheduler, later);
+        assert_eq!(backup.url.as_str(), OTHER);
+        assert_eq!(backup.swarm_id(), id);
+        assert!(scheduler.poll(later).is_none());
+        scheduler.on_response(backup, Ok(&response(600, None)), later);
+    }
+    assert!(scheduler.poll(now + seconds(100)).is_none());
+    let regular = due(&mut scheduler, later + seconds(600));
+    assert_eq!(regular.url.as_str(), OTHER);
+}
+
+#[test]
+fn private_hybrid_keeps_announcing_a_swarm_when_the_only_tracker_rejects_the_other() {
+    let now = Instant::now();
+    let rejection = TrackerError::Failure("unknown v1 info hash".to_owned());
+    for max_failures in [1, u32::MAX] {
+        let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+            min_interval: Duration::ZERO,
+            max_failures,
+            ..config()
+        });
+        assert!(scheduler.add_torrent_with_info_hash(HYBRID, single(PRIMARY), 0, now));
+        scheduler.set_privacy(V1, true, None);
+
+        let first = due(&mut scheduler, now);
+        assert_eq!(first.swarm_id(), V1);
+        assert!(scheduler.poll(now).is_none());
+        scheduler.on_response(first, Err(&rejection), now);
+
+        let sibling = due(&mut scheduler, now);
+        assert_eq!(sibling.swarm_id(), V2);
+        scheduler.on_response(sibling, Ok(&response(1000, None)), now);
+        assert!(scheduler.poll(now).is_none());
+        if max_failures > 1 {
+            let retry_at = scheduler.next_deadline().expect("v1 retry deadline");
+            assert!(retry_at >= now + seconds(600) && retry_at < now + seconds(1000));
+            let retry = due(&mut scheduler, retry_at);
+            assert_eq!(retry.swarm_id(), V1);
+            scheduler.on_response(retry, Err(&rejection), retry_at);
+        }
+
+        let renewed = due(&mut scheduler, now + seconds(1000));
+        assert_eq!(renewed.swarm_id(), V2);
+        assert_eq!(renewed.event, None);
+    }
+}
+
+#[test]
+fn enabling_private_policy_drains_public_announces_and_suppresses_foreign_peers() {
+    let now = Instant::now();
+    let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+        min_interval: Duration::ZERO,
+        announce_to_all_trackers: true,
+        ..config()
+    });
+    let tiers = vec![vec![url(PRIMARY)], vec![url(OTHER)]];
+    assert!(scheduler.add_torrent_with_info_hash(HYBRID, tiers, 0, now));
+    let preferred = due(&mut scheduler, now);
+    let foreign = std::iter::from_fn(|| scheduler.poll(now))
+        .find(|job| job.url != preferred.url)
+        .expect("public mode announces to another endpoint");
+
+    scheduler.set_privacy(V1, true, Some(preferred.tracker_index()));
+    let response = response(600, None);
+    assert!(
+        scheduler
+            .on_response_with_peers(foreign, Ok(&response), now)
+            .is_none()
+    );
+    assert!(scheduler.poll(now).is_none());
+    scheduler.on_response(preferred, Ok(&response), now);
+
+    scheduler.remove_torrent(V1, now);
+    let stopped = due(&mut scheduler, now);
+    assert_eq!(stopped.event, Some(Event::Stopped));
+    assert_eq!(stopped.url.as_str(), PRIMARY);
+    scheduler.on_response(stopped, Ok(&response), now);
+    assert!(scheduler.poll(now).is_none());
+}
+
+#[test]
+fn removing_private_registration_clears_queued_announces() {
+    let now = Instant::now();
+    let mut scheduler = AnnounceScheduler::new(config());
+    assert!(scheduler.add_torrent(V1, single(PRIMARY), 0, now));
+    scheduler.set_privacy(V1, true, None);
+    scheduler.remove_torrent(V1, now);
+    assert!(scheduler.poll(now).is_none());
+    assert!(scheduler.next_deadline().is_none());
+    assert!(scheduler.add_torrent(V1, single(OTHER), 0, now));
+    assert_eq!(due(&mut scheduler, now).url.as_str(), OTHER);
+}
+
+#[test]
+fn canceling_a_public_job_at_the_privacy_transition_does_not_count_as_failure() {
+    let now = Instant::now();
+    let mut scheduler = AnnounceScheduler::new(config());
+    let tiers = vec![vec![url(PRIMARY)], vec![url(OTHER)]];
+    assert!(scheduler.add_torrent(V1, tiers, 0, now));
+    let unsent = due(&mut scheduler, now);
+
+    scheduler.set_privacy(V1, true, Some(unsent.tracker_index()));
+    scheduler.cancel_unstarted_announce(unsent.clone(), now);
+    assert!(
+        scheduler
+            .on_response_with_peers(unsent, Ok(&response(600, None)), now)
+            .is_none()
+    );
+    let retry = due(&mut scheduler, now);
+    assert_eq!(retry.url.as_str(), PRIMARY);
+    assert_eq!(retry.event, Some(Event::Started));
+}

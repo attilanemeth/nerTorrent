@@ -125,7 +125,9 @@ fn parser_caps_the_body() {
 async fn schedule_waits_for_the_jitter_then_ticks_at_the_configured_interval() {
     let now = Instant::now();
     assert_eq!(startup_delay(UNIX_EPOCH), Duration::from_secs(60));
-    let delay = startup_delay(UNIX_EPOCH + Duration::from_nanos(540));
+    // 33_000 % 541 == 540. A multiple of 100 ns, because `SystemTime` on Windows counts
+    // in 100 ns units and would round a smaller offset down.
+    let delay = startup_delay(UNIX_EPOCH + Duration::from_nanos(33_000));
     assert_eq!(delay, Duration::from_secs(600));
     let period = Duration::from_secs(3600);
     let mut ticks = schedule(now, delay, period);

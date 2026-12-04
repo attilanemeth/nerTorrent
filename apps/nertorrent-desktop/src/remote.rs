@@ -132,6 +132,11 @@ impl RemoteServer {
         self.changes.acquire().await.map_err(|e| e.to_string())
     }
 
+    /// Marks shutdown complete while the shutdown caller still owns the operation permit.
+    pub(crate) fn close_operations(&self) {
+        self.changes.close();
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         active_port(&lock(&self.runtime)).is_some()
     }
@@ -361,7 +366,12 @@ fn session_settings(settings: &SavedSettings) -> SessionSettings {
                 .map_or(30, |seconds| seconds / 60),
         ),
         idle_seeding_limit_enabled: Some(app.seeding.seed_time_secs.is_some()),
+        announce_to_all_tiers: Some(app.engine.announce_to_all_tiers),
+        announce_to_all_trackers: Some(app.engine.announce_to_all_trackers),
         allowed_dirs: Some(settings.allowed_dirs().to_vec()),
+        network_interface: Some(app.engine.network_interface.clone()),
+        network_interface_supported: None,
+        network_interface_editable: Some(true),
     }
 }
 
@@ -376,9 +386,23 @@ fn update_session(settings: &mut SavedSettings, update: SessionSettings) -> Res<
         dir.scope
             .create_directory()
             .map_err(|e| format!("Cannot create download directory: {e}"))?;
+        if dir.path != settings.app.download_dir {
+            settings
+                .implicit_remote_root
+                .get_or_insert_with(|| settings.app.download_dir.clone());
+        }
         settings.app.download_dir = dir.path;
     }
     let app = &mut settings.app;
+    if let Some(network_interface) = update.network_interface {
+        app.engine.network_interface = network_interface;
+    }
+    if let Some(enabled) = update.announce_to_all_tiers {
+        app.engine.announce_to_all_tiers = enabled;
+    }
+    if let Some(enabled) = update.announce_to_all_trackers {
+        app.engine.announce_to_all_trackers = enabled;
+    }
     app.limits.download_kib = update_goal(
         app.limits.download_kib,
         update.speed_limit_down,

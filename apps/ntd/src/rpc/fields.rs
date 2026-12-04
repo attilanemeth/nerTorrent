@@ -1,23 +1,42 @@
 //! Transmission's torrent-get projection over a row and the daemon cache.
 
-use nt_api::snapshot::{Progress, SeedingGoalsSource, SeedingGoalsView, TorrentRow, TorrentState};
+use nt_api::command::Limits;
+use nt_api::snapshot::{SeedingGoalsSource, SeedingGoalsView, TorrentRow, TorrentState};
+use nt_engine::files::FileTableRow;
 use serde_json::{Map, Value, json};
 
 use super::arguments::{invalid, opt_str};
+use super::files::{priority_number, wanted};
 
-use crate::cache::Entry;
+use crate::cache::{Entry, RateLimit};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) struct Values {
     pub goals: SeedingGoalsView,
     pub file_count: usize,
+    pub desired_available: u64,
+    pub transfer_seconds: Option<(u64, u64)>,
+    pub peer_limit: Option<usize>,
+    pub files: Vec<FileTableRow>,
+    pub tracker_list: String,
+    pub trackers: Vec<Value>,
+    download_limit: RateLimit,
+    upload_limit: RateLimit,
 }
 
 impl Values {
-    pub fn new(entry: Option<&Entry>, goals: SeedingGoalsView) -> Self {
+    pub fn new(entry: Option<&Entry>, goals: SeedingGoalsView, limits: Limits) -> Self {
         Self {
             goals,
             file_count: entry.map_or(0, Entry::file_count),
+            desired_available: 0,
+            transfer_seconds: None,
+            peer_limit: None,
+            files: Vec::new(),
+            tracker_list: String::new(),
+            trackers: Vec::new(),
+            download_limit: RateLimit::from_engine(limits.download, entry.and_then(|e| e.download)),
+            upload_limit: RateLimit::from_engine(limits.upload, entry.and_then(|e| e.upload)),
         }
     }
 }
@@ -27,60 +46,158 @@ pub(super) fn status(row: &TorrentRow) -> u8 {
         TorrentState::Paused | TorrentState::Error => 0,
         TorrentState::Moving => 1,
         TorrentState::Checking => 2,
-        TorrentState::Queued if row.progress == Progress::COMPLETE => 5,
+        TorrentState::Queued if left_until_done(row) == 0 => 5,
         TorrentState::Queued => 3,
         TorrentState::FetchingMetadata | TorrentState::Downloading => 4,
         TorrentState::Seeding => 6,
     }
 }
 
-pub(super) fn goal_mode(source: SeedingGoalsSource, threshold_present: bool) -> u8 {
-    match (source, threshold_present) {
-        (SeedingGoalsSource::Inherited, _) => 0,
-        (SeedingGoalsSource::Custom, true) => 1,
-        (SeedingGoalsSource::Custom, false) => 2,
+pub(super) fn left_until_done(row: &TorrentRow) -> u64 {
+    row.wanted_bytes.saturating_sub(row.wanted_verified_bytes)
+}
+
+fn size_when_done(row: &TorrentRow) -> u64 {
+    // Transmission includes data we already have even when it is now skipped.
+    row.verified_bytes.saturating_add(left_until_done(row))
+}
+
+fn fraction(have: u64, size: u64) -> f64 {
+    if size == 0 {
+        0.0
+    } else {
+        have.min(size) as f64 / size as f64
     }
 }
 
-pub(super) type Field = fn(&TorrentRow, Values) -> Value;
+fn goal_mode(inherited: bool, threshold_present: bool) -> u8 {
+    match (inherited, threshold_present) {
+        (true, _) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+    }
+}
 
-pub(super) fn lookup(name: &str) -> Option<Field> {
+pub(super) fn ratio_mode(goals: SeedingGoalsView) -> u8 {
+    goal_mode(
+        matches!(
+            goals.source,
+            SeedingGoalsSource::Inherited | SeedingGoalsSource::RatioInherited
+        ),
+        goals.ratio_milli.is_some(),
+    )
+}
+
+pub(super) fn idle_mode(goals: SeedingGoalsView) -> u8 {
+    goal_mode(
+        matches!(
+            goals.source,
+            SeedingGoalsSource::Inherited | SeedingGoalsSource::TimeInherited
+        ),
+        goals.seed_time_secs.is_some(),
+    )
+}
+
+type Field = fn(&TorrentRow, &Values) -> Value;
+
+fn lookup(name: &str) -> Option<Field> {
     Some(match name {
         "id" => |row, _| json!(row.id.0),
         "hashString" => |row, _| json!(row.info_hash.to_ascii_lowercase()),
         "name" => |row, _| json!(row.name),
         "downloadDir" => |row, _| json!(row.save_path.to_string_lossy()),
-        "totalSize" | "sizeWhenDone" => |row, _| json!(row.total_bytes),
-        "leftUntilDone" => |row, _| json!(row.total_bytes.saturating_sub(row.verified_bytes)),
+        "totalSize" => |row, _| json!(row.total_bytes),
+        "sizeWhenDone" => |row, _| json!(size_when_done(row)),
+        "leftUntilDone" => |row, _| json!(left_until_done(row)),
+        "desiredAvailable" => |row, v| json!(v.desired_available.min(left_until_done(row))),
         "haveValid" => |row, _| json!(row.verified_bytes),
-        "percentDone" => |row, _| json!(f64::from(row.progress.as_ppm()) / 1_000_000.0),
+        "percentComplete" => |row, _| json!(fraction(row.verified_bytes, row.total_bytes)),
+        "percentDone" => |row, _| json!(fraction(row.verified_bytes, size_when_done(row))),
         "status" => |row, _| json!(status(row)),
-        "isFinished" => {
-            |row, _| json!(row.progress == Progress::COMPLETE && row.state == TorrentState::Paused)
-        }
+        "isFinished" => |row, _| json!(row.seeding_goal_reached && left_until_done(row) == 0),
         "eta" => |row, _| row.eta_secs.map_or_else(|| json!(-1), |eta| json!(eta)),
         "rateDownload" => |row, _| json!(row.download_rate),
         "rateUpload" => |row, _| json!(row.upload_rate),
+        "downloadLimit" => |_, v| json!(v.download_limit.bytes_per_second / 1000),
+        "downloadLimited" => |_, v| json!(v.download_limit.enabled),
+        "uploadLimit" => |_, v| json!(v.upload_limit.bytes_per_second / 1000),
+        "uploadLimited" => |_, v| json!(v.upload_limit.enabled),
+        "honorsSessionLimits" => |_, _| json!(true),
+        "peer-limit" | "maxConnectedPeers" => |_, v| json!(v.peer_limit),
         "uploadedEver" => |row, _| json!(row.total_uploaded),
         "downloadedEver" => |row, _| json!(row.total_downloaded),
         "uploadRatio" => |row, _| {
-            if row.total_downloaded == 0 {
-                json!(-1.0)
-            } else {
-                json!(row.total_uploaded as f64 / row.total_downloaded as f64)
-            }
+            // Transmission 4.0.6 uses the completed size even for pre-existing data.
+            json!(match (size_when_done(row), row.total_uploaded) {
+                (0, 0) => -1.0, // TR_RATIO_NA
+                (0, _) => -2.0, // TR_RATIO_INF
+                (size, uploaded) => uploaded as f64 / size as f64,
+            })
         },
-        "secondsSeeding" => |row, _| json!(row.seeding_secs),
-        "secondsDownloading" => |row, _| json!(row.active_secs.saturating_sub(row.seeding_secs)),
+        "secondsSeeding" => |row, v| {
+            json!(
+                v.transfer_seconds
+                    .map_or(row.seeding_secs, |(_, seed)| seed)
+            )
+        },
+        "secondsDownloading" => |row, v| {
+            json!(v.transfer_seconds.map_or_else(
+                || row.active_secs.saturating_sub(row.seeding_secs),
+                |(download, _)| download,
+            ))
+        },
         "addedDate" => |row, _| json!(row.added_at.unwrap_or_default()),
         "doneDate" => |row, _| json!(row.completed_at.unwrap_or_default()),
         "error" => |row, _| json!(if row.error.is_some() { 3 } else { 0 }),
         "errorString" => |row, _| json!(row.error.as_deref().unwrap_or_default()),
         "seedRatioLimit" => |_, v| json!(v.goals.ratio_milli.unwrap_or_default() as f64 / 1000.0),
-        "seedRatioMode" => |_, v| json!(goal_mode(v.goals.source, v.goals.ratio_milli.is_some())),
+        "seedRatioMode" => |_, v| json!(ratio_mode(v.goals)),
         "seedIdleLimit" => |_, v| json!(v.goals.seed_time_secs.unwrap_or_default() / 60),
-        "seedIdleMode" => |_, v| json!(goal_mode(v.goals.source, v.goals.seed_time_secs.is_some())),
+        "seedIdleMode" => |_, v| json!(idle_mode(v.goals)),
         "fileCount" | "file-count" => |_, v| json!(v.file_count),
+        "files" => |_, v| {
+            Value::Array(
+                v.files
+                    .iter()
+                    .map(|file| {
+                        json!({
+                            "name": file.path,
+                            "length": file.size,
+                            "bytesCompleted": file.completed_bytes,
+                        })
+                    })
+                    .collect(),
+            )
+        },
+        "fileStats" => |_, v| {
+            Value::Array(
+                v.files
+                    .iter()
+                    .map(|file| {
+                        json!({
+                            "bytesCompleted": file.completed_bytes,
+                            "wanted": wanted(file.priority),
+                            "priority": priority_number(file.priority),
+                        })
+                    })
+                    .collect(),
+            )
+        },
+        // Transmission 4.0.6 uses integers here in both row formats.
+        "wanted" => |_, v| {
+            v.files
+                .iter()
+                .map(|file| json!(u8::from(wanted(file.priority))))
+                .collect()
+        },
+        "priorities" => |_, v| {
+            v.files
+                .iter()
+                .map(|file| json!(priority_number(file.priority)))
+                .collect()
+        },
+        "trackerList" => |_, v| json!(v.tracker_list),
+        "trackers" => |_, v| json!(v.trackers),
         "labels" => |row, _| json!(row.labels),
         "queuePosition" => |row, _| json!(row.queue_position.map_or(-1, i64::from)),
         "peersConnected" => |row, _| json!(row.peers),
@@ -97,57 +214,71 @@ pub(super) fn lookup(name: &str) -> Option<Field> {
     })
 }
 
-pub(super) fn render<'a>(
-    args: &Map<String, Value>,
-    rows: impl Iterator<Item = (&'a TorrentRow, Values)>,
-) -> Result<Value, String> {
-    let requested = args
-        .get("fields")
-        .and_then(Value::as_array)
-        .ok_or("no fields specified")?;
-    let mut fields = Vec::with_capacity(requested.len());
-    for name in requested {
-        let name = name.as_str().ok_or_else(|| invalid("fields"))?;
-        // Repeated names would multiply the reply (rows x requested names) for no benefit.
-        if !fields.iter().any(|(seen, _)| *seen == name)
-            && let Some(field) = lookup(name)
-        {
-            fields.push((name, field));
+pub(super) struct Projection<'a> {
+    fields: Vec<(&'a str, Field)>,
+    table: bool,
+}
+
+impl<'a> Projection<'a> {
+    pub fn parse(args: &'a Map<String, Value>) -> Result<Self, String> {
+        let requested = args
+            .get("fields")
+            .and_then(Value::as_array)
+            .ok_or("no fields specified")?;
+        let mut fields = Vec::new();
+        for name in requested {
+            let name = name.as_str().ok_or_else(|| invalid("fields"))?;
+            // Repeated names would multiply the reply (rows x requested names) for no benefit.
+            if !fields.iter().any(|(seen, _)| *seen == name)
+                && let Some(field) = lookup(name)
+            {
+                fields.push((name, field));
+            }
         }
+
+        let table = match opt_str(args, "format")? {
+            None | Some("objects") => false,
+            Some("table") => true,
+            Some(_) => return Err(invalid("format")),
+        };
+        Ok(Self { fields, table })
     }
 
-    let table = match opt_str(args, "format")? {
-        None | Some("objects") => false,
-        Some("table") => true,
-        Some(_) => return Err(invalid("format")),
-    };
-    let mut torrents = Vec::with_capacity(rows.size_hint().0 + usize::from(table));
-    if table {
-        torrents.push(Value::Array(
-            fields.iter().map(|(name, _)| json!(name)).collect(),
-        ));
+    pub fn includes(&self, names: &[&str]) -> bool {
+        self.fields.iter().any(|(name, _)| names.contains(name))
     }
-    torrents.extend(rows.map(|(row, values)| {
-        if table {
-            Value::Array(fields.iter().map(|(_, field)| field(row, values)).collect())
-        } else {
-            Value::Object(
-                fields
-                    .iter()
-                    .map(|(name, field)| ((*name).to_owned(), field(row, values)))
-                    .collect(),
-            )
+
+    pub fn render<'row>(&self, rows: impl Iterator<Item = (&'row TorrentRow, Values)>) -> Value {
+        let mut torrents = Vec::with_capacity(rows.size_hint().0 + usize::from(self.table));
+        if self.table {
+            torrents.push(self.fields.iter().map(|(name, _)| json!(name)).collect());
         }
-    }));
-    Ok(Value::Object(Map::from_iter([(
-        "torrents".into(),
-        Value::Array(torrents),
-    )])))
+        torrents.extend(rows.map(|(row, values)| {
+            if self.table {
+                self.fields
+                    .iter()
+                    .map(|(_, field)| field(row, &values))
+                    .collect()
+            } else {
+                Value::Object(
+                    self.fields
+                        .iter()
+                        .map(|(name, field)| ((*name).to_owned(), field(row, &values)))
+                        .collect(),
+                )
+            }
+        }));
+        Value::Object(Map::from_iter([(
+            "torrents".into(),
+            Value::Array(torrents),
+        )]))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use nt_api::TorrentId;
+    use nt_api::snapshot::Progress;
 
     use super::*;
 
@@ -164,13 +295,14 @@ mod tests {
             (TorrentState::Seeding, 6, 6),
         ] {
             let mut row = TorrentRow::new(TorrentId(7), "example".into(), "/data".into(), state);
-            let values = Values::new(None, SeedingGoalsView::default());
+            row.wanted_bytes = 16;
+            let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
             let finished = lookup("isFinished").expect("field");
             let metadata = lookup("metadataPercentComplete").expect("field");
             assert_eq!(status(&row), incomplete, "{state:?}");
-            assert_eq!(finished(&row, values), false);
+            assert_eq!(finished(&row, &values), false);
             assert_eq!(
-                metadata(&row, values),
+                metadata(&row, &values),
                 if state == TorrentState::FetchingMetadata {
                     0.0
                 } else {
@@ -178,9 +310,63 @@ mod tests {
                 }
             );
             row.progress = Progress::COMPLETE;
+            row.wanted_verified_bytes = 16;
             assert_eq!(status(&row), complete, "{state:?}");
-            assert_eq!(finished(&row, values), state == TorrentState::Paused);
+            assert_eq!(finished(&row, &values), false);
         }
+    }
+
+    #[test]
+    fn a_completed_file_selection_is_reported_as_done() {
+        let mut row = TorrentRow::new(
+            TorrentId(7),
+            "two files".into(),
+            "/data".into(),
+            TorrentState::Seeding,
+        );
+        row.total_bytes = 40_960;
+        row.pieces_total = 3;
+        row.wanted_bytes = 16_384;
+        row.wanted_verified_bytes = 16_384;
+        row.verified_bytes = 16_384;
+        row.progress = Progress::try_from(400_000).expect("progress");
+
+        let args = json!({"fields": [
+            "sizeWhenDone", "leftUntilDone", "percentDone", "percentComplete",
+            "haveValid", "desiredAvailable", "status", "isFinished"
+        ]});
+        let projection = Projection::parse(args.as_object().expect("arguments")).expect("fields");
+        let read = |row: &TorrentRow| {
+            let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
+            projection.render(std::iter::once((row, values)))["torrents"][0].clone()
+        };
+        let mut expected = json!({
+            "sizeWhenDone": 16_384, "leftUntilDone": 0, "percentDone": 1.0,
+            "percentComplete": 0.4, "haveValid": 16_384, "desiredAvailable": 0,
+            "status": 6, "isFinished": false
+        });
+        assert_eq!(read(&row), expected);
+        row.state = TorrentState::Queued;
+        expected["status"] = json!(5);
+        assert_eq!(read(&row), expected);
+        row.state = TorrentState::Paused;
+        expected["status"] = json!(0);
+        assert_eq!(read(&row), expected);
+        row.seeding_goal_reached = true;
+        expected["isFinished"] = json!(true);
+        assert_eq!(read(&row), expected);
+
+        // A previously verified piece still counts toward sizeWhenDone after being skipped.
+        row.verified_bytes += 8192;
+        expected["sizeWhenDone"] = json!(24_576);
+        expected["haveValid"] = json!(24_576);
+        expected["percentComplete"] = json!(0.6);
+        assert_eq!(read(&row), expected);
+
+        row.wanted_bytes += 8192;
+        let incomplete = read(&row);
+        assert_eq!(incomplete["leftUntilDone"], 8192);
+        assert_eq!(incomplete["isFinished"], false);
     }
 
     #[test]
@@ -194,6 +380,8 @@ mod tests {
         row.info_hash = "A".repeat(40);
         row.total_bytes = 100;
         row.verified_bytes = 50;
+        row.wanted_bytes = 100;
+        row.wanted_verified_bytes = 50;
         row.progress = Progress::try_from(500_000).expect("progress");
         row.eta_secs = Some(7);
         row.download_rate = 12;
@@ -219,15 +407,20 @@ mod tests {
                 ..SeedingGoalsView::default()
             },
             file_count: 4,
+            desired_available: 30,
+            ..Values::new(None, SeedingGoalsView::default(), Limits::default())
         };
         for (name, expected) in json!({
             "id": 7, "hashString": "a".repeat(40), "name": "example", "downloadDir": "/data",
             "totalSize": 100, "sizeWhenDone": 100, "leftUntilDone": 50, "haveValid": 50,
-            "percentDone": 0.5, "status": 0, "isFinished": false, "eta": 7,
+            "percentDone": 0.5, "percentComplete": 0.5, "desiredAvailable": 30,
+            "status": 0, "isFinished": false, "eta": 7,
             "rateDownload": 12, "rateUpload": 13, "uploadedEver": 900, "downloadedEver": 600,
-            "uploadRatio": 1.5, "secondsSeeding": 60, "secondsDownloading": 120,
+            "uploadRatio": 9.0, "secondsSeeding": 60, "secondsDownloading": 120,
             "addedDate": 1000, "doneDate": 1100, "error": 3, "errorString": "no space",
             "seedRatioLimit": 2.25, "seedRatioMode": 1, "seedIdleLimit": 0, "seedIdleMode": 2,
+            "downloadLimit": 100, "downloadLimited": false, "uploadLimit": 100,
+            "uploadLimited": false, "honorsSessionLimits": true,
             "fileCount": 4, "file-count": 4, "labels": ["tv"], "queuePosition": 3,
             "peersConnected": 2, "peersSendingToUs": 1, "peersGettingFromUs": 2,
             "metadataPercentComplete": 1.0
@@ -236,7 +429,7 @@ mod tests {
         .expect("object")
         {
             assert_eq!(
-                lookup(name).expect("supported field")(&row, values),
+                lookup(name).expect("supported field")(&row, &values),
                 *expected,
                 "{name}"
             );
@@ -248,7 +441,7 @@ mod tests {
             "/data".into(),
             TorrentState::FetchingMetadata,
         );
-        let values = Values::new(None, SeedingGoalsView::default());
+        let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
         for (name, expected) in json!({
             "totalSize": 0, "eta": -1, "uploadRatio": -1.0, "doneDate": 0, "addedDate": 0,
             "error": 0, "errorString": "", "queuePosition": -1, "seedRatioMode": 0,
@@ -258,13 +451,12 @@ mod tests {
         .expect("object")
         {
             assert_eq!(
-                lookup(name).expect("supported field")(&empty, values),
+                lookup(name).expect("supported field")(&empty, &values),
                 *expected,
                 "{name}"
             );
         }
         assert!(lookup("future-field").is_none());
-        assert!(lookup("files").is_none());
     }
 
     #[test]
@@ -275,29 +467,28 @@ mod tests {
             "/data".into(),
             TorrentState::Paused,
         );
-        let values = Values::new(None, SeedingGoalsView::default());
+        let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
         let args = json!({"fields": ["name", "unknown", "id"], "format": "table"});
-        let args = args.as_object().expect("arguments");
+        let projection = Projection::parse(args.as_object().expect("arguments")).expect("fields");
         assert_eq!(
-            render(args, std::iter::once((&row, values))),
-            Ok(json!({
+            projection.render(std::iter::once((&row, values))),
+            json!({
                 "torrents": [["name", "id"], ["episode", 9]]
-            }))
+            })
         );
         assert_eq!(
-            render(args, std::iter::empty()),
-            Ok(json!({"torrents": [["name", "id"]]}))
+            projection.render(std::iter::empty()),
+            json!({"torrents": [["name", "id"]]})
         );
 
         let args = json!({"fields": ["name", "unknown", "id", "name", "id"]});
+        let projection = Projection::parse(args.as_object().expect("arguments")).expect("fields");
+        let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
         assert_eq!(
-            render(
-                args.as_object().expect("arguments"),
-                std::iter::once((&row, values))
-            ),
-            Ok(json!({
+            projection.render(std::iter::once((&row, values))),
+            json!({
                 "torrents": [{"name": "episode", "id": 9}]
-            }))
+            })
         );
     }
 }

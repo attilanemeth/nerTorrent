@@ -74,47 +74,68 @@ when the download finishes. Run it from the repository with:
 cargo run -p nt-engine --example embed -- ~/Downloads/some.torrent ~/Downloads
 ```
 
+Pass `--tracker-list <file>` to replace the added torrent's trackers. Use one URL per line
+and a blank line between tiers. On Linux and macOS, pass an interface name or local IP
+after the download directory, or use `--interface <name or IP>`, to restrict torrent networking.
+
 <!-- embed.rs begins (kept in sync by crates/nt-engine/tests/guide.rs) -->
 ```rust
 //! A minimal UI that adds one torrent, shows its progress and new tracker issues,
 //! and stops when the download finishes.
 //!
 //! ```sh
-//! cargo run -p nt-engine --example embed -- <file.torrent | magnet:?…> [download dir]
+//! cargo run -p nt-engine --example embed -- <file.torrent | magnet:?…> [download dir] [interface name or IP] [--tracker-list <file>]
 //! ```
 //!
-//! It uses its own state directory (`./embed-state`), so it does not touch the desktop
-//! app's torrent list. This file is quoted in `docs/ENGINE_API.md`; keep the two in sync.
+//! Each run needs exclusive access to `./embed-state`, a directory separate from the
+//! desktop app's torrent list. The engine resolves that relative path at startup.
+//! This file is quoted in `docs/ENGINE_API.md`; keep the two in sync.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use nt_engine::create::parse_tiers;
 use nt_engine::nt_api::alert::Alert;
-use nt_engine::nt_api::command::{Command, CommandOutcome, MetainfoSource};
-use nt_engine::{Engine, EngineConfig, EngineSettings};
+use nt_engine::nt_api::command::{
+    Command, CommandErrorCode, CommandOutcome, DetailParts, MetainfoSource,
+};
+use nt_engine::{Engine, EngineConfig, EngineSettings, NetworkInterface};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let Some(source) = args.next() else {
-        eprintln!("usage: embed <file.torrent | magnet:?…> [download dir]");
+        let binding_arg = if NetworkInterface::is_supported() {
+            " [interface name or IP]"
+        } else {
+            ""
+        };
+        eprintln!(
+            "usage: embed <file.torrent | magnet:?…> [download dir]{binding_arg} [--tracker-list <file>]"
+        );
         std::process::exit(2);
     };
-    let save_path = args
-        .next()
-        .map_or_else(|| PathBuf::from("downloads"), PathBuf::from);
+    let (save_path, network_interface, tracker_list) = options(args)?;
+    let tracker_tiers = tracker_list
+        .map(|path| std::fs::read_to_string(path).map(|text| parse_tiers(&text)))
+        .transpose()?;
 
     // The engine runs on its own runtime threads. `start` is a plain function; this small
     // runtime only drives our own loop and awaits the engine's replies.
     let engine = Engine::start(EngineConfig {
         state_dir: PathBuf::from("embed-state"),
-        settings: EngineSettings::default(),
+        settings: EngineSettings {
+            network_interface,
+            announce_to_all_tiers: true, // default for public torrents
+            announce_to_all_trackers: false,
+            ..EngineSettings::default()
+        },
     })?;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
-    let result = rt.block_on(run(&engine, source, save_path));
-    // Lets every torrent write its resume data before the process exits.
+    let result = rt.block_on(run(&engine, source, save_path, tracker_tiers));
+    // Lets torrents write their resume data and gives background removals time to finish.
     rt.block_on(engine.shutdown());
     result
 }
@@ -123,13 +144,22 @@ async fn run(
     engine: &Engine,
     source: String,
     save_path: PathBuf,
+    tracker_tiers: Option<Vec<Vec<String>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let network = engine.session_network_status().await?;
+    println!(
+        "Peer connection ceilings: {} globally, {} per torrent",
+        network.peer_limit_global, network.peer_limit_per_torrent
+    );
+
     let add = if source.starts_with("magnet:") {
         Command::AddMagnet {
             uri: source,
             save_path,
             paused: false,
             preallocation: None,
+            select_files_before_download: false, // enable to hold payload for ConfirmFileSelection
+            file_priorities: vec![],             // optional (FileIndex, FilePriority) overrides
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
         }
     } else {
@@ -138,18 +168,56 @@ async fn run(
             save_path,
             paused: false,
             preallocation: None,
+            file_priorities: vec![], // optional (FileIndex, FilePriority) overrides
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
         }
     };
-    // A torrent that is already in `embed-state` from an earlier run comes back as
-    // `Duplicate`; remove the directory to start over.
-    let CommandOutcome::Added { id } = engine.command(add).await? else {
-        return Err("unexpected reply to an add".into());
+    // Added confirms the library entry is saved. Progress arrives through snapshots.
+    // Conflicting outputs, including filesystem aliases, can fail an add or later magnet adoption.
+    let id = match engine.command(add).await {
+        Ok(CommandOutcome::Added { id }) => id,
+        Ok(_) => return Err("unexpected reply to an add".into()),
+        Err(error) => {
+            if error.code == CommandErrorCode::Duplicate
+                && let Some(id) = error.existing_id
+            {
+                println!("torrent {} is already in embed-state", id.0);
+                return Ok(());
+            }
+            return Err(error.into());
+        }
     };
+
+    if let Some(tiers) = tracker_tiers {
+        let detail = engine
+            .detail_summary(id)
+            .await
+            .ok_or("torrent is missing")?;
+        // Acceptance includes settling the removed trackers' in-flight announces.
+        engine
+            .command(Command::ReplaceTrackers {
+                id,
+                tiers,
+                if_current: Some(detail.tracker_revision),
+            })
+            .await?;
+    }
+
+    let settings = engine.torrent_settings(&[id]).await?;
+    if let Some(torrent) = settings.torrents.get(&id) {
+        println!("Torrent {} rate caps: {:?}", id.0, torrent.limits);
+    }
+
+    // A file selection UI can use the same indices for add-time overrides and later edits.
+    // Read the file count without allocating paths or progress rows.
+    if let Some(count) = engine.file_table(id, Default::default()).await?.count {
+        println!("{count} metainfo files");
+    }
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_version = 0;
     let mut previous_issues = HashSet::new();
+    let mut showed_piece_map = false;
     loop {
         tick.tick().await;
 
@@ -165,6 +233,17 @@ async fn run(
                     let message = snapshot.torrents.get(&id).and_then(|t| t.row.error.clone());
                     eprintln!("error ({code:?}): {}", message.unwrap_or_default());
                 }
+                Alert::NetworkInterfaceUnavailable => {
+                    let selection = engine.status().network_binding.and_then(|binding| {
+                        binding
+                            .interface
+                            .or_else(|| binding.address.map(|ip| ip.to_string()))
+                    });
+                    eprintln!(
+                        "network binding unavailable: {}",
+                        selection.as_deref().unwrap_or("unknown")
+                    );
+                }
                 other => println!("alert: {other:?}"),
             }
         }
@@ -175,11 +254,43 @@ async fn run(
             continue;
         }
         last_version = snapshot.version;
+        if snapshot.session.network_interface_unavailable {
+            continue;
+        }
         let Some(t) = snapshot.torrents.get(&id) else {
             previous_issues.clear();
             continue;
         };
         let r = &t.row;
+        // Request detail when needed. A magnet may need time to install its picker.
+        if !showed_piece_map
+            && r.pieces_total > 0
+            && let (detail, _) = engine
+                .detail_tables(
+                    id,
+                    DetailParts {
+                        pieces: true,
+                        rate_history: true,
+                        ..DetailParts::default()
+                    },
+                    0,
+                )
+                .await?
+            && let Some(map) = detail.pieces
+        {
+            let torrent_samples = detail.rate_history.map_or(0, |h| h.one_second.len());
+            let session = engine.session_rate_history().await?;
+            let session_download = session.one_second.last().map_or(0, |s| s.download);
+            println!(
+                "piece map: {} pieces in {} bytes | {} torrent and {} session samples | last session download: {} B/s",
+                map.piece_count,
+                map.packed.len(),
+                torrent_samples,
+                session.one_second.len(),
+                session_download,
+            );
+            showed_piece_map = true;
+        }
         for issue in &r.tracker_issues {
             if !previous_issues.contains(&issue.key) {
                 eprintln!("{} | tracker {} | {}", r.name, issue.origin, issue.reason);
@@ -187,19 +298,105 @@ async fn run(
         }
         // Keep just the current keys so a cleared issue can notify again if it returns.
         previous_issues = r.tracker_issues.iter().map(|issue| issue.key).collect();
+        // Include the current seed interval using the same clock as seeding goals.
+        let seeding_secs = engine
+            .transfer_seconds([id])
+            .await
+            .get(&id)
+            .map_or(r.seeding_secs, |&(_, seeding)| seeding);
         println!(
-            "{} ({}) | {:?} | {:.1}% | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
+            "{} ({}) | {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
             r.name,
             r.info_hash,
             r.state,
             f64::from(r.progress.as_ppm()) / 10_000.0,
+            r.wanted_verified_bytes,
+            r.wanted_bytes,
             r.download_rate / 1024,
             r.upload_rate / 1024,
             r.peers,
             r.total_uploaded,
             r.total_downloaded,
-            r.seeding_secs, // whole minutes
+            seeding_secs,
             r.labels,
+        );
+    }
+}
+
+fn options(
+    args: impl Iterator<Item = String>,
+) -> Result<(PathBuf, NetworkInterface, Option<PathBuf>), Box<dyn std::error::Error>> {
+    let mut args = args.peekable();
+    let save_path = args
+        .next_if(|arg| !arg.starts_with("--"))
+        .map_or_else(|| PathBuf::from("downloads"), PathBuf::from);
+    let mut binding = args.next_if(|arg| !arg.starts_with("--"));
+    let mut tracker_list = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--interface" if binding.is_none() => {
+                binding = Some(
+                    args.next_if(|arg| !arg.starts_with("--"))
+                        .ok_or("--interface requires a name or IP")?,
+                );
+            }
+            "--tracker-list" if tracker_list.is_none() => {
+                tracker_list = Some(PathBuf::from(
+                    args.next_if(|arg| !arg.starts_with("--"))
+                        .ok_or("--tracker-list requires a file")?,
+                ));
+            }
+            _ => return Err("unknown or repeated embed option".into()),
+        }
+    }
+    let network_interface = binding.map_or(NetworkInterface::Any, |selection| {
+        selection.parse().map_or_else(
+            |_| NetworkInterface::Interface(selection),
+            NetworkInterface::Address,
+        )
+    });
+    network_interface.validate_address()?;
+    Ok((save_path, network_interface, tracker_list))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positional_interface_and_named_tracker_list_are_independent() {
+        for (args, expected) in [
+            (&["downloads", "utun4"][..], None),
+            (
+                &["downloads", "utun4", "--tracker-list", "trackers.txt"][..],
+                Some("trackers.txt"),
+            ),
+            (
+                &["--tracker-list", "trackers.txt", "--interface", "utun4"][..],
+                Some("trackers.txt"),
+            ),
+        ] {
+            let (path, binding, trackers) =
+                options(args.iter().map(|arg| (*arg).to_owned())).expect("valid embed options");
+            assert_eq!(path, PathBuf::from("downloads"));
+            assert_eq!(binding, NetworkInterface::Interface("utun4".into()));
+            assert_eq!(trackers, expected.map(PathBuf::from));
+        }
+    }
+
+    #[test]
+    fn tracker_list_keeps_interface_address_validation() {
+        let error = options(
+            ["downloads", "0.0.0.0", "--tracker-list", "trackers.txt"]
+                .map(str::to_owned)
+                .into_iter(),
+        )
+        .expect_err("an unspecified interface address must be rejected");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::InvalidInput)
         );
     }
 }
@@ -218,29 +415,107 @@ engine.shutdown().await;                // stop torrents cleanly, write resume d
 ```
 
 - `Engine::start` is a plain (not `async`) function and is safe to call from any thread,
-  including from inside another tokio runtime. It fails with an `io::Error` if, for example,
-  the listen port is taken. The desktop app then retries once with `listen_port: 0` (a random
-  port); see `start_engine` in `apps/nertorrent-desktop/src/main.rs`.
+  including from inside another tokio runtime. If the listen port is taken, it returns
+  `StartError::Io` and the desktop app retries once with `listen_port: 0` (a random port).
+- The `test-util` feature provides `Engine::start_with_test_clock` for integration tests.
+  It returns the engine and its current-thread Tokio runtime handle for virtual-time tests.
 - `state_dir` holds the engine's torrent list. Every torrent added there comes back on the next
-  start, paused ones stay paused. `nt_engine::default_state_dir()` is the directory the
-  desktop app and the `nt` CLI share; use your own directory if your UI should have its own
-  list. Two running engines must not share a state directory.
+  start, and paused ones stay paused. The desktop app uses `nt_engine::default_state_dir()`.
+  Use your own directory if your UI should have its own list. The engine resolves the
+  directory to an absolute, canonical path at startup and
+  uses it for both persistence and the exclusive OS lock on `<state_dir>/.lock`.
+  `engine.state_dir()` returns that path for embedders that keep their own state alongside the
+  engine. A competing engine gets `StartError::StateDirInUse { path, pid }`. The PID is
+  diagnostic and may be unavailable when the OS or filesystem denies reading a locked file.
+  Keep the lock file in place. It must be a regular file with one link, and
+  `engine.save_torrent(id, path)` rejects equivalent destinations. The OS releases the lock
+  when the process exits, including after a crash.
+- The desktop app and `ntd` acquire this lock through `Engine::start`. `nt download` and
+  `nt download-batch` bypass `.lock` by starting a session directly. Both CLI commands can
+  write resume and DHT state in the desktop app's default directory. Pass a separate
+  `--state-dir` or use `--no-state` when running either command alongside the desktop app.
+- Cross-host exclusion on network storage requires the mount and server to propagate OS locks.
+  For example, an NFS client can be configured to keep locks local. Use separate state
+  directories for each host when lock propagation is unavailable.
+  [Linux file-lock behavior](https://man7.org/linux/man-pages/man2/flock.2.html)
 - Startup reports and moves aside an invalid torrent list or one exceeding 64 MiB or
   100,000 entries. The original is kept as `torrents.json.corrupt`.
-- Always `shutdown().await` before dropping the engine. Dropping alone stops the runtime
-  without the final resume checkpoint, so the next start may have to re-check data.
+- Always `shutdown().await` before dropping the engine. When it returns, the state directory
+  is available for a new start. Dropping alone shuts down the runtime in the background
+  without a final resume checkpoint and releases the lock once outstanding work has stopped.
 
 ## Settings
 
-`EngineSettings` (listen port, encryption, uTP, DHT/PEX/LSD, proxy, thread counts, buffer
-sizes, …) is read **once**, at start. It derives `Serialize`/`Deserialize` with
-`#[serde(default)]`, so you can store it as JSON and missing fields take their defaults. To
-change one of these settings, shut the engine down and start a new one with the same state
-directory; the torrents are restored. That is what the desktop app's "restart engine" does.
+`EngineSettings` provides startup values and derives `Serialize`/`Deserialize` with
+`#[serde(default)]`, so a saved JSON file can omit fields and use their defaults. For
+startup-only settings such as the listen port, shut down the engine and start it again with
+the same state directory to restore its torrents.
+
+### Torrent network binding
+
+Set `EngineSettings::network_interface` to `NetworkInterface::Interface("wg0".into())` or
+`NetworkInterface::Address("10.8.0.2".parse()?)` to restrict the engine on Linux or macOS.
+`NetworkInterface::Any` is the default. The JSON forms are `"any"`,
+`{"interface":"wg0"}`, and `{"address":"10.8.0.2"}`. Restart the engine to change the setting.
+
+Use `NetworkInterface::is_supported()` before offering the restricted modes. It reports
+support for strict socket pinning on the engine host. The engine supports this on Linux
+and macOS. A Windows socket bound only to a source IP can send through another adapter
+under weak-host routing. On Windows and other unsupported platforms, `Engine::start`
+rejects both restricted modes with
+`StartError::Io` wrapping `std::io::ErrorKind::Unsupported`. `NetworkInterface::Any` uses
+normal OS routing on every platform. [Windows interface routing](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-interface)
+
+Call `NetworkInterface::validate_address()` before saving a new exact address.
+It rejects unspecified, link-local, IPv4-mapped IPv6, multicast and broadcast addresses.
+Valid addresses can be saved while the device is offline. Check platform support separately
+with `NetworkInterface::validate()`.
+
+Interface names follow address changes. Address mode waits for the exact IP to be assigned
+again. The engine checks availability at startup and every three seconds, and checks again
+on selected socket errors. If the binding cannot be resolved or opened, it closes
+peer connections and suspends transfers and discovery, then resumes automatically when
+binding succeeds. Local checking and storage operations continue. An interface with only
+IPv6 link-local addresses has no usable source for torrent traffic. Linux and macOS pin
+sockets to the selected device in addition to selecting the source IP. Linux also requires
+`/sys/class/net/<interface>/operstate` to read `up`. Any other state, including `unknown`,
+or a read error suspends networking even if the device still holds its IP address.
+[Linux interface operational states](https://docs.kernel.org/networking/operstates.html)
+
+Existing desktop settings must load successfully before the desktop engine can restore
+torrents. If the file cannot be read or decoded, the app reports the error and blocks
+settings writes and engine restarts until the app is relaunched.
+
+In restricted mode LSD and UPnP/NAT-PMP/PCP are disabled. Configuring a proxy together
+with a network restriction returns a startup error. Tracker and web seed URLs and DHT
+bootstrap resolve using the local hosts file and direct, bound DNS requests to numeric
+servers. The resolver reads macOS interface configuration, `/etc/resolv.conf`, or
+systemd-resolved's upstream list.
+It bypasses loopback DNS stubs and the system resolver. Hostnames may be unavailable on systems with DNS servers
+configured only through a stub or a platform-specific split-DNS service. Literal IP
+endpoints still work where permitted by the endpoint policy. UDP tracker announces and scrapes
+require a bound socket for the destination family. Restricted HTTPS verifies certificates locally
+using bundled Mozilla roots.
+
+Read `Snapshot::session.network_interface_unavailable` or
+`EngineStatus::network_interface_unavailable` for current availability.
+`EngineStatus::network_binding` describes the running engine's binding. It is absent
+with normal OS routing. When the binding is active, it contains the resolved interface
+name and a source address (IPv4 first). During an outage it retains the configured name
+or IP and the last resolved name for an IP, if known. Use `Engine::snapshot_with_status`
+to read both views from the same publication. The engine queues
+`Alert::NetworkInterfaceUnavailable` for an outage, including at startup.
+
+`nt_engine::network_interfaces()` is a synchronous OS query for UI pickers. It returns
+interface names and their assigned IP addresses in sorted order, including interfaces
+with no assigned IP. Call it on a blocking worker from async hosts. An interface's presence
+in the list says nothing about whether the engine can currently use it.
 
 `EngineSettings::tcp_recv_lowat` defaults to `true`. On Linux and Android it reduces TCP
 wakeups during Piece transfers by waiting for the remaining bytes of a partially received
 Piece body. Set it to `false` at startup to use the normal one-byte TCP readiness threshold.
+
+### Live settings
 
 Some settings change live, through commands:
 
@@ -250,12 +525,37 @@ Some settings change live, through commands:
 | Per-torrent limits | `Command::SetLimits { scope: LimitScope::Torrent { id }, limits }` |
 | Queue slots (active downloads/seeds/checking) | `Command::SetSessionSettings { settings }` |
 | Default seeding goals | `Command::SetSessionSettings { settings }` (`seeding_goals`) |
+| Public tracker announce policy | `Command::SetSessionSettings { settings }` (`announce_to_all_tiers`, `announce_to_all_trackers`) |
 | Per-torrent seeding goals | `Command::SetSeedingGoals` / `Command::ClearSeedingGoals` |
+
+`announce_to_all_tiers` defaults to `true`. When it is disabled, lower tiers are
+fallbacks. `announce_to_all_trackers` defaults to `false`, selecting one working tracker
+per eligible tier. Private torrents and magnets with unknown privacy use BEP 12 fallback.
+A magnet switches to the public policy when verified metadata confirms it is public. With a
+state directory, the session checks for saved magnet metadata before the first announce. Live updates
+replan queued announces, keeping in-flight requests and per-tracker timing. The session retains
+the current policy through a binding outage. Private torrents get fresh peer lists from their
+trackers when the binding returns. Embeddings that want
+the policy to survive a restart save it in their serialized `EngineSettings`.
 
 Use `Engine::update_torrent_settings` for partial edits from an embedding that shares the
 engine with other clients. It computes a `TorrentSettingsUpdate` from current rate limits
 and effective seeding goals in the same actor turn as the write. The callback should
-only compute values. The method returns the previous rate limits after a successful edit.
+only compute values. The method saves both settings together and returns the previous rate
+limits after a successful edit.
+
+Use `engine.torrent_settings(&ids).await` to read rate caps and effective seeding goals
+for multiple torrents in a single actor request. It returns a `TorrentSettingsSnapshot`
+with a map of known IDs and the session's per-torrent peer ceiling. An empty ID list
+returns only the peer ceiling. This read leaves the snapshot version unchanged. The ID list
+shares the engine's 16 MiB mailbox payload budget with file priority vectors and ordered
+file selection edits.
+
+With `SetSeedingGoals`, use `inherit_ratio` or `inherit_time` to follow that session
+threshold while overriding the other. Each flag defaults to false. An absent threshold
+with its flag false disables that goal. `SeedingGoalsView` returns the effective
+thresholds with `source` of `ratio_inherited` or `time_inherited` for mixed settings.
+A time goal stops the torrent once its whole seeding seconds exceed the target.
 
 Limits are in bytes per second; `None` is unlimited and `Some(0)` stops that direction. In
 `SessionSettings` a `None` field keeps its value and a zero queue limit means *no* slots
@@ -267,33 +567,114 @@ every start, as the desktop app's `apply_live` does.
 ## Adding torrents
 
 ```rust,ignore
-use nt_engine::nt_api::command::{Command, CommandOutcome, MetainfoSource};
+use nt_engine::nt_api::FileIndex;
+use nt_engine::nt_api::command::{Command, CommandOutcome, FilePriority, MetainfoSource};
 
 let reply = engine
     .command(Command::AddTorrent {
-        source: MetainfoSource::Path("ubuntu.torrent".into()), // or ::Bytes(vec)
+        source: MetainfoSource::Path("bundle.torrent".into()), // or ::Bytes(vec)
         save_path: "/data/downloads".into(),
         paused: false,
         preallocation: None, // use the session default
-        labels: vec![],      // optional tags, see "Labels" below
+        file_priorities: vec![(FileIndex(1), FilePriority::Skip)],
+        labels: vec![], // optional tags, see "Labels" below
     })
     .await;
 match reply {
     Ok(CommandOutcome::Added { id }) => { /* remember `id` */ }
     Ok(_) => unreachable!(),
-    Err(e) => eprintln!("{:?}: {}", e.code, e.message), // e.g. Duplicate, InvalidInput, Io
+    Err(e) => eprintln!("{:?}: {}", e.code, e.message),
 }
 ```
 
-`Command::AddMagnet { uri, save_path, paused, preallocation, labels }` works the same. The reply
-comes as soon as the input is validated. A magnet then shows `FetchingMetadata` until a peer
-sends the metadata, and every torrent with data on disk shows `Checking` first. The returned
+`Command::AddMagnet` takes the same options with a `uri` in place of `source`. Both commands
+return `Added` after durably saving the torrent library. A save failure returns `Io`.
+When the add is rolled back, it releases the output claim and preserves existing metainfo,
+payload and parts files. This includes adds whose initial priorities would push the
+serialized library over 64 MiB. If the proposed list was published and two attempts to
+republish the previous list fail before rename, the torrent stays in the library and the
+error reports that outcome.
+A magnet shows `FetchingMetadata` until a peer sends the metadata, and every torrent
+with data on disk shows `Checking` first. The returned
 `TorrentId` is the key of the torrent in `Snapshot::torrents` and the target of later
 commands. Ids are saved in the state directory, so a torrent keeps its id across restarts.
-The engine parses metainfo and verifies its hashes on a blocking worker. Adding a
-torrent whose output paths overlap a library entry returns `Duplicate`, including when
-either entry is paused. A magnet with an output conflict discovered after fetching its
-metadata enters `Error` before opening payload files.
+The engine parses metainfo and verifies its hashes on a blocking worker. Adding an
+existing info hash returns `Duplicate` with the library entry's ID in `existing_id`.
+Adding a different torrent whose output paths overlap a library entry returns
+`InvalidState`, including when either entry is paused or the overlap is through a filesystem
+alias such as a Windows short name. A magnet with an output conflict discovered after fetching
+its metadata enters `Error` before opening payload files.
+
+### Initial file priorities
+
+Both add commands take a sparse `file_priorities: Vec<(FileIndex, FilePriority)>`. Omit
+the field in JSON or pass an empty list in Rust for the default selection. Indices are
+zero-based in metainfo order. JSON uses decimal strings for indices, for example
+`"file_priorities": [["1", "skip"], ["3", "high"]]`. Priorities are `skip`, `low`,
+`normal` and `high`. The last entry for each index wins. Unlisted files use `Normal`,
+or the magnet's BEP 53 `so=` selection if it names files in the torrent. Explicit
+entries override `so=` at their indices.
+
+The session sets the priorities before checking, creating or preallocating payload
+files and before requesting their pieces. Pieces shared with wanted files may still
+be transferred. Their skipped portion is stored in the torrent's parts store if
+the skipped file is absent. Initial priorities are saved with the library entry,
+including paused adds and magnets waiting for metadata. Once the session has saved
+a resume selection, it takes precedence on restart.
+
+An out-of-range index returns `InvalidInput` on a `.torrent` add or a magnet add with
+cached metadata. If the file list becomes known after the magnet add returns, the
+torrent enters `Error` and emits `Alert::TorrentError` with code `InvalidInput`.
+
+`Command::SetFilePriorities { id, files }` updates a running torrent's sparse priorities in
+one transaction. Unlisted priorities stay unchanged. All indices are validated before any
+change is applied, and repeated indices use the last priority in the batch. Adds,
+confirmations and batch edits share a 16 MiB engine mailbox budget, charged by the
+priority vector's allocated capacity. A vector larger than 16 MiB returns `InvalidInput`.
+A command that exceeds the bytes currently available returns `Busy`. The session also
+limits the bytes its torrent actors can queue.
+
+For clients with separate wanted and priority controls, `Engine::edit_file_selection`
+takes ordered `files::FileSelectionEdit` lists. The torrent actor applies them together
+against its latest selection. An empty index list targets every metainfo entry.
+A priority edit keeps a skipped file skipped. Re-wanting a skipped file uses normal
+priority unless the same batch specifies a priority. The first list with an invalid
+index still applies its valid entries before the engine returns `InvalidInput`.
+This method shares the file priority mailbox budget.
+
+`Engine::file_table` samples rows in the same metainfo index space, including explicit
+padding. Set `FileTableRequest::max_rows` to zero for a count-only query. Set a path byte
+cost to request names, and enable `completed_bytes` to sample verified pieces and received
+blocks held by the actor. A stopped torrent uses the matching resume checkpoint. The
+request supplies a row limit, byte budget, and per-row and per-path-byte costs. When the
+table exceeds the budget, the reply includes the total count and an empty row vector.
+
+### Choose files from a magnet
+
+Set `select_files_before_download: true` on `Command::AddMagnet` and leave
+`file_priorities` empty. The magnet discovers peers and fetches metadata even when the add
+records `paused: true`. While `TorrentRow::awaiting_file_selection` is true, the engine
+keeps the magnet in the library across restarts without opening, checking, allocating or
+requesting payload. The detail summary reports `has_metadata` and connected peer counts.
+Once ready, request the complete file table with
+`Command::GetTorrentDetail { id, include: DetailParts { files: true, ..Default::default() } }`.
+
+Send `Command::ConfirmFileSelection { id, files, paused }` to release the hold. The engine
+claims any known output paths and durably saves the selection before acknowledging success.
+A failed library save returns `Io`. If the selection was published and both attempts to
+republish the previous list failed before rename, the engine applies the published
+selection, keeps its output claim, and retries the save. Otherwise the hold stays active.
+Indices refer to the unfiltered metainfo order, and unlisted files use `Normal` regardless
+of the magnet's `so=` value. An empty list selects all files and can release the hold
+while metadata is still fetching. The torrent then claims its output paths when verified
+metadata becomes available.
+
+The confirmation's `paused` value controls whether the payload starts. A move can complete
+while the initial check is still deferred. The library stores later edits to a confirmed
+selection, including edits made while the initial check is paused. The library selection
+takes precedence over checkpoint priorities on restart. Use `Command::CancelFileSelection { id }`
+to remove the pending entry, including after reopening it from the library. It preserves
+existing files in the download directory. Resume and recheck require confirmation first.
 
 ### Labels
 
@@ -321,19 +702,71 @@ download folder.
 | Remove (optionally delete the payload) | `Remove { id, delete_files }` |
 | Re-check data on disk | `Recheck { id }` |
 | Announce now | `ForceReannounce { id }` |
+| Edit tracker tiers | `ReplaceTrackers { id, tiers, if_current }` |
 | Move the payload to another folder | `MoveStorage { id, save_path }` (the reply waits for the move) |
 | File priorities (or skip a file) | `SetFilePriority { id, file_index, priority }`, `SetFilePriorities { id, files }` |
 | Sequential download | `SetSequential { id, enabled }` |
 | Stream a file range first (watch while downloading) | `SetStreamingRange { … }`, `ClearStreaming { id }` |
 | Queue order / queue management | `QueueMove { id, to }`, `SetAutoManaged { id, enabled }` |
 
-`Remove` replies after saving the updated torrent list (and after any in-progress move).
-A list save failure returns `Io` and leaves the torrent in the library. After a successful
-save, the torrent disappears from the next snapshot and the engine stops it and cleans up
-in the background. If another library entry references an overlapping output path,
+Pause, resume, labels, per-torrent limits, seeding goals and sequential mode report success
+after a durable library save. A save failure returns `Io` and leaves the previous setting in
+effect. File priorities and queue controls use the session's own records. Both file-priority
+commands return `Busy` while the torrent's storage is moving.
+
+When a move happens before a deferred initial check, the engine must also invalidate the old
+resume record. If that write fails after the library save succeeds, `MoveStorage` returns `Io`
+and the library still points to the installed destination.
+
+Read the effective tracker tiers from `Engine::detail_summary(id).await` in
+`TorrentDetail::trackers`. Send the full intended list in `ReplaceTrackers`. Each
+tier must have at least one URL. An empty outer list removes all trackers. The
+engine accepts up to `MAX_EDITED_TRACKERS` (32) distinct HTTP, HTTPS or UDP URLs,
+each at most 4,096 UTF-8 bytes. UDP URLs require an explicit nonzero port. URLs
+with fragments are rejected. `validate_tracker_tiers` exposes the same validation.
+
+The override is saved in the torrent library and takes effect on a running torrent.
+It works on paused torrents and magnets awaiting metadata, including across restart.
+New trackers use the active network binding. Edits made during an outage take effect when
+the torrent registers with the new network generation.
+A URL that remains configured keeps its announce state. The edit waits for removed
+trackers' in-flight announces to settle. Requests already handed off for transmission
+can still arrive. Known tracker registrations can receive a best-effort `stopped`
+announce. A private torrent disconnects peers when its selected tracker is removed.
+Set `if_current` to the opaque `TorrentDetail::tracker_revision`
+read before editing. The engine returns `InvalidState` if that revision is stale. Tracker edits
+are validated before enqueueing and share the engine's 16 MiB mailbox payload budget.
+Magnet links and saved torrent files include the current trackers. Saving a torrent preserves
+its original info bytes and hash.
+
+A move checks for conflicting claims at both the source and destination, including aliases,
+before starting a paused torrent. It reports success after saving the new path. If that save
+fails, the session uses the original relocation journal to put back the files it changed before
+replying with `Io`.
+Existing copies in the destination are preserved. If undo fails, the error also reports what
+failed. If the destination list was published and both attempts to republish the previous
+list fail before rename, the engine returns `Io`, keeps the files at the published
+destination, and retries saving the list.
+
+`Remove` replies after publishing the updated torrent list (and after any in-progress move).
+For a payload deletion, the engine keeps the output claim and prepares the removal in the
+background. Commands for other torrents continue, and commands requiring the torrent being
+removed return `Busy` during preparation. Shutdown cancels unpublished removals, leaving
+their torrents in the saved list.
+A failure before publication returns `Io` and leaves the torrent in the library. Once the
+list is published, the torrent disappears from the next snapshot. If the directory sync
+fails, the command is accepted and background cleanup waits for a durable save. If another
+library entry references the same output through an overlapping path or a filesystem alias,
 the removal preserves the payload. This also protects the save directory of a restored
-magnet whose verified metadata is unavailable. A cleanup failure arrives as `Alert::TorrentError` for
-the removed id. Adding the same torrent again meanwhile fails with `CommandErrorCode::Busy`.
+magnet whose verified metadata is unavailable. A pending recovery reservation can return
+`CommandErrorCode::Busy` for `Remove` with `delete_files: true`, leaving the entry in the
+library for a retry. The same list save records pending payload deletions, which the engine
+retries in the background on the next start. Empty directories are pruned when their recorded
+identities match. This covers storage-created directories and directories containing listed
+files of a complete multi-file seed. A cleanup failure
+arrives as `Alert::TorrentError` for the removed ID. Adding the same torrent or claiming
+overlapping output can return `CommandErrorCode::Busy` until cleanup completes, including
+after a cleanup error.
 
 ## Reading state
 
@@ -350,17 +783,38 @@ for (id, t) in &snapshot.torrents {
 
 Units: rates in bytes per second, sizes in bytes, `Progress` in millionths
 (`progress.as_ppm() / 10_000` is a percentage), ratios in thousandths. `TorrentRow::progress`
-covers the whole torrent, skipped files included, so use `state == Seeding` (not 100%) to
-tell that a download is done. `TorrentRow::state`
+covers the whole torrent, including skipped files. `wanted_bytes` and
+`wanted_verified_bytes` count the full lengths of wanted pieces, including pieces shared by
+wanted and skipped files. Subtract them to get the bytes still needed for the selection.
+Both counters are zero before metadata arrives. `Seeding` covers torrents that finished
+their selection. `seeding_goal_reached` records a stop caused by a seeding goal and is
+cleared on resume. A later selection change or recheck can make the current selection
+incomplete. Paused entries recover their progress and selection from the durable resume
+record when available, including entries saved before the selection counters were introduced.
+A legacy list with no recorded stop cause uses the session queue's saved cause for paused
+torrents. A path-only change for an offline magnet clears the old location's verified
+progress and seeding goal stop.
+`Engine::desired_available(id)` reads the latest published count of missing wanted bytes that
+connected BitTorrent peers advertise. A pause keeps the count at zero until its peers disconnect,
+including when a resume arrives before the disconnects.
+
+`TorrentRow::state`
 is a `TorrentState` (`FetchingMetadata`, `Checking`, `Queued`, `Paused`, `Downloading`,
 `Seeding`, `Error`, `Moving`); with `Error`, `TorrentRow::error` holds the message.
 
 `TorrentRow::info_hash` is the torrent's 20-byte wire id as 40 lowercase hex digits.
 `uploaded` and `downloaded` count this run only; `total_uploaded` and `total_downloaded` are
 all-time (they include earlier runs when the engine has a state directory). `active_secs` and
-`seeding_secs` are all-time too, rounded down to whole minutes. `added_at` and `completed_at`
-are Unix seconds, absent until known. A paused torrent shows the values last seen, also
-after a restart, so you can compute its ratio and seeding time.
+`seeding_secs` count whole lifetime seconds from completed transfer intervals. `active_secs`
+combines downloading and seeding. An ongoing transfer interval is folded in when the
+torrent changes phase or stops. Use `engine.transfer_seconds(ids).await` to sample exact
+whole seconds, including running intervals. It returns a map from torrent ID to
+`(downloading_seconds, seeding_seconds)` and omits unknown IDs. A clock read leaves the
+snapshot version unchanged. The clocks exclude verification, pauses, queue holds and
+time between runs. Seeding time goals and the reported lifetime seeding time share a
+clock that credits at most five seconds per observation gap. `added_at` and
+`completed_at` are Unix seconds, absent until known.
+Paused torrents show the saved values after a restart.
 
 `EngineStatus` includes the listen port, router mapping and search state, uTP connections
 and DHT nodes. `engine.status()` reads the latest status on its own. Use
@@ -368,6 +822,12 @@ and DHT nodes. `engine.status()` reads the latest status on its own. Use
 strictly increase within an engine instance. A status-only change advances the version
 with an empty snapshot patch (only the base and target versions). Clients that track
 restarts should compare the engine generation before comparing versions.
+
+`engine.session_network_status().await` samples the global and per-torrent peer
+connection ceilings, the active IP filter's merged range count, and whether DHT,
+Local Service Discovery, uTP and automatic port mapping are running. The global
+ceiling accounts for the session's file descriptor budget. This read leaves the
+snapshot version unchanged.
 
 The `peers` and `files` maps of a `TorrentSnapshot` are always empty in snapshots from
 `nt-engine`. Use the detail calls below for the selected torrent instead.
@@ -409,12 +869,28 @@ is serialized as a decimal string. Keep the keys in memory for that run, as show
   Use this for a General or Info tab. Call `engine.detail(id).await` when you need the full
   metainfo file list.
 - `engine.command(Command::GetTorrentDetail { id, include }).await` →
-  `CommandOutcome::TorrentDetail(nt_api::snapshot::TorrentDetail)`: live peer, tracker and
-  file tables (select them with `DetailParts { peers, trackers, files }`), plus the torrent's
-  limits and seeding goals. For a bounded view, use
+  `CommandOutcome::TorrentDetail(nt_api::snapshot::TorrentDetail)`: select the live peer,
+  tracker, file, piece map, and rate history parts with `DetailParts`. The detail also
+  includes the torrent's limits and seeding goals. For a bounded view, use
   `engine.detail_tables(id, include, max_files).await`. It returns the same detail type
   with at most `max_files` rows in metainfo order, along with the total number of listable files.
   Poll only the data needed by the visible tab.
+- Set `pieces: true` for `PieceMap { piece_count, packed }`. Piece `i` uses
+  `(packed[i / 4] >> (2 * (i % 4))) & 3`. Codes are 0 missing, 1 verified, 2 downloading,
+  and 3 skipped. Verified takes precedence over skipped, then downloading.
+  The piece map is available once the torrent actor has installed metainfo and a picker.
+  A map uses at most 512 KiB for 2,097,152 pieces. JSON represents `packed` as padded
+  standard base64. The decoder requires exactly `ceil(piece_count / 4)` decoded bytes
+  and zero unused high bits in the last byte.
+- Set `rate_history: true` for the torrent's `RateHistory`, or call
+  `engine.session_rate_history().await` for the session sum. The equivalent
+  `Command::GetSessionRateHistory` replies with `CommandOutcome::RateHistory`.
+  Both session reads copy the existing history without sampling the torrent library.
+  Each history holds up to 300 one-second samples and 180 complete ten-second averages
+  as `u64` payload bytes per second, oldest first. Rates are rounded down to a multiple
+  of 1,024 B/s after summing or averaging and capped at `u32::MAX` KiB/s.
+  Histories start when nonzero traffic is first sampled, count idle seconds as zero,
+  and reset on restart.
 
 Also: `engine.magnet_uri(id).await` (copy a magnet link) and
 `engine.save_torrent(id, path).await` (export the `.torrent`).
@@ -444,16 +920,21 @@ the snapshot version is unchanged.
 
 ## Errors
 
-Every rejected command returns a `CommandError { code, message }`. `message` is meant for the
-user; `code` is for your logic:
+Engine startup returns `nt_engine::StartError`. Match `StateDirInUse` to let the user
+choose a different state directory or close the engine using it. `Io` carries the
+underlying `std::io::Error` for other setup failures.
+
+Every rejected command returns a `CommandError { code, message, existing_id }`. Use
+`message` for display and `code` for control flow. A duplicate add sets `existing_id`
+to the existing torrent's ID. Other errors omit this field in JSON.
 
 | `CommandErrorCode` | Meaning |
 |---|---|
 | `InvalidInput` | Bad metainfo or magnet link, empty path, bad range, … |
-| `Duplicate` | The torrent is already added or its outputs overlap a library entry. |
+| `Duplicate` | The add matched an existing torrent by info hash. |
 | `NotFound` | No torrent has that id. |
 | `Unsupported` | Not implemented (for example per-peer limits). |
-| `InvalidState` | Not possible in the torrent's current state (for example `ForceReannounce`, `QueueMove` or `SetAutoManaged` on a torrent that was added paused and never started). |
+| `InvalidState` | The operation conflicts with the current state, for example overlapping library output paths or `ForceReannounce` on a torrent that has never been started. |
 | `Io` | A file system operation failed. |
 | `Busy` | A removal or move of the same torrent is still running. |
 | `EngineStopped` | The engine has shut down. |

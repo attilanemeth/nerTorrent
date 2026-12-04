@@ -24,8 +24,10 @@ impl Running {
         let tx = actor.ctx.events.clone();
         let io = actor.ctx.io.clone();
         let join = tokio::spawn(async move {
-            if let Some(reply) = actor.run_maintenance_loop(&mut rx, &mut io_rx).await {
-                let _ = reply.send(());
+            if let Some(ShutdownRequest::Plain(reply)) =
+                actor.run_maintenance_loop(&mut rx, &mut io_rx).await
+            {
+                let _ = reply.send(Ok(()));
             }
             actor
         });
@@ -58,10 +60,13 @@ impl Running {
     async fn stop(self) -> Actor {
         let (reply, stopped) = oneshot::channel();
         self.tx
-            .send(TorrentMsg::Shutdown(reply))
+            .send(TorrentMsg::Shutdown(ShutdownRequest::Plain(reply)))
             .await
             .expect("actor alive");
-        stopped.await.expect("shutdown response");
+        stopped
+            .await
+            .expect("shutdown response")
+            .expect("shutdown succeeded");
         self.join.await.expect("actor joined")
     }
 }
@@ -88,9 +93,41 @@ fn seed(actor: &mut Actor) {
     actor.lengths_ok = true;
     actor.paused = false;
     actor.queued = false;
-    actor.ckpt.paused_at = None;
-    actor.ckpt.seeding_since = Some(now());
+    actor.sync_transfer_clocks();
     actor.ckpt.dirty = true;
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_verification_and_recheck_exclude_time_without_erasing_transfers() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, _, stats) = actor(&session, dir.path());
+    actor.set_queued(false);
+    advance(Duration::from_secs(120)).await;
+    actor.mark_checked_piece(0);
+    actor.lengths_ok = true;
+    actor.finish_check();
+    assert_eq!(stats.borrow().state, TorrentState::Seeding);
+    assert_eq!(stats.borrow().active_secs, 0);
+    assert_eq!(stats.borrow().seeding_secs, 0);
+    actor.set_queued(false);
+
+    advance(Duration::from_secs(3)).await;
+    actor.set_state(TorrentState::Downloading);
+    advance(Duration::from_secs(7)).await;
+    actor.recheck();
+    advance(Duration::from_secs(180)).await;
+    let record = actor.record_stats();
+    assert_eq!((record.active_secs, record.seeding_secs), (10, 3));
+
+    actor.finish_check();
+    advance(Duration::from_secs(4)).await;
+    let record = actor.record_stats();
+    assert_eq!((record.active_secs, record.seeding_secs), (14, 7));
+    assert_eq!(
+        actor.ckpt.downloading_clock().elapsed_at(now()).as_secs(),
+        7
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -159,7 +196,9 @@ fn maintenance_deadlines_follow_each_runtime_clock() {
             let mut running = Running::start(actor, rx, io, stats);
             running.detail().await;
             assert_eq!(running.snapshot().active_secs, 0);
-            advance(HEARTBEAT).await;
+            for _ in 0..HEARTBEAT.as_secs() {
+                advance(SECOND).await;
+            }
             running.detail().await;
             assert_eq!(running.snapshot().active_secs, 10);
             assert_eq!(running.stop().await.maintenance.total, 2);
@@ -200,7 +239,7 @@ async fn a_long_stall_runs_one_pass_and_shutdown_wakes_a_quiet_actor() {
 
     advance(Duration::from_secs(87)).await;
     running.detail().await;
-    assert_eq!(running.snapshot().seeding_secs, 87);
+    assert_eq!(running.snapshot().seeding_secs, 5);
     advance(HEARTBEAT - SECOND).await;
     running.detail().await;
     running.unchanged();
@@ -223,7 +262,9 @@ async fn candidates_publish_on_arrival_and_restore_one_second_maintenance() {
     let mut running = Running::start(actor, rx, io, stats);
     running.detail().await;
     running.snapshot();
-    advance(HEARTBEAT - SECOND).await;
+    for _ in 1..HEARTBEAT.as_secs() {
+        advance(SECOND).await;
+    }
 
     running
         .tx
@@ -305,7 +346,9 @@ async fn an_in_flight_checkpoint_does_not_wake_the_actor_and_urgent_work_follows
     let due = now();
     running
         .io
-        .send(IoEvent::Checkpointed { ok: false })
+        .send(IoEvent::Checkpointed(Err(resume::CheckpointError::Record(
+            std::io::Error::other("resume write failed"),
+        ))))
         .expect("failed checkpoint");
     // Wait for the maintenance publication without advancing virtual time.
     running
@@ -338,7 +381,9 @@ async fn a_failed_checkpoint_retries_at_the_configured_deadline() {
 
     running
         .io
-        .send(IoEvent::Checkpointed { ok: false })
+        .send(IoEvent::Checkpointed(Err(resume::CheckpointError::Record(
+            std::io::Error::other("resume write failed"),
+        ))))
         .expect("failed checkpoint");
     // Give the I/O mailbox a turn at the same instant.
     running.detail().await;
@@ -360,9 +405,12 @@ async fn fd_exhaustion_retries_the_completion_flush_at_active_cadence() {
     let dir = tempfile::tempdir().expect("save directory");
     let (mut actor, rx, mut io, _) = actor(&session, dir.path());
     seed(&mut actor);
+    actor.flush_pending = Some(actor.completion_generation);
     actor.on_io(IoEvent::CompleteSynced {
+        storage_generation: actor.storage_generation,
         error: Some(DiskErr {
             transient: true,
+            unavailable: false,
             msg: "descriptor exhaustion".into(),
         }),
     });
@@ -375,7 +423,7 @@ async fn fd_exhaustion_retries_the_completion_flush_at_active_cadence() {
     assert!(!actor.flush_retry);
     assert!(matches!(
         io.recv().await,
-        Some(IoEvent::CompleteSynced { error: None })
+        Some(IoEvent::CompleteSynced { error: None, .. })
     ));
     drop(rx);
 }
@@ -448,7 +496,13 @@ async fn a_selection_change_reactivates_a_durable_partial_seed() {
     let (reply, applied) = oneshot::channel();
     running
         .tx
-        .send(TorrentMsg::Select(Change::One(0, Priority::Normal), reply))
+        .send(TorrentMsg::Select(
+            Change::One(0, Priority::Normal),
+            Arc::new(tokio::sync::Semaphore::new(0))
+                .try_acquire_many_owned(0)
+                .unwrap(),
+            reply,
+        ))
         .await
         .expect("change selection");
     disk_reply(applied).await.expect("selection applied");
@@ -529,16 +583,25 @@ async fn a_torrent_handle_observes_quiet_heartbeats_and_closes_on_shutdown() {
     tokio::time::resume();
     let mut observer = handle.clone();
     handle.shutdown().await;
+    assert!(
+        observer.changed().await,
+        "final transfer clocks are published"
+    );
+    let last = observer.stats();
+    assert!(last.seeding_clock.started_at.is_none());
+    assert_eq!(last.seeding_clock.elapsed.as_secs(), last.seeding_secs);
     assert!(!observer.changed().await);
 }
 
 #[tokio::test(start_paused = true)]
 async fn only_the_unfinished_sparse_torrent_requests_an_early_dht_lookup() {
-    let mut session = session().await;
+    let session = session().await;
     let (dht, mut commands) = crate::dht::DhtHandle::test_channel();
-    Arc::get_mut(&mut session.shared)
-        .expect("no socket tasks")
-        .dht = Some(dht);
+    session.shared.network.send_modify(|current| {
+        Arc::get_mut(current.as_mut().expect("offline network"))
+            .expect("no socket tasks")
+            .dhts[0] = Some(dht);
+    });
     let dir = tempfile::tempdir().expect("save directory");
     let (mut actor, _, _, _) = actor(&session, dir.path());
     seed(&mut actor);

@@ -12,6 +12,7 @@
       "peer_count": 0,
       "dht_nodes_good": 0,
       "dht_nodes_questionable": 0,
+      "network_interface_unavailable": false,
       "alerts_dropped": 0,
       "memory": {
         "store_reserved_bytes": 0,
@@ -48,6 +49,7 @@
       "peer_count": 0,
       "dht_nodes_good": 0,
       "dht_nodes_questionable": 0,
+      "network_interface_unavailable": false,
       "alerts_dropped": 0,
       "memory": {
         "store_reserved_bytes": 0,

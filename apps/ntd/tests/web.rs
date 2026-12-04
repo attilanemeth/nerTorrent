@@ -288,7 +288,16 @@ async fn web_api_round_trip() {
         |_| {},
     )
     .unwrap();
-    let torrent = Bytes::from(std::fs::read(torrent_file).unwrap());
+    let original = std::fs::read(torrent_file).unwrap();
+    let mut torrent = b"d13:announce-listll".to_vec();
+    let query = "x".repeat(4_000);
+    for i in 0..300 {
+        let url = format!("https://tracker.example/announce?i={i}&q={query}");
+        torrent.extend_from_slice(format!("{}:{url}", url.len()).as_bytes());
+    }
+    torrent.extend_from_slice(b"ee");
+    torrent.extend_from_slice(&original[1..]);
+    let torrent = Bytes::from(torrent);
 
     let (uploaded, body) = send(&web, upload(&config.download_dir, cookie), torrent.clone()).await;
     assert_eq!(uploaded.status, 200, "{body:?}");
@@ -371,6 +380,45 @@ async fn web_api_round_trip() {
             .starts_with("attachment;")
     );
     assert_eq!(actual, torrent);
+    let trackers = &detail["detail"]["trackers"];
+    assert!(trackers.to_string().len() > 1024 * 1024);
+    let revision = detail["detail"]["tracker_revision"].as_str().unwrap();
+    let (status, _) = command(
+        &web,
+        cookie,
+        "replace_trackers",
+        json!({"id": id, "tiers": [["https:tracker.example/announce?next=http://example.org"]], "ifCurrent": revision}),
+    )
+    .await;
+    assert_eq!(status, 422);
+    assert_eq!(
+        command(
+            &web,
+            cookie,
+            "replace_trackers",
+            json!({"id": id, "tiers": [], "ifCurrent": revision})
+        )
+        .await,
+        (StatusCode::OK, Value::Null)
+    );
+    let (status, updated) = command(
+        &web,
+        cookie,
+        "get_detail",
+        json!({"id": id, "general": true, "parts": {}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(updated["detail"]["trackers"], json!([]));
+    assert_ne!(updated["detail"]["tracker_revision"], revision);
+    let (status, _) = command(
+        &web,
+        cookie,
+        "replace_trackers",
+        json!({"id": id, "tiers": [["https://tracker.example/announce"]], "ifCurrent": revision}),
+    )
+    .await;
+    assert_eq!(status, 422);
     assert_eq!(
         command(
             &web,
@@ -387,11 +435,28 @@ async fn web_api_round_trip() {
     assert!(payload.exists());
 
     let new_dir = config.download_dir.join("future");
+    let (_, initial_settings) = command(&web, cookie, "get_session_settings", json!({})).await;
+    assert_eq!(initial_settings["announce_to_all_tiers"], true);
+    assert_eq!(initial_settings["announce_to_all_trackers"], false);
+    assert_eq!(initial_settings["network_interface_editable"], false);
+    let (status, interfaces) = command(&web, cookie, "get_network_interfaces", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(interfaces.as_array().unwrap().iter().all(|interface| {
+        interface["name"].is_string()
+            && interface["addresses"].as_array().is_some_and(|addresses| {
+                addresses.iter().all(|address| {
+                    address
+                        .as_str()
+                        .is_some_and(|text| text.parse::<std::net::IpAddr>().is_ok())
+                })
+            })
+    }));
     let (status, _) = command(
         &web,
         cookie,
         "set_session_settings",
-        json!({"download_dir": new_dir, "speed_limit_up": 83, "speed_limit_up_enabled": true}),
+        json!({"download_dir": new_dir, "speed_limit_up": 83, "speed_limit_up_enabled": true,
+            "announce_to_all_tiers": false, "announce_to_all_trackers": true}),
     )
     .await;
     assert_eq!(status, 200);
@@ -411,12 +476,16 @@ async fn web_api_round_trip() {
     assert_eq!(status, 200);
     let (_, settings) = command(&web, cookie, "get_session_settings", json!({})).await;
     assert_eq!(settings["allowed_dirs"], json!(config.web.allowed_dirs));
+    assert_eq!(settings["announce_to_all_tiers"], false);
+    assert_eq!(settings["announce_to_all_trackers"], true);
     let saved = state::load(&state::path(&config.state_dir))
         .unwrap()
         .unwrap();
     assert_eq!(saved.download_dir, Some(new_dir));
     assert_eq!(saved.speed_limit_up, 83);
     assert!(saved.speed_limit_up_enabled);
+    assert_eq!(saved.announce_to_all_tiers, Some(false));
+    assert_eq!(saved.announce_to_all_trackers, Some(true));
     let rpc_values = rpc.handle(json!({"method":"session-get"})).await;
     assert_eq!(rpc_values["arguments"]["speed-limit-up"], 83);
 

@@ -70,6 +70,45 @@ fn writes_and_replaces_for_all_hash_types() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
+fn recovery_requires_revalidation_until_a_new_checkpoint_and_is_cleaned_up_on_remove()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let v1 = Id20([1; 20]);
+    let v2 = Id32([2; 32]);
+    let hash = InfoHash::Hybrid { v1, v2 };
+    let mut baseline = snapshot(hash);
+    baseline.have = Bitfield::full(1);
+    let bytes = baseline.encode();
+    write_atomic(dir.path(), hash, &bytes)?;
+
+    move_checkpoint_to_recovery(dir.path(), hash)?;
+    move_checkpoint_to_recovery(dir.path(), hash)?;
+    let name = filename(hash);
+    assert!(!dir.path().join(&name).try_exists()?);
+    for id in [hash, InfoHash::V1(v1), InfoHash::V2(v2)] {
+        assert!(has_record(dir.path(), id)?);
+    }
+    assert_eq!(
+        fs::read(dir.path().join(format!("{name}{RECOVERY_SUFFIX}")))?,
+        bytes
+    );
+    let mut marked = baseline.clone();
+    marked.needs_revalidation = true;
+    assert_eq!(load(dir.path(), hash)?, Some(marked));
+
+    baseline.have = Bitfield::new(1);
+    write_atomic(dir.path(), hash, &baseline.encode())?;
+    assert_eq!(load(dir.path(), hash)?, Some(baseline));
+    move_checkpoint_to_recovery(dir.path(), hash)?;
+    fs::remove_file(dir.path().join(format!("{name}.lock")))?;
+    remove(dir.path(), InfoHash::V1(v1))?;
+    assert_eq!(load(dir.path(), hash)?, None);
+    assert!(!has_record(dir.path(), hash)?);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn consecutive_interrupted_writes_reuse_one_temp() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let hash = InfoHash::V1(Id20([1; 20]));

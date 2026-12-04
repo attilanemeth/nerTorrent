@@ -1,3 +1,5 @@
+use nt_net::binding::Binding;
+
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -116,6 +118,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 pub(super) struct NoPermittedAddress;
 
 pub(super) struct FilteredResolver {
+    binding: Option<Binding>,
     filter: AddressFilter,
     slots: Arc<Semaphore>,
 }
@@ -123,13 +126,20 @@ pub(super) struct FilteredResolver {
 impl FilteredResolver {
     pub(super) fn public() -> Self {
         Self {
+            binding: None,
             filter: AddressFilter::PublicOnly,
             slots: Arc::new(Semaphore::new(MAX_DNS_LOOKUPS)),
         }
     }
 
+    pub(super) fn with_binding(mut self, binding: Binding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
     pub(super) fn with_filter(&self, filter: AddressFilter) -> Self {
         Self {
+            binding: self.binding.clone(),
             filter,
             slots: Arc::clone(&self.slots),
         }
@@ -162,7 +172,21 @@ impl FilteredResolver {
 
 impl Resolve for FilteredResolver {
     fn resolve(&self, name: Name) -> Resolving {
-        self.resolve_with(name, |host| (host, 0).to_socket_addrs())
+        let Some(binding) = self.binding.clone() else {
+            return self.resolve_with(name, |host| (host, 0).to_socket_addrs());
+        };
+        let slots = Arc::clone(&self.slots);
+        let filter = self.filter;
+        Box::pin(async move {
+            let _slot = slots.acquire_owned().await?;
+            let ips = binding.lookup(name.as_str()).await?;
+            let addresses =
+                permitted_addresses(filter, ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
+            if addresses.is_empty() {
+                return Err(NoPermittedAddress.into());
+            }
+            Ok(Box::new(addresses.into_iter()) as Addrs)
+        })
     }
 }
 

@@ -64,6 +64,7 @@ metadata map. Use `ResumeRecord` when reading and rewriting metadata.
 | `version` | Required integer, currently 1. |
 | `info_v1`, `info_v2` | Raw 20- and 32-byte strings. At least one is required. Both represent a hybrid. |
 | `save_path`, `save_path_encoding` | Required nonempty, NUL-free path. UTF-8 by default. Encoding tag 1 is Unix native bytes and tag 2 is Windows UTF-16LE, used only for non-Unicode paths and read on the matching platform. |
+| `save_volume` | Optional tagged byte string. Tags 1 (legacy Unix device number) and 2 (Windows volume serial) carry a big-endian u64. Tag 3 carries the Unix mount root path, preceded by its encoding byte (0 for UTF-8, 1 for native Unix bytes). |
 | `piece_count`, `have` | Required integer and MSB-first bit string with zero spare bits. |
 | `hybrid_verified` | Optional integer 1 if all saved hybrid pieces passed both hashes. Absent or 0 requires rechecking pieces with available v2 hashes. |
 | `files` | Required byte string of 20-byte entries in metainfo order. Each has a big-endian u64 size, i64 Unix seconds, and u32 nanoseconds. Seconds zero and nanoseconds 0xffffffff signal missing mtime. |

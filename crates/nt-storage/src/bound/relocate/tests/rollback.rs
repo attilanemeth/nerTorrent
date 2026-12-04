@@ -1,4 +1,4 @@
-use super::super::{PayloadMove, RelocateAction};
+use super::super::{PayloadMove, RelocateAction, RelocateVerification};
 use super::{Fixture, Step, TestHook, payload};
 use std::fs;
 use std::path::Path;
@@ -55,12 +55,30 @@ fn rollback_keeps_adopted_payload_and_replays_the_journal_in_reverse() {
         [
             RelocateAction::CreatedDir { path: parent, .. },
             RelocateAction::CreatedDir { path: child, .. },
-            RelocateAction::Renamed(PayloadMove { index: 0, .. }),
+            RelocateAction::Renamed { file: PayloadMove { index: 0, .. }, .. },
             RelocateAction::AdoptedExisting { index: 1 },
             RelocateAction::Copied { file: PayloadMove { index: 2, .. }, destination_owned: true },
         ] if parent == Path::new("created") && child == Path::new("created/deeper")
     ));
+    assert_eq!(
+        failure.journal.verification(&fixture.destination()),
+        [
+            Some(RelocateVerification::Recheck),
+            Some(RelocateVerification::Recheck),
+            Some(RelocateVerification::Recheck),
+            Some(RelocateVerification::Missing),
+        ]
+    );
     let restored = failure.journal.undo().unwrap();
+    assert_eq!(
+        restored.relocation_verification(),
+        [
+            Some(RelocateVerification::Recheck),
+            Some(RelocateVerification::Missing),
+            Some(RelocateVerification::Recheck),
+            Some(RelocateVerification::Recheck),
+        ]
+    );
     assert_eq!(
         restored.keys().next().unwrap().file_identity(),
         Some(renamed_id)

@@ -16,6 +16,7 @@
 //! Use this API for every filesystem-backed torrent sharing the reservation table,
 //! and flush on a disk worker before releasing the reservation.
 
+mod claim;
 mod create;
 mod directory;
 mod link;
@@ -25,6 +26,7 @@ mod platform;
 mod pool;
 mod preallocation;
 mod relocate;
+mod removal;
 pub(crate) mod root;
 #[cfg(unix)]
 mod shared;
@@ -44,22 +46,38 @@ use nt_metainfo::path::component_key;
 use crate::StorageLayout;
 
 pub use crate::layout::SymlinkPolicy;
+pub use claim::{ClaimPath, ClaimProbe};
 pub use ordered::OrderedPathKey;
 pub use owned_links::{OwnedLinks, OwnedLinksError};
 pub use pool::BoundFilePool;
 pub use preallocation::Preallocation;
-pub use relocate::{RelocateError, RelocateJournal};
-pub use storage::BoundFileStorage;
+pub use relocate::{RelocateError, RelocateJournal, RelocateVerification};
+pub use removal::{OwnedDirectory, PayloadRemoval, RemovalAttempt, RemovalEvidence, RemovalKind};
+pub use storage::{BoundFileStorage, PrepareFileError};
 pub use symlinks::{SymlinkCreation, SymlinkRemoval};
 
-/// A filesystem object identifier obtained from an open handle.
+/// A filesystem object identifier from a bound lookup or an open handle.
 ///
 /// On Unix this is the device and inode. On Windows it is the volume serial and
 /// file index. Use it for live reservations, since filesystems can recycle IDs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct FileIdentity {
     volume: u64,
     index: u64,
+}
+
+impl FileIdentity {
+    fn for_claim(self) -> io::Result<Self> {
+        if self.index == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "filesystem returned no usable entry identity",
+            ));
+        }
+        Ok(self)
+    }
 }
 
 /// Metadata from a payload file opened relative to the bound save directory.
@@ -94,7 +112,54 @@ pub struct SaveDirectory {
     new_root_depth: usize,
 }
 
+type ParentCheck<'a> = dyn Fn(&SaveDirectory, &Path) -> io::Result<()> + 'a;
+
 impl SaveDirectory {
+    /// Explains a generic I/O error of an operation under this directory. A volume that is
+    /// force-unmounted or unplugged makes reads of open files fail with a plain `EIO`, which
+    /// also means "bad sector". If the bound directory itself can no longer be inspected,
+    /// the volume is gone: that error (e.g. `EBADF`, `ENXIO`) is returned instead, so the
+    /// caller can tell a lost save location from a damaged file. Other errors are returned
+    /// unchanged. Call on a disk worker.
+    #[must_use]
+    pub fn explain_io_error(&self, error: io::Error) -> io::Error {
+        #[cfg(unix)]
+        const EIO: i32 = 5;
+        #[cfg(not(unix))]
+        const EIO: i32 = -1;
+        if error.raw_os_error() == Some(EIO)
+            && let Err(root) = self.handle.metadata()
+        {
+            return root;
+        }
+        error
+    }
+
+    /// Volume identity captured from this directory handle at bind time.
+    ///
+    /// This is the Unix device number or the Windows volume serial.
+    #[must_use]
+    pub fn volume_id(&self) -> u64 {
+        self.identity.volume
+    }
+
+    /// Finds the highest ancestor on this open directory's Unix device.
+    /// Call on a blocking worker.
+    ///
+    /// # Errors
+    /// Returns an error if the path no longer names this directory or an ancestor cannot be read.
+    #[cfg(unix)]
+    pub fn mount_root(&self, path: &Path) -> io::Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+
+        let resolved = path.canonicalize()?;
+        let mount = root::mount_root(&resolved, self.volume_id(), |path| {
+            std::fs::metadata(path).map(|metadata| metadata.dev())
+        })?;
+        root::verify_directory(&resolved, &resolved, &self.handle)?;
+        Ok(mount.to_path_buf())
+    }
+
     /// Whether both handles are bound to the same directory (however its path is spelled).
     #[must_use]
     pub fn same_directory(&self, other: &Self) -> bool {
@@ -119,30 +184,70 @@ impl SaveDirectory {
     /// Returns an error for an escaped path, a symlink or reparse point in the
     /// confined chain, or a filesystem failure.
     pub fn open_within(path: &Path, allowed_root: Option<&Path>, create: bool) -> io::Result<Self> {
+        Self::open_within_inner(path, allowed_root, create, None)
+    }
+
+    /// Like [Self::open_within], with a check on the bound parent before mkdir.
+    ///
+    /// # Errors
+    /// Returns any open or validation error.
+    pub fn open_within_checking_parent(
+        path: &Path,
+        allowed_root: Option<&Path>,
+        create: bool,
+        check_parent: impl Fn(&Self, &Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::open_within_inner(path, allowed_root, create, Some(&check_parent))
+    }
+
+    fn open_within_inner(
+        path: &Path,
+        allowed_root: Option<&Path>,
+        create: bool,
+        check_parent: Option<&ParentCheck<'_>>,
+    ) -> io::Result<Self> {
         let path = if path.as_os_str().is_empty() {
             Path::new(".")
         } else {
             path
         };
         let path = std::path::absolute(path.components().collect::<PathBuf>())?;
-        let (handle, new_root_depth) = match allowed_root {
-            Some(allowed) => root::open_confined(&path, allowed, create)?,
-            None => root::open_local(&path, create)?,
+        let check = |path: &Path, handle: &File| {
+            if let Some(check_parent) = check_parent {
+                check_parent(
+                    &Self::from_handle(handle.try_clone()?, path, None, 0)?,
+                    path,
+                )?;
+            }
+            Ok(())
         };
+        let (handle, new_root_depth) = match allowed_root {
+            Some(allowed) => root::open_confined(&path, allowed, create, &check)?,
+            None => root::open_local_checking_parent(&path, create, &check)?,
+        };
+        Self::from_handle(handle, &path, allowed_root, new_root_depth)
+    }
+
+    fn from_handle(
+        handle: File,
+        path: &Path,
+        allowed_root: Option<&Path>,
+        new_root_depth: usize,
+    ) -> io::Result<Self> {
         let identity = platform::directory_identity(&handle)?;
         // Windows has no per-process descriptor limit to save, so handles stay per bind.
         #[cfg(unix)]
-        let handle = shared::root_handle(handle, identity, &path);
+        let handle = shared::root_handle(handle, identity, path);
         #[cfg(not(unix))]
         let handle = Arc::new(handle);
         #[cfg(windows)]
-        let sparse_fs = platform::sparse_files_supported(&path);
+        let sparse_fs = platform::sparse_files_supported(path);
         Ok(Self {
             handle,
             identity,
-            confined_path: allowed_root.map(|_| path.clone()),
+            confined_path: allowed_root.map(|_| path.to_path_buf()),
             #[cfg(windows)]
-            path,
+            path: path.to_path_buf(),
             #[cfg(windows)]
             sparse_fs,
             new_root_depth,
@@ -171,11 +276,10 @@ impl SaveDirectory {
         )
     }
 
-    fn existing_parent(&self, path: &Path) -> io::Result<(Option<File>, usize)> {
-        let parents = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fn existing_directory(&self, relative: &Path) -> io::Result<(Option<File>, usize)> {
         let mut directory = None;
         let mut depth = 0;
-        for component in parents.components() {
+        for component in relative.components() {
             let parent = directory.as_ref().unwrap_or(self.handle.as_ref());
             match platform::open_dir(parent, component.as_os_str()) {
                 Ok(child) => directory = Some(child),
@@ -188,7 +292,8 @@ impl SaveDirectory {
     }
 
     fn prepare_entry(&self, path: &Path, payload: bool) -> io::Result<OutputPathKey> {
-        let (parent, depth) = self.existing_parent(path)?;
+        let relative = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let (parent, depth) = self.existing_directory(relative)?;
         let parent = parent.as_ref().unwrap_or(self.handle.as_ref());
         let components: Vec<_> = path
             .components()
@@ -370,7 +475,25 @@ pub struct PreparedLayout {
     creation: Mutex<CreationState>,
 }
 
-type CreatedDirectories = BTreeMap<PathBuf, FileIdentity>;
+type CreatedDirectories = BTreeMap<PathBuf, CreatedDirectory>;
+
+#[derive(Debug, Clone, Copy)]
+struct CreatedDirectory {
+    identity: FileIdentity,
+    created: Option<SystemTime>,
+}
+
+impl CreatedDirectory {
+    fn of(directory: &File) -> io::Result<Self> {
+        Ok(Self {
+            identity: platform::directory_identity(directory)?,
+            created: directory
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.created().ok()),
+        })
+    }
+}
 
 #[derive(Debug, Default)]
 struct CreationState {

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use nt_api::TorrentId;
+use nt_api::command::CommandError;
 use nt_api::snapshot::Snapshot;
-use nt_engine::TorrentDetail;
 
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
@@ -69,11 +69,11 @@ impl Cache {
     }
 
     /// Fill missing entries and refresh just the file count after magnet metadata arrives.
-    pub async fn refresh<F: Future<Output = Option<TorrentDetail>>>(
+    pub async fn refresh<F: Future<Output = Result<Option<usize>, CommandError>>>(
         &mut self,
         snapshot: &Snapshot,
         is_pending: impl Fn(TorrentId) -> bool,
-        mut detail: impl FnMut(TorrentId) -> F,
+        mut file_count: impl FnMut(TorrentId) -> F,
     ) {
         self.refresh_count += 1;
         tracing::trace!(refresh_count = self.refresh_count, "RPC cache refreshes");
@@ -90,15 +90,14 @@ impl Cache {
             if let Some(entry) = self.entries.get_mut(&id) {
                 if entry.files.is_none()
                     && torrent.row.pieces_total != 0
-                    && let Some(detail) = detail(id).await
-                    && detail.has_metadata
+                    && let Ok(count) = file_count(id).await
                 {
-                    entry.files = Some(detail.files.len());
+                    entry.files = count;
                 }
                 unresolved |= entry.files.is_none();
-            } else if let Some(detail) = detail(id).await {
-                unresolved |= !detail.has_metadata;
-                self.insert(&detail);
+            } else if let Ok(count) = file_count(id).await {
+                unresolved |= count.is_none();
+                self.insert(id, count);
             } else {
                 unresolved = true;
             }
@@ -106,16 +105,16 @@ impl Cache {
         self.warmed_version = (!unresolved).then_some(snapshot.version);
     }
 
-    pub fn insert(&mut self, detail: &TorrentDetail) {
-        if !detail.has_metadata {
+    pub fn insert(&mut self, id: TorrentId, files: Option<usize>) {
+        if files.is_none() {
             self.warmed_version = None;
         }
         self.entries.insert(
-            detail.id,
+            id,
             Entry {
                 download: None,
                 upload: None,
-                files: detail.has_metadata.then_some(detail.files.len()),
+                files,
             },
         );
     }

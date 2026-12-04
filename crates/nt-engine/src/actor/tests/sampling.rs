@@ -53,6 +53,182 @@ fn assert_matches_full_rebuild(actor: &Actor) {
 }
 
 #[tokio::test]
+async fn torrent_rate_history_is_opt_in_and_dropped_on_removal() {
+    use nt_api::snapshot::{RateHistory, RateSample};
+
+    let work = tempfile::tempdir().unwrap();
+    let mut actor = offline_actor(work.path().join("state")).await;
+    let (active, _) = add_seeding(&mut actor, work.path(), 121).await;
+    let (idle, _) = add_seeding(&mut actor, &work.path().join("idle"), 122).await;
+    let i = actor.find(active).unwrap();
+    let mut stats = actor.entries[i].handle.as_ref().unwrap().stats();
+    stats.queued = false;
+    stats.download_rate = 123 * 1024;
+    stats.upload_rate = 456 * 1024;
+    actor.entries[i].apply_stats(stats, &mut actor.alerts);
+    actor.publish();
+    let publication = snapshot(&actor);
+    actor.sample_rate_history(1);
+    assert!(Arc::ptr_eq(&publication, &snapshot(&actor)));
+
+    let include = nt_api::command::DetailParts {
+        rate_history: true,
+        ..Default::default()
+    };
+    let active_history = actor.torrent_detail(active, include, 0).await.unwrap().0;
+    let history = active_history.rate_history.unwrap();
+    assert_eq!(
+        history.one_second,
+        [RateSample {
+            download: 123 * 1024,
+            upload: 456 * 1024,
+        }]
+    );
+    assert_eq!(
+        actor.entries[actor.find(idle).unwrap()]
+            .rate_history
+            .snapshot(),
+        RateHistory::default()
+    );
+    assert_eq!(
+        actor
+            .torrent_detail(active, Default::default(), 0)
+            .await
+            .unwrap()
+            .0
+            .rate_history,
+        None
+    );
+    assert_eq!(actor.rate_history.snapshot(), history);
+
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    actor.removal_gate = Some(Arc::clone(&gate));
+    actor.publish_removal(i, None).await.unwrap();
+    assert!(actor.find(active).is_none());
+    assert!(actor.torrent_detail(active, include, 0).await.is_err());
+    assert_eq!(actor.removing.len(), 1);
+    actor.sample_rate_history(2);
+    assert_eq!(
+        actor.rate_history.snapshot().one_second,
+        [
+            RateSample {
+                download: 123 * 1024,
+                upload: 456 * 1024,
+            },
+            RateSample::default()
+        ]
+    );
+    gate.add_permits(1);
+    settle_removals(&mut actor).await;
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn torrent_settings_batches_selected_torrents_without_publishing() {
+    let work = tempfile::tempdir().unwrap();
+    let mut actor = offline_actor(work.path().join("state")).await;
+    let (active, _) = add_seeding(&mut actor, work.path(), 124).await;
+    let (paused, _) = add_seeding(&mut actor, &work.path().join("paused"), 125).await;
+    actor.command(Command::Pause { id: paused }).await.unwrap();
+    let limits = Limits {
+        download: Some(0),
+        upload: Some(52_000),
+    };
+    actor
+        .command(Command::SetLimits {
+            scope: LimitScope::Torrent { id: paused },
+            limits,
+        })
+        .await
+        .unwrap();
+    actor
+        .command(Command::SetSeedingGoals {
+            id: active,
+            goals: SeedingGoals {
+                ratio_milli: Some(1500),
+                ..SeedingGoals::default()
+            },
+        })
+        .await
+        .unwrap();
+    actor.publish();
+    let before = snapshot(&actor);
+
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle(Msg::TorrentSettings(
+            Box::new([paused, active, active, TorrentId(u64::MAX)]),
+            reply,
+        ))
+        .await;
+    let result = result.await.unwrap();
+    assert_eq!(
+        result.peer_limit_per_torrent,
+        SessionConfig::default().max_peers_per_torrent
+    );
+    assert_eq!(result.torrents.len(), 2);
+    assert_eq!(result.torrents[&paused].limits, limits);
+    assert_eq!(result.torrents[&active].limits, Limits::default());
+    assert_eq!(
+        result.torrents[&active].seeding_goals.ratio_milli,
+        Some(1500)
+    );
+    assert_eq!(
+        result.torrents[&paused].seeding_goals.source,
+        SeedingGoalsSource::Inherited
+    );
+    assert!(Arc::ptr_eq(&before, &snapshot(&actor)));
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn session_rate_history_reads_skip_snapshot_publication() {
+    let work = tempfile::tempdir().unwrap();
+    let mut actor = offline_actor(work.path().join("state")).await;
+    let (id, _) = add_seeding(&mut actor, work.path(), 123).await;
+    actor.publish();
+    let i = actor.find(id).unwrap();
+    actor.entries[i].cached_row = None;
+    actor.rate_history.record(1, 4_096, 8_192);
+    let expected = actor.rate_history.snapshot();
+    let before = snapshot(&actor);
+
+    let (tx, mut rx) = mpsc::channel::<QueuedMsg>(1);
+    let (_stop_on_drop, _) = oneshot::channel();
+    let (_stopped, stopped) = tokio::sync::watch::channel(());
+    let engine = crate::Engine {
+        _stop_on_drop,
+        stopped,
+        tx,
+        mailbox_payload: Arc::new(tokio::sync::Semaphore::new(crate::MAILBOX_PAYLOAD_BYTES)),
+        shared: Arc::clone(&actor.shared),
+        state_dir: actor.state_dir.clone(),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    // Drive messages through the real dispatch without a racing sampling tick.
+    let task = tokio::spawn(async move {
+        let mut row_rebuilds = [false; 2];
+        for rebuilt in &mut row_rebuilds {
+            let queued = rx.recv().await.unwrap();
+            actor.handle(queued.msg).await;
+            *rebuilt = actor.entries[i].cached_row.is_some();
+        }
+        actor.stop().await;
+        row_rebuilds
+    });
+    assert_eq!(engine.session_rate_history().await.unwrap(), expected);
+    assert_eq!(
+        engine
+            .command(Command::GetSessionRateHistory)
+            .await
+            .unwrap(),
+        CommandOutcome::RateHistory(expected)
+    );
+    assert_eq!(task.await.unwrap(), [false; 2]);
+    assert!(Arc::ptr_eq(&before, &engine.snapshot()));
+}
+
+#[tokio::test]
 async fn idle_tick_retains_the_arc_but_a_session_only_change_publishes() {
     let work = tempfile::tempdir().unwrap();
     let mut actor = offline_actor(work.path().join("state")).await;
@@ -151,6 +327,8 @@ async fn command_reply_observes_the_effect_and_no_op_commands_keep_the_arc() {
             save_path: work.path().join("downloads"),
             paused: true,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -169,7 +347,7 @@ async fn command_reply_observes_the_effect_and_no_op_commands_keep_the_arc() {
     };
     let send = async |cmd| {
         let (reply, result) = oneshot::channel();
-        tx.send(Msg::Command(cmd, reply)).await.unwrap();
+        tx.send(Msg::Command(cmd, reply).into()).await.unwrap();
         result.await.unwrap()
     };
 
@@ -209,7 +387,7 @@ async fn recheck_publishes_the_session_observation_before_replying() {
 }
 
 #[tokio::test]
-async fn durable_edge_and_minute_rollover_use_the_full_observation() {
+async fn durable_edge_and_clock_only_heartbeats_keep_the_cached_row() {
     let work = tempfile::tempdir().unwrap();
     let mut actor = offline_actor(work.path().join("state")).await;
     let (id, _) = add_seeding(&mut actor, work.path(), 68).await;
@@ -217,6 +395,8 @@ async fn durable_edge_and_minute_rollover_use_the_full_observation() {
     stats.queued = false;
     stats.durable = false;
     stats.seeding_secs = 58;
+    stats.seeding_clock.elapsed = Duration::from_secs(57);
+    stats.seeding_clock.started_at = Some(tokio::time::Instant::now().into_std());
     stats.downloaded = 28;
     stats.uploaded = 40;
     stats.upload_rate = 13;
@@ -231,6 +411,7 @@ async fn durable_edge_and_minute_rollover_use_the_full_observation() {
         })
     );
     let old = snapshot(&actor);
+    let rebuilds = actor.sampling.rows_rebuilt;
 
     stats.durable = true;
     stats.seeding_secs = 59;
@@ -240,24 +421,30 @@ async fn durable_edge_and_minute_rollover_use_the_full_observation() {
     }
     assert_eq!(actor.alerts.pop(), Some(Alert::TorrentFinished { id }));
     assert_eq!(actor.alerts.pop(), None);
-    assert_eq!(actor.sampling.rows_rebuilt, 1);
-    assert_eq!(snapshot(&actor).torrents, old.torrents);
+    assert_eq!(actor.sampling.rows_rebuilt, rebuilds);
+    assert_eq!(snapshot(&actor).torrents[&id].row.seeding_secs, 57);
     assert_eq!(actor.entries[0].last.as_ref().unwrap().seeding_secs, 59);
 
     // Settle the effect of draining alerts before isolating the lifetime change.
     actor.publish();
     let before_rollover = snapshot(&actor);
-    stats.seeding_secs = 60;
+    for secs in [60, 61, 70] {
+        stats.seeding_secs = secs;
+        stats.active_secs = secs;
+        actor.entries[0].apply_stats(stats.clone(), &mut actor.alerts);
+        actor.publish();
+        assert_eq!(actor.sampling.rows_rebuilt, rebuilds);
+        assert!(Arc::ptr_eq(&before_rollover, &snapshot(&actor)));
+        assert_eq!(actor.entries[0].last.as_ref().unwrap().seeding_secs, secs);
+    }
+
+    stats.state = nt_session::TorrentState::Paused;
+    stats.seeding_clock.elapsed = Duration::from_secs(71);
+    stats.seeding_clock.started_at = None;
     actor.entries[0].apply_stats(stats, &mut actor.alerts);
     actor.publish();
-    let after_rollover = snapshot(&actor);
-    assert_eq!(actor.sampling.rows_rebuilt, 2);
-    assert_eq!(after_rollover.version, before_rollover.version + 1);
-    assert_eq!(after_rollover.session, before_rollover.session);
-    assert_eq!(after_rollover.torrents[&id].row.seeding_secs, 60);
-    assert_eq!(old.torrents[&id].row.seeding_secs, 0);
-    actor.publish();
-    assert!(Arc::ptr_eq(&after_rollover, &snapshot(&actor)));
+    assert_eq!(snapshot(&actor).torrents[&id].row.seeding_secs, 71);
+    assert_eq!(old.torrents[&id].row.seeding_secs, 57);
     assert_matches_full_rebuild(&actor);
     actor.stop().await;
 }
@@ -272,12 +459,14 @@ async fn eta_change_publishes_even_when_session_rates_are_constant() {
     stats.queued = false;
     stats.total_bytes = 1000;
     stats.verified_bytes = 500;
+    stats.wanted_bytes = 800;
+    stats.wanted_verified_bytes = 300;
     stats.download_rate = 50;
     actor.entries[0].apply_stats(stats.clone(), &mut actor.alerts);
     actor.publish();
     let before = snapshot(&actor);
 
-    stats.verified_bytes = 550;
+    stats.wanted_verified_bytes = 350;
     actor.entries[0].apply_stats(stats, &mut actor.alerts);
     actor.publish();
     let after = snapshot(&actor);
@@ -296,9 +485,17 @@ async fn queue_reorder_invalidates_the_other_cached_row_without_sampling_stats()
     let mut actor = offline_actor(work.path().join("state")).await;
     let a = add_empty(&mut actor, work.path(), 71).await;
     let b = add_empty(&mut actor, work.path(), 72).await;
-    wait_rows(&mut actor, [a, b], "both queue positions", |a, b| {
-        a.queue_position == Some(0) && b.queue_position == Some(1)
-    })
+    wait_rows(
+        &mut actor,
+        [a, b],
+        "both downloads started in order",
+        |a, b| {
+            a.state == TorrentState::Downloading
+                && b.state == TorrentState::Downloading
+                && a.queue_position == Some(0)
+                && b.queue_position == Some(1)
+        },
+    )
     .await;
     let old = snapshot(&actor);
     let cloned = actor.sampling.stats_cloned;
@@ -378,6 +575,8 @@ async fn acquired_magnet_metadata_updates_the_cached_row() {
             save_path: src,
             paused: true,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -430,6 +629,8 @@ async fn real_tick_retries_a_failed_list_write_without_stats_updates() {
             save_path: work.path().join("downloads"),
             paused: true,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -452,7 +653,7 @@ async fn real_tick_retries_a_failed_list_write_without_stats_updates() {
     fs::remove_dir(&list).unwrap();
     wait_for_tick(|| list.is_file()).await;
     let (reply, detail) = oneshot::channel();
-    tx.send(Msg::Detail(id, false, reply)).await.unwrap();
+    tx.send(Msg::Detail(id, false, reply).into()).await.unwrap();
     assert!(detail.await.unwrap().is_some());
     assert!(Arc::ptr_eq(&before_retry, &shared.snapshot()));
     assert_eq!(load_state(&state).unwrap().torrents[0].id, id);
@@ -469,11 +670,20 @@ async fn goal_pause_sampled_by_move_completion_is_saved_by_the_real_tick() {
     let dst = work.path().join("dst");
     let (tx, rx) = oneshot::channel();
     actor.begin_move(id, dst.clone(), None, tx).await;
+    let prepared = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(prepared.stage, MoveStage::Prepared(_)));
+    actor.on_move_done(prepared).await;
     let done = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(done.result.is_ok());
+    assert!(matches!(
+        done.stage,
+        MoveStage::Finished { result: Ok(()), .. }
+    ));
     let handle = actor.entries[0].handle.as_mut().unwrap();
     handle
         .set_seed_time_limit(Some(Duration::ZERO))

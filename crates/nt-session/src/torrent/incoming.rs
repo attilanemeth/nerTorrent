@@ -19,6 +19,7 @@ const QUEUE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(crate) struct Incoming {
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
     pub(crate) stream: Transport,
     pub(crate) addr: SocketAddr,
     pub(crate) remote: Handshake,
@@ -36,13 +37,21 @@ pub(super) struct PendingIncoming {
 
 impl Actor {
     pub(super) fn on_incoming(&mut self, peer: Incoming) {
+        self.sync_private_tracker();
         let addr = peer.addr;
-        if matches!(self.state, TorrentState::Checking | TorrentState::Error)
+        if peer.cancel.is_cancelled()
+            || matches!(self.state, TorrentState::Checking | TorrentState::Error)
             || self.user_paused
             || self.mv.is_some()
             || self.banned.contains(&BanKey::of(addr))
             || self.fd_starved(super::maintenance::now())
         {
+            return;
+        }
+        // The session checked the filter at accept time; a reload during the handshake
+        // would otherwise leave this peer connected (the reload sweep never sees it).
+        if self.shared.ip_filter.snapshot().is_blocked(addr.ip()) {
+            self.shared.ip_filter.note_blocked(1);
             return;
         }
         if self.paused {
@@ -91,14 +100,10 @@ impl Actor {
     }
 
     pub(super) fn start_pending_incoming(&mut self) {
+        self.sync_private_tracker();
         while let Some(pending) = self.pending_incoming.pop_front() {
             if pending.deadline > Instant::now() {
-                let filter = self.shared.ip_filter.snapshot();
-                if filter.is_blocked(pending.peer.addr.ip()) {
-                    self.shared.ip_filter.note_blocked(1);
-                } else {
-                    self.on_incoming(pending.peer);
-                }
+                self.on_incoming(pending.peer);
             }
         }
     }

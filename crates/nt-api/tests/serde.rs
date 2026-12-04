@@ -8,11 +8,11 @@ use nt_api::command::{
     SeedingGoals, SessionSettings, StreamingRange,
 };
 use nt_api::snapshot::{
-    FileSnapshot, PeerFlags, PeerRow, PeerSnapshot, PeerSource, PeerTransport, Progress,
-    SeedingGoalsSource, SeedingGoalsView, Snapshot, SymlinkCounts, TorrentDetail, TorrentRow,
-    TorrentSnapshot, TorrentState, TrackerSnapshot, TrackerStatus,
+    FileSnapshot, PeerFlags, PeerRow, PeerSnapshot, PeerSource, PeerTransport, PieceMap, Progress,
+    RateHistory, RateSample, SeedingGoalsSource, SeedingGoalsView, Snapshot, SymlinkCounts,
+    TorrentDetail, TorrentRow, TorrentSnapshot, TorrentState, TrackerSnapshot, TrackerStatus,
 };
-use nt_api::{FileIndex, PeerId, TorrentId};
+use nt_api::{FileIndex, PeerId, TorrentId, TrackerRevision};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 
@@ -32,6 +32,7 @@ fn commands_and_results_round_trip() {
             save_path: "downloads".into(),
             paused: true,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         },
         Command::AddTorrent {
@@ -39,6 +40,7 @@ fn commands_and_results_round_trip() {
             save_path: "downloads".into(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         },
         Command::AddMagnet {
@@ -46,6 +48,8 @@ fn commands_and_results_round_trip() {
             save_path: "downloads".into(),
             paused: true,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         },
         Command::AddMagnet {
@@ -53,6 +57,8 @@ fn commands_and_results_round_trip() {
             save_path: "downloads".into(),
             paused: false,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: vec!["tv".into(), "Ünï".into()],
         },
         Command::SetLabels {
@@ -80,6 +86,11 @@ fn commands_and_results_round_trip() {
             save_path: "new location".into(),
         },
         Command::ForceReannounce { id },
+        Command::ReplaceTrackers {
+            id,
+            tiers: vec![vec!["https://tracker.example/announce".into()]],
+            if_current: Some(TrackerRevision(u64::MAX)),
+        },
     ] {
         round_trip(&command);
     }
@@ -104,10 +115,19 @@ fn commands_and_results_round_trip() {
     let failed: CommandResult = Err(CommandError {
         code: CommandErrorCode::Duplicate,
         message: "torrent already added".into(),
+        existing_id: Some(id),
     });
     round_trip(&added);
     round_trip(&accepted);
     round_trip(&failed);
+    assert_eq!(
+        serde_json::from_value::<CommandError>(
+            json!({"code": "invalid_state", "message": "output path conflicts"})
+        )
+        .expect("error without an existing ID")
+        .existing_id,
+        None
+    );
 }
 
 #[test]
@@ -132,6 +152,8 @@ fn command_defaults_do_not_delete_data_or_start_paused() {
             save_path: "downloads".into(),
             paused: false,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }
     );
@@ -153,6 +175,7 @@ fn add_commands_round_trip_all_preallocation_modes() {
                     save_path: "downloads".into(),
                     paused: false,
                     preallocation: mode,
+                    file_priorities: Vec::new(),
                     labels: Vec::new(),
                 },
             ),
@@ -163,6 +186,8 @@ fn add_commands_round_trip_all_preallocation_modes() {
                     save_path: "downloads".into(),
                     paused: false,
                     preallocation: mode,
+                    select_files_before_download: false,
+                    file_priorities: Vec::new(),
                     labels: Vec::new(),
                 },
             ),
@@ -171,6 +196,46 @@ fn add_commands_round_trip_all_preallocation_modes() {
             let wire = serde_json::to_value(&command).expect("valid JSON");
             assert_eq!(wire[name].get("preallocation"), mode.map(|_| &field));
         }
+    }
+}
+
+#[test]
+fn add_commands_round_trip_sparse_file_priorities() {
+    let priorities = vec![
+        (FileIndex(3), FilePriority::Skip),
+        (FileIndex(0), FilePriority::High),
+    ];
+    for (name, command) in [
+        (
+            "add_torrent",
+            Command::AddTorrent {
+                source: MetainfoSource::Path("example.torrent".into()),
+                save_path: "downloads".into(),
+                paused: false,
+                preallocation: None,
+                file_priorities: priorities.clone(),
+                labels: Vec::new(),
+            },
+        ),
+        (
+            "add_magnet",
+            Command::AddMagnet {
+                uri: "magnet:?".into(),
+                save_path: "downloads".into(),
+                paused: false,
+                preallocation: None,
+                select_files_before_download: false,
+                file_priorities: priorities,
+                labels: Vec::new(),
+            },
+        ),
+    ] {
+        round_trip(&command);
+        let wire = serde_json::to_value(&command).expect("valid JSON");
+        assert_eq!(
+            wire[name]["file_priorities"],
+            json!([["3", "skip"], ["0", "high"]])
+        );
     }
 }
 
@@ -256,11 +321,18 @@ fn seeding_goals_and_session_settings_round_trip() {
             ratio_milli: Some(0),
             seed_time_secs: None,
             action_on_reach: SeedingGoalAction::Pause,
+            ..SeedingGoals::default()
         },
         SeedingGoals {
             ratio_milli: Some(u32::MAX),
             seed_time_secs: Some(u64::MAX),
             action_on_reach: SeedingGoalAction::Pause,
+            ..SeedingGoals::default()
+        },
+        SeedingGoals {
+            seed_time_secs: Some(60),
+            inherit_ratio: true,
+            ..SeedingGoals::default()
         },
     ] {
         round_trip(&Command::SetSeedingGoals { id, goals });
@@ -271,6 +343,8 @@ fn seeding_goals_and_session_settings_round_trip() {
                 active_checking: Some(1),
                 active_limit: Some(u32::MAX),
                 seeding_goals: Some(goals),
+                announce_to_all_tiers: Some(false),
+                announce_to_all_trackers: Some(true),
             },
         });
     }
@@ -304,11 +378,19 @@ fn detail_commands_round_trip() {
         peers: true,
         trackers: false,
         files: true,
+        pieces: false,
+        rate_history: false,
     };
     round_trip(&include);
     round_trip(&DetailParts::default());
     let request = Command::GetTorrentDetail { id, include };
     round_trip(&request);
+    round_trip(&Command::GetSessionRateHistory);
+    round_trip(&DetailParts {
+        pieces: true,
+        rate_history: true,
+        ..Default::default()
+    });
     assert_eq!(
         serde_json::from_value::<Command>(json!({
             "get_torrent_detail": {"id": u64::MAX.to_string(), "include": {"peers": true, "files": true}}
@@ -445,8 +527,32 @@ fn detail_rows_and_result_round_trip() {
         peers,
         trackers,
         files,
+        pieces: Some(PieceMap {
+            piece_count: 5,
+            packed: vec![0b1110_0100, 0b0000_0010],
+        }),
+        rate_history: Some(RateHistory {
+            sampled_through: 10,
+            one_second: vec![RateSample {
+                download: 30,
+                upload: 70,
+            }],
+            ten_seconds: vec![RateSample {
+                download: 3,
+                upload: 7,
+            }],
+        }),
     };
     round_trip(&detail);
+    let json = serde_json::to_value(&detail).unwrap();
+    assert_eq!(json["pieces"], json!({"piece_count": 5, "packed": "5AI="}));
+    assert_eq!(
+        json["rate_history"]["ten_seconds"],
+        json!([{"download": 3, "upload": 7}])
+    );
+    round_trip(&CommandOutcome::RateHistory(
+        detail.rate_history.clone().unwrap(),
+    ));
     let result: CommandResult = Ok(CommandOutcome::TorrentDetail(detail));
     round_trip(&result);
     assert_eq!(
@@ -461,16 +567,72 @@ fn detail_rows_and_result_round_trip() {
         peers: vec![],
         trackers: vec![],
         files: vec![],
+        pieces: None,
+        rate_history: None,
     };
     assert_eq!(
         serde_json::from_value::<TorrentDetail>(json!({"id": "0"})).unwrap(),
         empty
     );
     round_trip(&empty);
+    let empty_json = serde_json::to_value(&empty).unwrap();
+    assert!(empty_json.get("pieces").is_none());
+    assert!(empty_json.get("rate_history").is_none());
     assert_eq!(
         serde_json::from_value::<TorrentDetail>(json!({"id": "0", "peers": []})).unwrap(),
         empty
     );
+}
+
+#[test]
+fn piece_map_rejects_malformed_packing() {
+    for (count, packed) in [
+        (1, ""),
+        (5, "AA=="),
+        (1, "AAA="),
+        (0, "AA=="),
+        (1, "AA"),
+        (1, "BA=="),
+        (u32::MAX, ""),
+    ] {
+        let json = json!({"piece_count": count, "packed": packed});
+        assert!(
+            serde_json::from_value::<PieceMap>(json.clone()).is_err(),
+            "{json}"
+        );
+    }
+
+    round_trip(&PieceMap {
+        piece_count: 0,
+        packed: vec![],
+    });
+    round_trip(&PieceMap {
+        piece_count: 1,
+        packed: vec![3],
+    });
+}
+
+#[test]
+fn piece_map_enforces_the_packed_size_limit() {
+    const MAX_BYTES: usize = 512 * 1024;
+    const MAX_PIECES: u32 = 2_097_152;
+
+    round_trip(&PieceMap {
+        piece_count: MAX_PIECES,
+        packed: vec![0; MAX_BYTES],
+    });
+    for (count, len) in [
+        (MAX_PIECES + 1, MAX_BYTES + 1),
+        (MAX_PIECES, MAX_BYTES + 1),
+        (1, MAX_BYTES + 2),
+    ] {
+        let json = serde_json::to_value(PieceMap {
+            piece_count: count,
+            packed: vec![0; len],
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<PieceMap>(json).is_err());
+    }
 }
 
 #[test]
@@ -609,6 +771,7 @@ fn legacy_snapshot_defaults_torrent_controls() {
     .unwrap();
     let row = &snapshot.torrents[&TorrentId(42)].row;
     assert!(!row.auto_managed);
+    assert!(!row.awaiting_file_selection);
     assert!(!row.sequential);
     assert_eq!(row.queue_position, None);
     assert!(row.info_hash.is_empty());
@@ -670,6 +833,8 @@ fn labels_are_omitted_when_empty_and_default_when_absent() {
         save_path: "downloads".into(),
         paused: false,
         preallocation: None,
+        select_files_before_download: false,
+        file_priorities: Vec::new(),
         labels: Vec::new(),
     };
     let wire = serde_json::to_value(&add).unwrap();
@@ -693,4 +858,34 @@ fn labels_are_omitted_when_empty_and_default_when_absent() {
             labels: vec!["x".into()]
         }
     );
+}
+
+#[test]
+fn held_magnet_selection_commands_round_trip() {
+    let id = TorrentId(7);
+    let add = Command::AddMagnet {
+        uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000001".into(),
+        save_path: "downloads".into(),
+        paused: true,
+        preallocation: None,
+        select_files_before_download: true,
+        file_priorities: Vec::new(),
+        labels: Vec::new(),
+    };
+    round_trip(&add);
+    assert_eq!(
+        serde_json::to_value(add).unwrap()["add_magnet"]["select_files_before_download"],
+        true
+    );
+    let confirm = Command::ConfirmFileSelection {
+        id,
+        files: vec![(FileIndex(2), FilePriority::Skip)],
+        paused: false,
+    };
+    round_trip(&confirm);
+    assert_eq!(
+        serde_json::to_value(confirm).unwrap(),
+        json!({"confirm_file_selection": {"id": "7", "files": [["2", "skip"]], "paused": false}})
+    );
+    round_trip(&Command::CancelFileSelection { id });
 }

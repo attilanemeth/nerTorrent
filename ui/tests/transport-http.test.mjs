@@ -71,6 +71,34 @@ test('invoke posts JSON with the CSRF header and same-origin credentials', async
   assert.equal(e.calls[2].init.body, '{}');
 });
 
+test('preview uploads the original blob and add submits sparse priorities in JSON', async () => {
+  const info = { name: 'Pack', total_size: 1, files: [{ index: '2', path: ['Pack', 'text'], size: 1 }] };
+  const e = env((url) => url === '/api/v1/info' ? json(INFO) : json(url.endsWith('/preview') ? info : { id: '3' }));
+  const transport = await createHttpTransport(e.deps);
+  const file = new Blob(['abc']);
+  const signal = new AbortController().signal;
+  assert.deepEqual(await transport.previewTorrent(file, signal), info);
+  assert.deepEqual(e.calls[1], {
+    url: '/api/v1/torrents/preview',
+    init: { credentials: 'same-origin', method: 'POST',
+      headers: { 'Content-Type': 'application/x-bittorrent', 'X-NT-Request': '1' }, body: file, signal },
+  });
+  globalThis.FileReader = class {
+    async readAsDataURL(blob) {
+      this.result = `data:application/octet-stream;base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`;
+      this.onload();
+    }
+  };
+  try {
+    assert.deepEqual(await transport.uploadTorrent(file, { savePath: '/downloads', paused: true, filePriorities: [['2', 'skip']] }), { id: '3' });
+    assert.equal(e.calls[2].url, '/api/v1/torrents');
+    assert.equal(e.calls[2].init.headers['Content-Type'], 'application/json');
+    assert.deepEqual(JSON.parse(e.calls[2].init.body), {
+      metainfo: 'YWJj', savePath: '/downloads', paused: true, filePriorities: [['2', 'skip']],
+    });
+  } finally { delete globalThis.FileReader; }
+});
+
 test('an empty reply body is null', async () => {
   const e = env((url) => (url === '/api/v1/info' ? json(INFO) : new Response(null, { status: 204 })));
   const t = await createHttpTransport(e.deps);
@@ -142,12 +170,16 @@ test('a base mismatch closes the stream and reconnects after the backoff', async
   es.fire('snapshot', { snapshot: snap(1), status: {} });
   es.fire('changes', { changes: { base_version: 7, version: 8 }, status: {} });
   assert.equal(es.closed, true);
+  assert.equal(t.connection, 'reconnecting');
   assert.equal(got.length, 1);
   assert.equal(e.timers.length, 1);
   assert.equal(e.timers[0].ms, 1000);
   e.timers[0].fn();
   assert.equal(FakeES.all.length, 2);
+  FakeES.all[1].fire('open');
+  assert.equal(t.connection, 'reconnecting');
   FakeES.all[1].fire('snapshot', { snapshot: snap(9), status: {} });
+  assert.equal(t.connection, 'connected');
   assert.equal(got.at(-1).snapshot.version, 9);
 });
 

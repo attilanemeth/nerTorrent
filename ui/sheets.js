@@ -1,8 +1,13 @@
 // Modal sheets: add torrent, add magnet, remove, create torrent, limits, seeding goals, labels, settings.
 
-import { applyTheme, ctx, dialog, errText, invoke, listen, transport, uploadTorrent } from './api.js';
+import { formatTrackerTiers, trackerDraft } from './tracker-editor.js';
+import { addFileTree, fileCount, textButton } from './add-file-tree.js';
+import { magnetAdd } from './add-magnet.js';
+import { applyTheme, ctx, dialog, errText, invoke, listen, previewTorrent, transport, uploadTorrent } from './api.js';
+import { fileSelection } from './file-selection.js';
 import { addLabels, labelChips, planLabelEdits } from './filter.js';
 import { icon } from './icons.js';
+import { networkInterfacePicker, networkStatus } from './network-interface.js';
 import { NO_TLS_HINT, addDir, buildPayload, canEnable, draftFromState, enableHint, isDirty, parsePort, removeDir, statusOf, validate } from './remote.js';
 import { basename, dirname, fmtBytes, fmtGoals, h, seedTimeParts, toast } from './util.js';
 import { goalsFromSession, goalsToSession, loadWebSettings, pathChoices, readAppearance, rememberPath, saveAppearance } from './webprefs.js';
@@ -11,7 +16,7 @@ const root = document.getElementById('sheet-root');
 const app = document.getElementById('app');
 const stack = [];
 
-const FOCUSABLE = 'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE = ':is(button, input, select, textarea, [tabindex]):not(:disabled):not([tabindex="-1"])';
 
 export function sheetOpen() {
   return stack.length > 0;
@@ -21,25 +26,29 @@ export function sheetOpen() {
  * Opens a modal sheet. `buttons` is [{label, kind, action(ctl)}]; the last one with kind
  * 'primary' (or 'danger') is the default for Enter. Returns a controller.
  */
-export function openSheet({ title, subtitle, width = '', body, buttons, focus, onCancel, message }) {
+export function openSheet({ title, subtitle, width = '', body, buttons, focus, onCancel, onClose, message }) {
   const invoker = document.activeElement;
   const scrim = h('div', { class: 'scrim' });
   const msg = h('span', { class: 'msg' }, message ?? '');
   const foot = h('div', { class: 'sheet-foot' });
   const titleId = `sheet-title-${stack.length}`;
+  const sub = h('p', { class: 'sub', hidden: !subtitle, title: subtitle }, subtitle);
   const sheet = h('div', { class: `sheet ${width}`, role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': titleId },
-    h('h2', { id: titleId }, title), subtitle ? h('p', { class: 'sub', title: subtitle }, subtitle) : null,
+    h('h2', { id: titleId }, title), sub,
     h('div', { class: 'sheet-body' }, body), foot);
   scrim.append(sheet);
   const ctl = {
-    el: sheet, busy: false, msg,
+    el: sheet, foot, busy: false, msg,
     close() {
       const i = stack.indexOf(ctl);
-      if (i >= 0) stack.splice(i, 1);
+      if (i < 0) return;
+      stack.splice(i, 1);
+      onClose?.();
       scrim.remove();
       if (!stack.length) { app.inert = false; }
       if (invoker && document.contains(invoker) && !invoker.disabled) invoker.focus();
       else document.getElementById('viewport').focus();
+      if (!sheetOpen()) root.dispatchEvent(new Event('sheets-closed'));
     },
     setButtons(list) {
       foot.replaceChildren(msg);
@@ -55,6 +64,7 @@ export function openSheet({ title, subtitle, width = '', body, buttons, focus, o
       if (ctl.busy) return;
       if (onCancel) onCancel(ctl); else ctl.close();
     },
+    setSubtitle(t) { sub.textContent = sub.title = t; sub.hidden = !t; },
     setMessage(t) { msg.textContent = t; },
   };
   ctl.setButtons(buttons);
@@ -103,10 +113,10 @@ function folderField(initial, label = 'Save to') {
     class: 'btn', type: 'button', hidden: !ctx.caps.nativeDialogs,
     onclick: async () => {
       const p = await dialog.open({ directory: true, defaultPath: input.value || undefined, title: label });
-      if (typeof p === 'string') input.value = p;
+      if (typeof p === 'string') { input.value = p; input.dispatchEvent(new Event('change')); }
     },
   }, 'Browse…');
-  return { input, node: h('div', { class: 'fld' }, h('label', {}, label), h('div', { class: 'hrow' }, input, browse, choices)) };
+  return { input, browse, node: h('div', { class: 'fld' }, h('label', {}, label), h('div', { class: 'hrow' }, input, browse, choices)) };
 }
 
 const nameOf = (item) => (typeof item === 'string' ? item : item.name);
@@ -116,23 +126,126 @@ function checkbox(label, checked = false) {
   return { input, node: h('label', { class: 'chk' }, input, h('span', {}, label)) };
 }
 
+async function submitTorrent(file, folder, paused, selection, infoHash) {
+  const savePath = folder.input.value;
+  const opts = { savePath, paused: paused.input.checked, filePriorities: selection?.payload() };
+  if (typeof file === 'string') await invoke('add_torrent_file', { path: file, ...opts, previewInfoHash: infoHash });
+  else { await uploadTorrent(file, opts); rememberPath(savePath); }
+}
+
+function trackDiskSpace(folder, getTree) {
+  if (!ctx.caps.nativeDialogs) return () => {};
+  let generation = 0;
+  async function refresh() {
+    const tree = getTree();
+    if (!tree) return;
+    const request = ++generation;
+    tree.setFreeSpace(null);
+    try {
+      const bytes = await invoke('download_disk_space', { path: folder.input.value });
+      if (request === generation) tree.setFreeSpace(bytes);
+    } catch { /* The free-space display is optional. */ }
+  }
+  folder.input.addEventListener('change', refresh);
+  return refresh;
+}
+
+function addSingleTorrentSheet(file, onAdded) {
+  const name = basename(nameOf(file));
+  const folder = folderField(ctx.settings.download_dir);
+  const paused = checkbox('Start paused', ctx.settings.start_paused);
+  const preview = h('div');
+  const error = h('div', { class: 'err-text add-error', role: 'alert' });
+  let selection, tree, infoHash;
+  let request;
+  let closed = false;
+  const refreshDiskSpace = trackDiskSpace(folder, () => tree);
+
+  function cancel(ctl) {
+    closed = true;
+    request?.abort();
+    ctl.close();
+  }
+
+  const ctl = openSheet({
+    title: 'Add Torrent', subtitle: name, width: 'w620',
+    body: [preview, folder.node, paused.node, error],
+    onCancel: cancel,
+    buttons: [
+      { label: 'Cancel', action: (c) => c.cancel() },
+      { label: 'Add', kind: 'primary', disabled: true, action: submit },
+    ],
+  });
+  const cancelButton = ctl.foot.querySelector('.btn');
+
+  function updateAdd() {
+    ctl.defaultBtn.disabled = ctl.busy || !selection?.canAdd;
+  }
+
+  async function submit() {
+    if (ctl.busy || !selection?.canAdd) return;
+    ctl.busy = true;
+    folder.input.disabled = folder.browse.disabled = paused.input.disabled = cancelButton.disabled = true;
+    error.textContent = '';
+    tree.setBusy(true);
+    updateAdd();
+    try {
+      await submitTorrent(file, folder, paused, selection, infoHash);
+    } catch (e) {
+      error.textContent = errText(e);
+      ctl.busy = false;
+      folder.input.disabled = folder.browse.disabled = paused.input.disabled = cancelButton.disabled = false;
+      tree.setBusy(false);
+      updateAdd();
+      ctl.defaultBtn.focus();
+      return;
+    }
+    ctl.close();
+    onAdded?.();
+  }
+
+  async function load() {
+    error.textContent = '';
+    request = new AbortController();
+    preview.replaceChildren(h('div', { class: 'add-preview-status', role: 'status' },
+      h('span', { class: 'add-spinner', 'aria-hidden': 'true' }), 'Reading file list…'));
+    try {
+      const { files, total_size, info_hash } = await previewTorrent(file, request.signal);
+      if (closed) return;
+      infoHash = info_hash;
+      selection = fileSelection(files);
+      tree = addFileTree(selection, updateAdd);
+      ctl.setSubtitle(`${name} · ${fileCount(files.length)} · ${fmtBytes(total_size)}`);
+      preview.replaceChildren(tree.node);
+      refreshDiskSpace();
+      updateAdd();
+    } catch (e) {
+      if (closed) return;
+      error.textContent = errText(e);
+      preview.replaceChildren(textButton('Retry', load));
+    }
+  }
+  void load();
+}
+
 /**
  * Add one or more .torrent files. An item is a local path (desktop: the engine reads it) or a
  * File (browser: it is uploaded).
  */
 export function addFilesSheet(initialPaths, onAdded) {
+  if (initialPaths.length === 1) return addSingleTorrentSheet(initialPaths[0], onAdded);
   let paths = [...initialPaths];
   const folder = folderField(ctx.settings.download_dir);
   const paused = checkbox('Start paused', ctx.settings.start_paused);
   const list = h('ul', { class: 'list' });
-  const error = h('div', { class: 'err-text', role: 'alert', hidden: true });
+  const error = h('div', { class: 'err-text add-errors', role: 'alert', hidden: true });
   const renderList = () => {
     list.replaceChildren(...paths.slice(0, 4).map((p) => h('li', { title: nameOf(p) }, basename(nameOf(p)))),
       paths.length > 4 ? h('li', {}, `and ${paths.length - 4} more`) : null);
   };
   renderList();
   const ctl = openSheet({
-    title: paths.length === 1 ? 'Add Torrent' : `Add ${paths.length} Torrents`,
+    title: `Add ${paths.length} Torrents`,
     body: [list, folder.node, paused.node, error],
     buttons: [],
     focus: '.btn.primary',
@@ -146,8 +259,7 @@ export function addFilesSheet(initialPaths, onAdded) {
         const remaining = [];
         for (const p of paths) {
           try {
-            if (typeof p === 'string') await invoke('add_torrent_file', { path: p, savePath: folder.input.value, paused: paused.input.checked });
-            else { await uploadTorrent(p, { savePath: folder.input.value, paused: paused.input.checked }); rememberPath(folder.input.value); }
+            await submitTorrent(p, folder, paused);
           } catch (e) { failures.push(`${basename(nameOf(p))}: ${errText(e)}`); remaining.push(p); }
         }
         onAdded?.();
@@ -156,44 +268,210 @@ export function addFilesSheet(initialPaths, onAdded) {
         renderList();
         error.hidden = false;
         error.textContent = failures.join('\n');
-        error.style.whiteSpace = 'pre-wrap';
       },
     },
   ]);
   ctl.el.querySelector('.btn.primary').focus();
 }
 
-/** Add a magnet link, optionally prefilled. */
-export function addMagnetSheet(prefill = '') {
-  const input = h('input', { class: 'field', id: 'magnet-input', value: prefill, spellcheck: false, autocomplete: 'off', placeholder: 'magnet:?xt=urn:btih:…' });
-  const error = h('div', { class: 'err-text', id: 'magnet-error', role: 'alert', hidden: true });
-  const folder = folderField(ctx.settings.download_dir);
-  const paused = checkbox('Start paused', ctx.settings.start_paused);
-  input.setAttribute('aria-describedby', 'magnet-error');
-  const ctl = openSheet({
-    title: 'Add Magnet Link',
-    body: [h('div', { class: 'fld' }, h('label', { for: 'magnet-input' }, 'Magnet link'), input, error), folder.node, paused.node],
-    buttons: [],
-    focus: input,
+/** Add a magnet link or reopen a held entry from the library. */
+export function addMagnetSheet(prefill = '', onChanged, held) {
+  const input = h('input', { class: 'field', id: 'magnet-input', value: prefill, spellcheck: false, autocomplete: 'off', placeholder: 'magnet:?xt=urn:btih:…', 'aria-describedby': 'magnet-error' });
+  const linkField = h('div', { class: 'fld', hidden: !!held }, h('label', { for: 'magnet-input' }, 'Magnet link'), input);
+  const error = h('div', { class: 'err-text add-error', id: 'magnet-error', role: 'alert' });
+  const folder = folderField(held?.save_path ?? ctx.settings.download_dir);
+  const paused = checkbox('Start paused', held ? held.state === 'paused' : ctx.settings.start_paused);
+  const flow = magnetAdd(invoke, held?.id);
+  const message = h('span');
+  const status = h('div', { class: 'add-preview-status', role: 'status' },
+    h('span', { class: 'add-spinner', 'aria-hidden': 'true' }), message);
+  const skip = textButton('Add without choosing', () => confirm(null));
+  const retry = textButton('Retry', () => {
+    flow.retry();
+    error.textContent = '';
+    render();
+    schedulePoll();
   });
-  ctl.setButtons([
-    { label: 'Cancel', action: () => ctl.close() },
-    {
-      label: 'Add', kind: 'primary',
-      action: async () => {
-        error.hidden = true; input.removeAttribute('aria-invalid');
-        try {
-          await invoke('add_magnet', { uri: input.value.trim(), savePath: folder.input.value, paused: paused.input.checked });
-          if (!ctx.caps.nativeDialogs) rememberPath(folder.input.value);
-          ctl.close();
-        } catch (e) {
-          error.textContent = errText(e); error.hidden = false;
-          input.setAttribute('aria-invalid', 'true'); input.focus();
-        }
-      },
-    },
-  ]);
-  input.select();
+  const waiting = h('div', {}, status, retry, skip);
+  const preview = h('div', { hidden: !held }, waiting);
+  let selection, tree, pollTimer;
+  let peers = 0;
+  let closed = false;
+  const refreshDiskSpace = trackDiskSpace(folder, () => tree);
+
+  const ctl = openSheet({
+    title: held ? 'Choose Files' : 'Add Magnet Link', subtitle: held?.name, width: 'w520',
+    body: [linkField, preview, folder.node, paused.node, error],
+    onCancel: cancel,
+    buttons: [
+      { label: 'Cancel', action: (c) => c.cancel() },
+      { label: 'Add', kind: 'primary', action: submit },
+    ],
+    focus: held ? skip : input,
+  });
+  const cancelButton = ctl.foot.querySelector('.btn');
+
+  function updateAdd() {
+    ctl.defaultBtn.disabled = ctl.busy || flow.phase === 'resolved' || (flow.phase !== 'input' && !selection?.canAdd);
+  }
+
+  function render() {
+    const entering = flow.phase === 'input';
+    const resolved = flow.phase === 'resolved';
+    cancelButton.textContent = resolved ? 'Close' : 'Cancel';
+    input.readOnly = !entering;
+    folder.input.disabled = folder.browse.disabled = ctl.busy || !entering;
+    cancelButton.disabled = ctl.busy;
+    paused.input.disabled = skip.disabled = retry.disabled = ctl.busy || resolved;
+    preview.hidden = entering || resolved;
+    status.hidden = ['retry', 'ready'].includes(flow.phase);
+    retry.hidden = flow.phase !== 'retry';
+    skip.hidden = flow.phase === 'adding';
+    const text = flow.phase === 'adding' ? 'Adding magnet…' : `Fetching file list from peers… ${peers} ${peers === 1 ? 'peer' : 'peers'}`;
+    if (message.textContent !== text) message.textContent = text;
+    tree?.setBusy(ctl.busy);
+    updateAdd();
+  }
+
+  function showFiles(files, name) {
+    if (!files.length) {
+      error.textContent = 'This magnet has no selectable files.';
+      return;
+    }
+    selection = fileSelection(files);
+    tree = addFileTree(selection, updateAdd);
+    ctl.el.classList.replace('w520', 'w620');
+    const { count, total } = selection.summary;
+    ctl.setSubtitle(`${name} · ${fileCount(count)} · ${fmtBytes(total)}`);
+    const focus = [skip, retry, cancelButton, input].includes(document.activeElement);
+    preview.replaceChildren(tree.node);
+    refreshDiskSpace();
+    if (focus) preview.querySelector('.field').focus();
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(pollTimer);
+    ctl.close();
+    onChanged?.();
+  }
+
+  function schedulePoll(delay = 0) {
+    clearTimeout(pollTimer);
+    if (!ctl.busy && flow.phase === 'fetching') pollTimer = setTimeout(poll, delay);
+  }
+
+  async function poll() {
+    try {
+      const result = await flow.poll();
+      if (flow.phase === 'closed') { close(); return; }
+      if (!result) return;
+      peers = result.peers;
+      if (result.files) showFiles(result.files, result.name);
+    } catch (e) {
+      error.textContent = errText(e);
+    } finally {
+      if (flow.phase !== 'closed') {
+        render();
+        schedulePoll(1000);
+      }
+    }
+  }
+
+  async function perform(action, done) {
+    if (ctl.busy) return;
+    clearTimeout(pollTimer);
+    ctl.busy = true;
+    error.textContent = '';
+    input.removeAttribute('aria-invalid');
+    try {
+      const result = action();
+      render();
+      done(await result);
+    } catch (e) {
+      error.textContent = errText(e);
+      if (flow.phase === 'input') {
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+      }
+    } finally {
+      ctl.busy = false;
+      if (flow.phase !== 'closed') {
+        render();
+        schedulePoll();
+      }
+    }
+  }
+
+  function confirm(files) {
+    return perform(() => flow.confirm({ paused: paused.input.checked, selection: files }), (confirmed) => {
+      if (!confirmed) return;
+      if (!ctx.caps.nativeDialogs) rememberPath(folder.input.value);
+      close();
+    });
+  }
+
+  function submit() {
+    if (flow.phase === 'input') return perform(() => flow.start(input.value.trim(), folder.input.value, paused.input.checked), () => {
+      onChanged?.();
+      cancelButton.focus();
+    });
+    if (selection?.canAdd) return confirm(selection);
+  }
+
+  function cancel() {
+    if (flow.phase === 'input') { ctl.close(); return; }
+    if (flow.phase === 'resolved') { close(); return; }
+    return perform(() => flow.cancel(), (cancelled) => { if (cancelled) close(); });
+  }
+
+  render();
+  if (held) schedulePoll();
+  else input.select();
+}
+
+/** Deliver desktop OS open requests in order as modal sheets become available. */
+export async function setupOpenRequests(onAdded) {
+  const pending = [];
+  let draining = false;
+  let notified = false;
+
+  function showNext() {
+    if (sheetOpen() || !pending.length) return;
+    const { kind, value } = pending[0];
+    if (kind === 'magnet') {
+      pending.shift();
+      addMagnetSheet(value, onAdded);
+      return;
+    }
+    // Files opened together (e.g. a multi-selection in the file manager) share one sheet.
+    let n = 0;
+    while (n < pending.length && pending[n].kind === 'file') n += 1;
+    const files = pending.splice(0, n).map((r) => r.value);
+    addFilesSheet(files, onAdded);
+  }
+
+  async function drain() {
+    notified = true;
+    if (draining) return;
+    draining = true;
+    try {
+      // Take one batch at a time so concurrent IPC replies cannot reorder requests.
+      while (notified) {
+        notified = false;
+        const batch = await invoke('take_pending').catch(() => []);
+        for (const request of batch) pending.push(request);
+        showNext();
+      }
+    } finally {
+      draining = false;
+    }
+  }
+
+  root.addEventListener('sheets-closed', showNext);
+  await listen('open-request', drain);
+  await drain();
 }
 
 /** Confirm removal of the given rows. */
@@ -299,6 +577,62 @@ export function labelsSheet(rows, known, onDone) {
 }
 
 const PIECE_SIZES = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+
+export function editTrackersSheet({ id, name, private: isPrivate, trackers, tracker_revision: revision }, onDone) {
+  const input = h('textarea', {
+    class: 'field tracker-editor', id: 'tracker-editor-input', rows: 10, wrap: 'off', spellcheck: false, autocapitalize: 'off',
+    'aria-describedby': 'tracker-editor-errors tracker-editor-hint tracker-editor-summary',
+  });
+  input.value = formatTrackerTiers(trackers);
+  const errors = h('div', { class: 'err-text', id: 'tracker-editor-errors', 'aria-live': 'polite' });
+  const summary = h('p', { class: 'muted', id: 'tracker-editor-summary', role: 'status' });
+  const failure = h('p', { class: 'err-text', role: 'alert', hidden: true });
+  const hint = h('div', { class: 'muted', id: 'tracker-editor-hint' },
+    'One URL per line. A blank line starts a new tier. Trackers in the same tier are tried in turn.');
+  const warning = isPrivate ? h('p', { class: 'tracker-warning' },
+    "Private torrent: peers from removed trackers are disconnected, and only the new trackers' peers are used.") : null;
+  let draft;
+  const render = () => {
+    draft = trackerDraft(id, trackers, revision, input.value);
+    errors.replaceChildren(...draft.errors.map((message) => h('div', {}, message)));
+    summary.textContent = draft.summary;
+    input.setAttribute('aria-invalid', String(draft.errors.length > 0));
+    ctl.defaultBtn.disabled = ctl.busy || !draft.payload;
+  };
+  const ctl = openSheet({
+    title: 'Edit Trackers', subtitle: name, width: 'w620', focus: input,
+    body: [h('div', { class: 'fld' }, h('label', { for: input.id }, 'Trackers'), input, errors, hint),
+      summary, warning, failure],
+    buttons: [
+      { label: 'Cancel', action: (c) => c.cancel() },
+      { label: 'Save', kind: 'primary', disabled: true, action: async (c) => {
+        if (!draft.payload || c.busy) return;
+        c.busy = true;
+        c.defaultBtn.disabled = true;
+        input.disabled = true;
+        failure.hidden = true;
+        try {
+          await invoke('replace_trackers', draft.payload);
+        } catch (error) {
+          c.busy = false;
+          input.disabled = false;
+          failure.textContent = errText(error);
+          failure.hidden = false;
+          render();
+          return;
+        }
+        c.busy = false;
+        c.close();
+        onDone?.();
+      } },
+    ],
+  });
+  input.addEventListener('input', () => {
+    failure.hidden = true;
+    render();
+  });
+  render();
+}
 
 /** Create a .torrent from a file or folder. */
 export function createSheet(onCreated) {
@@ -497,6 +831,13 @@ function goalFields(goals, onChange) {
       row(h('label', { class: 'chk' }, timeOn, h('span', {}, 'Stop after seeding for')), h('div', { class: 'gc' }, timeIn, unit)),
     ],
     value,
+    patch() {
+      const current = value();
+      return {
+        ...(ratioTouched ? { ratio_milli: current.ratio_milli } : {}),
+        ...(timeTouched ? { seed_time_secs: current.seed_time_secs } : {}),
+      };
+    },
     setOff(off) { fieldsOff = off; refresh(); },
   };
 }
@@ -565,15 +906,14 @@ export async function seedingGoalsSheet(rows, onDone) {
   const views = all.map((s) => s?.seeding_goals);
   const failed = views.some((v) => !v);
   const sources = new Set(views.map((v) => v?.source));
-  const initial = sources.size === 1 && !failed ? [...sources][0] : null; // 'inherited' | 'custom' | null
-  // Fields start from the first custom view, else from what the torrents follow now (the
-  // inherited goals, or the Settings defaults), so switching to Custom starts from real values.
-  const first = views.find((v) => v?.source === 'custom') ?? views.find(Boolean)
+  const hasOverride = (source) => ['custom', 'ratio_inherited', 'time_inherited'].includes(source);
+  const initial = sources.size === 1 && !failed ? views[0].source : null;
+  const first = views.find((v) => hasOverride(v?.source)) ?? views.find(Boolean)
     ?? { ratio_milli: defaults.ratio_milli ?? null, seed_time_secs: defaults.seed_time_secs ?? null };
   const goals = goalFields({ ratio_milli: first.ratio_milli ?? null, seed_time_secs: first.seed_time_secs ?? null, action_on_reach: first.action_on_reach });
   const sameGoals = views.every((v) => v && v.ratio_milli === views[0].ratio_milli && v.seed_time_secs === views[0].seed_time_secs && v.action_on_reach === views[0].action_on_reach);
   const radio = (value, label, extra) => {
-    const input = h('input', { type: 'radio', name: 'goals-mode', value, checked: (initial === 'inherited' ? 'default' : initial === 'custom' ? 'custom' : null) === value });
+    const input = h('input', { type: 'radio', name: 'goals-mode', value, checked: (initial === 'inherited' ? 'default' : hasOverride(initial) ? 'custom' : null) === value });
     return { input, node: h('label', { class: 'chk top' }, input, h('span', {}, label, extra ? h('small', { class: 'muted block' }, extra) : null)) };
   };
   const dflt = radio('default', 'Use the default goals', `Currently ${describeGoals(defaults)}. Follows changes in Settings.`);
@@ -583,8 +923,8 @@ export async function seedingGoalsSheet(rows, onDone) {
   const sync = () => { goals.setOff(mode() !== 'custom'); if (save) save.disabled = mode() === null; };
   for (const r of [dflt, custom]) r.input.addEventListener('change', sync);
   const mixedNote = failed ? (rows.length === 1 ? "Couldn't read the current settings" : "Couldn't read the current settings of some torrents")
-    : rows.length > 1 && initial === null ? 'These torrents use different goals. Choose one to apply to all of them.'
-    : rows.length > 1 && initial === 'custom' && !sameGoals ? 'Selected torrents have different goals; Save applies these to all.'
+    : rows.length > 1 && initial === null ? 'These torrents use different goals. Choose the default or edit a goal to apply it to all.'
+    : rows.length > 1 && hasOverride(initial) && !sameGoals ? 'Selected torrents have different goals. Edits apply to all.'
     : null;
   const ctl = openSheet({
     title: 'Seeding Goals',
@@ -601,10 +941,7 @@ export async function seedingGoalsSheet(rows, onDone) {
         const ids = rows.map((r) => r.id);
         try {
           if (mode() === 'custom') {
-            const values = goals.value();
-            const patch = initial === 'custom' && sameGoals
-              ? Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== first[key]))
-              : values;
+            const patch = goals.patch();
             if (Object.keys(patch).length) await invoke('set_seeding_goals', { ids, goals: patch });
           } else if (initial !== 'inherited') {
             await invoke('clear_seeding_goals', { ids });
@@ -670,7 +1007,7 @@ function remoteAccess() {
         const drawDirs = () => dirs.replaceChildren(...(d.allowedDirs.length
           ? d.allowedDirs.map((p) => h('li', {}, h('span', { class: 'chip-text', title: p }, p),
             h('button', { class: 'chip-x', type: 'button', 'aria-label': `Remove ${p}`, html: icon('x', 'sm'), onclick: () => { d.allowedDirs = removeDir(d.allowedDirs, p); drawDirs(); } })))
-          : [h('li', { class: 'none' }, 'None: only the download folder.')]));
+          : [h('li', { class: 'none' }, 'No folders added.')]));
         const status = h('div', { class: 'rstatus', 'aria-live': 'polite' });
         const drawStatus = () => {
           const st = statusOf(ra.state);
@@ -691,7 +1028,7 @@ function remoteAccess() {
           class: 'btn', type: 'button',
           onclick: async () => { const p = await dialog.open({ directory: true, title: 'Allowed folder' }); if (typeof p === 'string') { d.allowedDirs = addDir(d.allowedDirs, p); drawDirs(); } },
         }, 'Add folder…');
-        const folders = h('div', { class: 'prow stack' }, h('div', { class: 'l' }, 'Allowed folders', h('small', {}, 'Where the web UI may save downloads. Empty: the download folder.')),
+        const folders = h('div', { class: 'prow stack' }, h('div', { class: 'l' }, 'Allowed folders', h('small', {}, 'Where the web UI may save downloads. An empty list uses the download folder selected on this desktop.')),
           h('div', { class: 'c' }, dirs, browse));
         drawDirs(); drawStatus(); sync();
         box.replaceChildren(
@@ -711,6 +1048,64 @@ function remoteAccess() {
     },
   };
   return ra;
+}
+
+const trackerAnnounceOptions = [
+  ['announce_to_all_tiers', 'Announce to all tiers'],
+  ['announce_to_all_trackers', 'Announce to all trackers in a tier'],
+];
+
+function trackerAnnounceRows(prow, values, update) {
+  return trackerAnnounceOptions.map(([key, label]) => {
+    const hint = `tracker-setting-${key}`;
+    const control = h('input', {
+      type: 'checkbox', 'aria-label': label, 'aria-describedby': hint, checked: values[key],
+      onchange: (e) => update(key, e.target.checked),
+    });
+    const row = prow(label, control, 'Private torrents always use one tracker at a time.');
+    row.querySelector('small').id = hint;
+    return row;
+  });
+}
+
+function connectionPicker(options) {
+  const lifecycle = new AbortController();
+  const { signal } = lifecycle;
+  const picker = networkInterfacePicker({ ...options, platform: ctx.info.platform, onRetry: load });
+  let interfaces = null, request = 0;
+  async function load() {
+    const id = ++request;
+    const current = () => !signal.aborted && request === id;
+    picker.drawList(interfaces, true);
+    try {
+      const result = await invoke('get_network_interfaces');
+      if (current()) {
+        interfaces = result;
+        picker.drawList(interfaces);
+      }
+    } catch {
+      if (current()) picker.drawList(interfaces, false, true);
+    }
+  }
+  return {
+    ...picker,
+    start() {
+      picker.drawEdit();
+      if (!options.supported) return;
+      const initial = networkStatus(ctx.status, ctx.connection);
+      picker.setStatus(initial);
+      let text = initial.text;
+      window.addEventListener('network-status-changed', () => {
+        const status = networkStatus(ctx.status, ctx.connection);
+        if (status.text === text) return;
+        text = status.text;
+        picker.setStatus(status);
+        if (status.state !== 'unknown') load(); // The bound device or its addresses may have changed.
+      }, { signal });
+      load();
+    },
+    close: () => lifecycle.abort(),
+  };
 }
 
 export async function settingsSheet() {
@@ -742,6 +1137,27 @@ export async function settingsSheet() {
     return s;
   };
   const group = (title, note) => [h('h3', { class: 'pgroup' }, title), note ? h('p', { class: 'psec-note' }, note) : null];
+  const portmap = check('engine.enable_portmap', 'Port forwarding');
+  const portmapNote = h('small', { id: 'portmap-note' });
+  portmap.setAttribute('aria-describedby', 'portmap-note');
+  const portmapRow = prow('Port forwarding', portmap);
+  portmapRow.querySelector('.l').append(portmapNote);
+  let saveButton;
+  const picker = connectionPicker({
+    binding: baseline.engine.network_interface,
+    supported: baseline.network_interface_supported === true,
+    editable: true,
+    onEdit({ restricted, invalid }) {
+      saveButton.disabled = invalid;
+      portmap.disabled = restricted;
+      const st = ctx.status;
+      const mapping = st.mapped_port ? `Router forwards external port ${st.mapped_port} (${st.mapped_via}).`
+        : st.portmap_searching ? 'Looking for a router…' : 'No port mapping.';
+      portmapNote.textContent = restricted
+        ? 'UPnP, NAT-PMP, PCP (only on the chosen interface). Port mapping is currently disabled for restricted bindings.'
+        : `UPnP, NAT-PMP, PCP. ${mapping}`;
+    },
+  });
   const limitRow = (label, key) => {
     const f = limitField(label, draft.limits[key], false, (v) => { draft.limits[key] = v; });
     const row = prow(label, f.controls);
@@ -750,6 +1166,7 @@ export async function settingsSheet() {
   };
 
   const dirInput = text('download_dir');
+  const notifyLabel = 'Notify when a download finishes';
   const autoUpdatesLabel = 'Check for updates automatically';
   const checkUpdates = ctx.updates && h('button', {
     class: 'btn', type: 'button',
@@ -772,6 +1189,7 @@ export async function settingsSheet() {
       onclick: async () => { const p = await dialog.open({ directory: true, defaultPath: draft.download_dir }); if (typeof p === 'string') { draft.download_dir = p; dirInput.value = p; } },
     }, 'Browse…')]),
     prow('Start torrents paused', check('start_paused')),
+    ...(ctx.caps.appSettings ? [prow(notifyLabel, check('notify_download_finished', notifyLabel))] : []),
     prow('Appearance', sel('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
     prow('State directory', [h('input', { class: 'field ro', readOnly: true, value: ctx.info.state_dir, title: ctx.info.state_dir, 'aria-label': 'State directory' }),
       h('button', { class: 'btn', type: 'button', hidden: !ctx.caps.reveal, onclick: () => invoke('reveal', { savePath: ctx.info.state_dir, name: '' }).catch((e) => toast(errText(e), true)) }, 'Reveal')],
@@ -780,11 +1198,12 @@ export async function settingsSheet() {
     checkUpdates ? prow(autoUpdatesLabel, [check('auto_check_updates', autoUpdatesLabel), checkUpdates]) : null,
   ];
   const connection = () => {
-    const mapped = ctx.status.mapped_port ? `Router forwards external port ${ctx.status.mapped_port} (${ctx.status.mapped_via}).` : ctx.status.portmap_searching ? 'Looking for a router…' : 'No port mapping.';
+    picker.drawEdit();
     return [
-      h('p', { class: 'psec-note' }, 'Changes in this section apply after restart.'),
+      picker.node,
+      h('p', { class: 'psec-note' }, 'Connection and discovery changes apply after restart.'),
       prow('Listen port', num('engine.listen_port', 0, 65535), `0 picks a random port. Now: ${ctx.status.listen_port ?? '—'}.`),
-      prow('Port forwarding', check('engine.enable_portmap'), `UPnP, NAT-PMP, PCP. ${mapped}`),
+      portmapRow,
       prow('Max peers per torrent', num('engine.max_peers_per_torrent', 1, 5000)),
       prow('New connections per second', num('engine.connects_per_second', 1, 1000)),
       prow('Upload slots per torrent', num('engine.upload_slots', 1, 100)),
@@ -794,6 +1213,8 @@ export async function settingsSheet() {
       prow('Peer exchange (PEX)', check('engine.enable_pex')),
       prow('Trackers', check('engine.enable_trackers')),
       prow('Local peer discovery', check('engine.enable_lsd'), 'Finds peers on your local network.'),
+      ...group('Tracker announce policy', 'Changes apply when you save.'),
+      ...trackerAnnounceRows(prow, draft.engine, (key, value) => { draft.engine[key] = value; }),
     ];
   };
   const bandwidth = () => {
@@ -834,7 +1255,7 @@ export async function settingsSheet() {
   sections.forEach(([name], i) => nav.append(h('button', { type: 'button', onclick: () => show(i) }, name)));
   show(0);
   if (remote) remote.load();
-  const ctl = openSheet({ title: 'Settings', width: 'w560', body: h('div', { class: 'prefs' }, nav, panel), buttons: [], focus: null });
+  const ctl = openSheet({ title: 'Settings', width: 'w560', body: h('div', { class: 'prefs' }, nav, panel), buttons: [], focus: null, onClose: picker.close });
   const restartButtons = () => [
     { label: 'Later', action: () => ctl.close() },
     {
@@ -850,11 +1271,14 @@ export async function settingsSheet() {
     {
       label: 'Save', kind: 'primary',
       action: async () => {
+        const binding = picker.update();
+        if (binding === null) return;
+        const settings = binding === undefined ? draft : { ...draft, engine: { ...draft.engine, network_interface: binding } };
         try {
           let remoteErr = '';
           try { remoteErr = (await remote?.save()) ?? ''; } catch (e) { ctl.setMessage(`Remote access: ${errText(e)}`); show(sections.length - 1); return; }
           if (remoteErr) show(sections.length - 1); // the section re-draws with the new status/error
-          const { restart, warning } = await invoke('set_settings', { baseline, settings: draft });
+          const { restart, warning } = await invoke('set_settings', { baseline, settings });
           ctx.settings = await invoke('get_settings');
           if (warning) toast(`Saved, but not applied to the running engine: ${warning}`, true);
           applyTheme(ctx.settings.appearance);
@@ -866,6 +1290,8 @@ export async function settingsSheet() {
       },
     },
   ]);
+  saveButton = ctl.defaultBtn;
+  picker.start();
   nav.firstElementChild.focus();
 }
 
@@ -906,7 +1332,7 @@ export function moveSheet(rows, onDone) {
 
 /**
  * The browser's Settings: what `ntd` lets a session change (default folder, global limits, queue
- * sizes, default seeding goals), the browser-only appearance, and Log out.
+ * sizes, default seeding goals and tracker announce policy), browser appearance and Log out.
  */
 export async function webSettingsSheet() {
   if (opening || sheetOpen()) return;
@@ -914,12 +1340,23 @@ export async function webSettingsSheet() {
   try { await loadWebSettings(invoke, ctx); } catch (e) { toast(errText(e), true); return; } finally { opening = false; }
   if (sheetOpen()) return;
   const s = ctx.session;
+  const editable = s.network_interface_editable === true;
+  const picker = connectionPicker({
+    binding: s.network_interface,
+    supported: s.network_interface_supported === true,
+    editable,
+    note: editable ? 'Changes apply when the engine is restarted from the desktop app.'
+      : 'To change this setting, edit [engine].network_interface in the daemon configuration and restart ntd.',
+    onEdit({ invalid }) { ctl.defaultBtn.disabled = invalid; },
+  });
   const draft = {
     download_dir: s.download_dir ?? '',
     speed_limit_down_enabled: !!s.speed_limit_down_enabled, speed_limit_down: s.speed_limit_down ?? 0,
     speed_limit_up_enabled: !!s.speed_limit_up_enabled, speed_limit_up: s.speed_limit_up ?? 0,
     download_queue_enabled: !!s.download_queue_enabled, download_queue_size: s.download_queue_size ?? 0,
     seed_queue_enabled: !!s.seed_queue_enabled, seed_queue_size: s.seed_queue_size ?? 0,
+    announce_to_all_tiers: s.announce_to_all_tiers ?? true,
+    announce_to_all_trackers: s.announce_to_all_trackers ?? false,
   };
   let goals = goalsFromSession(s);
   // What the sheet opened with: Save sends only the settings edited here, so a value another
@@ -965,6 +1402,9 @@ export async function webSettingsSheet() {
     h('h3', { class: 'pgroup' }, 'Default seeding goals'),
     h('p', { class: 'psec-note' }, 'For torrents without their own goals. When a goal is reached the torrent is paused.'),
     ...goalFieldsView.rows,
+    h('h3', { class: 'pgroup' }, 'Connection'),
+    picker.node,
+    ...trackerAnnounceRows(prow, draft, (key, value) => { draft[key] = value; }),
     h('h3', { class: 'pgroup' }, 'This browser'),
     prow('Appearance', theme),
     transport?.caps.logout ? prow('Session', h('button', { class: 'btn', type: 'button', onclick: async () => {
@@ -972,22 +1412,26 @@ export async function webSettingsSheet() {
     } }, 'Log out')) : null,
   ];
   const ctl = openSheet({ title: 'Settings', width: 'w560', body: h('div', { class: 'webprefs' }, body), buttons: [], focus: null,
-    onCancel: (c) => { applyTheme(ctx.settings.appearance); c.close(); } });
+    onCancel: (c) => { applyTheme(ctx.settings.appearance); c.close(); }, onClose: picker.close });
   ctl.setButtons([
     { label: 'Cancel', action: (c) => c.cancel() },
     {
       label: 'Save', kind: 'primary',
       action: async () => {
+        const binding = picker.update();
+        if (binding === null) return;
         const next = { ...draft, download_dir: draft.download_dir.trim(), ...goalsToSession(goals) };
         const groups = [['download_dir'], ['speed_limit_down_enabled', 'speed_limit_down'],
           ['speed_limit_up_enabled', 'speed_limit_up'], ['download_queue_enabled', 'download_queue_size'],
           ['seed_queue_enabled', 'seed_queue_size'], ['seed_ratio_limited', 'seed_ratio_limit'],
-          ['idle_seeding_limit_enabled', 'idle_seeding_limit']];
+          ['idle_seeding_limit_enabled', 'idle_seeding_limit'],
+          ...trackerAnnounceOptions.map(([key]) => [key])];
         const update = {};
         for (const keys of groups) {
           if (keys.some((k) => next[k] !== opened[k])) for (const k of keys) if (k in next) update[k] = next[k];
         }
         if (!update.download_dir) delete update.download_dir;
+        if (binding !== undefined) update.network_interface = binding;
         try {
           if (Object.keys(update).length) await invoke('set_session_settings', update);
           saveAppearance(appearance);
@@ -1001,5 +1445,6 @@ export async function webSettingsSheet() {
       },
     },
   ]);
+  picker.start();
   ctl.el.querySelector('input:not(:disabled)')?.focus();
 }

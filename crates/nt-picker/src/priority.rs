@@ -293,9 +293,19 @@ impl Picker {
 
         if priority == Priority::Skip {
             self.skipped.set(piece.0);
-            self.remaining -= u32::from(info.state != PState::Have);
-        } else if self.skipped.clear(piece.0) {
-            self.remaining += u32::from(info.state != PState::Have);
+            if info.state != PState::Have {
+                self.remaining -= 1;
+                self.remaining_bytes -= u64::from(info.len);
+                if info.raw != 0 {
+                    self.offered_bytes -= u64::from(info.len);
+                }
+            }
+        } else if self.skipped.clear(piece.0) && info.state != PState::Have {
+            self.remaining += 1;
+            self.remaining_bytes += u64::from(info.len);
+            if info.raw != 0 {
+                self.offered_bytes += u64::from(info.len);
+            }
         }
     }
 

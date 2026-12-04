@@ -206,12 +206,14 @@ impl Endpoint {
         }
 
         for (index, pending) in self.pending.iter_mut().enumerate() {
+            // Wake on cancellation even while waiting for a shared connect response.
+            if pending.command.reply.poll_closed(cx).is_ready() {
+                return Poll::Ready(());
+            }
             if pending.exchange.send.is_none() {
                 continue;
             }
-            if pending.command.reply.is_closed()
-                || self.connection.filter(|id| cache.is_valid(*id, now)) != pending.connection
-            {
+            if self.connection.filter(|id| cache.is_valid(*id, now)) != pending.connection {
                 // Re-drive the endpoint before allowing a stale datagram to be queued.
                 return Poll::Ready(());
             }
@@ -343,8 +345,9 @@ impl Endpoint {
 }
 
 struct Pending {
-    command: Command,
+    // Dropped before the command's lifetime receipt, including on actor shutdown.
     exchange: Exchange,
+    command: Command,
     connection: Option<ConnectionId>,
 }
 

@@ -383,8 +383,17 @@ pub struct UdpMux {
 impl UdpMux {
     /// Binds a nonblocking socket. Call from a Tokio runtime with I/O enabled.
     pub fn bind(addr: SocketAddr, config: Config) -> io::Result<(Self, Receivers)> {
+        Self::bind_with(addr, config, |_| Ok(()))
+    }
+
+    /// Configures the raw socket before binding it.
+    pub fn bind_with(
+        addr: SocketAddr,
+        config: Config,
+        configure: impl FnOnce(&socket2::Socket) -> io::Result<()>,
+    ) -> io::Result<(Self, Receivers)> {
         config.validate()?;
-        let socket = Socket::bind(addr, config.socket_buffer_bytes)?;
+        let socket = Socket::bind(addr, config.socket_buffer_bytes, configure)?;
         let (outbound, outgoing) = Outbound::new(&config);
         let (tracker, registrations) = mpsc::channel(config.tracker_transactions.min(64));
         let sender = UdpSender {

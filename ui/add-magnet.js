@@ -1,0 +1,85 @@
+// Coordinates a persisted magnet selection and ignores polls from before a mutation.
+
+export function magnetAdd(invoke, existingId) {
+  let id = existingId;
+  let phase = id == null ? 'input' : 'fetching';
+  let generation = 0;
+  let polling = false;
+
+  async function finish(command, args) {
+    const previous = phase;
+    const cancelling = command === 'cancel_file_selection';
+    phase = cancelling ? 'cancelling' : 'confirming';
+    generation += 1;
+    try {
+      await invoke(command, { id, ...args });
+    } catch (error) {
+      // A lost response can be reconciled only against the requested end state.
+      const current = await invoke('get_detail', { id, general: true, parts: {} }).catch(() => undefined);
+      const removed = current?.detail === null;
+      const confirmed = current?.detail?.awaiting_file_selection === false;
+      if (!(cancelling ? removed : confirmed)) {
+        phase = removed || confirmed ? 'resolved' : previous;
+        throw error;
+      }
+    }
+    phase = 'closed';
+    return true;
+  }
+
+  return {
+    get phase() { return phase; },
+    async start(uri, savePath, paused) {
+      if (phase !== 'input') return;
+      phase = 'adding';
+      try {
+        ({ id } = await invoke('add_magnet_for_selection', { uri, savePath, paused }));
+        phase = 'fetching';
+      } catch (error) {
+        phase = 'input';
+        throw error;
+      }
+    },
+    async poll() {
+      if (phase !== 'fetching' || polling) return;
+      const request = generation;
+      polling = true;
+      try {
+        const { detail } = await invoke('get_detail', { id, general: true, parts: {} });
+        if (request !== generation) return;
+        if (!detail?.awaiting_file_selection) {
+          phase = 'closed';
+          return;
+        }
+        if (detail.stats?.error) throw new Error(detail.stats.error);
+        const peers = detail.stats?.peers ?? 0;
+        if (!detail.has_metadata) return { peers };
+        const files = await invoke('get_magnet_files', { id });
+        if (request !== generation) return;
+        phase = 'ready';
+        return {
+          peers, name: detail.name,
+          files: files.map((file) => ({ ...file, path: file.path.split('/') })),
+        };
+      } catch (error) {
+        if (request !== generation) return;
+        phase = 'retry';
+        throw error;
+      } finally {
+        polling = false;
+      }
+    },
+    retry() {
+      if (phase === 'retry') phase = 'fetching';
+    },
+    async confirm({ paused, selection }) {
+      if (!['fetching', 'ready', 'retry'].includes(phase)) return false;
+      if (selection && !selection.canAdd) return false;
+      return finish('confirm_file_selection', { files: selection?.payload() ?? [], paused });
+    },
+    async cancel() {
+      if (!['fetching', 'ready', 'retry'].includes(phase)) return false;
+      return finish('cancel_file_selection');
+    },
+  };
+}

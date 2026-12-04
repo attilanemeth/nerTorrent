@@ -70,6 +70,9 @@ export const dialog = {
 };
 /** Web only: upload one .torrent File. */
 export const uploadTorrent = (file, opts) => transport.uploadTorrent(file, opts);
+export const previewTorrent = (file, signal) => typeof file === 'string'
+  ? invoke('preview_torrent', { path: file })
+  : transport.previewTorrent(file, signal);
 
 export const ctx = {
   settings: null,

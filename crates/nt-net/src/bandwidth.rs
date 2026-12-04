@@ -475,6 +475,33 @@ impl Bandwidth {
         bytes
     }
 
+    /// Accounts bytes received beyond a download grant when the transport supplies a whole
+    /// frame at once. Each active bucket on the consumer's path pays from its balance first.
+    /// The remaining debt must be refilled before the bucket can issue another grant.
+    /// Debt belongs to the buckets and survives removal of the consumer.
+    pub fn charge_download_overage(
+        &mut self,
+        consumer: impl Into<Consumer>,
+        bytes: u64,
+        now: Instant,
+    ) {
+        let Some(mut index) = self.consumer_index(consumer.into()).filter(|_| bytes != 0) else {
+            return;
+        };
+        let dir = Direction::Download.index();
+        self.refill(now);
+        loop {
+            let node = &mut self.nodes[index];
+            if let Some(bucket) = &mut node.lanes[dir].bucket {
+                bucket.charge_extra(bytes, self.elapsed_ns);
+            }
+            if index == ROOT {
+                break;
+            }
+            index = node.parent;
+        }
+    }
+
     pub fn stats(&self) -> Stats {
         let [upload, download] = Direction::ALL.map(|direction| {
             let dir = direction.index();

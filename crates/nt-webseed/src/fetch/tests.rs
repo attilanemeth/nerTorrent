@@ -283,6 +283,13 @@ async fn cached_target_keeps_the_stricter_policy_from_the_redirect_chain() {
 async fn serve_request(listener: &TcpListener, path: &str, reply: &str) -> TcpStream {
     let (socket, _) = listener.accept().await.unwrap();
     let mut reader = BufReader::new(socket);
+    read_request(&mut reader, path).await;
+    let mut socket = reader.into_inner();
+    socket.write_all(reply.as_bytes()).await.unwrap();
+    socket
+}
+
+async fn read_request(reader: &mut BufReader<TcpStream>, path: &str) {
     let mut line = String::new();
     reader.read_line(&mut line).await.unwrap();
     assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
@@ -293,9 +300,6 @@ async fn serve_request(listener: &TcpListener, path: &str, reply: &str) -> TcpSt
             break;
         }
     }
-    let mut socket = reader.into_inner();
-    socket.write_all(reply.as_bytes()).await.unwrap();
-    socket
 }
 
 #[tokio::test]
@@ -499,4 +503,254 @@ fn public_only_targets_never_use_the_local_client_set() {
         public.clients_for(AddressFilter::AllowLocal),
         &public.public_clients
     ));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn web_seed_uses_bound_source_and_refuses_other_family() {
+    let address = Ipv4Addr::LOCALHOST;
+    let binding =
+        Binding::resolve(&nt_net::binding::NetworkInterface::Address(address.into())).unwrap();
+    let fetcher = Fetcher::with_binding(
+        FetchConfig {
+            address_filter: AddressFilter::AllowLocal,
+            ..FetchConfig::default()
+        },
+        binding,
+    )
+    .unwrap();
+    assert!(matches!(
+        fetcher
+            .fetch_httpseed(&httpseed_request("http://[::1]:1/start"))
+            .await,
+        Err(FetchError::AddressBlocked)
+    ));
+
+    let listener = TcpListener::bind((address, 0)).await.unwrap();
+    let request = httpseed_request(&format!(
+        "http://localhost:{}/start",
+        listener.local_addr().unwrap().port()
+    ));
+    let server = async {
+        let socket = serve_request(
+            &listener,
+            "/start?info_hash=hhhhhhhhhhhhhhhhhhhh&piece=0",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd",
+        )
+        .await;
+        assert_eq!(socket.peer_addr().unwrap().ip(), address);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(fetcher.fetch_httpseed(&request), server);
+        assert!(matches!(result, Ok(Outcome::Data(_))));
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn bound_web_seed_opens_a_connection_per_sequential_range() {
+    let address = Ipv4Addr::LOCALHOST;
+    let binding =
+        Binding::resolve(&nt_net::binding::NetworkInterface::Address(address.into())).unwrap();
+    let fetcher = Fetcher::with_binding(
+        FetchConfig {
+            address_filter: AddressFilter::AllowLocal,
+            ..FetchConfig::default()
+        },
+        binding,
+    )
+    .unwrap();
+    let listener = TcpListener::bind((address, 0)).await.unwrap();
+    let seed = Seed::new(
+        SeedUrl::parse(&format!(
+            "http://localhost:{}/seed",
+            listener.local_addr().unwrap().port()
+        ))
+        .unwrap(),
+    );
+    let (paths, plan) = single_file_plan();
+    let server = async {
+        use tokio::io::AsyncReadExt as _;
+        let reply = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\n\r\nabcd";
+        for _ in 0..2 {
+            let (socket, peer) = listener.accept().await.unwrap();
+            assert_eq!(peer.ip(), address);
+            let mut reader = BufReader::new(socket);
+            read_request(&mut reader, "/seed").await;
+            reader.get_mut().write_all(reply).await.unwrap();
+            // Leave keep-alive available and require the client to close its exchange.
+            assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+        }
+    };
+    let client = async {
+        for _ in 0..2 {
+            let chunks = fetcher
+                .fetch_range(&seed, &paths, &plan.requests[0])
+                .await
+                .unwrap();
+            assert_eq!(chunks[0].bytes.as_ref(), b"abcd");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn bound_web_seed_cancels_the_overlapping_connect_and_refunds_both_ranges() {
+    use tokio::io::AsyncReadExt as _;
+    use tokio::sync::oneshot;
+
+    struct HeldConnect {
+        address: SocketAddr,
+        calls: AtomicUsize,
+        second: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    impl Resolve for HeldConnect {
+        fn resolve(&self, name: Name) -> Resolving {
+            assert_eq!(name.as_str(), "seed.test");
+            let second = (self.calls.fetch_add(1, Ordering::Relaxed) == 1)
+                .then(|| self.second.lock().unwrap().take().unwrap());
+            let address = self.address;
+            Box::pin(async move {
+                if let Some((entered, release)) = second {
+                    entered.send(()).unwrap();
+                    release.await.unwrap();
+                    panic!("retired connect advanced past DNS");
+                }
+                Ok(Box::new(std::iter::once(address)) as reqwest::dns::Addrs)
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let address = Ipv4Addr::LOCALHOST;
+        let binding =
+            Binding::resolve(&nt_net::binding::NetworkInterface::Address(address.into())).unwrap();
+        let cancel = CancellationToken::new();
+        let listener = TcpListener::bind((address, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seed = Seed::new(SeedUrl::parse(&format!("http://seed.test:{}/seed", addr.port())).unwrap());
+        let (entered, b_dialing) = oneshot::channel();
+        let (release, blocked) = oneshot::channel();
+        let resolver = Arc::new(HeldConnect {
+            address: addr,
+            calls: AtomicUsize::new(0),
+            second: Mutex::new(Some((entered, blocked))),
+        });
+        let client = BoundClient::new(binding, cancel.clone());
+        let fetcher = Fetcher::build(
+            FetchConfig {
+                max_in_flight_bytes: 8,
+                address_filter: AddressFilter::AllowLocal,
+                ..FetchConfig::default()
+            },
+            false,
+            |_| Ok(Clients::Bound(client.clone(), resolver.clone())),
+        ).unwrap();
+        let (paths, plan) = single_file_plan();
+        let range = &plan.requests[0];
+        let (a_entered, a_open) = oneshot::channel();
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            read_request(&mut reader, "/seed").await;
+            a_entered.send(()).unwrap();
+            b_dialing.await.unwrap();
+            assert_eq!(fetcher.bytes.available_permits(), 0);
+            reader.get_mut().write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\n\r\nabcd").await.unwrap();
+            assert_eq!(reader.read(&mut [0]).await.unwrap(), 0);
+        };
+        let a = async {
+            let result = fetcher.fetch_range(&seed, &paths, range).await.unwrap();
+            assert_eq!(result[0].bytes.as_ref(), b"abcd");
+            assert_eq!(fetcher.bytes.available_permits(), 4);
+            cancel.cancel();
+        };
+        let b = async {
+            a_open.await.unwrap();
+            assert!(matches!(
+                fetcher.fetch_range(&seed, &paths, range).await,
+                Err(FetchError::NetworkClosed)
+            ));
+        };
+        tokio::join!(a, b, server);
+        assert!(release.send(()).is_err());
+        assert_eq!(resolver.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fetcher.bytes.available_permits(), 8);
+    }).await.unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn retired_cached_target_does_not_retry_the_origin_or_hold_the_byte_budget() {
+    use tokio::sync::oneshot;
+
+    struct PendingDns(Mutex<Option<oneshot::Sender<()>>>);
+
+    impl Resolve for PendingDns {
+        fn resolve(&self, name: Name) -> Resolving {
+            assert_eq!(name.as_str(), "cached.test");
+            let entered = self
+                .0
+                .lock()
+                .expect("lookup gate")
+                .take()
+                .expect("one lookup");
+            Box::pin(async move {
+                entered.send(()).expect("lookup observer");
+                std::future::pending().await
+            })
+        }
+    }
+
+    let (entered, pending) = oneshot::channel();
+    let resolver = Arc::new(PendingDns(Mutex::new(Some(entered))));
+    let binding = Binding::resolve(&nt_net::binding::NetworkInterface::Address(
+        Ipv4Addr::LOCALHOST.into(),
+    ))
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let client = BoundClient::new(binding, cancel.clone());
+    let fetcher = Fetcher::build(
+        FetchConfig {
+            max_in_flight_bytes: 4,
+            ..FetchConfig::default()
+        },
+        false,
+        |_| Ok(Clients::Bound(client.clone(), resolver.clone())),
+    )
+    .unwrap();
+    let seed = Seed::new(SeedUrl::parse("http://origin.test/seed").unwrap());
+    let (paths, plan) = single_file_plan();
+    let range = &plan.requests[0];
+    let filter = AddressFilter::PublicOnly;
+    seed.lock_redirects().insert(
+        paths.file_url(&seed.url, range.file_index()).unwrap(),
+        Arc::new(CachedRedirect {
+            initial_filter: filter,
+            target: RedirectTarget {
+                url: Url::parse("http://cached.test/seed").unwrap(),
+                filter,
+            },
+        }),
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(fetcher.fetch_range(&seed, &paths, range), async {
+            pending.await.unwrap();
+            assert_eq!(fetcher.bytes.available_permits(), 0);
+            cancel.cancel();
+        })
+    })
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(FetchError::NetworkClosed)));
+    assert_eq!(seed.redirect_cache_len(), 1);
+    assert_eq!(fetcher.bytes.available_permits(), 4);
 }

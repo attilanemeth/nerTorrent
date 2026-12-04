@@ -5,7 +5,7 @@
 //!
 //! 1. **Pause and drain.** The torrent is paused like a user pause (no peers, no web seeds,
 //!    no new blocks) and the move waits until nothing can touch the files any more: no
-//!    peer, no disk or hash job, no checkpoint, no initial check, and the completion flush
+//!    peer, no disk or hash job, no checkpoint, no running initial check, and the completion flush
 //!    is done. Partial pieces held in memory stay as they are (they hold no file state);
 //!    incomplete write-through pieces only need their writes to have landed. A spill
 //!    accepted for read-back finishes on the old storage, including any FD retry. Its one
@@ -22,13 +22,20 @@
 //!    renames each existing payload on the same filesystem, otherwise copies it to a
 //!    staging file, syncs, publishes and removes the source, one file at a time. Missing
 //!    payloads stay missing; directories the torrent created are pruned from the old tree.
-//! 4. **Swap** (actor): the new storage is wrapped in the *same* [`OutputGuard`] as the old
+//! 4. **Approve** (optional): a library owner can save the new path before the actor
+//!    swaps storage. Both reservations and the journal stay held, and payload I/O
+//!    stays paused. If the owner rejects the move, the blocking worker undoes it.
+//!    A metadata-less magnet defers metadata binding until the path is decided.
+//! 5. **Swap** (actor): the new storage is wrapped in the *same* [`OutputGuard`] as the old
 //!    one (the guard stands for the torrent's registration and reservation, so the torrent
 //!    is unregistered only once the last holder of either storage is gone), the table's
 //!    entry for the torrent is replaced by the new keys (the shadow reservation is
 //!    dropped), the context is rebuilt around the new storage (counters carried over), the
-//!    save path changes, and a checkpoint with the new path is written and awaited.
-//! 5. **Resume** unless the torrent was paused before the call, or the user paused it while
+//!    save path changes. Uncertain pieces are invalidated and verified through the new
+//!    storage before a checkpoint with the new path is written and awaited.
+//!    If the initial check has yet to start, the move writes an invalidated resume
+//!    record and the check writes the first checkpoint with verified progress.
+//! 6. **Resume** unless the torrent was paused before the call, or the user paused it while
 //!    the move ran. A `resume` during the move only clears the "stay paused" wish.
 //!
 //! # Failure
@@ -48,24 +55,28 @@
 //!   [`MoveError::Stopped`]). A relocation already running on its blocking thread is awaited
 //!   (bounded) first, and no final flush or record is written against the old storage; the
 //!   record on disk is the one from before the move, so the next start checks the torrent
-//!   again. The shadow reservation is released when the relocation ends.
+//!   again. A staged relocation without approval is undone at shutdown. The shadow
+//!   reservation is released when the relocation or undo ends.
 
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use nt_core::Id20;
+use nt_core::{Bitfield, Id20, PieceIndex};
 use nt_storage::Storage;
-use nt_storage::bound::{BoundFileStorage, PreparedLayout, SaveDirectory};
+use nt_storage::bound::{
+    BoundFileStorage, PreparedLayout, RelocateJournal, RelocateVerification, SaveDirectory,
+};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{Actor, IoEvent, PieceState, make_ctx};
+use super::{Actor, IoEvent, make_ctx};
 use crate::guard::{GuardedStorage, OutputGuard};
 use crate::outputs::{OutputTable, shadow_owner};
 use crate::session::stat_fn;
 use crate::stats::TorrentState;
+use crate::{SaveLocation, SaveVolume, save_volume};
 
 /// Why `TorrentHandle::move_storage` failed.
 #[derive(Debug, thiserror::Error)]
@@ -90,13 +101,18 @@ pub enum MoveError {
     #[error("cannot use the target directory: {0}")]
     Target(io::Error),
     /// The files were moved and the torrent runs from the new directory, but the resume
-    /// record with the new path could not be written. The write is retried at every
-    /// checkpoint interval; until one succeeds, a restart that reads the old record checks
-    /// the torrent again instead of trusting it. A caller that keeps its own save path must
-    /// store the new one.
+    /// record with the new path could not be written. Checkpointing is retried once the
+    /// torrent is eligible. A caller that keeps its own save path must store the new one.
     #[error("the files were moved, but the resume record with the new path could not be saved")]
     NotRecorded,
-    /// Moving the files failed and the files were put back: the torrent is unchanged.
+    /// The chosen location was installed, but the old resume record could not be durably
+    /// invalidated before the deferred initial check. A restart may still see the old record.
+    #[error("cannot invalidate the resume record after relocating the files: {0}")]
+    ResumeInvalidation(io::Error),
+    /// The chosen location was installed, but verification stopped with a torrent error.
+    #[error("verifying the files after relocation failed: {0}")]
+    Verification(String),
+    /// Moving the files failed and the torrent was restored to its original location.
     #[error("moving the files failed (the torrent stays where it was): {0}")]
     Failed(io::Error),
     /// Moving the files failed and could not be undone: files may be in both directories.
@@ -140,11 +156,46 @@ impl Drop for Shadow {
 }
 
 type Reply = oneshot::Sender<Result<(), MoveError>>;
+pub(crate) type DestinationBinding = (SaveVolume, bool);
+pub(crate) type MoveReady = oneshot::Sender<(oneshot::Sender<bool>, Option<DestinationBinding>)>;
+
+/// A storage move awaiting the result of an external library save.
+/// Dropping it before deciding rejects the move.
+#[derive(Debug)]
+pub struct PendingStorageMove {
+    pub(crate) decision: oneshot::Sender<bool>,
+    pub(crate) done: oneshot::Receiver<Result<(), MoveError>>,
+    pub(crate) destination: Option<DestinationBinding>,
+}
+
+impl PendingStorageMove {
+    /// Returns the destination volume and whether its directory has yet to be
+    /// created. Save both with the destination path before committing the move.
+    /// For an unresolved magnet staying at the same path, returns `None` to
+    /// keep the existing binding.
+    #[must_use]
+    pub fn destination_binding(&self) -> Option<&(SaveVolume, bool)> {
+        self.destination.as_ref()
+    }
+
+    /// Commits the move if `saved` is true, otherwise restores the original storage.
+    /// The returned future resolves after the session settles the move.
+    ///
+    /// # Errors
+    /// Returns an error if the session stopped, the chosen storage could not be
+    /// verified or checkpointed, or the rejected move could not be undone.
+    pub fn finish(self, saved: bool) -> impl Future<Output = Result<(), MoveError>> {
+        let _ = self.decision.send(saved);
+        async move { self.done.await.map_err(|_| MoveError::Stopped)? }
+    }
+}
 
 pub(super) struct MoveJob {
     dir: PathBuf,
     allowed_save_root: Option<PathBuf>,
+    destination: Option<DestinationBinding>,
     reply: Option<Reply>,
+    ready: Option<MoveReady>,
     /// Stay paused afterwards (it was paused before, or the user paused it meanwhile).
     keep_paused: bool,
     phase: Phase,
@@ -162,17 +213,33 @@ enum Phase {
     Preparing,
     /// Files are being moved on a blocking thread.
     Relocating,
+    /// The library owner is saving the proposed path. Keep the old storage unmodified
+    /// in the actor and keep its I/O closed until the decision arrives.
+    AwaitingCommit {
+        decision: oneshot::Receiver<bool>,
+        moved: Option<Box<PendingRelocation>>,
+    },
+    /// The installed storage is being checked while transfers remain paused.
+    Verifying,
     /// The swap is done; waiting for the record with the new path.
     Checkpointing,
 }
 
+struct PendingRelocation {
+    fresh: PreparedLayout,
+    journal: RelocateJournal,
+    shadow: Arc<Shadow>,
+}
+
 /// What the blocking relocation ended with.
 pub(crate) enum MoveOutcome {
-    /// Every file is in the new directory.
-    Moved(PreparedLayout),
+    /// Relocation completed. Keep its journal until the winning layout is decided.
+    Moved(PreparedLayout, RelocateJournal),
+    /// The approved layout and the evidence established by the completed move.
+    Install(PreparedLayout, Vec<Option<RelocateVerification>>),
     /// It failed, and the files are back in the old directory.
     RolledBack {
-        error: io::Error,
+        error: Option<io::Error>,
         restored: PreparedLayout,
     },
     /// It failed and could not be undone.
@@ -188,15 +255,18 @@ impl std::fmt::Debug for MoveOutcome {
     }
 }
 
-type Prepared = io::Result<(SaveDirectory, PreparedLayout)>;
+pub(crate) type Prepared = io::Result<(SaveDirectory, PreparedLayout, SaveVolume)>;
 
 impl Actor {
     /// A move is past the drain: the old storage is being used by the blocking thread, so
     /// no disk job may start.
     pub(super) fn move_io_busy(&self) -> bool {
-        self.mv
-            .as_ref()
-            .is_some_and(|j| matches!(j.phase, Phase::Preparing | Phase::Relocating))
+        self.mv.as_ref().is_some_and(|j| {
+            matches!(
+                j.phase,
+                Phase::Preparing | Phase::Relocating | Phase::AwaitingCommit { .. }
+            )
+        })
     }
 
     /// `pause`/`resume` while a move runs only change what happens afterwards.
@@ -212,10 +282,12 @@ impl Actor {
         &mut self,
         dir: PathBuf,
         allowed_save_root: Option<PathBuf>,
+        destination: Option<io::Result<DestinationBinding>>,
         before_metadata: bool,
+        ready: Option<MoveReady>,
         reply: Reply,
     ) {
-        if self.mv.is_some() {
+        if self.mv.is_some() || self.removal.is_some() {
             let _ = reply.send(Err(MoveError::InProgress));
             return;
         }
@@ -228,10 +300,36 @@ impl Actor {
         if self.meta.is_none() {
             // Nothing is on disk yet: the new path is used when the metadata arrives.
             if self.fetch.is_some() || self.layer_fetch.is_some() {
-                info!(dir = %dir.display(), "save path changed before the metadata is known");
-                self.save_dir = dir;
-                self.allowed_save_root = allowed_save_root;
-                let _ = reply.send(Ok(()));
+                let destination =
+                    if crate::resume::absolute(&dir) == crate::resume::absolute(&self.save_dir) {
+                        // The path can now be an empty mount point on the system disk.
+                        None
+                    } else {
+                        match destination.transpose() {
+                            Ok(binding) => binding,
+                            Err(error) => {
+                                let _ = reply.send(Err(MoveError::Target(error)));
+                                return;
+                            }
+                        }
+                    };
+                if let Some(ready) = ready {
+                    self.mv = Some(MoveJob {
+                        dir,
+                        allowed_save_root,
+                        destination,
+                        reply: Some(reply),
+                        ready: Some(ready),
+                        keep_paused: true,
+                        phase: Phase::Draining,
+                        outcome: None,
+                        relocation: None,
+                    });
+                    self.await_move_commit(None);
+                } else {
+                    self.set_magnet_move_path(dir, allowed_save_root, destination);
+                    let _ = reply.send(Ok(()));
+                }
             } else {
                 let _ = reply.send(Err(MoveError::BadState(
                     "the metadata is being set up; try again",
@@ -257,7 +355,9 @@ impl Actor {
         self.mv = Some(MoveJob {
             dir,
             allowed_save_root,
+            destination: None,
             reply: Some(reply),
+            ready,
             keep_paused,
             phase: Phase::Draining,
             outcome: None,
@@ -270,32 +370,11 @@ impl Actor {
     /// Everything that could still touch the files is finished. Like the recheck drain,
     /// except that partial pieces without a write in flight may stay.
     fn move_drained(&self) -> bool {
-        self.state != TorrentState::Checking
+        (self.state != TorrentState::Checking || self.check_deferred)
             && !self.selecting()
-            && (self.state != TorrentState::Seeding || self.durable)
-            && self.peers.is_empty()
-            && self.check_in_flight == 0
-            && !self.resume_pending
-            && self.file_preparation != super::FilePreparation::Pending
-            && !self.lengths_pending
-            && !self.links.busy()
-            && !self.ckpt.in_flight
+            && (!self.is_finished() || self.durable)
             && !self.recheck_drain
-            && !self.recheck_invalidating
-            && self.range_reads == 0
-            && self.reads.idle()
-            && !self.flush_retry
-            && self.pending_disk.is_empty()
-            && self.pending_checks.is_empty()
-            && self.pending_hash.is_empty()
-            && self.pending_v2.is_empty()
-            && self.pieces.values().all(|p| match p {
-                PieceState::Mem(_) => true,
-                PieceState::Spill(s) => s.pending == 0 && !s.hashing,
-                PieceState::Hashing { .. }
-                | PieceState::Writing
-                | PieceState::VerifyWriting { .. } => false,
-            })
+            && self.payload_io_drained()
     }
 
     /// Called after every message, I/O event and tick while a move runs.
@@ -320,7 +399,18 @@ impl Actor {
                     self.finish_move(outcome.unwrap_or(Ok(())), true);
                 }
             }
-            Phase::Preparing | Phase::Relocating => {}
+            Phase::Verifying => match self.state {
+                TorrentState::Checking => {}
+                TorrentState::Error => {
+                    let error = self
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "torrent stopped".into());
+                    self.finish_move(Err(MoveError::Verification(error)), false);
+                }
+                _ => self.checkpoint_move(),
+            },
+            Phase::Preparing | Phase::Relocating | Phase::AwaitingCommit { .. } => {}
         }
     }
 
@@ -337,8 +427,9 @@ impl Actor {
             let prepared: Prepared =
                 SaveDirectory::open_within(&dir, allowed_save_root.as_deref(), true).and_then(
                     |root| {
+                        let volume = save_volume(&root, &dir)?;
                         let prepared = layout.output_path_keys_in(&root)?;
-                        Ok((root, prepared))
+                        Ok((root, prepared, volume))
                     },
                 );
             let _ = io.send(IoEvent::MovePrepared(Box::new(prepared)));
@@ -349,13 +440,16 @@ impl Actor {
         if !matches!(self.mv.as_ref().map(|j| &j.phase), Some(Phase::Preparing)) {
             return;
         }
-        let (root, prepared) = match prepared {
+        let (root, prepared, volume) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 self.finish_move(Err(MoveError::Target(e)), true);
                 return;
             }
         };
+        if let Some(job) = &mut self.mv {
+            job.destination = Some((volume, false));
+        }
         let owner = self.ctx.info_hash;
         let keys: Vec<_> = prepared.keys().cloned().collect();
         let same_root = self
@@ -377,7 +471,11 @@ impl Actor {
         match reserved {
             None => {
                 info!(name = %self.name(), "the torrent already lives in that directory");
-                self.finish_move(Ok(()), true);
+                if self.mv.as_ref().is_some_and(|job| job.ready.is_some()) {
+                    self.await_move_commit(None);
+                } else {
+                    self.finish_move(Ok(()), true);
+                }
                 return;
             }
             Some(Err(other)) => {
@@ -394,6 +492,7 @@ impl Actor {
             return;
         };
         job.phase = Phase::Relocating;
+        let staged = job.ready.is_some();
         let io = self.ctx.io.clone();
         let gate = self.shared.cfg.move_gate.clone();
         let handle = tokio::task::spawn_blocking(move || {
@@ -404,7 +503,14 @@ impl Actor {
             // reservation nor the target reservation can go while files are moving.
             let _hold = bound.guard.clone();
             let outcome = run_move(&bound.storage, &root, &prepared);
-            let _ = io.send(IoEvent::MoveDone(Box::new(outcome), shadow));
+            if let Err(undeliverable) = io.send(IoEvent::MoveDone(Box::new(outcome), shadow))
+                && staged
+                && let IoEvent::MoveDone(outcome, _shadow) = undeliverable.0
+                && let MoveOutcome::Moved(_, mut journal) = *outcome
+                && let Err(error) = journal.undo()
+            {
+                warn!(%error, "cannot undo the unapproved storage move at shutdown");
+            }
         });
         if let Some(job) = self.mv.as_mut() {
             job.relocation = Some(handle);
@@ -414,7 +520,33 @@ impl Actor {
     /// Shutdown: waits (bounded) for a running relocation to end. Returns whether the files
     /// were being moved, in which case the caller must not flush or write a record against
     /// the old storage (the record on disk is the one from before the move).
-    pub(super) async fn await_relocation(&mut self) -> bool {
+    pub(super) async fn await_relocation(
+        &mut self,
+        io_rx: &mut tokio::sync::mpsc::UnboundedReceiver<IoEvent>,
+    ) -> bool {
+        if let Some(Phase::AwaitingCommit { decision, .. }) =
+            self.mv.as_mut().map(|job| &mut job.phase)
+        {
+            let saved = decision.try_recv().unwrap_or(false);
+            self.settle_move(saved);
+        }
+        if self
+            .mv
+            .as_ref()
+            .is_some_and(|job| job.ready.is_some() && job.relocation.is_some())
+        {
+            // If the forward result is still with the worker, a closed receiver makes
+            // it undo there. If the result was already sent, use the queued journal.
+            io_rx.close();
+            while let Ok(event) = io_rx.try_recv() {
+                if let IoEvent::MoveDone(outcome, shadow) = event {
+                    if let MoveOutcome::Moved(_, journal) = *outcome {
+                        self.start_move_undo(journal, shadow);
+                    }
+                    break;
+                }
+            }
+        }
         let Some(job) = self.mv.as_mut() else {
             return false;
         };
@@ -434,19 +566,43 @@ impl Actor {
         if !matches!(self.mv.as_ref().map(|j| &j.phase), Some(Phase::Relocating)) {
             return;
         }
-        let Some(dir) = self.mv.as_ref().map(|j| j.dir.clone()) else {
+        let Some(job) = self.mv.as_mut() else {
             return;
         };
+        job.relocation = None;
         match outcome {
-            MoveOutcome::Moved(fresh) => {
+            MoveOutcome::Moved(fresh, journal) => {
+                if job.ready.is_some() {
+                    self.await_move_commit(Some(Box::new(PendingRelocation {
+                        fresh,
+                        journal,
+                        shadow,
+                    })));
+                } else {
+                    self.accept_relocation(fresh, journal, shadow);
+                }
+            }
+            MoveOutcome::Install(fresh, verification) => {
+                let dir = job.dir.clone();
+                // A later re-bind of this location (`rebind.rs`) stays confined the same way.
+                self.allowed_save_root = job.allowed_save_root.clone();
+                self.save_volume = job.destination.as_ref().map(|(volume, _)| volume.clone());
                 info!(name = %self.name(), dir = %dir.display(), "files moved");
-                self.install_storage(fresh, dir, Ok(()));
+                self.install_storage(fresh, verification, dir, Ok(()));
                 drop(shadow);
             }
             MoveOutcome::RolledBack { error, restored } => {
-                warn!(name = %self.name(), error = %error, "moving the files failed; they were put back");
+                if let Some(error) = &error {
+                    warn!(name = %self.name(), %error, "moving the files failed; they were put back");
+                }
                 let old = self.save_dir.clone();
-                self.install_storage(restored, old, Err(MoveError::Failed(error)));
+                let verification = restored.relocation_verification();
+                self.install_storage(
+                    restored,
+                    verification,
+                    old,
+                    error.map_or(Ok(()), |e| Err(MoveError::Failed(e))),
+                );
                 drop(shadow);
             }
             MoveOutcome::Stuck { error, rollback } => {
@@ -466,11 +622,129 @@ impl Actor {
         }
     }
 
+    fn set_magnet_move_path(
+        &mut self,
+        dir: PathBuf,
+        allowed_save_root: Option<PathBuf>,
+        destination: Option<DestinationBinding>,
+    ) {
+        info!(dir = %dir.display(), "save path changed before the metadata is known");
+        if crate::resume::absolute(&dir) != crate::resume::absolute(&self.save_dir) {
+            self.magnet_save_location =
+                destination.map_or(SaveLocation::Unspecified, |(volume, create_missing)| {
+                    SaveLocation::Library {
+                        volume: Some(volume),
+                        create_missing,
+                    }
+                });
+        }
+        self.save_dir = dir;
+        self.allowed_save_root = allowed_save_root;
+    }
+
+    fn await_move_commit(&mut self, moved: Option<Box<PendingRelocation>>) {
+        let Some(job) = self.mv.as_mut() else {
+            return;
+        };
+        let (sender, decision) = oneshot::channel();
+        job.phase = Phase::AwaitingCommit { decision, moved };
+        if let Some(ready) = job.ready.take() {
+            let _ = ready.send((sender, job.destination.clone()));
+        }
+    }
+
+    pub(super) fn awaiting_move_commit(&self) -> bool {
+        matches!(
+            self.mv.as_ref().map(|job| &job.phase),
+            Some(Phase::AwaitingCommit { .. })
+        )
+    }
+
+    pub(super) async fn move_decision(job: &mut Option<MoveJob>) -> bool {
+        match job.as_mut().map(|job| &mut job.phase) {
+            Some(Phase::AwaitingCommit { decision, .. }) => decision.await.unwrap_or(false),
+            _ => std::future::pending().await,
+        }
+    }
+
+    pub(super) fn settle_move(&mut self, saved: bool) {
+        let Some(job) = self.mv.as_mut() else {
+            return;
+        };
+        let Phase::AwaitingCommit { moved, .. } = &mut job.phase else {
+            return;
+        };
+        let Some(moved) = moved.take() else {
+            if saved && self.meta.is_none() {
+                let dir = job.dir.clone();
+                let allowed_save_root = job.allowed_save_root.clone();
+                let destination = job.destination.clone();
+                self.set_magnet_move_path(dir, allowed_save_root, destination);
+            }
+            self.finish_move(Ok(()), true);
+            return;
+        };
+        let PendingRelocation {
+            fresh,
+            journal,
+            shadow,
+        } = *moved;
+        if saved {
+            self.accept_relocation(fresh, journal, shadow);
+            return;
+        }
+        self.start_move_undo(journal, shadow);
+    }
+
+    fn start_move_undo(&mut self, mut journal: RelocateJournal, shadow: Arc<Shadow>) {
+        let Some(job) = self.mv.as_mut() else {
+            return;
+        };
+        job.phase = Phase::Relocating;
+        let io = self.ctx.io.clone();
+        let guard = self.bound.as_ref().map(|bound| Arc::clone(&bound.guard));
+        job.relocation = Some(tokio::task::spawn_blocking(move || {
+            let _hold = guard;
+            let outcome = match journal.undo() {
+                Ok(restored) => MoveOutcome::RolledBack {
+                    error: None,
+                    restored,
+                },
+                Err(rollback) => MoveOutcome::Stuck {
+                    error: io::Error::other("the torrent list change was rejected"),
+                    rollback,
+                },
+            };
+            let _ = io.send(IoEvent::MoveDone(Box::new(outcome), shadow));
+        }));
+    }
+
+    fn accept_relocation(
+        &mut self,
+        fresh: PreparedLayout,
+        journal: RelocateJournal,
+        shadow: Arc<Shadow>,
+    ) {
+        let Some(job) = &mut self.mv else {
+            return;
+        };
+        job.phase = Phase::Relocating;
+        let io = self.ctx.io.clone();
+        let guard = self.bound.as_ref().map(|bound| Arc::clone(&bound.guard));
+        job.relocation = Some(tokio::task::spawn_blocking(move || {
+            let _hold = guard;
+            let verification = journal.verification(&fresh);
+            let outcome = MoveOutcome::Install(fresh, verification);
+            let _ = io.send(IoEvent::MoveDone(Box::new(outcome), shadow));
+        }));
+    }
+
     /// Replaces the storage by one over `prepared` (files now under `dir`), keeping the
     /// torrent's guard, and writes a checkpoint with the new save path.
     fn install_storage(
         &mut self,
         prepared: PreparedLayout,
+        verification: Vec<Option<RelocateVerification>>,
         dir: PathBuf,
         outcome: Result<(), MoveError>,
     ) {
@@ -480,16 +754,174 @@ impl Actor {
         let owner = self.ctx.info_hash;
         let keys: Vec<_> = prepared.keys().cloned().collect();
         self.log_preallocation_fallback();
-        let (calls, bytes) = bound.storage.write_counts();
-        self.write_calls_before_move += calls;
-        self.write_call_bytes_before_move += bytes;
         let storage = self.shared.bound_storage(prepared, self.preallocation);
-        let stat = stat_fn(&storage);
         self.shared
             .outputs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .promote(owner, &shadow_owner(owner), &keys);
+        self.swap_storage(&bound, storage, dir);
+        let (affected, missing) = self.move_piece_masks(verification);
+        if let Some(job) = &mut self.mv {
+            job.outcome = Some(outcome);
+        }
+        for piece in affected.iter_ones() {
+            self.picker.invalidate_piece(PieceIndex(piece));
+            self.pieces.remove(&piece);
+            self.leaves.remove(&piece);
+        }
+        self.lengths_ok = false;
+        self.durable = false;
+        if !affected.none() {
+            self.refresh_wanted_bytes();
+        }
+        // The owned links moved with the files: record them at their new place (the move
+        // reply waits for it).
+        self.persist_links();
+        let mut mask = if self.check_deferred {
+            // The first check has no verified baseline, even for renames.
+            Bitfield::full(self.ctx.num_pieces)
+        } else {
+            affected
+        };
+        for piece in missing.iter_ones() {
+            mask.clear(piece);
+        }
+        self.check_next = if mask.none() { self.ctx.num_pieces } else { 0 };
+        self.check_mask = Some(mask);
+        if self.check_deferred {
+            self.checkpoint_move();
+        } else {
+            if let Some(job) = &mut self.mv {
+                job.phase = Phase::Verifying;
+            }
+            // Preparation and the seeding length gate also apply when no pieces need hashing.
+            self.set_state(TorrentState::Checking);
+            self.prepare_check();
+            self.pump_select();
+            self.pump_check();
+            self.publish();
+        }
+    }
+
+    fn move_piece_masks(
+        &self,
+        verification: Vec<Option<RelocateVerification>>,
+    ) -> (Bitfield, Bitfield) {
+        let layout = self.ctx.storage.layout();
+        let diverted = self
+            .select
+            .selection
+            .as_ref()
+            .and_then(|sel| sel.diverted_files());
+        let mut affected = Bitfield::new(layout.num_pieces());
+        let mut missing = Bitfield::new(layout.num_pieces());
+        let mut offset = 0;
+        let piece_len = u64::from(layout.piece_length());
+        for (index, ((file, mut range), evidence)) in layout
+            .files()
+            .iter()
+            .zip(super::resume::piece_ranges(layout))
+            .zip(verification)
+            .enumerate()
+        {
+            let start = offset;
+            offset += file.length;
+            match evidence {
+                None => continue,
+                Some(RelocateVerification::Renamed(prefix)) if prefix >= file.length => continue,
+                Some(RelocateVerification::Renamed(prefix)) => {
+                    range.start = ((start + prefix) / piece_len) as u32;
+                }
+                Some(RelocateVerification::Missing) => {
+                    let diverted = diverted.as_ref().is_some_and(|files| files[index]);
+                    let first = range.start;
+                    let last = range.end.saturating_sub(1);
+                    for piece in range.clone() {
+                        // Only shared boundary pieces can be backed by parts. A
+                        // diverted file need not have stored bytes in either slot.
+                        let from_parts = diverted
+                            && (piece == first || piece == last)
+                            && !crate::select::Selection::interior(layout, PieceIndex(piece));
+                        if !from_parts {
+                            missing.set(piece);
+                        }
+                    }
+                }
+                Some(RelocateVerification::Recheck) => {}
+            }
+            for piece in range {
+                affected.set(piece);
+            }
+        }
+        (affected, missing)
+    }
+
+    pub(super) fn move_verifying(&self) -> bool {
+        self.mv
+            .as_ref()
+            .is_some_and(|job| matches!(job.phase, Phase::Verifying))
+    }
+
+    fn checkpoint_move(&mut self) {
+        if let Some(job) = &mut self.mv {
+            job.phase = Phase::Checkpointing;
+        }
+        self.ckpt.dirty = true;
+        self.ckpt.urgent = true;
+        if self.check_deferred {
+            // A restart must also inspect the moved data. Fence the old have-set before
+            // acknowledging the move, without checkpointing files that have yet to be checked.
+            let paused = self.mv.as_ref().is_some_and(|job| job.keep_paused);
+            let io = self.ctx.io.clone();
+            self.ckpt.in_flight =
+                self.invalidate_resume(paused, true, move |result, sequential| {
+                    let _ = io.send(IoEvent::MoveResumeInvalidated { result, sequential });
+                });
+        } else {
+            self.dispatch_checkpoint(super::maintenance::now());
+            if self.ckpt.dir.is_some() && !self.ckpt.in_flight {
+                // The record could not even be started: it stays dirty and is retried.
+                self.move_record_failed();
+            }
+        }
+        self.advance_move();
+    }
+
+    pub(super) fn on_move_resume_invalidated(
+        &mut self,
+        result: io::Result<()>,
+        sequential: Option<bool>,
+    ) {
+        self.ckpt.in_flight = false;
+        if let Some(sequential) = sequential {
+            self.restore_sequential(sequential);
+        }
+        if let Err(error) = result
+            && let Some(job) = &mut self.mv
+            && matches!(job.outcome, Some(Ok(())))
+        {
+            job.outcome = Some(Err(MoveError::ResumeInvalidation(error)));
+        }
+    }
+
+    /// Makes `storage` (already reserved in the output table) the torrent's storage: the
+    /// selection layer and the context are rebuilt around it with the counters carried
+    /// over, the old storage's pooled handles and read-cache entries are closed, and the
+    /// save path becomes `dir`. The caller's `old` is the torrent's current [`Bound`], whose
+    /// guard the new storage shares. Used by a storage move and by re-binding a save
+    /// location that came back (`rebind.rs`).
+    pub(super) fn swap_storage(
+        &mut self,
+        old: &Bound,
+        storage: Arc<BoundFileStorage>,
+        dir: PathBuf,
+    ) {
+        let owner = self.ctx.info_hash;
+        let (calls, bytes) = old.storage.write_counts();
+        self.write_calls_before_move += calls;
+        self.write_call_bytes_before_move += bytes;
+        let stat = stat_fn(&storage);
         // The selection layer (skipped files, parts store) is rebuilt around the new storage.
         let selective: Arc<dyn Storage> = match self.select.selection.take() {
             Some(sel) => {
@@ -501,53 +933,42 @@ impl Actor {
             None => Arc::clone(&storage) as Arc<dyn Storage>,
         };
         let guarded: Arc<dyn Storage> =
-            Arc::new(GuardedStorage::new(selective, Arc::clone(&bound.guard)));
-        let old = Arc::clone(&self.ctx);
+            Arc::new(GuardedStorage::new(selective, Arc::clone(&old.guard)));
+        let old_ctx = Arc::clone(&self.ctx);
         let mut ctx = make_ctx(
             &self.shared,
             owner,
             self.meta.as_deref(),
             guarded,
             stat,
-            old.events.clone(),
-            old.io.clone(),
+            old_ctx.events.clone(),
+            old_ctx.io.clone(),
         );
         if let Some(c) = Arc::get_mut(&mut ctx) {
-            c.downloaded
-                .store(old.downloaded.load(Ordering::Relaxed), Ordering::Relaxed);
-            c.unrequested
-                .store(old.unrequested.load(Ordering::Relaxed), Ordering::Relaxed);
-            c.uploaded
-                .store(old.uploaded.load(Ordering::Relaxed), Ordering::Relaxed);
-            c.webseed_downloaded.store(
-                old.webseed_downloaded.load(Ordering::Relaxed),
+            c.downloaded.store(
+                old_ctx.downloaded.load(Ordering::Relaxed),
                 Ordering::Relaxed,
             );
-            c.hash_server = Arc::clone(&old.hash_server);
+            c.unrequested.store(
+                old_ctx.unrequested.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            c.uploaded
+                .store(old_ctx.uploaded.load(Ordering::Relaxed), Ordering::Relaxed);
+            c.webseed_downloaded.store(
+                old_ctx.webseed_downloaded.load(Ordering::Relaxed),
+                Ordering::Relaxed,
+            );
+            c.hash_server = Arc::clone(&old_ctx.hash_server);
         }
-        drop(old);
-        self.ctx = ctx;
+        drop(old_ctx);
+        self.install_storage_context(ctx);
         self.bound = Some(Bound {
             storage,
-            guard: bound.guard,
+            guard: Arc::clone(&old.guard),
         });
+        old.storage.close_handles();
         self.save_dir = dir;
-        // The owned links moved with the files: record them at their new place (the move
-        // reply waits for it).
-        self.persist_links();
-        if let Some(job) = &mut self.mv {
-            job.phase = Phase::Checkpointing;
-            job.outcome = Some(outcome);
-        }
-        // The record carries the save path: write it now and wait for it.
-        self.ckpt.dirty = true;
-        self.ckpt.urgent = true;
-        self.dispatch_checkpoint(super::maintenance::now());
-        if self.ckpt.dir.is_some() && !self.ckpt.in_flight {
-            // The record could not even be started: it stays dirty and is retried.
-            self.move_record_failed();
-        }
-        self.advance_move();
     }
 
     /// The checkpoint that carries a move's new save path failed (or never started): the
@@ -570,6 +991,9 @@ impl Actor {
         if resume && !job.keep_paused {
             self.resume();
         }
+        if !self.queued {
+            self.start_deferred_check();
+        }
         self.publish();
         self.pump_select();
         // `read_range` calls that waited for the move go on against the (new) storage.
@@ -588,12 +1012,15 @@ fn run_move(
     root: &SaveDirectory,
     destination: &PreparedLayout,
 ) -> MoveOutcome {
-    match source.relocate_with_journal(root, destination) {
-        Ok(fresh) => MoveOutcome::Moved(fresh),
+    match source.relocate_reversibly(root, destination) {
+        Ok((fresh, journal)) => MoveOutcome::Moved(fresh, journal),
         Err(mut failure) => {
             let error = failure.source;
             match failure.journal.undo() {
-                Ok(restored) => MoveOutcome::RolledBack { error, restored },
+                Ok(restored) => MoveOutcome::RolledBack {
+                    error: Some(error),
+                    restored,
+                },
                 Err(rollback) => MoveOutcome::Stuck { error, rollback },
             }
         }

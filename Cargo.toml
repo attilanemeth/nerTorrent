@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/nt-cli", "apps/nt-ops", "apps/nt-web", "apps/ntd", "apps/nertorrent-desktop"]
+members = ["crates/*", "apps/nt-cli", "apps/nt-ops", "apps/nt-web", "apps/ntd", "apps/nertorrent-desktop", "tools/updater-sigcheck"]
 # The engine stays independent of the UI: plain `cargo build` / `cargo test` at the root skip
 # the Tauri app. No engine crate may depend on it (only nt-api and nt-engine face the app).
 # `--workspace` (the PR gates) still includes it.
 default-members = ["crates/*", "apps/nt-cli", "apps/nt-ops", "apps/nt-web", "apps/ntd"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 repository = "https://github.com/attilanemeth/nerTorrent"
@@ -36,6 +36,7 @@ nt-ops = { path = "apps/nt-ops" }
 nt-web = { path = "apps/nt-web" }
 
 # Third-party. Add new ones here with a one-line reason in the PR.
+anyhow = "1"
 bytes = "1.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -43,6 +44,7 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 quinn-udp = { version = "0.6.3", default-features = false }
 socket2 = "0.6"
 # Linux and Android SO_RCVLOWAT in nt-sockopt (see docs/DECISIONS.md).
@@ -60,8 +62,14 @@ num-bigint = { version = "0.4.8", default-features = false }
 ring = { version = "0.17.14", default-features = false }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+core-foundation = "0.10"
+security-framework = "3.7"
 webpki-roots = "1.0.12"
+system-configuration = "0.7"
+plist = "1.10"
 url = "2.5"
+percent-encoding = "2.3"
 roxmltree = "0.21"
 rand = "0.10"
 clap = { version = "4.6", features = ["derive"] }
@@ -78,6 +86,8 @@ hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"
 http-body-util = "0.1.5"
 # ntd: HTTP Basic credentials (and, later, torrent-add metainfo) are base64.
 base64 = "0.23"
+# Verify release assets with the same Minisign implementation as tauri-plugin-updater.
+minisign-verify = "0.3.0"
 # ntd: the TOML config file.
 toml = "1.2"
 # Raise RLIMIT_NOFILE at startup without unsafe code (handles the macOS OPEN_MAX cap).

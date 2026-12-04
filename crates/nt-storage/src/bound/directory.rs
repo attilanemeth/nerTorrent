@@ -170,20 +170,31 @@ impl Entry<'_> {
 }
 
 impl SaveDirectory {
-    #[cfg(unix)]
-    pub(in crate::bound) fn sync_new_root_parents(&self) -> io::Result<()> {
-        let mut directory = None;
-        for _ in 0..self.new_root_depth {
-            let child = directory.as_ref().unwrap_or(self.handle.as_ref());
-            let parent = bound_fs::open_dir(child, OsStr::new(".."))?;
-            parent.sync_all()?;
-            directory = Some(parent);
-        }
-        Ok(())
+    /// Flushes changes to the entries named by this directory. Call on a disk worker.
+    ///
+    /// # Errors
+    /// An error opening or syncing the directory.
+    pub fn sync_entries(&self) -> io::Result<()> {
+        Directory::new(&self.handle, self, Path::new("")).sync()
     }
 
-    #[cfg(windows)]
-    pub(super) fn sync_new_root_parents(&self) -> io::Result<()> {
+    /// Flushes the parent directories of entries created when opening this save root.
+    /// Call on a blocking worker before committing a reference to the new directory.
+    ///
+    /// # Errors
+    /// Returns an error if a parent directory cannot be opened or synced.
+    pub fn sync_new_root_parents(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let mut directory = None;
+            for _ in 0..self.new_root_depth {
+                let child = directory.as_ref().unwrap_or(self.handle.as_ref());
+                let parent = bound_fs::open_dir(child, OsStr::new(".."))?;
+                parent.sync_all()?;
+                directory = Some(parent);
+            }
+        }
+        #[cfg(windows)]
         for parent in self.path.ancestors().skip(1).take(self.new_root_depth) {
             open_windows_directory(&parent.canonicalize()?, true)?.sync_all()?;
         }

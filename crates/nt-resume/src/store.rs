@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use nt_core::InfoHash;
+use nt_core::{Id20, InfoHash};
 
 use crate::{MAX_RECORD_BYTES, ResumeData, ResumeError, ResumeRecord};
 
@@ -49,6 +50,30 @@ pub fn write_atomic(dir: &Path, info_hash: InfoHash, bytes: &[u8]) -> io::Result
     Ok(())
 }
 
+const RECOVERY_SUFFIX: &str = ".recovery";
+
+/// Atomically moves the exact published checkpoint to its recovery name. Readers keep
+/// its volume binding and use its have-set only as recheck candidates. Run on a blocking
+/// worker, with the caller preventing older writes from republishing the checkpoint.
+/// On Unix the directory is synced before returning.
+///
+/// # Errors
+/// Returns I/O errors from locking, renaming, or syncing the checkpoint directory.
+pub fn move_checkpoint_to_recovery(dir: &Path, info_hash: InfoHash) -> io::Result<()> {
+    let name = filename(info_hash);
+    let _lock = lock_writer(dir, &name)?;
+    match fs::rename(
+        dir.join(&name),
+        dir.join(format!("{name}{RECOVERY_SUFFIX}")),
+    ) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 /// Deletes the published snapshot of a torrent together with its lock file and any staged
 /// temporary files. For a v1 or v2 hash it also deletes the record of the hybrid torrent that
 /// has that hash as one half (`hybrid-<v1>-<v2>.resume`): an entry known only by one hash
@@ -61,6 +86,24 @@ pub fn write_atomic(dir: &Path, info_hash: InfoHash, bytes: &[u8]) -> io::Result
 /// # Errors
 /// The first I/O error other than a missing file; every file is still tried.
 pub fn remove(dir: &Path, info_hash: InfoHash) -> io::Result<()> {
+    remove_preserving(dir, info_hash, &HashSet::new())
+}
+
+/// Like [`remove`], preserving hybrid checkpoints (and their staging and lock
+/// files) with a swarm ID still registered by another torrent.
+///
+/// # Errors
+/// The first I/O error other than a missing file.
+pub fn remove_preserving(
+    dir: &Path,
+    info_hash: InfoHash,
+    active: &HashSet<Id20>,
+) -> io::Result<()> {
+    if matches!(info_hash, InfoHash::Hybrid { .. })
+        && info_hash.swarm_ids().any(|(_, id)| active.contains(&id))
+    {
+        return Ok(());
+    }
     let mut bases = vec![filename(info_hash)];
     let mut first = None;
     match fs::read_dir(dir) {
@@ -69,6 +112,7 @@ pub fn remove(dir: &Path, info_hash: InfoHash) -> io::Result<()> {
                 let file_name = entry.file_name();
                 if let Some(base) = file_name.to_str().and_then(|n| record_base(n, info_hash))
                     && !bases.iter().any(|b| b == base)
+                    && (active.is_empty() || !shared_hybrid(base, active))
                 {
                     bases.push(base.to_owned());
                 }
@@ -89,7 +133,10 @@ pub fn remove(dir: &Path, info_hash: InfoHash) -> io::Result<()> {
             }
         };
         let tmp_prefix = format!("{name}.");
-        let mut victims = vec![dir.join(&name)];
+        let mut victims = vec![
+            dir.join(&name),
+            dir.join(format!("{name}{RECOVERY_SUFFIX}")),
+        ];
         if let Ok(entries) = fs::read_dir(dir) {
             for entry in entries.flatten() {
                 let file_name = entry.file_name();
@@ -119,12 +166,50 @@ pub fn remove(dir: &Path, info_hash: InfoHash) -> io::Result<()> {
     first.map_or(Ok(()), Err)
 }
 
+/// Whether a published or recovery checkpoint exists for `info_hash`, including a hybrid
+/// checkpoint that contains either requested half.
+///
+/// # Errors
+/// An I/O error other than a missing directory while listing `dir`.
+pub fn has_record(dir: &Path, info_hash: InfoHash) -> io::Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let file_name = entry?.file_name();
+        if let Some(name) = file_name.to_str()
+            && record_base(name, info_hash)
+                .is_some_and(|base| name == base || name.ends_with(RECOVERY_SUFFIX))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn shared_hybrid(base: &str, active: &HashSet<Id20>) -> bool {
+    let Some((v1, v2)) = base
+        .strip_prefix("hybrid-")
+        .and_then(|name| name.strip_suffix(".resume"))
+        .and_then(|hashes| hashes.split_once('-'))
+    else {
+        return false;
+    };
+    v1.parse().is_ok_and(|id| active.contains(&id))
+        || v2
+            .get(..40)
+            .and_then(|prefix| prefix.parse().ok())
+            .is_some_and(|id| active.contains(&id))
+}
+
 /// The `<kind>-<hashes>.resume` name that a file name (the record itself, or its `.lock` or
 /// staging file) belongs to, if that record is one of `hash`'s.
 fn record_base(file_name: &str, hash: InfoHash) -> Option<&str> {
     let end = file_name.find(".resume")? + ".resume".len();
     let (base, rest) = file_name.split_at(end);
-    if !(rest.is_empty() || rest == ".lock" || rest.ends_with(".tmp")) {
+    if !(rest.is_empty() || rest == ".lock" || rest == RECOVERY_SUFFIX || rest.ends_with(".tmp")) {
         return None;
     }
     let stem = base.strip_suffix(".resume")?;
@@ -221,10 +306,22 @@ pub fn load(dir: &Path, info_hash: InfoHash) -> Result<Option<ResumeData>, LoadE
 
 /// Loads a published snapshot with its ban metadata on the disk thread pool.
 ///
+/// If only a recovery snapshot exists, load it with revalidation required.
 /// Missing, corrupt, and mismatched records are handled as in [`load`].
 pub fn load_record(dir: &Path, info_hash: InfoHash) -> Result<Option<ResumeRecord>, LoadError> {
-    let path = dir.join(filename(info_hash));
-    let metadata = match fs::symlink_metadata(&path) {
+    let name = filename(info_hash);
+    if let Some(record) = load_path(&dir.join(&name), info_hash)? {
+        return Ok(Some(record));
+    }
+    let mut recovery = load_path(&dir.join(format!("{name}{RECOVERY_SUFFIX}")), info_hash)?;
+    if let Some(record) = &mut recovery {
+        record.data.needs_revalidation = true;
+    }
+    Ok(recovery)
+}
+
+fn load_path(path: &Path, info_hash: InfoHash) -> Result<Option<ResumeRecord>, LoadError> {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -235,7 +332,12 @@ pub fn load_record(dir: &Path, info_hash: InfoHash) -> Result<Option<ResumeRecor
     if metadata.len() > MAX_RECORD_BYTES as u64 {
         return Err(ResumeError::TooLarge.into());
     }
-    let file = File::open(path)?;
+    let file = match File::open(path) {
+        Ok(file) => file,
+        // The published file may have just moved to its recovery name.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     file.take(MAX_RECORD_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;

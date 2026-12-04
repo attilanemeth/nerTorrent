@@ -42,6 +42,20 @@ fn desktop_invoke_payloads() {
         );
     }
 
+    let args = accepts::<ReplaceTrackersArgs>(
+        "replace_trackers",
+        json!({"id": "42", "tiers": [["http://tracker.example/announce"]], "ifCurrent": "18446744073709551615"}),
+    );
+    assert_eq!(args.id, TorrentId(42));
+    assert_eq!(args.tiers, [["http://tracker.example/announce"]]);
+    assert_eq!(args.if_current, Some(nt_api::TrackerRevision(u64::MAX)));
+    assert!(
+        serde_json::from_value::<ReplaceTrackersArgs>(
+            json!({"id": "42", "tiers": [], "ifCurrent": []})
+        )
+        .is_err()
+    );
+
     // detail.js: { id, general: tab !== 'files', parts: PARTS[tab] }.
     for (general, parts, expected) in [
         (true, json!({}), DetailParts::default()),
@@ -69,6 +83,15 @@ fn desktop_invoke_payloads() {
                 ..DetailParts::default()
             },
         ),
+        (
+            false,
+            json!({"pieces": true, "rateHistory": true}),
+            DetailParts {
+                pieces: true,
+                rate_history: true,
+                ..DetailParts::default()
+            },
+        ),
     ] {
         let args = accepts::<DetailArgs>(
             "get_detail",
@@ -76,6 +99,11 @@ fn desktop_invoke_payloads() {
         );
         assert_eq!(args.parts, expected);
     }
+    let desktop =
+        serde_json::from_value::<DetailParts>(json!({"pieces": true, "rateHistory": true}))
+            .expect("desktop detail parts");
+    assert!(desktop.pieces && desktop.rate_history);
+    accepts::<SessionRateHistoryArgs>("get_session_rate_history", json!({}));
 
     // sheets.js: { uri: input.value.trim(), savePath: folder.input.value, paused: paused.input.checked }.
     let args = accepts::<AddMagnetArgs>(

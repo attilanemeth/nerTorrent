@@ -105,7 +105,7 @@ Adopt the spec above with these changes:
 - Empty state: quiet centered line "Drop a .torrent file or magnet link here" plus one "Add File…" button. Nothing else.
 - Remove sheet: include the "Also delete downloaded files" checkbox (unchecked by default); the effect sentence follows the checkbox.
 - Toolbar adds, after Add Magnet: Create Torrent (lucide `file-archive` or `package-plus`). Name search (160px, placeholder "Filter", ⌘F focuses it): now in the filter bar, see "Filter bar and Labels column".
-- Detail pane: a bottom split pane under the table (resizable via a 4px hairline drag handle, default 220px, collapsible with ⌘I / a toolbar toggle `panel-bottom`), showing the single selected torrent, with compact tabs (text tabs, underline accent on active, no pills): General, Files, Trackers, Peers. Multi/no selection: quiet centered "Select a torrent".
+- Detail pane: a bottom split pane under the table (resizable via a 4px hairline drag handle, default 220px, collapsible with ⌘I / a toolbar toggle `panel-bottom`), showing the single selected torrent, with compact tabs (text tabs, underline accent on active, no pills): General, Speed, Files, Trackers, Peers. Multi/no selection: quiet centered "Select a torrent".
 - Dense key/value grid in General: two columns of label (muted, right-aligned 12px) / value (13px, selectable text, tabular-nums).
 - Settings sheet becomes 560px with a left-hand section list (General, Connection, Bandwidth, Advanced) like macOS preferences, not tabs-as-pills.
 - Disabled features that the engine does not support yet are shown as disabled controls with a one-line muted note "Not supported by the engine yet" — not hidden.
@@ -143,9 +143,11 @@ Rows: "Stop at ratio" checkbox + number (step 0.1, 2 decimals → ratio_milli); 
 - Trackers tab: a dense grid: URL (rest, ellipsis), Tier (48px), Status (96px: Working / Updating / Error / Not contacted, small dot with state tokens seeding/checking/error/paused), Seeds (64px), Peers (64px), Downloaded (88px), Next announce (96px, compact duration), last_error as a second line in --error 12px only when present. Web seeds keep their own group below. Above the grid on the right: a text button "Reannounce".
 - Peers tab: the peer list from TorrentDetail.peers: Address (rest), Client (140px), Flags (72px, letters with a tooltip legend: D downloading from, U uploading to, O optimistic, S snubbed, E encrypted, H holepunched, I incoming, µ uTP), Progress (88px bar+%), Down (88px), Up (88px), Source (72px). Default sort Down desc, sortable headers like the main table, rows keyed by address so selection/scroll survive refresh. The previous counters become one muted summary line above the grid ("64 connected · 12 connecting · 230 known · 18 encrypted · 40 uTP").
 - General tab: add "Download limit", "Upload limit", "Seeding goals", "Queue position", "Auto-managed", "Sequential" rows (values or "—"), and "Symlinks" (created/skipped/errors) only when the torrent has link entries.
+- Above the General grid, show a 14px piece map with at most one bin per pixel. Any downloading piece gives a bin the checking color. All-verified bins use the full accent and all-skipped bins use the paused color. Other bins tint the track by their verified fraction. Hover or use the arrow keys to inspect a bin's piece range and counts.
+- Speed tab: 1-, 5-, and 30-minute download and upload graphs, defaulting to 5 minutes. Download has a filled area and upload has a line. Current, average, and peak rates sit to the right of the chart, or below it at phone widths. Averages are weighted by the duration of the available samples in the selected window. The 30-minute view uses ten-second averages and the one-second samples after the latest completed bucket.
 
 ### Polling
-The detail pane requests only the parts its visible tab needs (DetailParts), once per second while visible, none when collapsed.
+The detail pane requests the parts its visible tab needs. General requests the piece map at most every two seconds after metadata arrives. Speed fetches history on opening the tab, on range changes, and every ten seconds while visible. Between fetches it appends the current snapshot rates once per second, including the first transfer before history is available. If the web event stream drops, sampling resumes after a fresh snapshot and the open chart leaves a gap for the outage. On phones the range buttons are at least 44px high, with average and peak shown on separate lines. The other detail data refreshes once per second while its tab is visible.
 
 ### Acceptance
 No remaining "Not supported by the engine yet" text for features the engine has; light and dark both checked; keyboard: every new menu item reachable, sheets trap focus, Escape cancels; no layout shift on refresh; screenshots of each new surface in light and dark attached to the PR.
@@ -169,16 +171,21 @@ The desktop process reads the saved setting at 30 seconds after launch and every
 afterward. **Check now** works independently of the automatic setting and reports the result.
 Network, signature and installation failures are logged at warn. The UI shows errors for
 manual checks and updates offered by a manual check. A build with the placeholder public key
-has update checks and controls disabled. On Windows the NSIS and MSI installs update in place with the signed installer (a bare nertorrent.exe does not). The browser UI has no updater.
+has update checks and controls disabled. The browser UI has no updater.
 
 The non-modal notice offers **Install and restart** and **Later**. Later dismisses that version
 for the running UI and a manual check can show it again. Linux installations without `APPIMAGE`
-show the package-manager instruction. Only AppImage and macOS installations can self-update.
+show the package-manager instruction. The macOS app, Linux AppImage, and Windows NSIS and MSI
+installations can self-update.
 Rust keeps the selected release and verifies its minisign signature through the Tauri updater.
 The UI starts the download on request and displays received bytes. Active downloads or magnet
 metadata transfers require confirmation, including activity that starts during the update
-download. The restart runs the same exit callback as tray Quit, which stops remote access and
-flushes engine resume data before Tauri relaunches.
+download. On macOS and Linux, Tauri requests a restart after installation and runs the same
+shutdown as tray Quit before relaunching. On Windows, the updater verifies and extracts the
+installer, then runs that shutdown before launching it. Shutdown stops remote access, waits
+for the engine's final checkpoints and teardown, and joins the log worker. If the Windows
+handoff has started and the installer fails to launch, a native dialog asks the user to reopen
+nerTorrent and the process exits with an error.
 
 The bundled stable endpoint is GitHub Releases' `releases/latest/download/latest.json`. RC builds
 override `plugins.updater.endpoints` with

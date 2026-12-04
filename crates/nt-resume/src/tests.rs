@@ -40,6 +40,57 @@ fn golden_v1_record_without_stats_or_bans() {
 }
 
 #[test]
+fn loss_marker_round_trips_and_disables_piece_trust() {
+    let files = vec![file(1, 23, 0)];
+    let mut data = ResumeData::new(v1(), "/tmp", Bitfield::full(1), files.clone());
+    let old = data.encode();
+    assert!(!ResumeData::decode(&old).unwrap().needs_revalidation);
+    data.needs_revalidation = true;
+
+    let encoded = data.encode();
+    let (body, _) = encoded.split_last_chunk::<32>().unwrap();
+    let parsed = nt_bencode::decode(body).unwrap();
+    assert_eq!(
+        parsed
+            .as_dict()
+            .unwrap()
+            .get(b"needs_revalidation")
+            .unwrap()
+            .as_int(),
+        Some(1)
+    );
+    let decoded = ResumeData::decode(&encoded).unwrap();
+    assert_eq!(decoded, data);
+    assert!(
+        decoded
+            .validate_against(&files, |_| 0..1)
+            .trusted_pieces
+            .none()
+    );
+}
+
+#[test]
+fn invalid_loss_marker_is_rejected_with_a_valid_checksum() {
+    for value in [nt_bencode::OwnedValue::from(2_i64), "true".into()] {
+        let mut bytes = nt_bencode::OwnedValue::dict()
+            .with("files", Vec::<u8>::new())
+            .with("have", vec![0_u8])
+            .with("info_v1", v1().wire_id().as_bytes().to_vec())
+            .with("needs_revalidation", value)
+            .with("piece_count", 1_i64)
+            .with("save_path", "/tmp")
+            .with("version", FORMAT_VERSION)
+            .to_bytes();
+        let digest = nt_hash::sha256(&bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+        assert_eq!(
+            ResumeData::decode(&bytes),
+            Err(ResumeError::InvalidField("needs_revalidation"))
+        );
+    }
+}
+
+#[test]
 fn golden_v1_record_with_stats_and_bare_banned_ips() {
     let mut data = ResumeData::new(v1(), "/tmp", Bitfield::new(0), Vec::new());
     data.banned_peers = vec![
@@ -287,4 +338,71 @@ fn native_non_unicode_path_round_trips() {
     };
     let data = ResumeData::new(v1(), path, Bitfield::new(0), Vec::new());
     assert_eq!(ResumeData::decode(&data.encode()), Ok(data));
+}
+
+#[test]
+fn save_volume_round_trips_with_canonical_tag_and_unsigned_id() {
+    let mut data = ResumeData::new(v1(), "/tmp", Bitfield::new(1), Vec::new());
+    assert_eq!(
+        ResumeData::decode(&data.encode()).unwrap().save_volume,
+        None
+    );
+    for (tag, volume) in [
+        (1, SaveVolume::Unix(u64::MAX)),
+        (2, SaveVolume::Windows(1 << 63)),
+    ] {
+        data.save_volume = Some(volume);
+        let encoded = data.encode();
+        let (body, _) = encoded.split_last_chunk::<32>().unwrap();
+        let parsed = nt_bencode::decode(body).unwrap();
+        let dict = parsed.as_dict().unwrap();
+        let raw = dict.get(b"save_volume").unwrap().as_bytes().unwrap();
+        assert_eq!(raw[0], tag);
+        let expected = if tag == 1 { u64::MAX } else { 1 << 63 };
+        assert_eq!(&raw[1..], &expected.to_be_bytes());
+        assert_eq!(ResumeData::decode(&encoded), Ok(data.clone()));
+    }
+}
+
+#[test]
+fn unix_mount_binding_round_trips() {
+    let mut data = ResumeData::new(v1(), "/tmp", Bitfield::new(1), Vec::new());
+    data.save_volume = Some(SaveVolume::UnixMount("/mnt/data".into()));
+    assert_eq!(ResumeData::decode(&data.encode()), Ok(data.clone()));
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        data.save_volume = Some(SaveVolume::UnixMount(
+            OsString::from_vec(b"/media/\xff".to_vec()).into(),
+        ));
+        assert_eq!(ResumeData::decode(&data.encode()), Ok(data));
+    }
+}
+
+#[test]
+fn save_volume_rejects_malformed_values_even_with_a_valid_checksum() {
+    for value in [
+        nt_bencode::OwnedValue::from(1_i64),
+        nt_bencode::OwnedValue::from(Vec::<u8>::new()),
+        nt_bencode::OwnedValue::from(vec![1; 8]),
+        nt_bencode::OwnedValue::from(vec![1; 10]),
+        nt_bencode::OwnedValue::from(vec![3; 9]),
+    ] {
+        let mut bytes = nt_bencode::OwnedValue::dict()
+            .with("files", Vec::<u8>::new())
+            .with("have", vec![0_u8])
+            .with("info_v1", v1().wire_id().as_bytes().to_vec())
+            .with("piece_count", 1_i64)
+            .with("save_path", "/tmp")
+            .with("save_volume", value)
+            .with("version", FORMAT_VERSION)
+            .to_bytes();
+        let digest = nt_hash::sha256(&bytes);
+        bytes.extend_from_slice(digest.as_bytes());
+        assert_eq!(
+            ResumeData::decode(&bytes),
+            Err(ResumeError::InvalidField("save_volume"))
+        );
+    }
 }

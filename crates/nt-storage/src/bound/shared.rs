@@ -71,7 +71,12 @@ impl Roots {
 
     /// The live handle for `key`, or `fresh` registered as it.
     fn get_or_insert(&mut self, key: Key, fresh: File) -> (Arc<File>, Option<File>) {
-        if let Some(existing) = self.open.get(&key).and_then(Weak::upgrade) {
+        // A volume that was force-unmounted and mounted again at the same path can come
+        // back with the same identity and filesystem id, while the old descriptor only
+        // fails (EBADF, ENOTDIR): never hand that one out again.
+        if let Some(existing) = self.open.get(&key).and_then(Weak::upgrade)
+            && existing.metadata().is_ok()
+        {
             return (existing, Some(fresh));
         }
         if self.open.len() >= self.sweep_at {
@@ -88,7 +93,7 @@ impl Roots {
 static ROOTS: LazyLock<Mutex<Roots>> = LazyLock::new(|| Mutex::new(Roots::new()));
 
 /// Returns the live handle already bound to `identity` through `path` on the same mount,
-/// or registers `fresh` as that handle. A live `Weak` keeps its descriptor open, so the
+/// or registers `fresh` as that handle (also in place of a handle whose volume is gone). A live `Weak` keeps its descriptor open, so the
 /// identity cannot have been recycled for another directory. If the mount cannot be
 /// read, the fresh handle is used unshared. The lock is held only for the table lookup;
 /// an unused fresh handle is closed after it is released.

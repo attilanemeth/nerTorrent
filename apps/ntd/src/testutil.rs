@@ -29,11 +29,17 @@ pub(crate) struct TestDaemon {
 
 impl TestDaemon {
     pub(crate) fn start() -> Self {
-        let dir = tempfile::tempdir().expect("temp dir");
+        Self::start_in(tempfile::tempdir().expect("temp dir"))
+    }
+
+    pub(crate) fn start_in(dir: tempfile::TempDir) -> Self {
+        Self::start_with_settings(dir, offline_settings())
+    }
+
+    pub(crate) fn start_with_settings(dir: tempfile::TempDir, settings: EngineSettings) -> Self {
         let state_dir = dir.path().join("state");
         let download_dir = dir.path().join("downloads");
         std::fs::create_dir_all(&download_dir).expect("download dir");
-        let settings = offline_settings();
         let engine = Engine::start(EngineConfig {
             state_dir: state_dir.clone(),
             settings: settings.clone(),

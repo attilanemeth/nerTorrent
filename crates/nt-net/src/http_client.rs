@@ -4,7 +4,91 @@ use std::error::Error as _;
 use std::sync::{Arc, Once};
 
 use reqwest::{Client, ClientBuilder};
-use rustls::{ClientConfig, RootCertStore, crypto::CryptoProvider};
+use rustls::{
+    ClientConfig, RootCertStore, client::danger::ServerCertVerifier, crypto::CryptoProvider,
+};
+
+mod bound;
+#[cfg(target_os = "macos")]
+mod macos;
+pub use bound::{BoundClient, BoundError, BoundResponse};
+
+/// A checked HTTP response, with the same streaming interface for both clients.
+pub enum Response {
+    /// Direct or proxied reqwest response.
+    Reqwest(reqwest::Response),
+    /// Restricted response and its owned HTTP/1 connection.
+    Bound(BoundResponse),
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status())
+            .field("version", &self.version())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Failure while reading an HTTP response body.
+#[derive(Debug)]
+pub enum BodyError {
+    /// Direct or proxied reqwest failure.
+    Reqwest(reqwest::Error),
+    /// Restricted HTTP failure.
+    Bound(BoundError),
+}
+
+impl Response {
+    /// The status returned by the peer.
+    pub fn status(&self) -> reqwest::StatusCode {
+        match self {
+            Self::Reqwest(response) => response.status(),
+            Self::Bound(response) => response.head.status(),
+        }
+    }
+
+    /// The response header fields.
+    pub fn headers(&self) -> &reqwest::header::HeaderMap {
+        match self {
+            Self::Reqwest(response) => response.headers(),
+            Self::Bound(response) => response.head.headers(),
+        }
+    }
+
+    /// The HTTP protocol version.
+    pub fn version(&self) -> reqwest::Version {
+        match self {
+            Self::Reqwest(response) => response.version(),
+            Self::Bound(response) => response.head.version(),
+        }
+    }
+
+    /// The exact remaining body length if known from the framing.
+    pub fn content_length(&self) -> Option<u64> {
+        use hyper::body::Body as _;
+        match self {
+            Self::Reqwest(response) => response.content_length(),
+            Self::Bound(response) => response.head.body().size_hint().exact(),
+        }
+    }
+
+    /// The actual peer address, when supplied by the transport.
+    pub fn remote_addr(&self) -> Option<std::net::SocketAddr> {
+        match self {
+            Self::Reqwest(response) => response.remote_addr(),
+            Self::Bound(response) => Some(response.peer),
+        }
+    }
+
+    /// Reads the next body chunk. Drop the response to abandon the exchange.
+    pub async fn chunk(&mut self) -> Result<Option<bytes::Bytes>, BodyError> {
+        match self {
+            Self::Reqwest(response) => response.chunk().await.map_err(BodyError::Reqwest),
+            Self::Bound(response) => response.chunk().await.map_err(BodyError::Bound),
+        }
+    }
+}
 
 /// Build a client with platform trust, falling back to bundled Mozilla roots when the
 /// platform verifier cannot initialize. The factory must reproduce the same transport
@@ -13,6 +97,37 @@ use rustls::{ClientConfig, RootCertStore, crypto::CryptoProvider};
 pub fn build(builder: impl Fn() -> ClientBuilder) -> reqwest::Result<Client> {
     ensure_crypto_provider();
     build_with_platform(builder, ClientBuilder::build)
+}
+
+fn bound_tls() -> ClientConfig {
+    ensure_crypto_provider();
+    let builder = ClientConfig::builder();
+    let provider = Arc::clone(builder.crypto_provider());
+    let mut tls = match bound_verifier(provider) {
+        Ok(verifier) => builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
+        Err(_) => {
+            let tls = builder
+                .with_root_certificates(bundled_roots())
+                .with_no_client_auth();
+            warn_trust_fallback();
+            tls
+        }
+    };
+    set_http1_alpn(&mut tls);
+    tls
+}
+
+fn bound_verifier(
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
+    #[cfg(target_os = "macos")]
+    let verifier = macos::OfflinePlatformVerifier::new(provider)?;
+    #[cfg(not(target_os = "macos"))]
+    let verifier = rustls_platform_verifier::Verifier::new(provider)?;
+    Ok(Arc::new(verifier))
 }
 
 /// Installs aws-lc-rs as the process-wide rustls provider unless one is already set.
@@ -56,13 +171,21 @@ fn build_with_platform(
     let mut tls = tls
         .with_root_certificates(bundled_roots())
         .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    set_http1_alpn(&mut tls);
     let client = builder().tls_backend_preconfigured(tls).build()?;
+    warn_trust_fallback();
+    Ok(client)
+}
+
+fn set_http1_alpn(tls: &mut ClientConfig) {
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+}
+
+fn warn_trust_fallback() {
     static WARNED: Once = Once::new();
     WARNED.call_once(|| {
         tracing::warn!("system CA store unavailable, using bundled Mozilla roots for HTTPS");
     });
-    Ok(client)
 }
 
 fn bundled_roots() -> RootCertStore {

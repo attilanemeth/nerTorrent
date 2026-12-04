@@ -14,7 +14,8 @@
 //!   of the same quiet state: the effective `paused` is `user_paused || queued`. Only the
 //!   user's part is written to the resume record and published as `state == Paused`; a held
 //!   torrent reports `queued`. A torrent from a file starts held, with its initial check
-//!   waiting for its slot, and hands its slot back when the check ends.
+//!   waiting for its slot. A managed torrent that needs to download after a check waits
+//!   for a new grant. Existing metadata connections stay metadata-only until that decision.
 //! * **Resume** undoes it: trackers `started`, DHT registered again, connections again. The
 //!   state it returns to is the underlying `state`, which pause never touched.
 //! * **Recheck** closes the peers and cancels verification ranges and reservations. It waits
@@ -32,9 +33,9 @@
 
 use tracing::{info, warn};
 
-use std::time::Duration;
+use std::{io, time::Duration};
 
-use super::{Actor, IoEvent, PieceState, make_picker};
+use super::{Actor, AvailabilityWithdrawal, IoEvent, PieceState, make_picker};
 use crate::resume;
 use crate::stats::TorrentState;
 
@@ -58,10 +59,21 @@ impl Actor {
         self.start_deferred_check();
     }
 
+    /// Keep a manual pause as the cause if it won the race with a queued goal stop.
+    pub(super) fn pause_for_seeding_goal(&mut self) {
+        if !self.user_paused {
+            self.seeding_goal_reached = true;
+        }
+        self.pause();
+    }
+
     /// The user resumed the torrent (`TorrentHandle::resume`). An auto-managed torrent the
     /// queue holds back stays held back until the queue gives it a slot.
     pub(super) fn resume(&mut self) {
+        // A torrent waiting for its save location looks for it now.
+        self.probe_storage_now(false);
         self.pause_decided = true;
+        self.seeding_goal_reached = false;
         // During a storage move the torrent stays paused until the move ends.
         if self.move_wish_paused(false) {
             return;
@@ -72,18 +84,28 @@ impl Actor {
         self.user_paused = false;
         // While the user's pause kept the torrent outside the queue, its slot may have gone
         // to another torrent, so any earlier grant is void: stay held back until the queue
-        // grants one (`Ctl::Queue(false)`, which follows publication at once if a slot is free
-        // or the torrent is not auto-managed). Also covers the resume that ends a move.
+        // grants one for the new generation. Also covers the resume that ends a move.
         if self.state != TorrentState::Error {
-            self.queued = true;
+            self.await_queue_grant();
         }
         self.request_checkpoint();
         self.apply_pause();
     }
 
+    /// Discard in-flight queue decisions when handing a slot back or rejoining the queue.
+    pub(super) fn await_queue_grant(&mut self) {
+        self.queue_generation = self.queue_generation.wrapping_add(1);
+        self.queued = true;
+    }
+
     /// The queue manager (re)allocated this torrent's slot: `queued` means it must not run.
     /// A torrent whose initial check is still waiting for its slot starts it now.
     pub(super) fn set_queued(&mut self, queued: bool) {
+        if queued {
+            self.cancel_metadata_handoff();
+        } else {
+            self.metadata_handoff = false;
+        }
         self.queued = queued;
         // During a storage move nothing may touch the files: the queue's grant only changes
         // `queued`, and the move's own resume applies it afterwards.
@@ -94,7 +116,12 @@ impl Actor {
     }
 
     pub(super) fn start_deferred_check(&mut self) {
-        if self.check_deferred && self.mv.is_none() {
+        if self.check_deferred
+            && !self.binding_pending
+            && self.mv.is_none()
+            && self.removal.is_none()
+            && !(self.confirmed_file_selection && self.user_paused)
+        {
             self.check_deferred = false;
             if self.meta.is_some() && self.state == TorrentState::Checking {
                 info!(name = %self.name(), "checking existing data");
@@ -103,12 +130,16 @@ impl Actor {
         }
     }
 
-    /// Brings the effective pause (`paused`) in line with its two causes, the user's pause
-    /// (persisted in the resume record) and the queue's hold (not persisted).
+    /// Applies user pause, queue hold, and a pending file selection with verified metadata
+    /// to the torrent's effective pause.
     pub(super) fn apply_pause(&mut self) {
-        self.sync_queue_seed();
-        let want = self.user_paused || self.queued;
+        let stopped = self.user_paused || self.held_metadata.is_some() || self.removal.is_some();
+        if stopped {
+            self.cancel_metadata_handoff();
+        }
+        let want = stopped || self.queued;
         if want == self.paused {
+            self.sync_transfer_clocks();
             self.publish();
             return;
         }
@@ -124,17 +155,18 @@ impl Actor {
         info!(name = %self.name(), user = self.user_paused, "torrent paused");
         self.paused = true;
         self.sync_downloading();
-        self.ckpt.stop_clocks(super::maintenance::now());
+        self.sync_transfer_clocks();
         self.rechoke_now(super::maintenance::now());
-        // The window's deadlines cannot be met while paused; every peer is closing anyway.
-        self.stream = None;
-        let keys: Vec<u32> = self.peers.keys().copied().collect();
-        for key in keys {
-            self.mark_closing(key);
+        // Preserve the window if this pause can be rolled back with the removal.
+        if self.removal.is_none() {
+            self.stream = None;
+        }
+        if !self.metadata_handoff {
+            self.close_paused_peers();
         }
         self.web_close_all();
         if self.trackers_started
-            && let Some(trackers) = &self.shared.trackers
+            && let Some(trackers) = self.network.as_ref().and_then(|n| n.trackers.as_ref())
         {
             trackers.pause(self.ctx.info_hash);
         }
@@ -143,22 +175,38 @@ impl Actor {
         self.publish();
     }
 
+    pub(super) fn cancel_metadata_handoff(&mut self) {
+        if std::mem::take(&mut self.metadata_handoff) {
+            self.upgrade_peers = false;
+            self.close_paused_peers();
+        }
+    }
+
+    fn close_paused_peers(&mut self) {
+        let keys: Vec<u32> = self.peers.keys().copied().collect();
+        for key in keys {
+            self.mark_closing_with(key, AvailabilityWithdrawal::OnDisconnect);
+        }
+    }
+
     fn leave_pause(&mut self) {
         info!(name = %self.name(), "torrent resumed");
         self.paused = false;
         self.sync_downloading();
-        self.ckpt.start_clocks(super::maintenance::now());
+        self.sync_transfer_clocks();
+        self.activate_deferred_window();
         if self.state == TorrentState::Error {
             self.publish();
             return;
         }
         if self.trackers_started
-            && let Some(trackers) = &self.shared.trackers
+            && let Some(trackers) = self.network.as_ref().and_then(|n| n.trackers.as_ref())
         {
             let complete = self.meta.is_some() && self.picker.is_complete();
             trackers.resume(self.ctx.info_hash, complete);
         }
         if self.state != TorrentState::Checking {
+            self.upgrade_metadata_peers();
             // A torrent that was paused before its trackers started registers now.
             self.start_trackers();
             self.start_discovery();
@@ -184,7 +232,7 @@ impl Actor {
         }
         if self.trackers_started {
             self.update_control();
-            if let Some(trackers) = &self.shared.trackers {
+            if let Some(trackers) = self.network.as_ref().and_then(|n| n.trackers.as_ref()) {
                 trackers.reannounce(self.ctx.info_hash);
             }
         }
@@ -194,6 +242,16 @@ impl Actor {
     }
 
     pub(super) fn recheck(&mut self) {
+        // The save location is gone: look for it now, and check everything once it is back.
+        if self.probe_storage_now(true) {
+            return;
+        }
+        if self.binding_pending {
+            if self.state == TorrentState::Checking {
+                self.recheck_drain = true;
+            }
+            return;
+        }
         // Nothing to read without metadata; a recheck already waiting is that recheck.
         // Of the error states only a lost local file is recoverable: a recheck reads what is
         // there and downloads the rest (decided 2026-11-25, libtorrent-compatible).
@@ -201,6 +259,7 @@ impl Actor {
             || (self.state == TorrentState::Error && !self.file_error)
             || self.recheck_drain
             || self.mv.is_some()
+            || self.removal.is_some()
         {
             return;
         }
@@ -210,6 +269,7 @@ impl Actor {
             self.file_error = false;
         }
         info!(name = %self.name(), "recheck requested");
+        self.cancel_metadata_handoff();
         self.recheck_drain = true;
         self.cancel_checks();
         self.recheck_warned = super::maintenance::now();
@@ -218,7 +278,7 @@ impl Actor {
         self.rechoke_now(super::maintenance::now());
         let keys: Vec<u32> = self.peers.keys().copied().collect();
         for key in keys {
-            self.mark_closing(key);
+            self.mark_closing_with(key, AvailabilityWithdrawal::OnDisconnect);
         }
         self.web_close_all();
         self.publish();
@@ -229,10 +289,12 @@ impl Actor {
         self.peers.is_empty()
             && self.check_in_flight == 0
             && !self.resume_pending
+            && !self.binding_pending
             && self.file_preparation != super::FilePreparation::Pending
             && !self.lengths_pending
             && !self.selecting()
             && !self.ckpt.in_flight
+            && self.flush_pending.is_none()
             && self.reads.idle()
             && self.pending_disk.is_empty()
             && self.pending_checks.is_empty()
@@ -280,50 +342,69 @@ impl Actor {
             }
             return;
         }
-        let (Some(dir), Some(meta)) = (self.ckpt.dir.clone(), self.meta.as_ref()) else {
+        let io = self.ctx.io.clone();
+        self.recheck_invalidating = self.invalidate_resume(self.user_paused, false, move |_, _| {
+            let _ = io.send(IoEvent::RecordInvalidated);
+        });
+        if !self.recheck_invalidating {
             self.begin_recheck();
-            return;
+        }
+    }
+
+    /// Persists the path, volume and settings of a binding whose data still needs a check.
+    /// The caller has drained any older checkpoint before starting this write.
+    pub(super) fn invalidate_resume(
+        &mut self,
+        paused: bool,
+        restore_sequential: bool,
+        done: impl FnOnce(io::Result<()>, Option<bool>) + Send + 'static,
+    ) -> bool {
+        let (Some(dir), Some(meta)) = (self.ckpt.dir.clone(), self.meta.as_ref()) else {
+            return false;
         };
-        self.recheck_invalidating = true;
         let info_hash = meta.info_hash;
         let save_path = resume::absolute(&self.save_dir);
         let stats = self.record_stats();
         let bans = self.banned.snapshot();
-        let paused = self.user_paused;
-        let priorities = self.priority_bytes();
-        let sequential = self.sequential;
-        let io = self.ctx.io.clone();
+        let mut kept = resume::Kept {
+            file_priorities: self.priority_bytes(),
+            sequential: self.sequential,
+            save_volume: self.save_volume.clone(),
+        };
+        let restore_sequential = restore_sequential && !self.sequential_decided;
+        let write = self.ckpt.next_write();
         #[cfg(test)]
         let ih = self.ctx.info_hash;
         self.state_writes.retain(|w| !w.is_finished());
         self.state_writes.push(tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             super::write_gate::pass(super::write_gate::Point::Invalidate, ih);
-            let ok = match resume::write_invalidated(
-                &dir,
-                info_hash,
-                save_path,
-                stats,
-                bans,
-                paused,
-                resume::Kept {
-                    file_priorities: priorities,
-                    sequential,
-                },
-            ) {
-                Ok(()) => true,
-                Err(e) => {
-                    warn!(error = %e, "could not invalidate the resume record before a recheck");
-                    false
+            // A deferred move supplies its own check mask, so the initial check won't
+            // load the old record. Preserve its setting independently of its save path.
+            let mut saved_sequential = None;
+            let result = write.commit(|| {
+                if restore_sequential {
+                    saved_sequential = nt_resume::load(&dir, info_hash)
+                        .ok()
+                        .flatten()
+                        .map(|record| record.sequential);
+                    if let Some(sequential) = saved_sequential {
+                        kept.sequential = sequential;
+                    }
                 }
-            };
-            let _ = io.send(IoEvent::RecordInvalidated { ok });
+                resume::write_invalidated(&dir, info_hash, save_path, stats, bans, paused, kept)
+            });
+            if let Err(error) = &result {
+                warn!(%error, "could not invalidate the resume record");
+            }
+            done(result, saved_sequential);
         }));
+        true
     }
 
     /// The old record is gone (or could not be replaced: the recheck goes on regardless, a
     /// crash before it ends then falls back to the old record).
-    pub(super) fn on_record_invalidated(&mut self, _ok: bool) {
+    pub(super) fn on_record_invalidated(&mut self) {
         self.recheck_invalidating = false;
         if self.recheck_drain {
             self.begin_recheck();
@@ -333,20 +414,25 @@ impl Actor {
     fn begin_recheck(&mut self) {
         info!(name = %self.name(), "recheck: reading every piece");
         self.recheck_drain = false;
+        self.reset_check_state();
+        self.full_recheck = true;
+        self.start_check();
+        self.publish();
+    }
+
+    /// Forgets what an earlier check established: a new picker, the check starts at piece 0.
+    pub(super) fn reset_check_state(&mut self) {
         self.picker = make_picker(&self.ctx);
         self.reset_picker_modes();
         self.apply_piece_priorities();
         self.restored_partial.clear();
         self.check_next = 0;
         self.check_mask = None;
+        self.check_candidates = None;
         self.pieces_resumed = 0;
         self.pieces_rechecked = 0;
         self.lengths_ok = false;
         self.durable = false;
-        self.ckpt.seeding_since = None;
-        self.skip_resume = true;
-        self.start_check();
-        self.publish();
     }
 
     /// Writes a resume record at the next tick without waiting for the checkpoint interval.

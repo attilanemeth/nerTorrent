@@ -33,7 +33,7 @@ pub use magnet::{
 pub use metainfo::{
     FileEntry, FileSlice, FileSlices, MAX_FILE_TREE_NODES, MAX_FILES, MAX_NAME_BYTES,
     MAX_PATH_COMPONENTS, MAX_PATH_DEPTH, MAX_PIECE_LAYERS_BYTES, MAX_PIECE_LENGTH, MAX_PIECES,
-    Metainfo, MetainfoLimits, torrent_file_bytes,
+    Metainfo, MetainfoLimits, replace_torrent_trackers, torrent_file_bytes,
 };
 pub use path::MAX_COMPONENT_LEN;
 pub use symlink::{MAX_METAINFO_WARNINGS, MetainfoWarning, SymlinkNeutralizationReason};

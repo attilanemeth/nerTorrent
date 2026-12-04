@@ -12,10 +12,37 @@ use crate::merkle;
 use crate::metainfo::{MAX_HTTP_SEED_URL_BYTES, MAX_WEB_SEEDS};
 use crate::{
     FileSlice, MAX_PATH_DEPTH, MAX_PIECE_LENGTH, MAX_PIECES, Metainfo, MetainfoError,
-    MetainfoLimits, ReadMetainfoError, torrent_file_bytes,
+    MetainfoLimits, ReadMetainfoError, replace_torrent_trackers, torrent_file_bytes,
 };
 
 const PL: u32 = BLOCK_SIZE;
+
+#[test]
+fn rewriting_trackers_preserves_other_metainfo_fields_and_raw_info() {
+    // The info keys are deliberately out of order. Re-encoding them would change the hash.
+    let input = b"d8:announce12:http://old/a13:announce-listll12:http://old/aee7:comment4:note9:announce!3:ext4:infod4:name1:x6:lengthi1e12:piece lengthi16384e6:pieces20:xxxxxxxxxxxxxxxxxxxxee";
+    let original = Metainfo::from_bytes(input).expect("source torrent");
+    for tiers in [
+        vec![vec!["https://new.example/announce".to_owned()]],
+        Vec::new(),
+    ] {
+        let bytes = replace_torrent_trackers(input, &tiers).expect("rewrite");
+        let decoded = nt_bencode::decode(&bytes).expect("decodable export");
+        let root = decoded.as_dict().expect("top-level dictionary");
+        assert!(root.is_sorted());
+        assert_eq!(root.get_str(b"announce!"), Some("ext"));
+        assert_eq!(root.get_str(b"comment"), Some("note"));
+        assert_eq!(
+            root.get_str(b"announce"),
+            tiers.first().map(|tier| tier[0].as_str())
+        );
+        assert_eq!(root.get_list(b"announce-list").is_some(), !tiers.is_empty());
+        let saved = Metainfo::from_bytes(&bytes).expect("exported torrent");
+        assert_eq!(saved.trackers, tiers);
+        assert_eq!(saved.raw_info(), original.raw_info());
+        assert_eq!(saved.info_hash, original.info_hash);
+    }
+}
 
 fn pieces_for(total: u64, pl: u32) -> Vec<u8> {
     let n = total.div_ceil(u64::from(pl)) as usize;

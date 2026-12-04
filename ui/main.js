@@ -6,8 +6,9 @@ import { icon } from './icons.js';
 import { emptyText, tidyMenu, watchPhone } from './layout.js';
 import { createLongPress } from './longpress.js';
 import { menuOpen, openMenu } from './menu.js';
+import { networkStatus } from './network-interface.js';
 import { createReleaseNotice } from './release-notice.js';
-import { addFilesSheet, addMagnetSheet, createSheet, labelsSheet, limitsSheet, moveSheet, removeSheet, seedingGoalsSheet, settingsSheet, sheetOpen, webSettingsSheet } from './sheets.js';
+import { addFilesSheet, addMagnetSheet, createSheet, labelsSheet, limitsSheet, moveSheet, removeSheet, seedingGoalsSheet, settingsSheet, setupOpenRequests, sheetOpen, webSettingsSheet } from './sheets.js';
 import { startUpdates } from './updates.js';
 import { STATES, fmtBytes, fmtEta, fmtRate, h, setText, toast, trackerIssueMessages } from './util.js';
 import { loadWebSettings, readAppearance } from './webprefs.js';
@@ -106,7 +107,7 @@ function updateRow(el, r) {
   if (c.labels._t !== (labels ?? '—')) c.labels.title = labels ?? '';
   na(c.labels, labels);
   na(c.size, r.total_bytes > 0 ? fmtBytes(r.total_bytes) : null);
-  const known = r.state !== 'fetching_metadata';
+  const known = !r.awaiting_file_selection && r.state !== 'fetching_metadata';
   const pct = r.progress / 10000;
   const shown = r.progress >= 1000000 ? 100 : Math.floor(pct);
   const w = known ? `${pct.toFixed(1)}%` : '0%';
@@ -114,7 +115,7 @@ function updateRow(el, r) {
   setText(c.pct, known ? `${shown}%` : '—');
   c.pct.classList.toggle('muted', !known);
   const st = STATES[r.state] ?? { label: r.state, color: 'var(--paused)' };
-  setText(c.state, st.label);
+  setText(c.state, r.awaiting_file_selection ? 'Choose files…' : st.label);
   if (c.dot._c !== st.color) { c.dot._c = st.color; c.dot.style.background = st.color; }
   na(c.down, fmtRate(r.download_rate));
   na(c.up, fmtRate(r.upload_rate));
@@ -225,7 +226,14 @@ tbody.addEventListener('click', (e) => {
   const id = rowId(e);
   if (swallowClick) { swallowClick = false; return; }
   if (!phone || id == null) return;
-  if (selectedRows().length) toggleSelected(id); else openDetailPage(id);
+  if (selectedRows().length) toggleSelected(id);
+  else if (rows.get(id)?.awaiting_file_selection) addMagnetSheet('', pull, rows.get(id));
+  else openDetailPage(id);
+});
+
+tbody.addEventListener('dblclick', (e) => {
+  const row = rows.get(rowId(e));
+  if (!phone && row?.awaiting_file_selection) addMagnetSheet('', pull, row);
 });
 
 function toggleSelected(id) {
@@ -257,6 +265,9 @@ viewport.addEventListener('keydown', (e) => {
     if (id == null) return;
     if (e.shiftKey) selectRange(id); else selectOnly(id);
     paintSelection(); revealFocused();
+  } else if (e.key === 'Enter' && rows.get(focused)?.awaiting_file_selection) {
+    e.preventDefault();
+    addMagnetSheet('', pull, rows.get(focused));
   } else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
     e.preventDefault();
     const el = els.get(focused);
@@ -267,8 +278,8 @@ viewport.addEventListener('keydown', (e) => {
 });
 
 // ---- Actions ----
-const canPause = (r) => r.state !== 'paused' && r.state !== 'error';
-const canResume = (r) => r.state === 'paused' || r.state === 'error';
+const canPause = (r) => !r.awaiting_file_selection && r.state !== 'paused' && r.state !== 'error';
+const canResume = (r) => !r.awaiting_file_selection && (r.state === 'paused' || r.state === 'error');
 
 async function act(cmd, args) {
   try { await invoke(cmd, args); } catch (e) { toast(errText(e), true); }
@@ -317,7 +328,7 @@ function sheetsReady() { return !sheetOpen(); }
 const BUTTONS = [
   { id: 'add', icon: 'plus', label: 'Add', run: (e) => openAddMenu(e.currentTarget), phone: true },
   { id: 'add-file', icon: 'file-plus-2', label: 'Add Torrent File…', key: () => `${K('⌘', 'Ctrl+')}O`, run: addFiles, cap: canAddFile, desk: true },
-  { id: 'add-magnet', icon: 'magnet', label: 'Add Magnet Link…', key: () => `${K('⇧⌘', 'Ctrl+Shift+')}O`, run: () => addMagnetSheet(), desk: true },
+  { id: 'add-magnet', icon: 'magnet', label: 'Add Magnet Link…', key: () => `${K('⇧⌘', 'Ctrl+Shift+')}O`, run: () => addMagnetSheet('', pull), desk: true },
   { id: 'create', icon: 'file-archive', label: 'Create Torrent…', key: () => `${K('⌘', 'Ctrl+')}N`, run: () => createSheet(pull), cap: 'createTorrent', desk: true },
   'sep',
   { id: 'pause', icon: 'pause', label: 'Pause', run: doPause },
@@ -355,7 +366,7 @@ function openMenuBelow(items, button, alignRight = false) {
 function openAddMenu(button) {
   openMenuBelow([
     { label: 'Torrent File…', on: canAddFile(), run: addFiles },
-    { label: 'Magnet Link…', on: true, run: () => addMagnetSheet() },
+    { label: 'Magnet Link…', on: true, run: () => addMagnetSheet('', pull) },
   ], button);
 }
 
@@ -482,7 +493,9 @@ function openContextMenu(x, y) {
 function contextItems(sel) {
   const one = sel.length === 1 ? sel[0] : null;
   const auto = sel.some((r) => r.auto_managed);
+  const movable = sel.filter((r) => !r.awaiting_file_selection);
   const items = [
+    ...(one?.awaiting_file_selection ? [{ label: 'Choose files…', on: true, run: () => addMagnetSheet('', pull, one) }] : []),
     { label: 'Pause', on: sel.some(canPause), run: doPause },
     { label: 'Resume', on: sel.some(canResume), run: doResume },
     'hr',
@@ -501,7 +514,7 @@ function contextItems(sel) {
     'hr',
     { label: 'Recheck', on: sel.some(hasMeta), run: () => act('recheck', { ids: idsOf(sel.filter(hasMeta)) }) },
     { label: 'Force Reannounce', on: sel.some((r) => r.state !== 'paused'), run: () => act('force_reannounce', { ids: idsOf(sel.filter((r) => r.state !== 'paused')) }) },
-    { label: 'Move Storage…', on: true, run: () => (ctx.caps.nativeDialogs ? doMove(sel) : moveSheet(sel, pull)) },
+    { label: 'Move Storage…', on: movable.length > 0, run: () => (ctx.caps.nativeDialogs ? doMove(movable) : moveSheet(movable, pull)) },
     { label: 'Set Limits…', on: true, run: () => limitsSheet(sel, pull) },
     'hr',
     { label: 'Queue', on: true, sub: [
@@ -534,13 +547,14 @@ window.addEventListener('focus', () => document.body.classList.remove('blurred')
 
 // ---- Status bar ----
 function updateStatus() {
-  const bar = $('statusbar');
   const n = rows.size, s = selectedRows().length;
   const st = ctx.status ?? {};
   const dhtOn = ctx.settings?.engine?.enable_dht;
-  const items = [
-    h('span', { class: 'item' }, `${n} torrent${n === 1 ? '' : 's'}${s ? `, ${s} selected` : ''}`),
-  ];
+  setText($('status-count'), `${n} torrent${n === 1 ? '' : 's'}${s ? `, ${s} selected` : ''}`);
+  const badge = networkStatus(st, ctx.connection).badge;
+  setText($('network-outage'), badge);
+  $('statusbar').classList.toggle('network-paused', !!badge);
+  const items = [];
   if (ctx.settings?.engine) items.push(h('span', { class: 'item' }, dhtOn ? `DHT ${st.dht_nodes ?? 0} nodes` : 'DHT off'));
   if (st.listen_port) {
     const mapped = st.mapped_port ? ` (forwarded ${st.mapped_port}${st.mapped_via ? `, ${st.mapped_via}` : ''})` : '';
@@ -552,7 +566,7 @@ function updateStatus() {
   const rate = (dir, v, label) => h('span', { class: 'item rate', title: label, 'aria-label': `${label}: ${v > 0 ? `${fmtBytes(v)} per second` : 'idle'}` },
     h('span', { html: icon(dir, 'sm') }), v > 0 ? `${fmtBytes(v)}/s` : '0 B/s');
   items.push(rate('arrow-down', totals.download_rate ?? 0, 'Download rate'), rate('arrow-up', totals.upload_rate ?? 0, 'Upload rate'));
-  bar.replaceChildren(...items);
+  $('status-items').replaceChildren(...items);
 }
 
 // ---- Detail pane ----
@@ -669,10 +683,12 @@ function setupSplitter() {
 }
 
 // ---- Snapshot ----
-function applyPush(push) {
+function applyPush(push, fromStream = false) {
   if (!snapshotOrder.accept(push)) return;
   const { snapshot, status } = push;
+  if (fromStream && transport.name === 'http') ctx.connection = 'connected';
   ctx.status = status;
+  window.dispatchEvent(new Event('network-status-changed'));
   totals = snapshot.session;
   const seen = new Set();
   for (const [id, { row }] of Object.entries(snapshot.torrents)) {
@@ -685,6 +701,7 @@ function applyPush(push) {
   renderTable();
   updateStatus();
   if (detailActive()) { const sel = selectedRows(); if (sel.length === 1) { setText(detailTitle, sel[0].name); detailPane.setRow(sel[0]); } }
+  if (fromStream) detailPane.resumeSpeed();
 }
 
 async function pull() {
@@ -700,17 +717,7 @@ function showBanner(text) {
 }
 function hideBanner() {}
 
-// ---- Open requests, drag and drop, paste ----
-async function drainPending() {
-  if (!ctx.caps.localPaths) return;
-  let list = [];
-  try { list = await invoke('take_pending'); } catch { return; }
-  const files = list.filter((r) => r.kind === 'file').map((r) => r.value);
-  const magnet = list.find((r) => r.kind === 'magnet');
-  if (magnet && sheetsReady()) addMagnetSheet(magnet.value);
-  if (files.length && sheetsReady()) addFilesSheet(files, pull);
-}
-
+// ---- Drag and drop, paste ----
 /** Browser: .torrent files dragged onto the page are uploaded. */
 function setupBrowserDrop() {
   const zone = $('dropzone');
@@ -758,7 +765,7 @@ document.addEventListener('paste', (e) => {
   const t = e.target;
   if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return;
   const text = e.clipboardData?.getData('text')?.trim();
-  if (text && /^magnet:\?/i.test(text) && sheetsReady()) { e.preventDefault(); addMagnetSheet(text); }
+  if (text && /^magnet:\?/i.test(text) && sheetsReady()) { e.preventDefault(); addMagnetSheet(text, pull); }
 });
 
 // ---- Global keys ----
@@ -772,8 +779,8 @@ document.addEventListener('keydown', (e) => {
   const key = e.key.toLowerCase();
   const inDetail = !!e.target.closest?.('#detail');
   if (mod(e)) {
-    if (key === 'o') { e.preventDefault(); if (e.shiftKey) addMagnetSheet(); else if (canAddFile()) addFiles(); return; }
-    if (key === 'u') { e.preventDefault(); addMagnetSheet(); return; }
+    if (key === 'o') { e.preventDefault(); if (e.shiftKey) addMagnetSheet('', pull); else if (canAddFile()) addFiles(); return; }
+    if (key === 'u') { e.preventDefault(); addMagnetSheet('', pull); return; }
     if (key === 'n') { e.preventDefault(); if (ctx.caps.createTorrent) createSheet(pull); return; }
     if (key === ',') { e.preventDefault(); if (canSettings()) openSettings(); return; }
     if (key === 'f') { e.preventDefault(); $('filter').focus(); $('filter').select(); return; }
@@ -830,22 +837,26 @@ async function boot() {
   for (const b of BUTTONS) if (b !== 'sep' && b !== 'spacer' && b.key && btnEls[b.id]) btnEls[b.id].title = `${b.label} (${b.key()})`;
   toggleDetail(detailOpen);
   window.addEventListener('settings-changed', updateStatus);
-  await listen('snapshot', (e) => applyPush(e.payload));
   await listen('toast-error', (e) => toast(String(e.payload), true));
   if (transport.name === 'http') {
     await listen('toast', (e) => toast(String(e.payload)));
     await listen('connection', (e) => {
+      if (e.payload === 'connected') {
+        snapshotOrder.reset(); // a restarted daemon starts counting again
+        return; // Stay disconnected until the stream's fresh snapshot is applied.
+      }
       ctx.connection = e.payload;
-      if (e.payload === 'connected') snapshotOrder.reset(); // a restarted daemon starts counting again
+      detailPane.pauseSpeed();
+      window.dispatchEvent(new Event('network-status-changed'));
       updateStatus();
     });
   }
-  if (ctx.caps.localPaths) await listen('open-request', drainPending);
+  await listen('snapshot', (e) => applyPush(e.payload, true));
+  if (ctx.caps.localPaths) await setupOpenRequests(pull);
   if (ctx.info.error) showBanner(ctx.info.error);
   await pull();
   updateActions();
   updateStatus();
-  drainPending();
 }
 
 boot();

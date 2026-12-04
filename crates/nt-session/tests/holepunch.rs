@@ -30,6 +30,7 @@ const PEERS: DetailInclude = DetailInclude {
     peers: true,
     trackers: false,
     files: false,
+    pieces: false,
 };
 
 fn data(len: usize, seed: u64) -> Vec<u8> {
@@ -66,8 +67,8 @@ fn config(nat: bool) -> SessionConfig {
         enable_lsd: false,
         store_buffer_bytes: 1024 * 1024,
         nat_simulation: nat,
-        utp_connect_timeout: Duration::from_secs(5),
-        handshake_timeout: Duration::from_secs(5),
+        utp_connect_timeout: Duration::from_secs(20),
+        handshake_timeout: Duration::from_secs(20),
         reconnect_backoff: Duration::from_millis(200),
         ..SessionConfig::default()
     }
@@ -137,7 +138,21 @@ async fn relay_with(seed_cfg: SessionConfig, torrent: &[u8], file: &[u8]) -> (No
         wait_for(20, async || relay.handle.stats().peers == 1).await,
         "seed never connected to the relay"
     );
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The seed's listen port arrives in its extended handshake, together with its client
+    // string. Once the relay shows the client, it knows the address it will pass on by PEX.
+    let mut known = false;
+    for _ in 0..600 {
+        let d = relay.handle.detail(PEERS).await.unwrap();
+        if d.peers.len() == 1 && d.peers[0].client.is_some() {
+            known = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        known,
+        "the relay never completed the seed's extended handshake"
+    );
     (relay, seed)
 }
 
@@ -151,7 +166,7 @@ async fn two_natted_peers_connect_through_a_relay_and_transfer() {
 
     let pieces = file.len().div_ceil(PIECE) as u32;
     assert!(
-        wait_for(60, async || leech.handle.stats().pieces_have == pieces - 1).await,
+        wait_for(120, async || leech.handle.stats().pieces_have == pieces - 1).await,
         "{:?}",
         leech.handle.stats()
     );

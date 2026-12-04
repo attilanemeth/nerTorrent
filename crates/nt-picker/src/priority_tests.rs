@@ -215,6 +215,40 @@ fn priorities() -> impl Strategy<Value = Priority> {
     )
 }
 
+#[test]
+fn storage_invalidation_updates_wanted_counts_and_preserves_unaffected_partials() {
+    let mut picker = picker(4);
+    picker.set_priority(PieceIndex(1), Priority::Skip);
+    picker.set_sequential(true);
+    picker.add_peer_bitfield(&Bitfield::full(4));
+    picker.set_have(PieceIndex(0));
+    picker.set_have(PieceIndex(1));
+    for piece in [2, 3] {
+        assert_eq!(
+            picker.on_block_received(block(piece, 0)),
+            BlockOutcome::Accepted
+        );
+    }
+
+    for _ in 0..2 {
+        for piece in [0, 1, 2] {
+            picker.invalidate_piece(PieceIndex(piece));
+        }
+        assert!(picker.we_have().none());
+        assert_eq!(picker.remaining_count(), 3);
+        assert_eq!(picker.available_missing_bytes(), u64::from(3 * LEN));
+        assert_eq!(picker.partial_blocks(PieceIndex(2)), None);
+        assert!(picker.partial_blocks(PieceIndex(3)).unwrap().get(0));
+        assert!((0..4).all(|piece| picker.hash_failures(PieceIndex(piece)) == 0));
+        assert_eq!(picker.check_invariants(), Ok(()));
+    }
+    let mut out = Vec::new();
+    picker.pick(FIRST, &Bitfield::full(4), 8, &mut out);
+    assert!(!out.iter().any(|request| request.piece == PieceIndex(1)));
+    assert!(out.contains(&block(0, 0)));
+    assert!(!out.contains(&block(3, 0)));
+}
+
 proptest! {
     #[test]
     fn never_requests_skipped_pieces_as_availability_and_priorities_change(
@@ -275,7 +309,7 @@ proptest! {
     #[test]
     fn completion_matches_only_verified_wanted_pieces(
         initial in prop::collection::vec((priorities(), any::<bool>()), 0..40),
-        steps in prop::collection::vec((any::<u32>(), priorities(), any::<bool>()), 0..100),
+        steps in prop::collection::vec((any::<u32>(), priorities(), any::<bool>(), any::<bool>()), 0..100),
     ) {
         let len = initial.len() as u32;
         let mut picker = picker(len);
@@ -289,7 +323,7 @@ proptest! {
         }
 
         for operation in std::iter::once(None).chain(steps.into_iter().map(Some)) {
-            if let Some((index, priority, verify)) = operation.filter(|_| len != 0) {
+            if let Some((index, priority, verify, invalidate)) = operation.filter(|_| len != 0) {
                 let piece = PieceIndex(index % len);
                 picker.set_priority(piece, priority);
                 expected[piece.get()].0 = priority;
@@ -297,12 +331,17 @@ proptest! {
                     picker.set_have(piece);
                     expected[piece.get()].1 = true;
                 }
+                if invalidate {
+                    picker.invalidate_piece(piece);
+                    expected[piece.get()].1 = false;
+                }
             }
             let wanted = expected.iter().filter(|(priority, _)| *priority != Priority::Skip).count() as u32;
             let missing = expected.iter().filter(|(priority, verified)| *priority != Priority::Skip && !*verified).count() as u32;
             prop_assert_eq!(picker.wanted_count(), wanted);
             prop_assert_eq!(picker.remaining_count(), missing);
             prop_assert_eq!(picker.is_complete(), missing == 0);
+            prop_assert_eq!(picker.check_invariants(), Ok(()));
             for (index, &(_, verified)) in expected.iter().enumerate() {
                 prop_assert_eq!(picker.have(PieceIndex(index as u32)), verified);
             }

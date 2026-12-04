@@ -26,8 +26,12 @@ pub(super) enum Reply {
     Raw(Vec<u8>),
     /// Accept the request and never answer.
     Hang,
+    /// Write the response prefix and leave the body unfinished.
+    HangAfter(Vec<u8>),
     /// The inner reply once the flag is set.
     Until(Arc<AtomicBool>, Box<Reply>),
+    /// Delay each response by a fixed duration.
+    Delay(Duration, Box<Reply>),
 }
 
 /// Called with the index of the request (over all connections) and the request.
@@ -93,15 +97,30 @@ async fn serve(mut stream: TcpStream, handler: Handler, hits: Arc<AtomicUsize>) 
             .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
         let n = hits.fetch_add(1, Ordering::SeqCst);
         let mut reply = handler(n, &Request { path, range });
-        if let Reply::Until(flag, inner) = reply {
-            while !flag.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            reply = *inner;
+        loop {
+            reply = match reply {
+                Reply::Until(flag, inner) => {
+                    while !flag.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    *inner
+                }
+                Reply::Delay(delay, inner) => {
+                    tokio::time::sleep(delay).await;
+                    *inner
+                }
+                _ => break,
+            };
         }
         match reply {
-            Reply::Until(..) => return,
+            Reply::Until(..) | Reply::Delay(..) => return,
             Reply::Hang => std::future::pending::<()>().await,
+            Reply::HangAfter(bytes) => {
+                if stream.write_all(&bytes).await.is_ok() {
+                    std::future::pending::<()>().await;
+                }
+                return;
+            }
             Reply::Raw(bytes) => {
                 let _ = stream.write_all(&bytes).await;
                 return;

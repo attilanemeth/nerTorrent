@@ -829,9 +829,21 @@ impl Actor {
                         ),
                     }
                 }
+                let unavailable = match &other {
+                    Err(e) if crate::fdlimit::storage_unavailable(e) => Some(e.to_string()),
+                    _ => None,
+                };
                 drop(other);
                 drop(permit);
                 self.reads.complete(key);
+                if let Some(error) = unavailable {
+                    // The save volume is gone: this is not "the piece is bad". Stop instead
+                    // of finishing the check with a partial have-set, which a checkpoint
+                    // would persist.
+                    self.reads.states.remove(&key);
+                    self.fail_storage_unavailable(&error);
+                    return;
+                }
                 self.fail_check_read(key);
                 self.pump_reads();
             }

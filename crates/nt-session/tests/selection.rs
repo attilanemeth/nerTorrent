@@ -165,6 +165,8 @@ async fn skip_then_unskip(with_state_dir: bool) {
     assert_eq!(done.pieces_remaining, 0);
     // Pieces 4..=6 lie wholly inside b.bin and are not fetched; the shared ones 3 and 7 are.
     assert_eq!(done.pieces_have, done.pieces_total - 3, "{done:?}");
+    assert_eq!(done.wanted_bytes, done.total_bytes - 3 * PIECE as u64);
+    assert_eq!(done.wanted_verified_bytes, done.wanted_bytes);
     assert_eq!(done.hash_failures, 0);
     assert_file(save.path(), "a.bin", &all[0].1);
     assert_file(save.path(), "c.bin", &all[2].1);
@@ -206,6 +208,8 @@ async fn skip_then_unskip(with_state_dir: bool) {
     assert_eq!(st.state, TorrentState::Seeding, "{st:?}");
     assert!(st.durable);
     assert_eq!(st.pieces_have, st.pieces_total);
+    assert_eq!(st.wanted_bytes, st.total_bytes);
+    assert_eq!(st.wanted_verified_bytes, st.wanted_bytes);
     assert_eq!(st.hash_failures, 0, "{st:?}");
     for (name, d) in &all {
         assert_file(save.path(), name, d);
@@ -446,7 +450,7 @@ async fn higher_priority_files_arrive_first() {
 async fn recheck_with_a_skipped_file_is_not_damage() {
     let all = files(5);
     let torrent = make_torrent(&all);
-    let (_s, _sh, _sd, addr) = seeder(&all, &torrent).await;
+    let (seed, _sh, _sd, addr) = seeder(&all, &torrent).await;
     let save = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let leech = Session::new(cfg(false, Some(state.path()))).await.unwrap();
@@ -461,7 +465,7 @@ async fn recheck_with_a_skipped_file_is_not_damage() {
     assert_eq!(first.state, TorrentState::Finished);
 
     h.recheck().await.unwrap();
-    let st = wait_state(&h, 30, |s| {
+    let st = wait_for_stats(&h, Duration::from_secs(30), "skipped-file recheck", |s| {
         s.state == TorrentState::Finished && s.durable && s.pieces_rechecked == s.pieces_total
     })
     .await;
@@ -470,16 +474,24 @@ async fn recheck_with_a_skipped_file_is_not_damage() {
     assert_eq!(st.downloaded, first.downloaded);
     assert!(!save.path().join(NAME).join("b.bin").exists());
 
+    // Keep the wanted piece missing until the test observes the result of the check.
+    seed.try_shutdown().await.unwrap();
+
     // A real damage in a wanted file is still found.
     let path = save.path().join(NAME).join("a.bin");
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[10] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
     h.recheck().await.unwrap();
-    wait_state(&h, 30, |s| {
-        s.state == TorrentState::Downloading && s.pieces_have == first.pieces_have - 1
+    let damaged = wait_for_stats(&h, Duration::from_secs(30), "wanted piece missing", |s| {
+        s.state == TorrentState::Downloading && !s.queued && s.pieces_have == first.pieces_have - 1
     })
     .await;
+    assert_eq!(
+        damaged.pieces_rechecked, damaged.pieces_total,
+        "{damaged:?}"
+    );
+    assert_eq!(damaged.downloaded, first.downloaded, "{damaged:?}");
     h.shutdown().await;
 }
 
@@ -600,4 +612,106 @@ async fn a_selection_change_does_not_start_a_check_that_waits_for_its_slot() {
         "the check read pieces without a slot: {s:?}"
     );
     h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_magnet_fetches_from_peers_before_requesting_payload() {
+    let all = vec![
+        ("wanted.bin", data(PIECE, 15)),
+        ("skipped.bin", data(PIECE, 16)),
+        ("empty.bin", Vec::new()),
+    ];
+    let torrent = make_torrent(&all);
+    let (_seed, seed, _files, addr) = seeder(&all, &torrent).await;
+    let hash = Metainfo::from_bytes(&torrent).unwrap().info_hash.wire_id();
+    let save = tempfile::tempdir().unwrap();
+    let root = save.path().join("download");
+    let leech = Session::new(cfg(false, None)).await.unwrap();
+    let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hash}&so=1")).unwrap();
+    let mut handle = leech
+        .add_magnet_with_options(
+            magnet,
+            &root,
+            nt_session::AddTorrentOptions {
+                preallocation: Some(nt_session::Preallocation::Full),
+                select_files_before_download: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    handle.add_peers(vec![addr]).await;
+    tokio::time::timeout(IO_TIMEOUT, handle.wait_metadata())
+        .await
+        .unwrap()
+        .unwrap();
+    let held = handle.stats();
+    assert_eq!(held.state, TorrentState::FetchingMetadata);
+    assert_eq!(held.pieces_total, 0);
+    assert_eq!(held.pieces_rechecked, 0);
+    assert_eq!(seed.stats().uploaded, 0);
+    assert!(!root.exists());
+
+    handle
+        .confirm_file_selection(vec![(1, Skip), (2, Skip)], true)
+        .await
+        .unwrap();
+    wait_state(&handle, 10, |s| {
+        s.state == TorrentState::Paused && s.pieces_total == 2
+    })
+    .await;
+    assert_eq!(handle.stats().pieces_rechecked, 0);
+    assert_eq!(seed.stats().uploaded, 0);
+    assert!(!root.join(NAME).exists());
+
+    handle.resume().await.unwrap();
+    let done = tokio::time::timeout(IO_TIMEOUT, handle.wait_complete())
+        .await
+        .unwrap();
+    assert_eq!(done.state, TorrentState::Finished);
+    assert_eq!(done.downloaded, PIECE as u64);
+    assert_file(&root, "wanted.bin", &all[0].1);
+    assert!(!root.join(NAME).join("skipped.bin").exists());
+    assert!(!root.join(NAME).join("empty.bin").exists());
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn sparse_batch_validates_every_index_before_changing_priorities() {
+    let save = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        utp: nt_session::UtpPolicy::Disabled,
+        ..cfg(false, None)
+    })
+    .await
+    .unwrap();
+    let all = [("a.bin", data(PIECE, 21)), ("b.bin", data(PIECE, 22))];
+    write_files(save.path(), &all);
+    let meta = Metainfo::from_bytes(&make_torrent(&all)).unwrap();
+    let handle = session.add_torrent(meta, save.path()).unwrap();
+    let include = nt_session::DetailInclude {
+        files: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        handle
+            .update_file_priorities(vec![(0, Skip), (2, High)])
+            .await,
+        Err(FilePriorityError::BadIndex)
+    );
+    let actual = handle.detail(include).await.unwrap();
+    assert!(actual.files.iter().all(|file| file.priority == Normal));
+    handle
+        .update_file_priorities(vec![(0, Skip), (0, Low), (1, High)])
+        .await
+        .unwrap();
+    let actual = handle.detail(include).await.unwrap();
+    assert_eq!(
+        actual
+            .files
+            .iter()
+            .map(|file| file.priority)
+            .collect::<Vec<_>>(),
+        [Low, High]
+    );
+    handle.shutdown().await;
 }

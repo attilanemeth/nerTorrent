@@ -1,20 +1,21 @@
-//! The `ids` argument of Transmission's torrent methods.
+//! The torrent selector of Transmission's torrent methods.
 //!
-//! `ids` may be absent (all torrents), a number (`TorrentId.0`), a hash string, an array of
-//! those, or the string `"recently-active"` (see `docs/DAEMON.md` §5).
+//! `ids` takes precedence over its alias `id`. A selector may be a number (`TorrentId.0`),
+//! a hash string, an array of those, or the string `"recently-active"`. Omitting both keys
+//! selects all torrents (see `docs/DAEMON.md` §5).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nt_api::TorrentId;
 use nt_api::snapshot::{Snapshot, TorrentRow};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// What the caller asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ids {
-    /// `ids` absent (or null): every torrent.
+    /// Neither `ids` nor `id` was supplied.
     All,
     /// `"recently-active"`: torrents whose row changed in the last 60 s.
     RecentlyActive,
@@ -32,18 +33,18 @@ pub enum IdRef {
     Hash(String),
 }
 
-/// Parses `arguments.ids`.
+/// Parses the torrent selector from `arguments`, preferring `ids` over `id`.
 ///
 /// # Errors
 /// `"invalid ids"` for a negative or fractional number, a string that is neither a hash nor
 /// `"recently-active"`, `"recently-active"` inside an array, or any other JSON type.
 pub fn parse(arguments: &Value) -> Result<Ids, String> {
-    parse_arg(arguments.get("ids"))
+    arguments.as_object().map_or(Ok(Ids::All), parse_args)
 }
 
-pub(super) fn parse_arg(ids: Option<&Value>) -> Result<Ids, String> {
-    match ids {
-        None | Some(Value::Null) => Ok(Ids::All),
+pub(super) fn parse_args(args: &Map<String, Value>) -> Result<Ids, String> {
+    match args.get("ids").or_else(|| args.get("id")) {
+        None => Ok(Ids::All),
         Some(Value::String(s)) if s == "recently-active" => Ok(Ids::RecentlyActive),
         Some(Value::Array(items)) if items.len() > MAX_IDS => Err(invalid()),
         Some(Value::Array(items)) => items
@@ -68,6 +69,8 @@ fn parse_ref(value: &Value) -> Result<IdRef, String> {
 
 /// Upper bound on one `ids` list, far above any real client, to bound allocation.
 const MAX_IDS: usize = 100_000;
+const RECENT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_RECENT_REMOVALS: usize = 1024;
 
 fn invalid() -> String {
     "invalid ids".to_owned()
@@ -136,15 +139,23 @@ impl HashIndex {
     }
 }
 
-/// Keeps the timestamp of each row's last observed change, including between client polls.
+/// Keeps the last observed change per row and a bounded history of removals.
 #[derive(Debug, Default)]
 pub(super) struct Activity {
     previous: Option<Arc<Snapshot>>,
     changed: HashMap<TorrentId, Instant>,
+    removed: VecDeque<(TorrentId, Instant)>,
 }
 
 impl Activity {
     pub fn observe(&mut self, snapshot: &Arc<Snapshot>, now: Instant) {
+        while self
+            .removed
+            .front()
+            .is_some_and(|(_, removed)| now.duration_since(*removed) >= RECENT_WINDOW)
+        {
+            self.removed.pop_front();
+        }
         if self
             .previous
             .as_ref()
@@ -166,7 +177,28 @@ impl Activity {
     fn recent(&self, id: TorrentId, now: Instant) -> bool {
         self.changed
             .get(&id)
-            .is_some_and(|changed| now.duration_since(*changed) < Duration::from_secs(60))
+            .is_some_and(|changed| now.duration_since(*changed) < RECENT_WINDOW)
+    }
+
+    pub fn record_removal(&mut self, id: TorrentId, removed_at: Instant) {
+        self.changed.remove(&id);
+        // Concurrent confirmations can reach the actor out of order.
+        let index = self
+            .removed
+            .partition_point(|(_, earlier)| *earlier <= removed_at);
+        if self.removed.len() == MAX_RECENT_REMOVALS {
+            if index == 0 {
+                return;
+            }
+            self.removed.pop_front();
+            self.removed.insert(index - 1, (id, removed_at));
+        } else {
+            self.removed.insert(index, (id, removed_at));
+        }
+    }
+
+    pub fn removed_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.removed.iter().map(|(id, _)| id.0)
     }
 }
 
@@ -208,76 +240,6 @@ pub(super) fn resolve(
     }
 }
 
-/// Reads hashes from an already accepted magnet when the engine reports a duplicate.
-/// Never panics on any input.
-pub fn magnet_hash(uri: &str) -> Option<String> {
-    let query = uri.trim().strip_prefix("magnet:?")?;
-    let mut v2 = None;
-    for (key, value) in query.split('&').filter_map(|part| part.split_once('=')) {
-        if form_decode(key).as_deref() != Some("xt") {
-            continue;
-        }
-        let Some(value) = form_decode(value).map(|s| s.to_ascii_lowercase()) else {
-            continue;
-        };
-        if let Some(hash) = value.strip_prefix("urn:btih:")
-            && let Some(hash) = if hash.len() == 40 {
-                parse_hash(hash)
-            } else {
-                base32_hash(hash)
-            }
-        {
-            return Some(hash);
-        }
-        if let Some(hash) = value
-            .strip_prefix("urn:btmh:1220")
-            .filter(|hash| hash.len() == 64)
-        {
-            v2 = parse_hash(hash);
-        }
-    }
-    v2
-}
-
-fn form_decode(value: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(value.len());
-    let mut input = value.bytes();
-    while let Some(byte) = input.next() {
-        bytes.push(match byte {
-            b'%' => {
-                let a = char::from(input.next()?).to_digit(16)?;
-                let b = char::from(input.next()?).to_digit(16)?;
-                (a * 16 + b) as u8
-            }
-            b'+' => b' ',
-            byte => byte,
-        });
-    }
-    String::from_utf8(bytes).ok()
-}
-
-fn base32_hash(hash: &str) -> Option<String> {
-    use std::fmt::Write as _;
-
-    if hash.len() != 32 {
-        return None;
-    }
-    let mut result = String::with_capacity(40);
-    for chunk in hash.as_bytes().as_chunks::<8>().0 {
-        let mut bits = 0u64;
-        for &byte in chunk {
-            let digit = match byte {
-                b'a'..=b'z' => byte - b'a',
-                b'2'..=b'7' => byte - b'2' + 26,
-                _ => return None,
-            };
-            bits = (bits << 5) | u64::from(digit);
-        }
-        write!(result, "{bits:010x}").ok()?;
-    }
-    Some(result)
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -294,31 +256,42 @@ mod tests {
     }
 
     #[test]
-    fn absent_and_null_mean_all() {
+    fn absent_selector_means_all() {
         assert_eq!(parse(&json!({})), Ok(Ids::All));
         assert_eq!(parse(&json!(null)), Ok(Ids::All));
-        assert_eq!(parse(&args(json!(null))), Ok(Ids::All));
     }
 
     #[test]
     fn number_hash_and_arrays() {
+        for key in ["ids", "id"] {
+            assert_eq!(
+                parse(&json!({(key): 7})),
+                Ok(Ids::List(vec![IdRef::Id(TorrentId(7))]))
+            );
+            assert_eq!(
+                parse(&json!({(key): H1})),
+                Ok(Ids::List(vec![IdRef::Hash(H1.into())]))
+            );
+            assert_eq!(
+                parse(&json!({(key): [1, H1.to_uppercase(), 2]})),
+                Ok(Ids::List(vec![
+                    IdRef::Id(TorrentId(1)),
+                    IdRef::Hash(H1.into()),
+                    IdRef::Id(TorrentId(2)),
+                ]))
+            );
+            assert_eq!(parse(&json!({(key): []})), Ok(Ids::List(vec![])));
+        }
+    }
+
+    #[test]
+    fn ids_takes_precedence_by_presence() {
         assert_eq!(
-            parse(&args(json!(7))),
-            Ok(Ids::List(vec![IdRef::Id(TorrentId(7))]))
-        );
-        assert_eq!(
-            parse(&args(json!(H1))),
+            parse(&json!({"ids": H1, "id": 7})),
             Ok(Ids::List(vec![IdRef::Hash(H1.into())]))
         );
-        assert_eq!(
-            parse(&args(json!([1, H1.to_uppercase(), 2]))),
-            Ok(Ids::List(vec![
-                IdRef::Id(TorrentId(1)),
-                IdRef::Hash(H1.into()),
-                IdRef::Id(TorrentId(2)),
-            ]))
-        );
-        assert_eq!(parse(&args(json!([]))), Ok(Ids::List(vec![])));
+        assert_eq!(parse(&json!({"ids": [], "id": 7})), Ok(Ids::List(vec![])));
+        assert_eq!(parse(&json!({"ids": null, "id": 7})), Err(invalid()));
     }
 
     #[test]
@@ -343,6 +316,7 @@ mod tests {
     #[test]
     fn bad_values_are_rejected() {
         for bad in [
+            json!(null),
             json!(-1),
             json!(1.5),
             json!("nonsense"),
@@ -352,11 +326,13 @@ mod tests {
             json!({"a": 1}),
             json!([1, "x"]),
         ] {
-            assert_eq!(
-                parse(&args(bad.clone())),
-                Err("invalid ids".into()),
-                "{bad}"
-            );
+            for key in ["ids", "id"] {
+                assert_eq!(
+                    parse(&json!({(key): bad})),
+                    Err("invalid ids".into()),
+                    "{key}: {bad}"
+                );
+            }
         }
     }
 
@@ -446,6 +422,19 @@ mod tests {
     }
 
     #[test]
+    fn recently_removed_evicts_the_oldest_id_at_capacity() {
+        let mut activity = Activity::default();
+        let now = Instant::now();
+        let ids: Vec<_> = (1..=MAX_RECENT_REMOVALS as u64 + 1).collect();
+        for &id in &ids {
+            activity.record_removal(TorrentId(id), now + Duration::from_secs(id));
+        }
+        // An older confirmation that arrives late cannot evict a newer removal.
+        activity.record_removal(TorrentId(0), now);
+        assert_eq!(activity.removed_ids().collect::<Vec<_>>(), ids[1..]);
+    }
+
+    #[test]
     fn recently_active_ignores_status_only_versions_and_counts_a_minute_rollover() {
         let now = Instant::now();
         let id = TorrentId(1);
@@ -474,24 +463,6 @@ mod tests {
             assert_eq!(activity.changed[&TorrentId(2)], now);
         }
     }
-
-    #[test]
-    fn duplicate_magnet_hash_supports_the_wire_identifiers() {
-        assert_eq!(
-            magnet_hash(&format!("magnet:?dn=x&xt=urn%3Abtih%3A{H1}")),
-            Some(H1.into())
-        );
-        assert_eq!(
-            magnet_hash("magnet:?xt=urn:btih:77777777777777777777777777777777"),
-            Some(H2.into())
-        );
-        let v2 = format!("magnet:?xt=urn:btmh:1220{H2}000000000000000000000000");
-        assert_eq!(magnet_hash(&v2), Some(H2.into()));
-        assert_eq!(
-            magnet_hash(&format!("{v2}&xt=urn:btih:{H1}")),
-            Some(H1.into())
-        );
-    }
 }
 
 #[cfg(test)]
@@ -501,8 +472,8 @@ mod limit_tests {
     #[test]
     fn oversized_ids_list_is_rejected() {
         let ok = Value::Array(vec![Value::from(1); MAX_IDS]);
-        assert!(parse_arg(Some(&ok)).is_ok());
+        assert!(parse(&serde_json::json!({"ids": ok})).is_ok());
         let too_many = Value::Array(vec![Value::from(1); MAX_IDS + 1]);
-        assert_eq!(parse_arg(Some(&too_many)), Err(invalid()));
+        assert_eq!(parse(&serde_json::json!({"ids": too_many})), Err(invalid()));
     }
 }

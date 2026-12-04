@@ -60,6 +60,7 @@ pub struct SeedingDefaults {
 pub struct AppSettings {
     pub download_dir: PathBuf,
     pub start_paused: bool,
+    pub notify_download_finished: bool,
     pub auto_check_updates: bool,
     pub appearance: Appearance,
     /// How space is reserved for new downloads.
@@ -82,10 +83,50 @@ impl AppSettings {
         apply!(
             download_dir,
             start_paused,
+            notify_download_finished,
             auto_check_updates,
             appearance,
             preallocation,
-            engine,
+            engine.listen_port,
+            engine.network_interface,
+            engine.enable_portmap,
+            engine.max_peers_per_torrent,
+            engine.connects_per_second,
+            engine.upload_slots,
+            engine.encryption,
+            engine.tcp_recv_lowat,
+            engine.utp,
+            engine.enable_dht,
+            engine.enable_pex,
+            engine.enable_lsd,
+            engine.ip_filter_path,
+            engine.enable_trackers,
+            engine.keep_resume_data,
+            engine.store_buffer_mib,
+            engine.sync_threshold_mib,
+            engine.checkpoint_secs,
+            engine.disk_threads,
+            engine.hasher_threads,
+            engine.worker_threads,
+            engine.alert_capacity,
+            engine.max_metadata_kib,
+            engine.active_downloads,
+            engine.active_seeds,
+            engine.active_checking,
+            engine.share_ratio_limit_percent,
+            engine.seed_time_limit_mins,
+            engine.create_symlinks,
+            engine.proxy.kind,
+            engine.proxy.host,
+            engine.proxy.port,
+            engine.proxy.username,
+            engine.proxy.password,
+            engine.proxy.peers,
+            engine.proxy.trackers,
+            engine.proxy.web_seeds,
+            engine.proxy.force_proxy,
+            engine.announce_to_all_tiers,
+            engine.announce_to_all_trackers,
             limits.download_kib,
             limits.upload_kib,
             queue.active_downloads,
@@ -96,6 +137,14 @@ impl AppSettings {
             seeding.seed_time_secs,
         );
     }
+
+    pub(crate) fn engine_restart_needed(saved: &EngineSettings, active: &EngineSettings) -> bool {
+        EngineSettings {
+            announce_to_all_tiers: active.announce_to_all_tiers,
+            announce_to_all_trackers: active.announce_to_all_trackers,
+            ..saved.clone()
+        } != *active
+    }
 }
 
 impl Default for AppSettings {
@@ -103,6 +152,7 @@ impl Default for AppSettings {
         Self {
             download_dir: default_download_dir(),
             start_paused: false,
+            notify_download_finished: true,
             auto_check_updates: true,
             appearance: Appearance::System,
             preallocation: Preallocation::Sparse,
@@ -146,12 +196,19 @@ pub struct SavedSettings {
     #[serde(flatten)]
     pub app: AppSettings,
     pub remote_access: RemoteAccessSettings,
+    /// The desktop-selected download folder preserved across remote default changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) implicit_remote_root: Option<PathBuf>,
 }
 
 impl SavedSettings {
     pub fn allowed_dirs(&self) -> &[PathBuf] {
         if self.remote_access.allowed_dirs.is_empty() {
-            std::slice::from_ref(&self.app.download_dir)
+            std::slice::from_ref(
+                self.implicit_remote_root
+                    .as_ref()
+                    .unwrap_or(&self.app.download_dir),
+            )
         } else {
             &self.remote_access.allowed_dirs
         }
@@ -166,28 +223,59 @@ pub fn default_download_dir() -> PathBuf {
     home.map_or_else(|| PathBuf::from("."), |h| h.join("Downloads"))
 }
 
-/// Loads the settings; a missing or unreadable file gives the defaults.
-#[must_use]
-pub fn load(path: &Path) -> SavedSettings {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let mut s: SavedSettings = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-                tracing::warn!(
-                    "{}: invalid settings at line {}, column {}; using defaults",
-                    path.display(),
-                    e.line(),
-                    e.column()
-                );
-                SavedSettings::default()
-            });
-            // Old versions saved the auto-sized store buffer as an explicit value.
-            s.app.engine.migrate_legacy_store_buffer();
-            // Same for the thread counts.
-            s.app.engine.migrate_legacy_thread_counts();
-            s
+/// True when neither `path` nor any existing ancestor is a dangling symlink, i.e. the
+/// settings file is genuinely absent (a new installation).
+fn config_missing(path: &Path) -> std::io::Result<bool> {
+    for (depth, entry) in path.ancestors().enumerate() {
+        match entry.symlink_metadata() {
+            Ok(_) if depth == 0 => return Ok(false),
+            Ok(metadata) => {
+                let metadata = if metadata.is_symlink() {
+                    entry.metadata()?
+                } else {
+                    metadata
+                };
+                if !metadata.is_dir() {
+                    return Err(std::io::ErrorKind::NotADirectory.into());
+                }
+                return Ok(true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
-        Err(_) => SavedSettings::default(),
     }
+    Ok(true)
+}
+
+/// Loads the settings, using defaults for a new installation.
+pub fn load(path: &Path) -> std::io::Result<SavedSettings> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink (the file itself or a parent directory) is an existing
+            // configuration whose contents are unavailable: never fall back to defaults,
+            // which would drop a fail-closed network interface setting.
+            return if config_missing(path)? {
+                Ok(SavedSettings::default())
+            } else {
+                Err(error)
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    let mut settings: SavedSettings = serde_json::from_slice(&bytes).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "invalid JSON settings at line {}, column {}",
+                error.line(),
+                error.column()
+            ),
+        )
+    })?;
+    settings.app.engine.migrate_legacy_store_buffer();
+    settings.app.engine.migrate_legacy_thread_counts();
+    Ok(settings)
 }
 
 /// Writes the settings through a temporary file and a rename.
@@ -219,13 +307,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn existing_settings_with_read_or_decode_errors_fail_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(load(&path).is_err());
+        std::fs::remove_dir(&path).unwrap();
+
+        for contents in [
+            "garbage",
+            r#"{"engine":{"network_interface":{"address":"not an IP"}}}"#,
+            r#"{"engine":{"network_interface":{"interface":"wg0"},"listen_port":"invalid"}}"#,
+        ] {
+            std::fs::write(&path, contents).unwrap();
+            assert_eq!(
+                load(&path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_settings_symlink_fails_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::os::unix::fs::symlink(dir.path().join("missing.json"), &path).unwrap();
+        assert!(load(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_parent_directory_symlink_fails_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::os::unix::fs::symlink(dir.path().join("unmounted"), &config).unwrap();
+        assert!(load(&config.join("settings.json")).is_err());
+        // A genuinely new installation still gets defaults.
+        assert!(load(&dir.path().join("fresh").join("settings.json")).is_ok());
+    }
+
+    #[test]
+    fn tracker_edits_merge_with_web_edits_without_requiring_restart() {
+        let baseline = AppSettings::default();
+        let mut current = baseline.clone();
+        current.engine.announce_to_all_trackers = true;
+        let mut draft = baseline.clone();
+        draft.engine.announce_to_all_tiers = false;
+        current.apply_edits(&baseline, draft);
+        assert!(!current.engine.announce_to_all_tiers);
+        assert!(current.engine.announce_to_all_trackers);
+        assert!(!AppSettings::engine_restart_needed(
+            &current.engine,
+            &baseline.engine
+        ));
+
+        let mut draft = baseline.clone();
+        draft.engine.listen_port = 7001;
+        current.apply_edits(&baseline, draft);
+        assert!(!current.engine.announce_to_all_tiers);
+        assert!(current.engine.announce_to_all_trackers);
+        assert!(AppSettings::engine_restart_needed(
+            &current.engine,
+            &baseline.engine
+        ));
+    }
+
+    #[test]
     fn round_trip_and_partial_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cfg/settings.json");
-        assert_eq!(load(&path), SavedSettings::default());
+        assert_eq!(load(&path).unwrap(), SavedSettings::default());
         let s = SavedSettings {
             app: AppSettings {
                 start_paused: true,
+                notify_download_finished: false,
                 auto_check_updates: false,
                 appearance: Appearance::Dark,
                 ..AppSettings::default()
@@ -238,9 +395,10 @@ mod tests {
                 password: Some(PasswordHash::new("a private password").unwrap()),
                 allowed_dirs: vec![dir.path().to_path_buf()],
             },
+            implicit_remote_root: None,
         };
         save(&path, &s).unwrap();
-        assert_eq!(load(&path), s);
+        assert_eq!(load(&path).unwrap(), s);
         assert!(
             !std::fs::read_to_string(&path)
                 .unwrap()
@@ -260,10 +418,15 @@ mod tests {
                 0o600
             );
         }
-        std::fs::write(&path, r#"{"start_paused":true}"#).unwrap();
-        assert!(load(&path).app.start_paused);
-        assert!(load(&path).app.auto_check_updates);
-        let remote = load(&path).remote_access;
+        let download_dir = dir.path().join("downloads");
+        let mut partial = serde_json::json!({"start_paused": true, "download_dir": download_dir});
+        std::fs::write(&path, partial.to_string()).unwrap();
+        let legacy = load(&path).unwrap();
+        assert!(legacy.app.start_paused);
+        assert!(legacy.app.notify_download_finished);
+        assert!(legacy.app.auto_check_updates);
+        assert_eq!(legacy.allowed_dirs(), std::slice::from_ref(&download_dir));
+        let remote = legacy.remote_access;
         assert!(!remote.enabled);
         assert_eq!(remote.port, 9092);
         assert!(!remote.allow_lan);
@@ -271,8 +434,22 @@ mod tests {
         assert!(remote.password.is_none());
         assert!(remote.allowed_dirs.is_empty());
         // Old files without the live settings keep their defaults.
-        assert_eq!(load(&path).app.queue, QueueSettings::default());
-        assert_eq!(load(&path).app.preallocation, Preallocation::Sparse);
+        assert_eq!(load(&path).unwrap().app.queue, QueueSettings::default());
+        assert_eq!(
+            load(&path).unwrap().app.preallocation,
+            Preallocation::Sparse
+        );
+        let implicit_root = dir.path().join("desktop");
+        partial["implicit_remote_root"] = serde_json::json!(implicit_root);
+        std::fs::write(&path, partial.to_string()).unwrap();
+        let with_root = load(&path).unwrap();
+        assert_eq!(with_root.app.download_dir, download_dir);
+        assert_eq!(
+            with_root.allowed_dirs(),
+            std::slice::from_ref(&implicit_root)
+        );
+        save(&path, &with_root).unwrap();
+        assert_eq!(load(&path).unwrap(), with_root);
         // The old auto-sized value migrates to Auto; null and a missing field are Auto.
         let legacy = EngineSettings::legacy_auto_store_buffer_mib();
         std::fs::write(
@@ -280,17 +457,20 @@ mod tests {
             format!(r#"{{"engine":{{"store_buffer_mib":{legacy}}}}}"#),
         )
         .unwrap();
-        assert_eq!(load(&path).app.engine.store_buffer_mib, None);
+        assert_eq!(load(&path).unwrap().app.engine.store_buffer_mib, None);
         std::fs::write(
             &path,
             format!(r#"{{"engine":{{"store_buffer_mib":{}}}}}"#, legacy + 1),
         )
         .unwrap();
-        assert_eq!(load(&path).app.engine.store_buffer_mib, Some(legacy + 1));
+        assert_eq!(
+            load(&path).unwrap().app.engine.store_buffer_mib,
+            Some(legacy + 1)
+        );
         std::fs::write(&path, r#"{"engine":{"store_buffer_mib":null}}"#).unwrap();
-        assert_eq!(load(&path).app.engine.store_buffer_mib, None);
+        assert_eq!(load(&path).unwrap().app.engine.store_buffer_mib, None);
         std::fs::write(&path, r#"{"engine":{}}"#).unwrap();
-        assert_eq!(load(&path).app.engine.store_buffer_mib, None);
+        assert_eq!(load(&path).unwrap().app.engine.store_buffer_mib, None);
         // Thread counts: the auto values of this machine (today's and the old fixed rule)
         // migrate to Auto, other values are kept, null and missing fields are Auto.
         let (now, old) = EngineSettings::auto_and_legacy_thread_counts();
@@ -302,7 +482,7 @@ mod tests {
             )
         };
         let got = || {
-            let e = load(&path).app.engine;
+            let e = load(&path).unwrap().app.engine;
             (e.disk_threads, e.hasher_threads, e.worker_threads)
         };
         write(counts(now));
@@ -321,7 +501,5 @@ mod tests {
         assert_eq!(got(), (None, None, None));
         write(r#"{"engine":{}}"#.into());
         assert_eq!(got(), (None, None, None));
-        std::fs::write(&path, "garbage").unwrap();
-        assert_eq!(load(&path), SavedSettings::default());
     }
 }

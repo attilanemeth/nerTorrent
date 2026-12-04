@@ -12,7 +12,10 @@ use nt_bencode::OwnedValue;
 use nt_core::{Bitfield, InfoHash};
 use nt_metainfo::{Magnet, Metainfo};
 use nt_resume::{BanMetadata, ResumeData, ResumeRecord};
-use nt_session::{Session, SessionConfig, TorrentHandle, TorrentState, TorrentStats};
+use nt_session::{
+    AddTorrentOptions, SaveLocation, Session, SessionConfig, TorrentHandle, TorrentState,
+    TorrentStats,
+};
 
 const PIECE: usize = 32 * 1024;
 /// Pieces the partial seeder has (and so the leecher gets before it stalls).
@@ -173,6 +176,52 @@ async fn wait_record(state: &Path, ih: InfoHash, pieces: u32) -> ResumeData {
     }
 }
 
+#[tokio::test]
+async fn zero_traffic_seed_restores_elapsed_time_after_clean_shutdown_before_goal() {
+    let payload = vec![("seed.bin", b"seed payload".to_vec())];
+    let meta = Metainfo::from_bytes(&make_torrent(&payload)).unwrap();
+    let save = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    write_files(save.path(), &payload);
+    let goal = Duration::from_secs(60);
+    let config = SessionConfig {
+        checkpoint_interval: Duration::from_secs(30),
+        seed_time_limit: Some(goal),
+        ..cfg(None, Some(state.path()))
+    };
+    let session = Session::new(config.clone()).await.unwrap();
+    let mut handle = session.add_torrent(meta.clone(), save.path()).unwrap();
+    assert!(handle.wait_active_seeding().await.is_active_seeding());
+    let first = wait_record(state.path(), meta.info_hash, meta.num_pieces()).await;
+    let before = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let at = tokio::time::Instant::now().into_std();
+            let (_, elapsed) = handle.transfer_seconds_at(at);
+            if elapsed >= first.stats.seeding_secs + 2 {
+                break elapsed;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.stats().uploaded + handle.stats().downloaded, 0);
+    // The initial queue grant may write another checkpoint. The latest one must still
+    // lag the in-memory clock, so restoring `before` requires the shutdown checkpoint.
+    let checkpoint = read_record(state.path(), meta.info_hash).unwrap();
+    assert!(checkpoint.data.stats.seeding_secs < before);
+    assert!(before < goal.as_secs());
+
+    session.shutdown().await;
+    let session = Session::new(config).await.unwrap();
+    let mut handle = session.add_torrent(meta, save.path()).unwrap();
+    let restored = handle.wait_active_seeding().await;
+    assert!(restored.is_active_seeding(), "{restored:?}");
+    assert!(restored.seeding_secs >= before, "{restored:?}");
+    assert!(restored.seeding_secs < goal.as_secs());
+    session.shutdown().await;
+}
+
 /// How a first run ends.
 #[derive(Clone, Copy, PartialEq)]
 enum Ending {
@@ -283,12 +332,29 @@ fn read_range(root: &Path, files: &[(&str, Vec<u8>)], start: usize, len: usize) 
 
 /// Second run: start with the full seeder available only after `check` looked at the stats
 /// (the check ends before the seeder is added), then finish the download.
-async fn second_run(fx: &Fixture, mut check: impl FnMut(&TorrentStats)) -> TorrentStats {
+async fn second_run(fx: &Fixture, check: impl FnMut(&TorrentStats)) -> TorrentStats {
+    second_run_with_location(fx, SaveLocation::Unspecified, check).await
+}
+
+async fn second_run_with_location(
+    fx: &Fixture,
+    save_location: SaveLocation,
+    mut check: impl FnMut(&TorrentStats),
+) -> TorrentStats {
     let (_seed, _sh, _sdir, addr) = seeder(&fx.files, &fx.torrent).await;
     let leech = Session::new(cfg(None, Some(fx.state.path())))
         .await
         .unwrap();
-    let mut h = leech.add_torrent(fx.meta.clone(), fx.save.path()).unwrap();
+    let mut h = leech
+        .add_torrent_with_options(
+            fx.meta.clone(),
+            fx.save.path(),
+            AddTorrentOptions {
+                save_location,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let after_check = wait_state(&h, 30, |s| s.state != TorrentState::Checking).await;
     check(&after_check);
     h.add_peers(vec![addr]).await;
@@ -428,7 +494,11 @@ fn corrupt_cases() -> Vec<(&'static str, Damage)> {
     }
     fn other_pieces(fx: &Fixture) {
         // This torrent's record, but for a different piece count.
-        let d = ResumeData::new(fx.ih(), nt_session_path(fx), Bitfield::full(3), Vec::new());
+        let mut d = ResumeData::new(fx.ih(), nt_session_path(fx), Bitfield::full(3), Vec::new());
+        d.save_volume = read_record(fx.state.path(), fx.ih())
+            .unwrap()
+            .data
+            .save_volume;
         nt_resume::write_atomic(&resume_dir(fx.state.path()), fx.ih(), &d.encode()).unwrap();
     }
     vec![
@@ -460,10 +530,17 @@ fn unusable_records_fall_back_to_the_full_check() {
     for (what, damage) in corrupt_cases() {
         let fx = Fixture::new();
         fx.first_run(Via::Torrent, Ending::Killed);
+        let location = SaveLocation::Library {
+            volume: read_record(fx.state.path(), fx.ih())
+                .unwrap()
+                .data
+                .save_volume,
+            create_missing: false,
+        };
         damage(&fx);
         let total = total_pieces(&fx);
         let rt = runtime();
-        rt.block_on(second_run(&fx, |s| {
+        rt.block_on(second_run_with_location(&fx, location, |s| {
             assert_eq!(s.pieces_resumed, 0, "{what}: {s:?}");
             assert_eq!(s.pieces_rechecked, total, "{what}: {s:?}");
             // The data itself is fine, so the full check finds the pieces.
@@ -581,6 +658,10 @@ fn bans_are_restored_and_persisted() {
         Bitfield::new(fx.meta.num_pieces()),
         Vec::new(),
     );
+    // An empty saved torrent needs a volume pin to recover without payload evidence.
+    let root = nt_storage::bound::SaveDirectory::open(fx.save.path()).unwrap();
+    let volume = nt_session::save_volume(&root, fx.save.path()).unwrap();
+    d.save_volume = Some(volume);
     // The file list of the record must match the torrent's.
     d.files = vec![nt_resume::FileState::default(); fx.meta.files.len()];
     d.banned_peers = vec![banned];
@@ -642,7 +723,14 @@ fn no_state_dir_means_no_files_and_a_full_check() {
             .await
             .unwrap();
         assert_eq!(st.pieces_resumed, 0);
-        assert_eq!(st.pieces_rechecked, fx.meta.num_pieces());
+        // Nothing is trusted. The save directory is empty, so whether the check reads every
+        // piece or finds nothing on disk first and skips the reads (a race between the queue
+        // slot and the empty-storage probe) is not what this test is about.
+        assert!(
+            [0, fx.meta.num_pieces()].contains(&st.pieces_rechecked),
+            "{}",
+            st.pieces_rechecked
+        );
         h.shutdown().await;
     });
     assert!(std::fs::read_dir(fx.state.path()).unwrap().next().is_none());

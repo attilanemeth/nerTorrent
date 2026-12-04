@@ -32,6 +32,7 @@ use crate::config::{EncryptionPolicy, UtpPolicy};
 use crate::crypt::{self, Crypto};
 use crate::memory::{ByteCharge, Gauge};
 use crate::peer_cmd::{CloseWatch, PeerRx};
+use crate::session::network::Network;
 use crate::torrent::{BlockPull, PeerEvent, TorrentCtx, TorrentMsg};
 use crate::transport::{Transport, TransportKind};
 
@@ -226,6 +227,7 @@ pub(crate) struct PeerCounters {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
+    network: Option<Arc<Network>>,
     ctx: Arc<TorrentCtx>,
     info_hash: InfoHash,
     key: u32,
@@ -238,10 +240,13 @@ pub(crate) async fn run(
     upload_only: bool,
 ) {
     let res = async {
+        let network = network.as_deref().ok_or(Exit::Closed)?;
         // A torrent that shuts down must not wait for a peer stuck in the connect or the
         // handshake: the task (and its `ctx`, hence the storage guard) goes away at once.
         let est = tokio::select! {
-            r = establish(&ctx, &info_hash, addr, conn) => r?,
+            biased;
+            () = network.cancel.cancelled() => return Err(Exit::Closed),
+            r = establish(&ctx, network, &info_hash, addr, conn) => r?,
             () = cmds.closed() => return Err(Exit::Closed),
         };
         let remote = est.remote;
@@ -260,25 +265,36 @@ pub(crate) async fn run(
             counters,
             upload_only,
         )?;
-        ctx.events
-            .send(TorrentMsg::Peer(
-                key,
-                PeerEvent::Connected {
-                    peer_id: remote.peer_id,
-                    swarm_id,
-                    encrypted,
-                    fell_back,
-                    transport,
-                    transport_fell_back,
-                },
-            ))
-            .await
-            .map_err(|_| Exit::Closed)?;
-        let res = p.run(cmds).await;
-        // Upload reads still on the disk threads belong to this connection: the torrent
-        // counts the peer as gone only once they are done, so a storage move never starts
-        // while one of them reads the old files.
-        p.drain_reads().await;
+        let run = async {
+            ctx.events
+                .send(TorrentMsg::Peer(
+                    key,
+                    PeerEvent::Connected {
+                        peer_id: remote.peer_id,
+                        swarm_id,
+                        encrypted,
+                        fell_back,
+                        transport,
+                        transport_fell_back,
+                    },
+                ))
+                .await
+                .map_err(|_| Exit::Closed)?;
+            p.run(cmds).await
+        };
+        let res = if network.binding.is_some() {
+            tokio::select! {
+                biased;
+                () = network.cancel.cancelled() => Err(Exit::Closed),
+                result = run => result,
+            }
+        } else {
+            run.await
+        };
+        // Release the socket before waiting for disk reads. The torrent still sees the
+        // disconnect only after the reads finish, so storage moves cannot race them.
+        drop(p.io);
+        Peer::<Transport>::drain_reads(p.up_rx, p.read_bytes_in_flight).await;
         res
     }
     .await;
@@ -292,16 +308,25 @@ pub(crate) async fn run(
             .send(TorrentMsg::Peer(key, PeerEvent::PmtuReset))
             .await;
     }
-    let _ = ctx
-        .events
-        .send(TorrentMsg::Peer(key, PeerEvent::Disconnected))
-        .await;
+    let event = if network
+        .as_ref()
+        .is_some_and(|network| network.cancel.is_cancelled())
+    {
+        PeerEvent::NetworkLost
+    } else {
+        PeerEvent::Disconnected
+    };
+    let _ = ctx.events.send(TorrentMsg::Peer(key, event)).await;
 }
 
 /// Whether we advertise `ut_holepunch` (BEP 55): the same policy check that admits a punch
 /// dial (a peer that cannot punch must not be picked as a target).
 fn holepunch_offered(ctx: &TorrentCtx) -> bool {
-    crate::torrent::holepunch_advertised(&ctx.shared.cfg, ctx.private, ctx.shared.has_utp())
+    crate::torrent::holepunch_advertised(
+        &ctx.shared.cfg,
+        ctx.is_private(),
+        ctx.shared.network().is_some_and(|n| n.has_utp()),
+    )
 }
 
 fn direct_dht_port(
@@ -317,12 +342,13 @@ fn our_handshake(
     info_hash: &InfoHash,
     swarm_id: Id20,
     proxied: bool,
+    dht: Option<&crate::dht::DhtHandle>,
 ) -> Handshake {
     Handshake {
         reserved: Reserved::NONE
             .with_extension_protocol(true)
             .with_fast_extension(true)
-            .with_dht(direct_dht_port(ctx.shared.dht.as_ref(), ctx.private, proxied).is_some())
+            .with_dht(direct_dht_port(dht, ctx.is_private(), proxied).is_some())
             .with_v2(matches!(info_hash, InfoHash::Hybrid { v1, .. } if *v1 == swarm_id)),
         info_hash: swarm_id,
         peer_id: ctx.shared.cfg.peer_id,
@@ -390,6 +416,7 @@ impl From<io::Error> for Fail {
 
 async fn establish(
     ctx: &TorrentCtx,
+    network: &Network,
     info_hash: &InfoHash,
     addr: SocketAddr,
     conn: Conn,
@@ -404,6 +431,7 @@ async fn establish(
             for (i, kind) in order.into_iter().flatten().enumerate() {
                 match establish_outgoing(
                     ctx,
+                    network,
                     info_hash,
                     swarm_id,
                     addr,
@@ -425,6 +453,7 @@ async fn establish(
         }
         Conn::Holepunch(swarm_id) => establish_outgoing(
             ctx,
+            network,
             info_hash,
             swarm_id,
             addr,
@@ -452,8 +481,9 @@ async fn establish(
             } else {
                 remote.info_hash
             };
-            let mut hs =
-                BytesMut::from(&our_handshake(ctx, info_hash, swarm_id, false).to_bytes()[..]);
+            let mut hs = BytesMut::from(
+                &our_handshake(ctx, info_hash, swarm_id, false, network.dht_for(addr)).to_bytes()[..],
+            );
             crypto.enc.apply(&mut hs);
             stream.write_all(&hs).await?;
             Ok(Established {
@@ -472,8 +502,10 @@ async fn establish(
 
 /// One outgoing connection over `kind`: the MSE attempt if the policy asks for one, and the
 /// plaintext retry on a fresh connection when the peer replies without an MSE key or is silent.
+#[allow(clippy::too_many_arguments)]
 async fn establish_outgoing(
     ctx: &TorrentCtx,
+    network: &Network,
     info_hash: &InfoHash,
     swarm_id: Id20,
     addr: SocketAddr,
@@ -483,7 +515,7 @@ async fn establish_outgoing(
 ) -> Result<Established, Fail> {
     let cfg = &ctx.shared.cfg;
     let proxied = kind == TransportKind::Tcp && ctx.shared.peer_proxy().is_some();
-    let ours = our_handshake(ctx, info_hash, swarm_id, proxied);
+    let ours = our_handshake(ctx, info_hash, swarm_id, proxied, network.dht_for(addr));
     let policy = cfg.encryption;
     // A simultaneous open has no initiator to run MSE (the torrent never starts one under
     // `Required`).
@@ -492,7 +524,7 @@ async fn establish_outgoing(
         && (policy == EncryptionPolicy::Required || !plaintext_only);
     let mut fell_back = false;
     if try_mse {
-        let mut stream = connect(ctx, kind, addr, punch)
+        let mut stream = connect(ctx, network, kind, addr, punch)
             .await
             .map_err(Fail::Connect)?;
         use crypt::MseFailure;
@@ -527,7 +559,7 @@ async fn establish_outgoing(
             }
         }
     }
-    let mut stream = connect(ctx, kind, addr, punch)
+    let mut stream = connect(ctx, network, kind, addr, punch)
         .await
         .map_err(Fail::Connect)?;
     stream.write_all(&ours.to_bytes()).await?;
@@ -569,6 +601,7 @@ fn match_reply(ours: &Handshake, remote: &Handshake, info_hash: &InfoHash) -> Re
 
 async fn connect(
     ctx: &TorrentCtx,
+    network: &Network,
     kind: TransportKind,
     addr: SocketAddr,
     punch: bool,
@@ -579,7 +612,7 @@ async fn connect(
             let stream = if let Some(proxy) = ctx.shared.peer_proxy() {
                 proxy.connect(addr, cfg.connect_timeout).await?
             } else {
-                tokio::time::timeout(cfg.connect_timeout, TcpStream::connect(addr))
+                tokio::time::timeout(cfg.connect_timeout, network.connect(addr))
                     .await
                     .map_err(|_| Exit::Timeout("connect"))??
             };
@@ -587,7 +620,7 @@ async fn connect(
             Ok(Transport::Tcp(stream))
         }
         TransportKind::Utp => {
-            let utp = ctx.shared.utp_for(addr).ok_or(Exit::Closed)?;
+            let utp = network.utp_for(addr).ok_or(Exit::Closed)?;
             let opening = async {
                 if punch {
                     utp.connect_holepunch(addr).await
@@ -886,6 +919,8 @@ struct Peer<S> {
     /// Pieces whose data went missing on disk during an upload read, still to be reported to
     /// the torrent (once per piece: it is only queued when it leaves `have`).
     lost: Vec<u32>,
+    /// An upload read found the save location gone; told to the torrent once.
+    storage_unavailable: Option<String>,
     up_tx: mpsc::UnboundedSender<UploadRead>,
     up_rx: mpsc::UnboundedReceiver<UploadRead>,
     // Timers and rates.
@@ -1020,6 +1055,7 @@ impl<S: PeerIo> Peer<S> {
             requested_bytes: 0,
             unrequested_bytes: 0,
             lost: Vec::new(),
+            storage_unavailable: None,
             up_tx,
             up_rx,
             last_recv: now,
@@ -1174,14 +1210,17 @@ impl<S: PeerIo> Peer<S> {
     }
 
     /// Waits (bounded) for the upload reads in flight; their results are dropped.
-    async fn drain_reads(&mut self) {
+    async fn drain_reads(
+        mut reads: mpsc::UnboundedReceiver<UploadRead>,
+        mut bytes_in_flight: usize,
+    ) {
         let wait = async {
-            while self.read_bytes_in_flight > 0 {
-                let Some((blocks, _)) = self.up_rx.recv().await else {
+            while bytes_in_flight > 0 {
+                let Some((blocks, _)) = reads.recv().await else {
                     return;
                 };
                 let bytes: usize = blocks.iter().map(|b| b.len as usize).sum();
-                self.read_bytes_in_flight = self.read_bytes_in_flight.saturating_sub(bytes);
+                bytes_in_flight = bytes_in_flight.saturating_sub(bytes);
             }
         };
         let _ = tokio::time::timeout(UPLOAD_DRAIN_LIMIT, wait).await;
@@ -1237,7 +1276,12 @@ impl<S: PeerIo> Peer<S> {
         if !self.remote_dht {
             return None;
         }
-        direct_dht_port(self.ctx.shared.dht.as_ref(), self.ctx.private, self.proxied)
+        let network = self.ctx.shared.network()?;
+        direct_dht_port(
+            network.dht_for(self.addr),
+            self.ctx.is_private(),
+            self.proxied,
+        )
     }
 
     fn send_initial(&mut self) {
@@ -1245,7 +1289,7 @@ impl<S: PeerIo> Peer<S> {
             encode(&Message::Port(port), &mut self.wbuf);
         }
         if self.extended {
-            self.send_ext_handshake();
+            self.send_ext_handshake(false);
         }
         // Without metadata we don't know our piece count yet: nothing to announce.
         if self.pre.is_none() {
@@ -1255,10 +1299,14 @@ impl<S: PeerIo> Peer<S> {
 
     /// Our extended handshake: `ut_metadata` always, `ut_pex` unless the torrent is private,
     /// `metadata_size` once we have the metadata, and our listen port if we accept connections.
-    fn send_ext_handshake(&mut self) {
+    fn send_ext_handshake(&mut self, metadata_upgrade: bool) {
         let mut m = self.ids.local_map();
-        if self.ctx.private || !self.ctx.shared.cfg.enable_pex {
+        if self.ctx.is_private() || !self.ctx.shared.cfg.enable_pex {
             m.retain(|(n, _)| n != UT_PEX);
+            if metadata_upgrade && self.ctx.shared.cfg.enable_pex {
+                // A zero mapping withdraws the PEX extension advertised by the magnet.
+                m.push((UT_PEX.to_owned(), 0));
+            }
         }
         let hs = ExtendedHandshake {
             m,
@@ -1440,10 +1488,8 @@ impl<S: PeerIo> Peer<S> {
                 if first_port(&mut self.port_seen)
                     && self.dht_udp_port().is_some()
                     && port != 0
-                    && let Some(dht) = self
-                        .ctx
-                        .shared
-                        .dht_for(SocketAddr::new(self.addr.ip(), port))
+                    && let Some(network) = self.ctx.shared.network()
+                    && let Some(dht) = network.dht_for(self.addr)
                 {
                     dht.node(SocketAddr::new(self.addr.ip(), port));
                 }
@@ -1747,7 +1793,7 @@ impl<S: PeerIo> Peer<S> {
     /// BEP 11: hand the advertised addresses to the torrent actor (at most one message per
     /// `PEX_MIN_RECV_INTERVAL`, at most 50 addresses each, one per IP).
     async fn on_pex(&mut self, payload: &[u8]) -> Result<(), Exit> {
-        if self.ctx.private || !self.ctx.shared.cfg.enable_pex {
+        if self.ctx.is_private() || !self.ctx.shared.cfg.enable_pex {
             return Ok(());
         }
         let now = Instant::now();
@@ -1802,7 +1848,7 @@ impl<S: PeerIo> Peer<S> {
         self.have = have;
         self.meta_requested.clear();
         if self.extended {
-            self.send_ext_handshake();
+            self.send_ext_handshake(true);
         }
         self.send_have_state();
         Some(pre)
@@ -1984,6 +2030,14 @@ impl<S: PeerIo> Peer<S> {
     fn on_read_done(&mut self, blocks: &[BlockRef], res: io::Result<Vec<Bytes>>) {
         let bytes: usize = blocks.iter().map(|b| b.len as usize).sum();
         self.read_bytes_in_flight = self.read_bytes_in_flight.saturating_sub(bytes);
+        // The whole save location is gone (volume unmounted or unplugged): not this piece's
+        // fault. The torrent stops and waits for it.
+        if let Err(e) = &res
+            && crate::fdlimit::storage_unavailable(e)
+            && self.storage_unavailable.is_none()
+        {
+            self.storage_unavailable = Some(e.to_string());
+        }
         // The data is gone from disk (file deleted or truncated): stop claiming the pieces.
         // Other errors (descriptor limits, I/O hiccups) may pass.
         if res.as_ref().is_err_and(|e| {
@@ -2059,6 +2113,9 @@ impl<S: PeerIo> Peer<S> {
     /// Tells the torrent about pieces this connection found missing on disk, so the actor (the
     /// owner of the have-set) can recheck, withdraw them from every peer and update its state.
     async fn report_lost(&mut self) -> Result<(), Exit> {
+        if let Some(error) = self.storage_unavailable.take() {
+            self.emit(PeerEvent::StorageUnavailable(error)).await?;
+        }
         for piece in std::mem::take(&mut self.lost) {
             self.emit(PeerEvent::StorageLost(piece)).await?;
         }
@@ -2158,7 +2215,9 @@ impl<S: PeerIo> Peer<S> {
                 }
             }
             PeerCmd::Pex(payload) => {
-                if let Some(id) = self.ids.remote_id(UT_PEX) {
+                if !self.ctx.is_private()
+                    && let Some(id) = self.ids.remote_id(UT_PEX)
+                {
                     encode(&Message::Extended { id, payload }, &mut self.wbuf);
                 }
             }

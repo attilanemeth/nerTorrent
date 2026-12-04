@@ -289,13 +289,13 @@ async fn fd_exhaustion_on_evidence_prefetch_retries_same_offset_during_move() {
     assert_eq!(actor.reads.retry[0].key.pass, Pass::Evidence);
     assert_eq!(actor.reads.retry[0].key.offset, MAX_CHUNK as u32);
     let (reply, moved) = oneshot::channel();
-    actor.start_move(new.path().to_path_buf(), None, false, reply);
+    actor.start_move(new.path().to_path_buf(), None, None, false, None, reply);
     while !actor.peers.is_empty() {
         let msg = tokio::time::timeout(TIMEOUT, messages.recv())
             .await
             .unwrap()
             .unwrap();
-        actor.on_msg(msg);
+        actor.on_msg(msg).await;
     }
     release.send(()).unwrap();
     observe(&mut actor, next(&mut io).await);

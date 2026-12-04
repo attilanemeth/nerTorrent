@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -64,12 +65,18 @@ pub enum LayoutError {
     TooLarge,
 }
 
-/// Normalised absolute file path for comparing output reservations.
+/// Normalised file path for comparing output reservations.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OutputPathKey(Vec<String>);
 
 impl OutputPathKey {
-    /// Canonically folded path components, including the absolute root or volume.
+    /// Builds a comparison key from a path's components without resolving it.
+    #[must_use]
+    pub fn from_path(path: &Path) -> Self {
+        Self(path.components().map(key_component).collect())
+    }
+
+    /// Canonically folded path components, including the root or volume for absolute paths.
     ///
     /// This key already orders by components. To index conflicts, look up each
     /// proper component prefix and seek from the inclusive lower bound, taking
@@ -85,6 +92,12 @@ impl OutputPathKey {
     #[must_use]
     pub fn conflicts_with(&self, other: &Self) -> bool {
         self.0.starts_with(&other.0) || other.0.starts_with(&self.0)
+    }
+}
+
+impl Borrow<[String]> for OutputPathKey {
+    fn borrow(&self) -> &[String] {
+        self.components()
     }
 }
 
@@ -187,9 +200,15 @@ impl StorageLayout {
             return Ok(BTreeSet::new());
         }
         let absolute = reservation_root(root)?;
-        let prefix: Vec<_> = absolute.components().map(key_component).collect();
-        let keys = self
-            .files
+        Ok(self.output_path_keys_at(&absolute))
+    }
+
+    /// Normalised output keys under an already resolved absolute root. Uses the supplied
+    /// spelling without consulting the filesystem, so a recorded root cannot be redirected.
+    #[must_use]
+    pub fn output_path_keys_at(&self, root: &Path) -> BTreeSet<OutputPathKey> {
+        let prefix: Vec<_> = root.components().map(key_component).collect();
+        self.files
             .iter()
             .filter(|f| !f.pad)
             .map(|file| {
@@ -197,8 +216,7 @@ impl StorageLayout {
                 components.extend(file.path.components().map(key_component));
                 OutputPathKey(components)
             })
-            .collect();
-        Ok(keys)
+            .collect()
     }
 
     /// Nominal piece length.
@@ -316,7 +334,7 @@ fn reservation_root(root: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn key_component(component: Component<'_>) -> String {
+pub(crate) fn key_component(component: Component<'_>) -> String {
     let spelling = component.as_os_str().to_string_lossy();
     #[cfg(windows)]
     if matches!(component, Component::Normal(_)) {

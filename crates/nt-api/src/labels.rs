@@ -11,6 +11,7 @@ fn invalid(message: String) -> CommandError {
     CommandError {
         code: CommandErrorCode::InvalidInput,
         message,
+        existing_id: None,
     }
 }
 

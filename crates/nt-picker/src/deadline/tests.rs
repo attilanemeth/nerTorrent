@@ -51,6 +51,23 @@ fn block(piece: u32, index: u32) -> BlockRef {
 }
 
 #[test]
+fn piece_map_counts_only_outstanding_streaming_requests() {
+    let now = Instant::now();
+    let mut scheduler = setup(4, 1);
+    let picker = default_picker(&scheduler);
+    register(&mut scheduler, 1, estimate(100, 10, 10));
+    scheduler.set_deadline(PieceIndex(2), now);
+    assert_eq!(picker.packed_piece_states(Some(&scheduler)), [0]);
+    assert_eq!(
+        scheduler.pick_time_critical(&picker, PeerKey(1), now, 1),
+        [block(2, 0)]
+    );
+    assert_eq!(picker.packed_piece_states(Some(&scheduler)), [0b0010_0000]);
+    scheduler.on_peer_gone(PeerKey(1));
+    assert_eq!(picker.packed_piece_states(Some(&scheduler)), [0]);
+}
+
+#[test]
 fn deadline_order_survives_updates_and_removal() {
     let now = Instant::now();
     let mut scheduler = setup(6, 2);

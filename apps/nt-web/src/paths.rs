@@ -70,6 +70,36 @@ pub struct AuthorizedPath {
 
 /// Validates a remote save path and records the deepest matching allowed root.
 pub fn authorize_path(allowed_dirs: &[PathBuf], path: &Path) -> Result<AuthorizedPath, PathError> {
+    authorize_directory(allowed_dirs, path, DirectoryTarget::Destination)
+}
+
+/// Returns the canonical path of the nearest existing directory for a remote request.
+///
+/// Applies the save-path checks and requires the existing directory itself to be within
+/// an allowed root. Call on a blocking thread.
+///
+/// # Errors
+/// The request is invalid, an existing prefix cannot be resolved, or the nearest
+/// existing directory is outside every allowed root.
+pub fn authorize_existing_ancestor(
+    allowed_dirs: &[PathBuf],
+    path: &Path,
+) -> Result<PathBuf, PathError> {
+    authorize_directory(allowed_dirs, path, DirectoryTarget::ExistingAncestor)
+        .map(|checked| checked.scope.resolved_path)
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryTarget {
+    Destination,
+    ExistingAncestor,
+}
+
+fn authorize_directory(
+    allowed_dirs: &[PathBuf],
+    path: &Path,
+    target: DirectoryTarget,
+) -> Result<AuthorizedPath, PathError> {
     let normalized = normalize(path)?;
     let restricted_prefix = network_or_device_path(&normalized);
     let mut lexical_match = false;
@@ -81,7 +111,7 @@ pub fn authorize_path(allowed_dirs: &[PathBuf], path: &Path) -> Result<Authorize
             continue;
         }
         let matches_config = normalized.starts_with(&root);
-        if let Ok(resolved_root) = resolve_directory(&root) {
+        if let Ok(resolved_root) = resolve_directory(&root, DirectoryTarget::Destination) {
             lexical_match |= matches_config || normalized.starts_with(&resolved_root);
             resolved_roots.push(resolved_root);
         }
@@ -89,7 +119,7 @@ pub fn authorize_path(allowed_dirs: &[PathBuf], path: &Path) -> Result<Authorize
     if !lexical_match {
         return Err(PathError::OutsideAllowedDirs);
     }
-    let resolved = resolve_directory(&normalized)?;
+    let resolved = resolve_directory(&normalized, target)?;
     let allowed_root = resolved_roots
         .into_iter()
         .filter(|dir| resolved.starts_with(dir))
@@ -162,7 +192,7 @@ fn normalize(path: &Path) -> Result<PathBuf, PathError> {
     Ok(normalized)
 }
 
-fn resolve_directory(mut prefix: &Path) -> Result<PathBuf, PathError> {
+fn resolve_directory(mut prefix: &Path, target: DirectoryTarget) -> Result<PathBuf, PathError> {
     let mut missing = Vec::new();
     loop {
         match fs::canonicalize(prefix) {
@@ -173,7 +203,9 @@ fn resolve_directory(mut prefix: &Path) -> Result<PathBuf, PathError> {
                 {
                     return Err(PathError::Resolve(ErrorKind::NotADirectory.into()));
                 }
-                resolved.extend(missing.into_iter().rev());
+                if matches!(target, DirectoryTarget::Destination) {
+                    resolved.extend(missing.into_iter().rev());
+                }
                 return Ok(resolved);
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -257,6 +289,24 @@ mod tests {
     }
 
     #[test]
+    fn existing_ancestor_requires_an_allowed_root_on_disk() {
+        let (_temp, [root], _) = directories();
+        let existing = root.join("downloads");
+        fs::create_dir(&existing).unwrap();
+        let missing_root = existing.join("missing");
+        let requested = missing_root.join("child");
+        assert!(matches!(
+            authorize_existing_ancestor(std::slice::from_ref(&missing_root), &requested),
+            Err(PathError::OutsideAllowedDirs)
+        ));
+        let canonical = existing.canonicalize().unwrap();
+        assert_eq!(
+            authorize_existing_ancestor(&[missing_root, root], &requested).unwrap(),
+            canonical
+        );
+    }
+
+    #[test]
     fn rejects_relative_path() {
         assert!(matches!(
             allowed_path(&[], Path::new("relative/path")),
@@ -283,6 +333,10 @@ mod tests {
         for path in [link.clone(), link.join("missing/child")] {
             assert!(matches!(
                 allowed_path(&roots, &path),
+                Err(PathError::OutsideAllowedDirs)
+            ));
+            assert!(matches!(
+                authorize_existing_ancestor(&roots, &path),
                 Err(PathError::OutsideAllowedDirs)
             ));
         }

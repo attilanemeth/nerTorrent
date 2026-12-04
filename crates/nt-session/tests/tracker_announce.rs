@@ -256,7 +256,11 @@ async fn a_failing_tracker_falls_back_within_the_tier_and_the_working_one_is_pro
     let good = Tracker::start(ok(1)).await;
     let lower = Tracker::start(ok(1)).await;
     let t = torrent(&file(), &[vec![bad.url(), good.url()], vec![lower.url()]]);
-    let (_s, h, _d) = leech(config(false), &t).await;
+    let cfg = SessionConfig {
+        announce_to_all_tiers: false,
+        ..config(false)
+    };
+    let (_s, h, _d) = leech(cfg, &t).await;
     // Two announces to the working tracker (interval 1 s): the promoted one is used again,
     // the failing one is in backoff and the lower tier stays a standby.
     good.wait_for("working tracker", 2).await;
@@ -275,7 +279,11 @@ async fn the_next_tier_is_used_only_when_the_whole_tier_fails() {
     let bad2 = Tracker::start(Answer::Fail).await;
     let lower = Tracker::start(ok(60)).await;
     let t = torrent(&file(), &[vec![bad1.url(), bad2.url()], vec![lower.url()]]);
-    let (_s, h, _d) = leech(config(false), &t).await;
+    let cfg = SessionConfig {
+        announce_to_all_tiers: false,
+        ..config(false)
+    };
+    let (_s, h, _d) = leech(cfg, &t).await;
     lower.wait_for("lower tier", 1).await;
     assert_eq!(lower.seen()[0].event.as_deref(), Some("started"));
     // Each failing tracker of the first tier was tried exactly once before that.
@@ -294,6 +302,44 @@ async fn the_next_tier_is_used_only_when_the_whole_tier_fails() {
         );
     }
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn public_torrents_use_all_tiers_by_default_and_replan_after_a_live_change() {
+    let mut trackers = Vec::new();
+    for _ in 0..5 {
+        trackers.push(Tracker::start(ok(600)).await);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(config(false)).await.unwrap();
+    let tiers: Vec<_> = trackers.iter().map(|tracker| vec![tracker.url()]).collect();
+    let add_public = |data: &[u8]| {
+        let meta = Metainfo::from_bytes(&torrent(data, &tiers)).unwrap();
+        session.add_torrent(meta, dir.path()).unwrap()
+    };
+    let default = add_public(b"default policy");
+    for tracker in &trackers {
+        tracker.wait_for("all tiers enabled by default", 1).await;
+    }
+    default.shutdown().await;
+    for tracker in &trackers {
+        tracker.wait_for("stopped", 2).await;
+    }
+
+    session.set_tracker_announce_policy(Some(false), None).await;
+    let fallback = add_public(b"fallback policy");
+    trackers[0].wait_for("first tier", 3).await;
+    assert!(
+        trackers[1..]
+            .iter()
+            .all(|tracker| tracker.seen().len() == 2)
+    );
+    session.set_tracker_announce_policy(Some(true), None).await;
+    for tracker in &trackers[1..] {
+        tracker.wait_for("live replan", 3).await;
+        assert_eq!(tracker.seen()[2].event.as_deref(), Some("started"));
+    }
+    fallback.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -580,4 +626,59 @@ async fn a_paused_torrent_ignores_tracker_peers_and_never_announces_again() {
     assert_eq!(after.pieces_have, 0, "{after:?}");
     h.shutdown().await;
     sh.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_replacement_stops_removed_tracker_and_keeps_working_tracker() {
+    let removed = Tracker::start(ok(600)).await;
+    let kept = Tracker::start(ok(600)).await;
+    let new = Tracker::start(ok(600)).await;
+    let tiers = vec![vec![removed.url()], vec![kept.url()]];
+    let (session, handle, _dir) = leech(config(false), &torrent(&file(), &tiers)).await;
+    let detail = nt_session::DetailInclude {
+        trackers: true,
+        ..Default::default()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = handle.detail(detail).await.unwrap().trackers;
+            if rows.len() == 2
+                && rows
+                    .iter()
+                    .all(|row| row.state == nt_session::TrackerState::Working)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both original trackers register");
+
+    handle
+        .replace_trackers(vec![vec![new.url(), kept.url()]])
+        .await
+        .unwrap();
+    removed.wait_for("stopped after removal", 2).await;
+    assert_eq!(removed.seen()[1].event.as_deref(), Some("stopped"));
+    let rows = handle.detail(detail).await.unwrap().trackers;
+    let retained = rows.iter().find(|row| row.url == kept.url()).unwrap();
+    assert_eq!(retained.tier, 0);
+    assert_eq!(retained.state, nt_session::TrackerState::Working);
+    assert!(
+        retained
+            .next_announce_in
+            .is_some_and(|next| next > Duration::from_secs(500))
+    );
+    assert_eq!(kept.seen().len(), 1);
+    assert!(rows.iter().all(|row| row.url != removed.url()));
+
+    handle
+        .replace_trackers(vec![vec![kept.url()], vec![new.url()]])
+        .await
+        .unwrap();
+    new.wait_for("new tier is contacted", 1).await;
+    assert_eq!(new.seen()[0].event.as_deref(), Some("started"));
+    handle.shutdown().await;
+    session.shutdown().await;
 }

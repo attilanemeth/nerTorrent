@@ -208,6 +208,326 @@ async fn single_file_from_a_web_seed_only() {
     assert!(server.hits() > 0);
 }
 
+#[tokio::test]
+async fn web_seed_respects_global_download_limit() {
+    assert_web_seed_rate(false).await;
+}
+
+#[tokio::test]
+async fn web_seed_respects_torrent_download_limit() {
+    assert_web_seed_rate(true).await;
+}
+
+async fn assert_web_seed_rate(per_torrent: bool) {
+    const RATE: u64 = 96 * 1024;
+    let files = [("one.bin", data(384 * 1024, 7))];
+    let map = files_map(&files, false);
+    let server = Server::start(Arc::new(move |_, req| honest(&map, req, false))).await;
+    let torrent = make_torrent(&files, false, false, &[server.url("/one.bin")]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        download_limit: Some(if per_torrent { 0 } else { RATE }),
+        // The range needs longer than this to download at RATE even on loopback.
+        webseed_request_timeout: Duration::from_secs(1),
+        ..config()
+    })
+    .await
+    .unwrap();
+    let mut handle = session
+        .add_torrent(Metainfo::from_bytes(&torrent).unwrap(), dir.path())
+        .unwrap();
+    if per_torrent {
+        handle.set_limits(None, Some(RATE));
+        session.set_limits(None, None);
+    }
+
+    let stats = tokio::time::timeout(Duration::from_secs(15), complete(&mut handle))
+        .await
+        .expect("rate-limited web seed did not finish");
+    assert_eq!(stats.webseed_downloaded, total(&files));
+    assert_files(dir.path(), false, &files);
+}
+
+#[tokio::test]
+async fn limited_web_seed_accepts_whole_file_200_beyond_one_grant() {
+    assert_single_limited_get(true).await;
+}
+
+#[tokio::test]
+async fn limited_web_seed_uses_one_get_per_delayed_range() {
+    assert_single_limited_get(false).await;
+}
+
+async fn assert_single_limited_get(ignore_range: bool) {
+    let files = [("one.bin", data(PIECE, 7))];
+    let map = files_map(&files, false);
+    let server = Server::start(Arc::new(move |_, req| {
+        let reply = if ignore_range {
+            Reply::Http {
+                status: 200,
+                headers: Vec::new(),
+                body: map[&req.path].clone(),
+            }
+        } else {
+            honest(&map, req, false)
+        };
+        Reply::Delay(Duration::from_millis(50), Box::new(reply))
+    }))
+    .await;
+    let torrent = make_torrent(&files, false, false, &[server.url("/one.bin")]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        download_limit: Some(10 * 1024 * 1024),
+        ..config()
+    })
+    .await
+    .unwrap();
+    let mut handle = session
+        .add_torrent(Metainfo::from_bytes(&torrent).unwrap(), dir.path())
+        .unwrap();
+    let stats = tokio::time::timeout(Duration::from_secs(5), complete(&mut handle))
+        .await
+        .expect("limited whole-file download did not finish in one request");
+    assert_eq!(stats.webseed_downloaded, total(&files));
+    assert_eq!(server.hits(), 1);
+    assert_files(dir.path(), false, &files);
+    session.shutdown().await;
+}
+
+/// Serves at most `prefix_len` bytes before stalling any unfinished response.
+fn range_prefix(files: &HashMap<String, Vec<u8>>, req: &Request, prefix_len: usize) -> Reply {
+    let Reply::Http {
+        status,
+        headers,
+        body,
+    } = honest(files, req, false)
+    else {
+        unreachable!("honest range reply is HTTP");
+    };
+    if body.len() <= prefix_len {
+        return Reply::Http {
+            status,
+            headers,
+            body,
+        };
+    }
+    let mut head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n", body.len());
+    for (name, value) in headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let mut prefix = head.into_bytes();
+    prefix.extend_from_slice(&body[..prefix_len]);
+    Reply::HangAfter(prefix)
+}
+
+#[tokio::test]
+async fn pausing_keeps_received_web_seed_bytes_in_download_stats() {
+    let files = [("one.bin", data(PIECE, 7))];
+    let map = files_map(&files, false);
+    let first_chunk = nt_core::BLOCK_SIZE;
+    let server = Server::start(Arc::new(move |n, req| {
+        if n == 0 {
+            range_prefix(&map, req, first_chunk as usize)
+        } else {
+            Reply::Hang
+        }
+    }))
+    .await;
+    let torrent = make_torrent(&files, false, false, &[server.url("/one.bin")]);
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        download_limit: Some(10 * u64::from(first_chunk)),
+        webseed_request_timeout: Duration::from_secs(60),
+        ..config()
+    })
+    .await
+    .unwrap();
+    let handle = session
+        .add_torrent(Metainfo::from_bytes(&torrent).unwrap(), dir.path())
+        .unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wait_for(&handle, |s| s.webseed_downloaded == u64::from(first_chunk)),
+    )
+    .await
+    .expect("stats did not record the first chunk of an unfinished range");
+    session.set_limits(None, Some(0));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let stats = handle.stats();
+    assert_eq!(stats.downloaded, u64::from(first_chunk));
+    assert_eq!(stats.webseed_downloaded, u64::from(first_chunk));
+    assert_eq!(server.hits(), 1);
+    assert_eq!(stats.state, TorrentState::Downloading);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn web_seed_waits_at_zero_download_limit() {
+    for per_torrent in [false, true] {
+        let files = [("one.bin", data(PIECE, 7))];
+        let map = files_map(&files, false);
+        let server = Server::start(Arc::new(move |_, req| honest(&map, req, false))).await;
+        let torrent = make_torrent(&files, false, false, &[server.url("/one.bin")]);
+        let dir = tempfile::tempdir().unwrap();
+        let session = Session::new(SessionConfig {
+            download_limit: Some(0),
+            ..config()
+        })
+        .await
+        .unwrap();
+        let mut handle = session
+            .add_torrent(Metainfo::from_bytes(&torrent).unwrap(), dir.path())
+            .unwrap();
+        if per_torrent {
+            handle.set_limits(None, Some(0));
+            session.set_limits(None, None);
+        }
+
+        wait_for(&handle, |stats| stats.webseeds_active > 0).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), wait_hits(&server))
+                .await
+                .is_err(),
+            "the paused lane issued a GET (per_torrent={per_torrent})",
+        );
+        assert_eq!(handle.stats().webseed_downloaded, 0);
+        assert_eq!(session.memory_stats().store_reserved_bytes, 0);
+
+        if per_torrent {
+            handle.set_limits(None, None);
+        } else {
+            session.set_limits(None, None);
+        }
+        assert_eq!(
+            complete(&mut handle).await.webseed_downloaded,
+            total(&files)
+        );
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn pausing_an_in_flight_web_seed_releases_store_for_another_torrent() {
+    let first_files = [("first.bin", data(nt_core::BLOCK_SIZE as usize, 7))];
+    let second_files = [("second.bin", data(nt_core::BLOCK_SIZE as usize, 19))];
+    let first_map = files_map(&first_files, false);
+    let second_map = files_map(&second_files, false);
+    let release_first = Arc::new(AtomicBool::new(false));
+    let first_gate = Arc::clone(&release_first);
+    let first_server = Server::start(Arc::new(move |_, req| {
+        Reply::Until(
+            Arc::clone(&first_gate),
+            Box::new(honest(&first_map, req, false)),
+        )
+    }))
+    .await;
+    let second_server =
+        Server::start(Arc::new(move |_, req| honest(&second_map, req, false))).await;
+    let first_torrent = make_torrent(
+        &first_files,
+        false,
+        false,
+        &[first_server.url("/first.bin")],
+    );
+    let second_torrent = make_torrent(
+        &second_files,
+        false,
+        false,
+        &[second_server.url("/second.bin")],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        store_buffer_bytes: nt_core::BLOCK_SIZE as usize,
+        webseed_request_timeout: Duration::from_secs(60),
+        ..config()
+    })
+    .await
+    .unwrap();
+    let mut first = session
+        .add_torrent(Metainfo::from_bytes(&first_torrent).unwrap(), dir.path())
+        .unwrap();
+    wait_hits(&first_server).await;
+    assert_eq!(
+        session.memory_stats().store_reserved_bytes,
+        u64::from(nt_core::BLOCK_SIZE)
+    );
+    first.set_limits(None, Some(0));
+
+    let mut second = session
+        .add_torrent(Metainfo::from_bytes(&second_torrent).unwrap(), dir.path())
+        .unwrap();
+    let stats = tokio::time::timeout(Duration::from_secs(5), complete(&mut second))
+        .await
+        .expect("the paused torrent kept the only store reservation");
+    assert_eq!(stats.webseed_downloaded, total(&second_files));
+    assert_eq!(first.stats().webseed_downloaded, 0);
+    assert_eq!(first_server.hits(), 1);
+    assert_files(dir.path(), false, &second_files);
+
+    release_first.store(true, Ordering::SeqCst);
+    first.set_limits(None, None);
+    assert_eq!(
+        complete(&mut first).await.webseed_downloaded,
+        total(&first_files)
+    );
+    assert_eq!(first_server.hits(), 2);
+    assert_files(dir.path(), false, &first_files);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn tiny_positive_web_seed_limit_leaves_the_store_available_to_another_torrent() {
+    let first_files = [("first.bin", data(nt_core::BLOCK_SIZE as usize, 7))];
+    let second_files = [("second.bin", data(nt_core::BLOCK_SIZE as usize, 19))];
+    let first_map = files_map(&first_files, false);
+    let second_map = files_map(&second_files, false);
+    let first_server =
+        Server::start(Arc::new(move |_, req| range_prefix(&first_map, req, 1))).await;
+    let second_server =
+        Server::start(Arc::new(move |_, req| honest(&second_map, req, false))).await;
+    let first_torrent = make_torrent(
+        &first_files,
+        false,
+        false,
+        &[first_server.url("/first.bin")],
+    );
+    let second_torrent = make_torrent(
+        &second_files,
+        false,
+        false,
+        &[second_server.url("/second.bin")],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        download_limit: Some(0),
+        store_buffer_bytes: nt_core::BLOCK_SIZE as usize,
+        webseed_request_timeout: Duration::from_secs(60),
+        ..config()
+    })
+    .await
+    .unwrap();
+    let first = session
+        .add_torrent(Metainfo::from_bytes(&first_torrent).unwrap(), dir.path())
+        .unwrap();
+    first.set_limits(None, Some(1));
+    session.set_limits(None, None);
+    wait_hits(&first_server).await;
+
+    let mut second = session
+        .add_torrent(Metainfo::from_bytes(&second_torrent).unwrap(), dir.path())
+        .unwrap();
+    let stats = tokio::time::timeout(Duration::from_secs(5), complete(&mut second))
+        .await
+        .expect("the slow torrent kept the only store reservation");
+    assert_eq!(stats.webseed_downloaded, total(&second_files));
+    assert_files(dir.path(), false, &second_files);
+    assert_eq!(first.stats().state, TorrentState::Downloading);
+    assert_eq!(first_server.hits(), 1);
+    session.shutdown().await;
+}
+
 /// Each file can be fetched whole, including the middle file shared by both blocks.
 #[tokio::test]
 async fn cross_file_blocks_complete_in_three_gets_when_the_server_ignores_range() {

@@ -1,0 +1,829 @@
+use super::*;
+
+#[tokio::test]
+async fn held_magnet_survives_restart_and_creates_only_selected_files_after_confirmation() {
+    let work = tempfile::tempdir().unwrap();
+    let source = work.path().join("source");
+    let bytes = payload(&source);
+    let meta = Metainfo::from_bytes(&bytes).unwrap();
+    let hash = meta.info_hash.wire_id();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let start = || {
+        offline_actor_session(
+            state.clone(),
+            None,
+            nt_session::SymlinkPolicy::Skip,
+            Some(state.clone()),
+        )
+    };
+    let mut actor = start().await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddMagnet {
+            uri: format!("magnet:?xt=urn:btih:{hash}&so=1"),
+            save_path: root.clone(),
+            paused: true,
+            preallocation: Some(Preallocation::Full),
+            select_files_before_download: true,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    actor.publish_command_effects();
+    assert!(
+        actor.shared.snapshot().torrents[&id]
+            .row
+            .awaiting_file_selection
+    );
+    assert_eq!(
+        actor.running_handle(0).unwrap().stats().state,
+        nt_session::TorrentState::FetchingMetadata
+    );
+    let error = actor
+        .command(Command::ConfirmFileSelection {
+            id,
+            files: priorities(),
+            paused: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::InvalidState);
+    actor.stop().await;
+    assert!(!root.exists());
+
+    // Restart while the magnet still has no metadata. It must resume discovery
+    // even though Start paused was selected for the eventual payload.
+    let mut actor = start().await;
+    restore(&mut actor, &state).await;
+    assert!(actor.running_handle(0).unwrap().metainfo().is_none());
+    actor.publish_command_effects();
+    assert!(
+        actor.shared.snapshot().torrents[&id]
+            .row
+            .awaiting_file_selection
+    );
+    actor.stop().await;
+
+    let resume = state.join("resume");
+    fs::create_dir_all(&resume).unwrap();
+    fs::write(resume.join(format!("{hash}.info")), meta.raw_info()).unwrap();
+    let mut actor = start().await;
+    restore(&mut actor, &state).await;
+    let mut handle = actor.running_handle(0).unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(5), handle.wait_metadata())
+        .await
+        .unwrap()
+        .unwrap();
+    actor.publish_command_effects();
+    let snapshot = actor.shared.snapshot();
+    let row = &snapshot.torrents[&id].row;
+    assert!(row.awaiting_file_selection);
+    assert_eq!(row.pieces_total, 0);
+    assert!(actor.entries[0].detail(false).has_metadata);
+    let (detail, count) = actor
+        .torrent_detail(
+            id,
+            nt_api::command::DetailParts {
+                files: true,
+                ..Default::default()
+            },
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+    assert_eq!(count, 3);
+    assert_eq!(detail.files.len(), 3);
+    assert!(
+        detail
+            .files
+            .iter()
+            .all(|f| f.priority == FilePriority::Normal)
+    );
+    assert!(!root.exists());
+    for command in [Command::Resume { id }, Command::Recheck { id }] {
+        assert_eq!(
+            actor.command(command).await.unwrap_err().code,
+            CommandErrorCode::InvalidState
+        );
+    }
+
+    let mut invalid = priorities();
+    invalid.push((FileIndex(3), FilePriority::Low));
+    assert_eq!(
+        actor
+            .command(Command::ConfirmFileSelection {
+                id,
+                files: invalid,
+                paused: false
+            })
+            .await
+            .unwrap_err()
+            .code,
+        CommandErrorCode::InvalidInput
+    );
+    assert!(!root.exists());
+
+    // Supply existing wanted data only after proving the hold did no payload I/O.
+    fs::create_dir_all(file(&root, 0).parent().unwrap()).unwrap();
+    fs::copy(file(&source, 0), file(&root, 0)).unwrap();
+    let worker = claim_worker(&actor);
+    actor
+        .command(Command::ConfirmFileSelection {
+            id,
+            files: priorities(),
+            paused: true,
+        })
+        .await
+        .unwrap();
+    assert_disk_worker(worker);
+    actor.publish_command_effects();
+    assert!(
+        !actor.shared.snapshot().torrents[&id]
+            .row
+            .awaiting_file_selection
+    );
+    assert_eq!(
+        actor
+            .command(Command::CancelFileSelection { id })
+            .await
+            .unwrap_err()
+            .code,
+        CommandErrorCode::InvalidState
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.stats().pieces_total == 0 {
+            assert!(handle.changed().await);
+        }
+    })
+    .await
+    .expect("the confirmed paused magnet installs its storage");
+    assert_eq!(handle.stats().state, nt_session::TorrentState::Paused);
+    assert_eq!(handle.stats().pieces_rechecked, 0);
+    actor.command(Command::Resume { id }).await.unwrap();
+    assert_wanted_complete(&actor, &root).await;
+    assert_eq!(
+        load_state(&state).unwrap().torrents[0].file_priorities,
+        priorities()
+    );
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn restoring_held_magnet_with_cached_metadata_does_not_claim_output_paths() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let meta = Metainfo::from_bytes(&payload(&work.path().join("magnet-source"))).unwrap();
+    let hash = meta.info_hash.wire_id();
+    let other = data::build(
+        &work.path().join("file-source"),
+        "selection",
+        &Layout {
+            sizes: vec![16 * 1024, 32 * 1024, 0],
+        },
+        16 * 1024,
+        8,
+    )
+    .unwrap();
+
+    let mut actor = start_goals_actor(&state, None).await;
+    actor
+        .command(Command::AddMagnet {
+            uri: format!("magnet:?xt=urn:btih:{hash}"),
+            save_path: root.clone(),
+            paused: true,
+            preallocation: None,
+            select_files_before_download: true,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap();
+    actor.stop().await;
+    drop(actor);
+
+    let resume = state.join("resume");
+    fs::create_dir_all(&resume).unwrap();
+    fs::write(resume.join(format!("{hash}.info")), meta.raw_info()).unwrap();
+    let mut stored = load_state(&state).unwrap();
+    stored.seed_time_migrated = false;
+    save_state(&state, &stored).unwrap();
+
+    let mut actor = start_goals_actor(&state, None).await;
+    let mut handle = actor.running_handle(0).unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(5), handle.wait_metadata())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(actor.entries[0].awaiting_file_selection());
+    assert!(!root.exists());
+    actor
+        .command(add_torrent(other.torrent, &root, true))
+        .await
+        .expect("a held magnet must leave overlapping paths available until confirmation");
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn held_magnet_can_be_cancelled_without_deleting_existing_payload() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("download");
+    let hash = Metainfo::from_bytes(&payload(&root))
+        .unwrap()
+        .info_hash
+        .wire_id();
+    let state = work.path().join("state");
+    let mut actor = offline_actor(state.clone()).await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddMagnet {
+            uri: format!("magnet:?xt=urn:btih:{hash}"),
+            save_path: root.clone(),
+            paused: false,
+            preallocation: Some(Preallocation::Full),
+            select_files_before_download: true,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    actor
+        .command(Command::CancelFileSelection { id })
+        .await
+        .unwrap();
+    settle_removals(&mut actor).await;
+    assert!(load_state(&state).unwrap().torrents.is_empty());
+    assert!(file(&root, 0).exists());
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn confirming_before_metadata_restores_all_files_instead_of_the_magnet_so_list() {
+    let work = tempfile::tempdir().unwrap();
+    let meta = Metainfo::from_bytes(&payload(&work.path().join("source"))).unwrap();
+    let hash = meta.info_hash.wire_id();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let start = || {
+        offline_actor_session(
+            state.clone(),
+            None,
+            nt_session::SymlinkPolicy::Skip,
+            Some(state.clone()),
+        )
+    };
+    let mut actor = start().await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddMagnet {
+            uri: format!("magnet:?xt=urn:btih:{hash}&so=0"),
+            save_path: root.clone(),
+            paused: false,
+            preallocation: Some(Preallocation::Full),
+            select_files_before_download: true,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    actor
+        .command(Command::ConfirmFileSelection {
+            id,
+            files: Vec::new(),
+            paused: true,
+        })
+        .await
+        .unwrap();
+    actor.stop().await;
+    assert!(!root.exists());
+
+    let resume = state.join("resume");
+    fs::create_dir_all(&resume).unwrap();
+    fs::write(resume.join(format!("{hash}.info")), meta.raw_info()).unwrap();
+    let mut actor = start().await;
+    restore(&mut actor, &state).await;
+    actor.publish_command_effects();
+    let snapshot = actor.shared.snapshot();
+    let row = &snapshot.torrents[&id].row;
+    assert!(!row.awaiting_file_selection);
+    assert_eq!(row.state, nt_api::snapshot::TorrentState::Paused);
+    assert!(actor.entries[0].handle.is_none());
+    assert!(!root.exists());
+
+    actor.command(Command::Resume { id }).await.unwrap();
+    let stats = wait_for_check(&actor).await;
+    assert_eq!(stats.state, nt_session::TorrentState::Downloading);
+    assert_eq!(stats.wanted_bytes, 48 * 1024);
+    assert_eq!(fs::metadata(file(&root, 1)).unwrap().len(), 32 * 1024);
+    assert_eq!(fs::metadata(file(&root, 2)).unwrap().len(), 0);
+    actor.stop().await;
+}
+
+fn cache_metadata(state: &Path, meta: &Metainfo) {
+    let dir = state.join("resume");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join(format!("{}.info", meta.info_hash.wire_id())),
+        meta.raw_info(),
+    )
+    .unwrap();
+}
+
+fn magnet_add(meta: &Metainfo, root: &Path, held: bool) -> Command {
+    Command::AddMagnet {
+        uri: format!("magnet:?xt=urn:btih:{}", meta.info_hash.wire_id()),
+        save_path: root.to_path_buf(),
+        paused: held,
+        preallocation: Some(Preallocation::Full),
+        select_files_before_download: held,
+        file_priorities: Vec::new(),
+        labels: Vec::new(),
+    }
+}
+
+async fn add(actor: &mut Actor, command: Command) -> TorrentId {
+    let CommandOutcome::Added { id } = actor.command(command).await.unwrap() else {
+        panic!("expected Added");
+    };
+    id
+}
+
+async fn wait_for_metadata(actor: &Actor, id: TorrentId) -> nt_session::TorrentHandle {
+    let mut handle = actor
+        .running_handle(actor.find(id).unwrap())
+        .unwrap()
+        .clone();
+    tokio::time::timeout(Duration::from_secs(5), handle.wait_metadata())
+        .await
+        .unwrap()
+        .unwrap();
+    handle
+}
+
+fn fail_sync(_: &Path) -> io::Result<()> {
+    Err(io::Error::other("injected directory sync failure"))
+}
+
+#[tokio::test]
+async fn held_add_requires_a_durable_list_save() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let meta = Metainfo::from_bytes(&payload(&work.path().join("source"))).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &meta);
+    let command = magnet_add(&meta, &root, true);
+    actor.sync_state_dir = fail_sync;
+    let error = actor.command(command.clone()).await.unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(actor.entries.is_empty());
+    assert!(load_state(&state).unwrap().torrents.is_empty());
+
+    actor.sync_state_dir = sync_state_dir;
+    let id = add(&mut actor, command).await;
+    assert!(actor.entries[0].awaiting_file_selection());
+    wait_for_metadata(&actor, id).await;
+    assert!(!root.exists());
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn confirmation_requires_a_durable_list_save() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let meta = Metainfo::from_bytes(&payload(&work.path().join("source"))).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &meta);
+    let id = add(&mut actor, magnet_add(&meta, &root, true)).await;
+    let handle = wait_for_metadata(&actor, id).await;
+    let confirm = Command::ConfirmFileSelection {
+        id,
+        files: priorities(),
+        paused: false,
+    };
+    actor.sync_state_dir = fail_sync;
+    let error = actor.command(confirm.clone()).await.unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(actor.entries[0].awaiting_file_selection());
+    assert_eq!(
+        load_state(&state).unwrap().torrents[0].magnet_selection,
+        MagnetSelection::Awaiting
+    );
+    assert!(actor.outputs.layout(id).is_none());
+    assert_eq!(handle.stats().pieces_total, 0);
+    assert!(!root.exists());
+
+    actor.sync_state_dir = sync_state_dir;
+    actor.command(confirm).await.unwrap();
+    assert!(!actor.entries[0].awaiting_file_selection());
+    assert_eq!(wait_for_check(&actor).await.wanted_bytes, 16 * 1024);
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn confirmation_keeps_published_selection_if_republish_fails_twice() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let meta = Metainfo::from_bytes(&payload(&root)).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &meta);
+    let id = add(&mut actor, magnet_add(&meta, &root, true)).await;
+    wait_for_metadata(&actor, id).await;
+
+    actor.sync_state_dir = fail_sync;
+    actor.publish_state = |dir, state| {
+        if state.torrents[0].magnet_selection == MagnetSelection::Awaiting {
+            return Err(io::Error::other("injected rollback publication failure"));
+        }
+        publish_state(dir, state)
+    };
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle(Msg::Command(
+            Command::ConfirmFileSelection {
+                id,
+                files: priorities(),
+                paused: false,
+            },
+            reply,
+        ))
+        .await;
+    let error = result.await.unwrap().unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(error.message.contains("cannot republish"), "{error:?}");
+    let saved = load_state(&state).unwrap().torrents.remove(0);
+    assert_eq!(saved.magnet_selection, MagnetSelection::Confirmed);
+    assert_eq!(saved.file_priorities, priorities());
+    assert!(!saved.paused);
+    let entry = &actor.entries[0];
+    assert_eq!(entry.magnet_selection, saved.magnet_selection);
+    assert_eq!(entry.file_priorities, saved.file_priorities);
+    assert_eq!(entry.paused, saved.paused);
+    assert!(
+        !actor.shared.snapshot().torrents[&id]
+            .row
+            .awaiting_file_selection
+    );
+    assert!(actor.outputs.layout(id).is_some());
+    assert!(actor.list_dirty);
+    assert_wanted_complete(&actor, &root).await;
+
+    actor.sync_state_dir = sync_state_dir;
+    actor.on_tick().await;
+    assert!(!actor.list_dirty);
+    let retried = load_state(&state).unwrap().torrents.remove(0);
+    assert_eq!(retried.magnet_selection, saved.magnet_selection);
+    assert_eq!(retried.file_priorities, saved.file_priorities);
+    assert_eq!(retried.paused, saved.paused);
+    actor.stop().await;
+}
+
+async fn confirmed_paused_magnet(
+    state: &Path,
+    root: &Path,
+) -> (Actor, TorrentId, nt_session::TorrentHandle, Metainfo) {
+    let meta = Metainfo::from_bytes(&payload(root)).unwrap();
+    let mut actor = start_goals_actor(state, None).await;
+    cache_metadata(state, &meta);
+    let id = add(&mut actor, magnet_add(&meta, root, true)).await;
+    let mut handle = wait_for_metadata(&actor, id).await;
+    actor
+        .command(Command::ConfirmFileSelection {
+            id,
+            files: priorities(),
+            paused: true,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.stats().pieces_total == 0 {
+            assert!(handle.changed().await);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.stats().state, nt_session::TorrentState::Paused);
+    assert_eq!(handle.stats().pieces_rechecked, 0);
+    (actor, id, handle, meta)
+}
+
+#[tokio::test]
+async fn confirmed_start_paused_magnet_can_move_and_then_remove_its_payload() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let dst = work.path().join("moved");
+    let (mut actor, id, handle, _) = confirmed_paused_magnet(&state, &root).await;
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle(Msg::Command(
+            Command::MoveStorage {
+                id,
+                save_path: dst.clone(),
+            },
+            reply,
+        ))
+        .await;
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            await_command_reply(&mut actor, result)
+        )
+        .await
+        .expect("the move must settle before the initial check")
+        .unwrap(),
+        CommandOutcome::Accepted
+    );
+    assert!(!file(&root, 0).exists());
+    assert!(file(&dst, 0).exists());
+    assert_eq!(handle.stats().state, nt_session::TorrentState::Paused);
+    assert_eq!(handle.stats().pieces_rechecked, 0);
+    assert_eq!(load_state(&state).unwrap().torrents[0].save_path, dst);
+
+    actor
+        .command(Command::Remove {
+            id,
+            delete_files: true,
+        })
+        .await
+        .unwrap();
+    actor.stop().await;
+    assert!(!file(&dst, 0).exists());
+    assert!(load_state(&state).unwrap().torrents.is_empty());
+}
+
+#[tokio::test]
+async fn deferred_move_reports_a_failed_resume_invalidation() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let dst = work.path().join("moved");
+    let (mut actor, id, handle, _) = confirmed_paused_magnet(&state, &root).await;
+    actor.publish_state = |dir, proposed| {
+        let StoredSource::Magnet { uri } = &proposed.torrents[0].source else {
+            panic!("expected a magnet");
+        };
+        let hash = nt_metainfo::Magnet::parse(uri).unwrap().info_hash.wire_id();
+        let lock = dir.join("resume").join(format!("v1-{hash}.resume.lock"));
+        // The staged move drained the initial binding write. Fail the next resume write.
+        fs::remove_file(&lock)?;
+        fs::create_dir(lock)?;
+        publish_state(dir, proposed)
+    };
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle(Msg::Command(
+            Command::MoveStorage {
+                id,
+                save_path: dst.clone(),
+            },
+            reply,
+        ))
+        .await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        await_command_reply(&mut actor, result),
+    )
+    .await
+    .expect("the move must settle before the initial check")
+    .unwrap_err();
+    actor.publish_state = publish_state;
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(
+        error.message.contains("invalidate the resume record"),
+        "{error:?}"
+    );
+    assert!(!file(&root, 0).exists());
+    assert!(file(&dst, 0).exists());
+    assert_eq!(load_state(&state).unwrap().torrents[0].save_path, dst);
+    assert_eq!(handle.stats().state, nt_session::TorrentState::Paused);
+    assert_eq!(handle.stats().pieces_rechecked, 0);
+    actor.stop().await;
+}
+
+fn overlapping_metainfo(root: &Path) -> Metainfo {
+    let existing = data::build(
+        root,
+        "selection",
+        &Layout {
+            sizes: vec![16 * 1024, 32 * 1024, 0],
+        },
+        16 * 1024,
+        8,
+    )
+    .unwrap();
+    Metainfo::from_bytes(&existing.torrent).unwrap()
+}
+
+#[tokio::test]
+async fn rejected_output_claim_keeps_the_existing_magnet_runnable_after_restart() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let candidate = Metainfo::from_bytes(&payload(&work.path().join("candidate"))).unwrap();
+    let existing = overlapping_metainfo(&root);
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &candidate);
+    cache_metadata(&state, &existing);
+    let candidate_id = add(&mut actor, magnet_add(&candidate, &root, true)).await;
+    wait_for_metadata(&actor, candidate_id).await;
+    let existing_id = add(&mut actor, magnet_add(&existing, &root, false)).await;
+    let mut existing_handle = wait_for_metadata(&actor, existing_id).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            existing_handle.wait_active_seeding()
+        )
+        .await
+        .unwrap()
+        .is_durable_complete()
+    );
+
+    let error = actor
+        .command(Command::ConfirmFileSelection {
+            id: candidate_id,
+            files: priorities(),
+            paused: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::InvalidState);
+    drop(existing_handle);
+    actor.stop().await;
+    drop(actor);
+
+    let mut actor = start_goals_actor(&state, None).await;
+    assert!(actor.entries[0].awaiting_file_selection());
+    assert!(actor.outputs.layout(candidate_id).is_none());
+    let mut existing_handle = wait_for_metadata(&actor, existing_id).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            existing_handle.wait_active_seeding()
+        )
+        .await
+        .unwrap()
+        .is_durable_complete()
+    );
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn early_confirmation_cannot_restore_an_unchecked_claim() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let candidate = Metainfo::from_bytes(&payload(&work.path().join("candidate"))).unwrap();
+    let existing = overlapping_metainfo(&root);
+    let mut actor = start_goals_actor(&state, None).await;
+    let candidate_id = add(&mut actor, magnet_add(&candidate, &root, true)).await;
+    actor
+        .command(Command::ConfirmFileSelection {
+            id: candidate_id,
+            files: Vec::new(),
+            paused: false,
+        })
+        .await
+        .unwrap();
+    cache_metadata(&state, &existing);
+    let existing_id = add(&mut actor, magnet_add(&existing, &root, false)).await;
+    wait_for_metadata(&actor, existing_id).await;
+    actor.stop().await;
+    drop(actor);
+    cache_metadata(&state, &candidate);
+
+    let mut actor = start_goals_actor(&state, None).await;
+    assert!(actor.outputs.layout(candidate_id).is_none());
+    assert_eq!(
+        wait_for_check(&actor).await.state,
+        nt_session::TorrentState::Error
+    );
+    let mut existing_handle = wait_for_metadata(&actor, existing_id).await;
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            existing_handle.wait_active_seeding()
+        )
+        .await
+        .unwrap()
+        .is_durable_complete()
+    );
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn edits_while_start_paused_survive_shutdown_before_the_first_check() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let meta = Metainfo::from_bytes(&payload(&root)).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &meta);
+
+    let id = add(&mut actor, magnet_add(&meta, &root, true)).await;
+    let mut handle = wait_for_metadata(&actor, id).await;
+    actor
+        .command(Command::ConfirmFileSelection {
+            id,
+            files: Vec::new(),
+            paused: true,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.stats().pieces_total == 0 {
+            assert!(handle.changed().await);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.stats().pieces_rechecked, 0);
+    actor
+        .command(Command::SetFilePriorities {
+            id,
+            files: priorities(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(handle.stats().pieces_rechecked, 0);
+    actor.stop().await;
+    drop(actor);
+
+    let mut actor = start_goals_actor(&state, None).await;
+    assert_eq!(actor.entries[0].sample().wanted_bytes, 16 * 1024);
+    actor.command(Command::Resume { id }).await.unwrap();
+    assert_wanted_complete(&actor, &root).await;
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn a_stale_checkpoint_cannot_override_the_confirmed_selection_after_restart() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let bytes = payload(&root);
+    let meta = Metainfo::from_bytes(&bytes).unwrap();
+
+    // Leave a checkpoint from a previous add of the same metainfo and save path.
+    let mut older = offline_actor_session(
+        work.path().join("old-library"),
+        None,
+        nt_session::SymlinkPolicy::Skip,
+        Some(state.clone()),
+    )
+    .await;
+    let mut old_add = add_torrent(bytes, &root, false);
+    if let Command::AddTorrent {
+        preallocation,
+        file_priorities,
+        ..
+    } = &mut old_add
+    {
+        *preallocation = Some(Preallocation::None);
+        file_priorities[1].1 = FilePriority::High;
+    }
+    add(&mut older, old_add).await;
+    wait_for_check(&older).await;
+    older.stop().await;
+    drop(older);
+    assert!(!file(&root, 1).exists());
+
+    let mut actor = start_goals_actor(&state, None).await;
+    let saved = actor
+        .session
+        .stopped_selection(&meta, &root, &[], &[])
+        .unwrap();
+    assert_eq!(saved.file_priorities[1], nt_session::FilePriority::High);
+    cache_metadata(&state, &meta);
+    let id = add(&mut actor, magnet_add(&meta, &root, true)).await;
+    wait_for_metadata(&actor, id).await;
+    actor
+        .command(Command::ConfirmFileSelection {
+            id,
+            files: priorities(),
+            paused: true,
+        })
+        .await
+        .unwrap();
+    // Stop only the session. The confirmed library entry is already durable.
+    actor.session.shutdown().await;
+    drop(actor);
+
+    let mut actor = start_goals_actor(&state, None).await;
+    let offline_wanted = actor.entries[0].sample().wanted_bytes;
+    actor.command(Command::Resume { id }).await.unwrap();
+    assert_wanted_complete(&actor, &root).await;
+    assert_eq!(offline_wanted, 16 * 1024);
+    actor.stop().await;
+}

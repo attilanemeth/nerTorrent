@@ -7,23 +7,30 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
+use nt_net::bandwidth::BLOCK_GRANT;
+use nt_net::http_client::{BodyError, BoundClient, BoundError, Response};
+use reqwest::Client;
 use reqwest::dns::Resolve;
 use reqwest::header::{self, HeaderMap, HeaderName};
-use reqwest::{Client, Response};
 use thiserror::Error;
 use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::planner::{BlockSpan, RangeRequest};
+use crate::planner::{BlockSpan, FileRange, RangeRequest};
 use crate::response::{self, ResponseError, ResponseHead};
 use crate::url::{SeedUrl, TorrentPaths, UrlError};
 
 mod address;
 mod body;
 mod httpseed;
+mod rate;
 mod redirect_cache;
 
+use nt_net::binding::Binding;
+
 pub use address::AddressFilter;
+pub use rate::RangeThrottle;
 
 use address::{FilteredResolver, NoPermittedAddress};
 use body::BodyBuffer;
@@ -43,7 +50,8 @@ pub struct FetchConfig {
     pub max_redirects: usize,
     /// Addresses eligible for direct connections, including at the first request.
     pub address_filter: AddressFilter,
-    /// Deadline for the HTTP requests and response body, including redirects.
+    /// Deadline for one HTTP range or piece, including redirects and the response body.
+    /// Downloads under quota exclude the time spent waiting for bandwidth.
     pub request_timeout: Duration,
     /// How long an idle connection remains eligible for reuse. Defaults to 30 seconds.
     pub pool_idle_timeout: Duration,
@@ -188,6 +196,10 @@ pub enum FetchError {
     Timeout,
     #[error("web seed HTTP transport failed")]
     Transport(#[source] reqwest::Error),
+    #[error("bound web seed HTTP transport failed")]
+    BoundTransport(#[source] BoundError),
+    #[error("web seed network closed")]
+    NetworkClosed,
     /// The literal IP or all resolved addresses were rejected by the destination policy.
     #[error("web seed destination blocked by address policy")]
     AddressBlocked,
@@ -199,6 +211,8 @@ pub enum FetchError {
     BudgetClosed,
     #[error("range payload does not match its block mapping")]
     BlockMapping,
+    #[error("web seed download quota is unavailable")]
+    QuotaUnavailable,
     /// HTTP 503 with a valid, bounded Retry-After delay, measured from the response.
     #[error("web seed returned HTTP 503 (retry after {retry_after:?})")]
     Unavailable { retry_after: Duration },
@@ -209,25 +223,33 @@ impl FetchError {
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
         match self {
-            Self::Timeout | Self::Transport(_) | Self::Backoff(_) | Self::Unavailable { .. } => {
-                true
-            }
+            Self::Timeout
+            | Self::Transport(_)
+            | Self::BoundTransport(_)
+            | Self::Backoff(_)
+            | Self::Unavailable { .. }
+            | Self::QuotaUnavailable => true,
             Self::Response(error) => error.is_retryable(),
             _ => false,
         }
     }
 
     const fn invalidates_redirect(&self) -> bool {
-        !self.is_retryable() || matches!(self, Self::Transport(_) | Self::Timeout)
+        !matches!(self, Self::NetworkClosed)
+            && (!self.is_retryable() || self.is_transport() || matches!(self, Self::Timeout))
+    }
+
+    const fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::BoundTransport(_))
     }
 }
 
-/// Direct HTTP(S) client with connection reuse per origin and a shared in-flight byte budget.
+/// Direct HTTP(S) client with a shared in-flight byte budget and optional connection reuse.
 /// System and environment proxies are ignored; use [`Fetcher::with_proxy`] for an explicit one.
 #[derive(Debug)]
 pub struct Fetcher {
-    public_clients: HttpClients,
-    local_clients: Option<HttpClients>,
+    public_clients: Clients,
+    local_clients: Option<Clients>,
     bytes: Semaphore,
     config: FetchConfig,
     httpseed_redirects: Mutex<HttpseedRedirectCache>,
@@ -235,17 +257,72 @@ pub struct Fetcher {
     proxied: bool,
 }
 
-#[derive(Debug)]
-struct HttpClients {
-    pooled: Client,
-    fresh: Client,
+enum Clients {
+    Reqwest([Client; 2]),
+    Bound(BoundClient, Arc<dyn Resolve>),
+}
+
+impl fmt::Debug for Clients {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reqwest(_) => f.write_str("Reqwest"),
+            Self::Bound(client, _) => f.debug_tuple("Bound").field(client).finish(),
+        }
+    }
+}
+
+impl Clients {
+    async fn get(
+        &self,
+        url: &Url,
+        range: Option<&str>,
+        fresh: bool,
+    ) -> Result<Response, FetchError> {
+        match self {
+            Self::Reqwest(clients) => {
+                let mut request = clients[usize::from(fresh)]
+                    .get(url.clone())
+                    .header(header::ACCEPT_ENCODING, "identity");
+                if let Some(value) = range {
+                    request = request.header(header::RANGE, value);
+                }
+                request
+                    .send()
+                    .await
+                    .map(Response::Reqwest)
+                    .map_err(transport)
+            }
+            Self::Bound(client, resolver) => {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::ACCEPT_ENCODING,
+                    header::HeaderValue::from_static("identity"),
+                );
+                if let Some(value) = range {
+                    headers.insert(
+                        header::RANGE,
+                        value
+                            .parse()
+                            .map_err(|_| bound_error(BoundError::Request))?,
+                    );
+                }
+                client
+                    .get(url, headers, resolver.as_ref(), None)
+                    .await
+                    .map(Response::Bound)
+                    .map_err(bound_error)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct GetState {
     followed: usize,
     retried: bool,
-    body_started: bool,
+    body_bytes: usize,
+    /// Network time remaining when the caller can wait for quota between reads.
+    timeout: Option<Duration>,
 }
 
 impl GetState {
@@ -253,7 +330,7 @@ impl GetState {
     // response), at most once per fetch and only before the first body byte. It runs on a
     // fresh client. `AddressBlocked` and `Timeout` are never retried.
     fn retry_transport(&mut self, error: &FetchError) -> bool {
-        if self.retried || self.body_started || !matches!(error, FetchError::Transport(_)) {
+        if self.retried || self.body_bytes != 0 || !error.is_transport() {
             return false;
         }
         self.retried = true;
@@ -261,17 +338,39 @@ impl GetState {
     }
 
     fn recover_cached(&mut self, error: FetchError) -> Result<(), FetchError> {
-        if self.body_started {
+        if self.body_bytes != 0 {
             return Err(error);
         }
         // For a stale target, returning to the original URL is the transport retry.
-        self.retried = matches!(error, FetchError::Transport(_));
+        self.retried = error.is_transport();
         Ok(())
     }
 
+    async fn network<T>(
+        &mut self,
+        work: impl Future<Output = Result<T, FetchError>>,
+    ) -> Result<T, FetchError> {
+        let Some(remaining) = &mut self.timeout else {
+            return work.await;
+        };
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(*remaining, work).await;
+        *remaining = remaining.saturating_sub(start.elapsed());
+        result.unwrap_or(Err(FetchError::Timeout))
+    }
+
     async fn chunk(&mut self, response: &mut Response) -> Result<Option<Bytes>, FetchError> {
-        let chunk = response.chunk().await.map_err(transport)?;
-        self.body_started |= chunk.as_ref().is_some_and(|bytes| !bytes.is_empty());
+        let chunk = self
+            .network(async {
+                response.chunk().await.map_err(|error| match error {
+                    BodyError::Reqwest(error) => transport(error),
+                    BodyError::Bound(error) => bound_error(error),
+                })
+            })
+            .await?;
+        if let Some(bytes) = &chunk {
+            self.body_bytes = self.body_bytes.saturating_add(bytes.len());
+        }
         Ok(chunk)
     }
 
@@ -293,7 +392,7 @@ trait ReadBody {
     type Output;
 
     fn read_body(
-        &self,
+        &mut self,
         fetcher: &Fetcher,
         response: Response,
         state: &mut GetState,
@@ -304,7 +403,7 @@ impl Fetcher {
     /// Creates a rustls-backed fetcher.
     pub fn new(config: FetchConfig) -> Result<Self, FetchError> {
         let resolver = FilteredResolver::public();
-        Self::build(config, None, |filter| {
+        Self::with_reqwest(config, None, |filter| {
             Arc::new(resolver.with_filter(filter))
         })
     }
@@ -317,8 +416,29 @@ impl Fetcher {
     /// permission earned from the connection's peer, which is the proxy.
     pub fn with_proxy(config: FetchConfig, proxy: reqwest::Proxy) -> Result<Self, FetchError> {
         let resolver = FilteredResolver::public();
-        Self::build(config, Some(proxy), |filter| {
+        Self::with_reqwest(config, Some(proxy), |filter| {
             Arc::new(resolver.with_filter(filter))
+        })
+    }
+
+    /// Creates a fetcher with HTTP(S) connections and DNS pinned to a resolved device.
+    pub fn with_binding(config: FetchConfig, binding: Binding) -> Result<Self, FetchError> {
+        Self::with_binding_generation(config, binding, CancellationToken::new())
+    }
+
+    /// Creates an unpooled fetcher that closes exchanges when its network generation retires.
+    pub fn with_binding_generation(
+        config: FetchConfig,
+        binding: Binding,
+        cancel: CancellationToken,
+    ) -> Result<Self, FetchError> {
+        let resolver = FilteredResolver::public().with_binding(binding.clone());
+        let client = BoundClient::new(binding, cancel);
+        Self::build(config, false, |filter| {
+            Ok(Clients::Bound(
+                client.clone(),
+                Arc::new(resolver.with_filter(filter)),
+            ))
         })
     }
 
@@ -327,31 +447,19 @@ impl Fetcher {
         config: FetchConfig,
         resolver: impl Fn(AddressFilter) -> Arc<dyn Resolve>,
     ) -> Result<Self, FetchError> {
-        Self::build(config, None, resolver)
+        Self::with_reqwest(config, None, resolver)
     }
 
-    fn build(
+    fn with_reqwest(
         config: FetchConfig,
         proxy: Option<reqwest::Proxy>,
         resolver: impl Fn(AddressFilter) -> Arc<dyn Resolve>,
     ) -> Result<Self, FetchError> {
-        if config.max_in_flight_bytes == 0
-            || config.max_in_flight_bytes > Semaphore::MAX_PERMITS
-            || config.max_body_bytes == 0
-            || config.request_timeout.is_zero()
-            || config.pool_idle_timeout.is_zero()
-            || config.initial_backoff.is_zero()
-            || config.max_backoff < config.initial_backoff
-            || config.min_retry_after.is_zero()
-            || config.max_retry_after < config.min_retry_after
-        {
-            return Err(FetchError::InvalidConfig);
-        }
         // Pool growth is bounded per origin (2 idle sockets, `pool_idle_timeout` = 30 s by
         // default) and redirect chains are capped at `max_redirects` (5) hops. There is no
         // global cap on the number of origins.
         let build = |resolver: Arc<dyn Resolve>, idle_connections| {
-            nt_net::http_client::build(|| {
+            let builder = || {
                 let builder = Client::builder()
                     .no_proxy()
                     .dns_resolver(Arc::clone(&resolver))
@@ -367,18 +475,38 @@ impl Fetcher {
                     Some(proxy) => builder.proxy(proxy.clone()),
                     None => builder,
                 }
-            })
-            .map_err(|error| FetchError::Client(error.without_url()))
+            };
+            nt_net::http_client::build(builder)
+                .map_err(|error| FetchError::Client(error.without_url()))
         };
-        let clients = |filter| -> Result<HttpClients, FetchError> {
+        Self::build(config, proxy.is_some(), |filter| {
             let resolver = resolver(filter);
-            Ok(HttpClients {
+            Ok(Clients::Reqwest([
                 // Two idle sockets per origin cover the session's two sequential lanes.
-                pooled: build(Arc::clone(&resolver), 2)?,
+                build(Arc::clone(&resolver), 2)?,
                 // A cached hostname must be resolved and filtered on every reuse.
-                fresh: build(resolver, 0)?,
-            })
-        };
+                build(resolver, 0)?,
+            ]))
+        })
+    }
+
+    fn build(
+        config: FetchConfig,
+        proxied: bool,
+        clients: impl Fn(AddressFilter) -> Result<Clients, FetchError>,
+    ) -> Result<Self, FetchError> {
+        if config.max_in_flight_bytes == 0
+            || config.max_in_flight_bytes > Semaphore::MAX_PERMITS
+            || config.max_body_bytes == 0
+            || config.request_timeout.is_zero()
+            || config.pool_idle_timeout.is_zero()
+            || config.initial_backoff.is_zero()
+            || config.max_backoff < config.initial_backoff
+            || config.min_retry_after.is_zero()
+            || config.max_retry_after < config.min_retry_after
+        {
+            return Err(FetchError::InvalidConfig);
+        }
         // Hyper keys each pool by scheme and authority. Use separate pools so a
         // public-only redirect cannot check out a connection admitted by opt-in.
         let local_clients = (config.address_filter != AddressFilter::PublicOnly)
@@ -391,18 +519,32 @@ impl Fetcher {
             bytes: Semaphore::new(config.max_in_flight_bytes),
             config,
             httpseed_redirects: Mutex::new(RedirectCache::new()),
-            proxied: proxy.is_some(),
+            proxied,
         })
     }
 
     /// The client set for a target's address policy: only a non-public-only target may use
     /// the local-allowing pool, so a public-only hop never checks out a connection admitted
     /// under the local policy.
-    fn clients_for(&self, filter: AddressFilter) -> &HttpClients {
+    fn clients_for(&self, filter: AddressFilter) -> &Clients {
         self.local_clients
             .as_ref()
             .filter(|_| filter != AddressFilter::PublicOnly)
             .unwrap_or(&self.public_clients)
+    }
+
+    async fn while_open<T>(
+        &self,
+        work: impl Future<Output = Result<T, FetchError>>,
+    ) -> Result<T, FetchError> {
+        let Clients::Bound(client, _) = &self.public_clients else {
+            return work.await;
+        };
+        tokio::select! {
+            biased;
+            () = client.cancellation().cancelled() => Err(FetchError::NetworkClosed),
+            result = work => result,
+        }
     }
 
     /// Fetches one planned range. Use paths and a request from the same metainfo.
@@ -425,6 +567,10 @@ impl Fetcher {
         paths: &TorrentPaths,
         request: &RangeRequest,
     ) -> Result<Vec<BlockChunk>, FetchError> {
+        if matches!(&self.public_clients, Clients::Bound(client, _) if client.cancellation().is_cancelled())
+        {
+            return Err(FetchError::NetworkClosed);
+        }
         let remaining = seed.retry_in(Instant::now());
         if !remaining.is_zero() {
             return Err(FetchError::Backoff(remaining));
@@ -453,16 +599,56 @@ impl Fetcher {
         paths: &TorrentPaths,
         request: &RangeRequest,
     ) -> Result<Vec<BlockChunk>, FetchError> {
-        let len = request.range().byte_len();
+        self.fetch_range_throttled(seed, paths, request, ()).await
+    }
+
+    /// Streams one planned range, waiting for quota before each body read when limited.
+    /// Quota waits are excluded from the request deadline. Body chunks are reported to
+    /// the throttle as soon as they are read, even if the request later fails or is cancelled.
+    pub async fn fetch_range_throttled(
+        &self,
+        seed: &Seed,
+        paths: &TorrentPaths,
+        request: &RangeRequest,
+        throttle: impl RangeThrottle,
+    ) -> Result<Vec<BlockChunk>, FetchError> {
+        self.while_open(self.fetch_range_inner(seed, paths, request, throttle))
+            .await
+    }
+
+    async fn fetch_range_inner(
+        &self,
+        seed: &Seed,
+        paths: &TorrentPaths,
+        request: &RangeRequest,
+        throttle: impl RangeThrottle,
+    ) -> Result<Vec<BlockChunk>, FetchError> {
+        let range = request.range();
+        let len = range.byte_len();
         self.check_request_size(len)?;
         let url = paths.file_url(&seed.url, request.file_index())?;
         let _permit = self.reserve_bytes(len).await?;
-        tokio::time::timeout(
-            self.config.request_timeout,
-            self.receive_with_cache(seed, url, request),
-        )
-        .await
-        .unwrap_or(Err(FetchError::Timeout))
+        let mut body = RangeResponse {
+            range,
+            throttle,
+            credit: 0,
+        };
+        let mut state = GetState::default();
+        let bytes = if body.throttle.limited() {
+            // Check quota before even sending the GET. The first body read uses this grant.
+            body.acquire(len).await?;
+            state.timeout = Some(self.config.request_timeout);
+            self.receive_with_cache(seed, &url, &mut body, &mut state)
+                .await?
+        } else {
+            tokio::time::timeout(
+                self.config.request_timeout,
+                self.receive_with_cache(seed, &url, &mut body, &mut state),
+            )
+            .await
+            .unwrap_or(Err(FetchError::Timeout))?
+        };
+        split_body(bytes, request.spans())
     }
 
     fn check_request_size(&self, len: u32) -> Result<(), FetchError> {
@@ -485,12 +671,12 @@ impl Fetcher {
     async fn receive_with_cache(
         &self,
         seed: &Seed,
-        original: Url,
-        request: &RangeRequest,
-    ) -> Result<Vec<BlockChunk>, FetchError> {
-        let mut state = GetState::default();
+        original: &Url,
+        body: &mut RangeResponse<impl RangeThrottle>,
+        state: &mut GetState,
+    ) -> Result<Bytes, FetchError> {
         let initial_filter = self.config.address_filter;
-        let cached = seed.lock_redirects().get_mut(&original).cloned();
+        let cached = seed.lock_redirects().get_mut(original).cloned();
         if let Some(entry) = cached {
             // A cached chain learned through a direct connection can retain local
             // permission. The peer of a proxied hop cannot establish that permission.
@@ -498,13 +684,10 @@ impl Fetcher {
                 && self.config.max_redirects > 0
                 && (!self.proxied || entry.target.filter == AddressFilter::PublicOnly)
             {
-                match self
-                    .receive(entry.target.clone(), request, &mut state, true)
-                    .await
-                {
-                    Ok((chunks, redirect)) => {
+                match self.receive(entry.target.clone(), body, state, true).await {
+                    Ok((bytes, redirect)) => {
                         if let Some(target) = redirect
-                            && let Some(current) = seed.lock_redirects().get_mut(&original)
+                            && let Some(current) = seed.lock_redirects().get_mut(original)
                             && Arc::ptr_eq(current, &entry)
                         {
                             *current = Arc::new(CachedRedirect {
@@ -512,18 +695,18 @@ impl Fetcher {
                                 target,
                             });
                         }
-                        return Ok(chunks);
+                        return Ok(bytes);
                     }
                     Err(error) if !error.invalidates_redirect() => return Err(error),
                     Err(error) => {
                         seed.lock_redirects()
-                            .remove_if(&original, |current| Arc::ptr_eq(current, &entry));
+                            .remove_if(original, |current| Arc::ptr_eq(current, &entry));
                         state.recover_cached(error)?;
                     }
                 }
             } else {
                 seed.lock_redirects()
-                    .remove_if(&original, |current| Arc::ptr_eq(current, &entry));
+                    .remove_if(original, |current| Arc::ptr_eq(current, &entry));
             }
         }
 
@@ -531,37 +714,37 @@ impl Fetcher {
             url: original.clone(),
             filter: initial_filter,
         };
-        let (chunks, redirect) = self.receive(start, request, &mut state, false).await?;
+        let (bytes, redirect) = self.receive(start, body, state, false).await?;
         if let Some(target) = redirect {
             seed.lock_redirects().insert(
-                original,
+                original.clone(),
                 Arc::new(CachedRedirect {
                     initial_filter,
                     target,
                 }),
             );
         }
-        Ok(chunks)
+        Ok(bytes)
     }
 
     async fn receive(
         &self,
         target: RedirectTarget,
-        request: &RangeRequest,
+        body: &mut RangeResponse<impl RangeThrottle>,
         state: &mut GetState,
         cached: bool,
-    ) -> Result<(Vec<BlockChunk>, Option<RedirectTarget>), FetchError> {
-        let range = request.range().header_value();
-        self.get(target, Some(&range), state, cached, request).await
+    ) -> Result<(Bytes, Option<RedirectTarget>), FetchError> {
+        let range = body.range.header_value();
+        self.get(target, Some(&range), state, cached, body).await
     }
 
-    async fn get<B: ReadBody + Sync>(
+    async fn get<B: ReadBody + Send>(
         &self,
         mut target: RedirectTarget,
         range: Option<&str>,
         state: &mut GetState,
         cached: bool,
-        body_reader: &B,
+        body_reader: &mut B,
     ) -> Result<(B::Output, Option<RedirectTarget>), FetchError> {
         let start_hops = state.followed;
         let mut fresh_dns = cached && target.url.domain().is_some();
@@ -571,19 +754,8 @@ impl Fetcher {
             let clients = self.clients_for(target.filter);
             // A cached hostname is re-resolved on every reuse, and the single transport
             // retry must not check out another stale idle socket: both dial anew.
-            let client = if fresh_dns || state.retried {
-                &clients.fresh
-            } else {
-                &clients.pooled
-            };
-            let request = client
-                .get(target.url.clone())
-                .header(header::ACCEPT_ENCODING, "identity");
-            let request = match range {
-                Some(value) => request.header(header::RANGE, value),
-                None => request,
-            };
-            let response = match request.send().await.map_err(transport) {
+            let request = clients.get(&target.url, range, fresh_dns || state.retried);
+            let response = match state.network(request).await {
                 Err(error) if !cached && state.retry_transport(&error) => continue,
                 result => result?,
             };
@@ -621,15 +793,43 @@ impl Fetcher {
     }
 }
 
-impl ReadBody for RangeRequest {
-    type Output = Vec<BlockChunk>;
+struct RangeResponse<T: RangeThrottle> {
+    range: FileRange,
+    throttle: T,
+    credit: u32,
+}
+
+impl<T: RangeThrottle> RangeResponse<T> {
+    async fn acquire(&mut self, remaining: u32) -> Result<(), FetchError> {
+        if self.credit == 0 {
+            let wanted = remaining.clamp(1, BLOCK_GRANT);
+            let credit = self.throttle.acquire(wanted).await?;
+            if credit == 0 || credit > wanted {
+                return Err(FetchError::QuotaUnavailable);
+            }
+            self.credit = credit;
+        }
+        Ok(())
+    }
+}
+
+impl<T: RangeThrottle> Drop for RangeResponse<T> {
+    fn drop(&mut self) {
+        if self.credit != 0 {
+            self.throttle.refund(self.credit);
+        }
+    }
+}
+
+impl<T: RangeThrottle> ReadBody for RangeResponse<T> {
+    type Output = Bytes;
 
     async fn read_body(
-        &self,
+        &mut self,
         fetcher: &Fetcher,
-        response: Response,
+        mut response: Response,
         state: &mut GetState,
-    ) -> Result<Vec<BlockChunk>, FetchError> {
+    ) -> Result<Bytes, FetchError> {
         let status = response.status().as_u16();
         if !matches!(status, 200 | 206) {
             return Err(response_error(
@@ -645,11 +845,37 @@ impl ReadBody for RangeRequest {
             content_length: response.content_length(),
             content_encoding: single_header(response.headers(), header::CONTENT_ENCODING)?,
         };
-        let validator = response::validate_head(self.range(), head, fetcher.config.max_body_bytes)?;
-        let body = state
-            .read_validated_body(response, self.range().byte_len(), validator)
-            .await?;
-        split_body(body, self.spans())
+        let len = self.range.byte_len();
+        let validator = response::validate_head(self.range, head, fetcher.config.max_body_bytes)?;
+        let mut body = BodyBuffer::new(len, validator);
+        if state.timeout.is_some() {
+            let fixed_http1_body = head.content_length.is_some()
+                && matches!(
+                    response.version(),
+                    reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11
+                );
+            let mut remaining = len;
+            loop {
+                // A fixed-length HTTP/1 body can only return EOF once its expected bytes
+                // have been read. Other framings can still produce data or a framing error.
+                if remaining > 0 || !fixed_http1_body {
+                    self.acquire(remaining).await?;
+                }
+                let Some(chunk) = state.chunk(&mut response).await? else {
+                    break;
+                };
+                self.throttle
+                    .received(std::mem::take(&mut self.credit), chunk.len());
+                body.push(&chunk)?;
+                remaining -= chunk.len() as u32;
+            }
+        } else {
+            while let Some(chunk) = state.chunk(&mut response).await? {
+                self.throttle.received(0, chunk.len());
+                body.push(&chunk)?;
+            }
+        }
+        Ok(body.finish()?)
     }
 }
 
@@ -715,6 +941,17 @@ fn transport(error: reqwest::Error) -> FetchError {
         FetchError::Timeout
     } else {
         FetchError::Transport(error.without_url())
+    }
+}
+
+fn bound_error(error: BoundError) -> FetchError {
+    match error {
+        BoundError::Closed => FetchError::NetworkClosed,
+        BoundError::NoAddressForFamily => FetchError::AddressBlocked,
+        BoundError::Dns(ref source) if source.is::<NoPermittedAddress>() => {
+            FetchError::AddressBlocked
+        }
+        error => FetchError::BoundTransport(error),
     }
 }
 

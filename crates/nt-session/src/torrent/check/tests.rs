@@ -299,27 +299,31 @@ async fn large_reverse_spills_verify_in_exact_ranges_and_wake_stream_reader() {
         start_download(&mut actor);
         let (sender, mut mailbox, _) = peer(&mut actor, 1);
         let (ack, acked) = oneshot::channel();
-        actor.on_msg(TorrentMsg::Stream(
-            StreamCmd::Range {
-                file: 0,
-                offset: 0,
-                len: BLOCK as u64,
-                bytes_per_sec: BLOCK as u64,
-            },
-            ack,
-        ));
+        actor
+            .on_msg(TorrentMsg::Stream(
+                StreamCmd::Range {
+                    file: 0,
+                    offset: 0,
+                    len: BLOCK as u64,
+                    bytes_per_sec: BLOCK as u64,
+                },
+                ack,
+            ))
+            .await;
         acked.await.unwrap().unwrap();
         let (reply, mut reader) = oneshot::channel();
         let (ack, _) = oneshot::channel();
-        actor.on_msg(TorrentMsg::Stream(
-            StreamCmd::Read {
-                file: 0,
-                offset: 0,
-                len: BLOCK as u64,
-                reply,
-            },
-            ack,
-        ));
+        actor
+            .on_msg(TorrentMsg::Stream(
+                StreamCmd::Read {
+                    file: 0,
+                    offset: 0,
+                    len: BLOCK as u64,
+                    reply,
+                },
+                ack,
+            ))
+            .await;
         assert!(reader.try_recv().is_err());
 
         for (i, data) in data.chunks(BLOCK).enumerate().rev() {
@@ -695,7 +699,7 @@ async fn two_mid_piece_fd_failures_keep_hash_and_evidence_on_old_storage_during_
         reach_backoff(&mut actor, &mut io).await;
         assert_eq!(actor.reads.evidence.reserved_bytes(), 0);
         let (reply, moved) = oneshot::channel();
-        actor.start_move(new.path().to_path_buf(), None, false, reply);
+        actor.start_move(new.path().to_path_buf(), None, None, false, None, reply);
         assert!(!new.path().join("payload").exists());
         assert!(!actor.picker.have(PIECE));
         while !actor.peers.is_empty() {
@@ -703,7 +707,7 @@ async fn two_mid_piece_fd_failures_keep_hash_and_evidence_on_old_storage_during_
                 .await
                 .unwrap()
                 .unwrap();
-            actor.on_msg(msg);
+            actor.on_msg(msg).await;
         }
 
         expire_backoff(&mut actor);
@@ -1048,7 +1052,7 @@ async fn move_drains_cancelled_read_before_accepting_a_retry_at_the_new_path() {
     abandon(&mut actor);
 
     let (reply, result) = oneshot::channel();
-    actor.start_move(new.path().to_path_buf(), None, false, reply);
+    actor.start_move(new.path().to_path_buf(), None, None, false, None, reply);
     assert!(!actor.reads.idle());
     assert!(
         io.try_recv().is_err(),
@@ -1107,3 +1111,192 @@ async fn aborting_a_store_waiter_returns_its_verify_budget() {
 }
 
 mod spill_evidence;
+
+#[tokio::test]
+async fn file_table_counts_held_blocks_across_file_boundaries() {
+    let session = session(4 * BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = vec![3; 2 * BLOCK + 37];
+    let files = [("a", 3), ("b", data.len() as i64 - 3)]
+        .into_iter()
+        .map(|(name, len)| {
+            OwnedValue::dict()
+                .with("length", len)
+                .with("path", OwnedValue::List(vec![name.into()]))
+        })
+        .collect();
+    let info = OwnedValue::dict()
+        .with("name", "collection")
+        .with("files", OwnedValue::List(files))
+        .with("piece length", 4 * BLOCK as i64)
+        .with("pieces", nt_hash::sha1(&data).0.to_vec());
+    let meta = Arc::new(Metainfo::from_info_bytes(&info.to_bytes()).unwrap());
+    let (mut actor, _, mut io, _) = actor_with_metainfo(&session, dir.path(), meta);
+    start_download(&mut actor);
+    let (sender, _, _) = peer(&mut actor, 1);
+    let sample = |actor: &Actor| {
+        let table = actor.file_table(crate::FileTableRequest {
+            max_rows: 2,
+            completed_bytes: true,
+            ..Default::default()
+        });
+        table
+            .rows
+            .into_iter()
+            .map(|row| row.completed_bytes)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sample(&actor), [0, 0]);
+    block(&mut actor, sender, 2 * BLOCK, &data[2 * BLOCK..]).await;
+    assert_eq!(sample(&actor), [0, 37]);
+    block(&mut actor, sender, 0, &data[..BLOCK]).await;
+    assert!(!actor.picker.have(PIECE));
+    assert_eq!(sample(&actor), [3, BLOCK as u64 - 3 + 37]);
+    block(&mut actor, sender, BLOCK, &data[BLOCK..2 * BLOCK]).await;
+    assert_eq!(sample(&actor), [3, data.len() as u64 - 3]);
+    drain(&mut actor, &mut io).await;
+    assert!(actor.picker.have(PIECE));
+    assert_eq!(sample(&actor), [3, data.len() as u64 - 3]);
+}
+
+#[tokio::test]
+async fn priority_edit_preserves_a_native_skip_still_in_flight() {
+    use super::super::Change;
+    use crate::{FilePriority, FileSelectionAction, FileSelectionEdit};
+
+    let session = session(BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _, mut io, _) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"data"));
+    let budget = Arc::new(tokio::sync::Semaphore::new(1));
+    let (native, native_reply) = oneshot::channel();
+    actor
+        .on_msg(TorrentMsg::Select(
+            Change::One(0, FilePriority::Skip),
+            budget.clone().try_acquire_many_owned(0).unwrap(),
+            native,
+        ))
+        .await;
+    // The native change has entered the selection pipeline but is absent from readback.
+    assert_eq!(actor.file_prio, [FilePriority::Normal]);
+    assert!(actor.select.busy);
+
+    let (rpc, rpc_reply) = oneshot::channel();
+    let (resolved, result) = oneshot::channel();
+    actor
+        .on_msg(TorrentMsg::Select(
+            Change::Edit {
+                edits: vec![FileSelectionEdit {
+                    action: FileSelectionAction::High,
+                    indices: vec![0],
+                }],
+                report_changes: true,
+                resolved,
+            },
+            budget.try_acquire_many_owned(0).unwrap(),
+            rpc,
+        ))
+        .await;
+    while actor.selecting() {
+        observe(&mut actor, next(&mut io).await);
+    }
+    native_reply.await.unwrap().unwrap();
+    rpc_reply.await.unwrap().unwrap();
+    assert!(result.await.unwrap().changed.is_empty());
+    assert_eq!(actor.file_prio, [FilePriority::Skip]);
+}
+
+#[cfg(unix)]
+fn gone_error() -> io::Error {
+    io::Error::from_raw_os_error(6) // ENXIO: "Device not configured" after a remount
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_check_read_on_a_gone_volume_fails_the_torrent_instead_of_finishing_partial() {
+    let session = session(2 * BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = vec![7; 3 * BLOCK];
+    std::fs::write(dir.path().join("payload"), &data).unwrap();
+    let (mut actor, _, mut io, _) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, &data));
+    observe_storage(&mut actor, vec![(0, gone_error())]);
+    actor.start_check();
+    while actor.state == TorrentState::Checking {
+        observe(&mut actor, next(&mut io).await);
+    }
+    assert_eq!(actor.state, TorrentState::Error);
+    let error = actor.error.clone().unwrap();
+    assert!(error.starts_with("Save location unavailable: "), "{error}");
+    assert!(error.contains(&dir.path().display().to_string()), "{error}");
+    // A failed torrent never checkpoints, so the old record (and its have-set) survives.
+    actor.ckpt.dir = Some(dir.path().join("resume"));
+    assert!(!actor.can_checkpoint());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_write_on_a_gone_volume_fails_at_once_but_other_faults_are_counted() {
+    let session = session(2 * BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _, _io, _) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"x"));
+    start_download(&mut actor);
+    // ENOSPC is a disk fault that is retried up to MAX_DISK_ERRORS.
+    actor.disk_error(&crate::fdlimit::DiskErr::from(
+        io::Error::from_raw_os_error(28),
+    ));
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert!(actor.error.is_none());
+    actor.disk_error(&crate::fdlimit::DiskErr::from(gone_error()));
+    assert_eq!(actor.state, TorrentState::Error);
+    let error = actor.error.clone().unwrap();
+    assert!(error.starts_with("Save location unavailable: "), "{error}");
+    assert_eq!(actor.disk_errors, 1);
+}
+
+#[tokio::test]
+async fn a_torrent_without_any_data_leaves_its_deferred_check_without_a_slot() {
+    let session = session(2 * BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = vec![3; 2 * BLOCK];
+    let (mut actor, _, mut io, _) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, &data));
+    // Added from a file: held back, waiting for a checking slot that never comes here.
+    actor.check_deferred = true;
+    assert!(actor.queued);
+    actor.probe_empty_storage();
+    loop {
+        let event = next(&mut io).await;
+        let probe = matches!(event, IoEvent::NothingOnDisk(_));
+        observe(&mut actor, event);
+        if probe {
+            break;
+        }
+    }
+    assert!(!actor.check_deferred);
+    while actor.state == TorrentState::Checking {
+        observe(&mut actor, next(&mut io).await);
+    }
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert!(actor.picker.we_have().count_ones() == 0);
+}
+
+#[tokio::test]
+async fn a_torrent_with_an_existing_file_keeps_waiting_for_its_slot() {
+    let session = session(2 * BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = vec![3; 2 * BLOCK];
+    std::fs::write(dir.path().join("payload"), &data).unwrap();
+    let (mut actor, _, mut io, _) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, &data));
+    actor.check_deferred = true;
+    actor.probe_empty_storage();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), io.recv())
+            .await
+            .is_err()
+    );
+    assert!(actor.check_deferred);
+    assert_eq!(actor.state, TorrentState::Checking);
+}

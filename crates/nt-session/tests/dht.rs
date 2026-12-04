@@ -53,6 +53,10 @@ fn config(bootstrap: Vec<String>) -> SessionConfig {
         enable_trackers: false,
         enable_portmap: false,
         enable_dht: true,
+        // These tests are about DHT discovery: LSD (real multicast, default on) would let
+        // sessions of this very test, or of other processes running the same infohash, find
+        // each other by a second route at an unpredictable moment.
+        enable_lsd: false,
         dht_bootstrap: bootstrap,
         dht_unlimited_queries: true,
         store_buffer_bytes: 1024 * 1024,

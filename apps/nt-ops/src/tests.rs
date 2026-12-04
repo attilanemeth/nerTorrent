@@ -38,6 +38,7 @@ async fn add_file(engine: &Engine, dir: &ScratchDir) -> TorrentId {
             save_path: dir.path().join("downloads"),
             paused: true,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: vec!["test".to_owned()],
         },
     )
@@ -242,6 +243,8 @@ async fn metainfo_lifecycle_and_detail() {
             general: false,
             parts: DetailParts {
                 files: true,
+                pieces: true,
+                rate_history: true,
                 ..DetailParts::default()
             },
         },
@@ -250,6 +253,14 @@ async fn metainfo_lifecycle_and_detail() {
     .expect("file detail");
     assert!(reply.detail.is_none());
     assert_eq!(reply.files_total, Some(1));
+    let wire = serde_json::to_value(&reply).expect("serialize detail reply");
+    assert_eq!(wire["parts"]["pieces"]["piece_count"], 1);
+    assert!(wire["parts"]["pieces"]["packed"].is_string());
+    assert_eq!(wire["parts"]["rate_history"]["one_second"], json!([]));
+    let session = get_session_rate_history(&engine, SessionRateHistoryArgs {})
+        .await
+        .expect("session rate history");
+    assert_eq!(session, RateHistory::default());
     let files = reply.parts.expect("file sample present").files;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].priority, FilePriority::High);
@@ -298,6 +309,7 @@ async fn magnet_and_partial_batch_updates_keep_desktop_results() {
             save_path: dir.path().join("downloads"),
             paused: true,
             preallocation: None,
+            file_priorities: Vec::new(),
         },
     )
     .await
@@ -394,7 +406,10 @@ async fn magnet_and_partial_batch_updates_keep_desktop_results() {
         .await
         .expect("custom goals");
     assert_eq!(settings.seeding_goals.ratio_milli, Some(1500));
-    assert_eq!(settings.seeding_goals.source, SeedingGoalsSource::Custom);
+    assert_eq!(
+        settings.seeding_goals.source,
+        SeedingGoalsSource::TimeInherited
+    );
     clear_seeding_goals(&engine, ids(id))
         .await
         .expect("clear custom goals");
@@ -558,4 +573,39 @@ async fn partial_seeding_edit_preserves_other_transport_goal_and_can_clear_one_g
         assert_eq!(settings.seeding_goals.seed_time_secs, Some(437));
     }
     engine.shutdown().await;
+}
+
+#[test]
+fn patching_an_inherited_goal_keeps_the_other_threshold_inherited() {
+    let defaults = SeedingGoalsView {
+        source: SeedingGoalsSource::Inherited,
+        ratio_milli: Some(2000),
+        seed_time_secs: Some(3600),
+        ..Default::default()
+    };
+    let time_only = apply_seeding_patch(
+        SeedingGoalsPatch {
+            seed_time_secs: Some(Some(7200)),
+            ..Default::default()
+        },
+        defaults,
+    )
+    .unwrap();
+    assert!(time_only.inherit_ratio);
+    assert!(!time_only.inherit_time);
+    assert_eq!(time_only.ratio_milli, None);
+    assert_eq!(time_only.seed_time_secs, Some(7200));
+
+    let ratio_only = apply_seeding_patch(
+        SeedingGoalsPatch {
+            ratio_milli: Some(None),
+            ..Default::default()
+        },
+        defaults,
+    )
+    .unwrap();
+    assert!(ratio_only.inherit_time);
+    assert!(!ratio_only.inherit_ratio);
+    assert_eq!(ratio_only.seed_time_secs, None);
+    assert_eq!(ratio_only.ratio_milli, None);
 }

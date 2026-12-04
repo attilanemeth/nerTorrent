@@ -18,7 +18,10 @@ mod store;
 
 pub use checkpointer::{CHECKPOINT_INTERVAL, Checkpointer};
 pub use decode::ResumeError;
-pub use store::{LoadError, load, load_record, remove, write_atomic};
+pub use store::{
+    LoadError, has_record, load, load_record, move_checkpoint_to_recovery, remove,
+    remove_preserving, write_atomic,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -101,13 +104,37 @@ impl Stats {
     }
 }
 
+/// Platform-specific identity of the volume that holds the save directory.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveVolume {
+    /// A legacy Unix device number. Treat as unpinned when restoring.
+    Unix(u64),
+    /// Volume serial from the bound Windows directory.
+    Windows(u64),
+    /// Canonical path of the mount root on Unix, possibly the filesystem root.
+    UnixMount(PathBuf),
+}
+
+impl SaveVolume {
+    /// Whether this value can be used to bind storage after a restart.
+    #[must_use]
+    pub fn is_durable(&self) -> bool {
+        !matches!(self, Self::Unix(_))
+    }
+}
+
 /// Torrent state saved after a checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumeData {
     pub info_hash: InfoHash,
     /// Nonempty save path without NUL. Non-Unicode paths use the host's native encoding.
     pub save_path: PathBuf,
-    /// Verified pieces whose data has been synced.
+    /// Volume bound at this path, or `None` for a legacy checkpoint.
+    pub save_volume: Option<SaveVolume>,
+    /// The save location was lost. Saved pieces are candidates for hashing, not trusted data.
+    pub needs_revalidation: bool,
+    /// Pieces whose verified data was synced when the checkpoint was taken.
     pub have: Bitfield,
     /// Every saved hybrid piece passed both the v1 and v2 checks.
     pub hybrid_verified: bool,
@@ -147,6 +174,8 @@ impl ResumeData {
         Self {
             info_hash,
             save_path: save_path.into(),
+            save_volume: None,
+            needs_revalidation: false,
             have,
             hybrid_verified: false,
             files,
@@ -189,6 +218,7 @@ impl ResumeData {
     /// piece range per affected file using the metainfo's lengths and offsets.
     /// Use an empty range for zero-length files or virtual pad files.
     /// Discard partial maps touching rechecked files as well before restoring them.
+    /// With a loss marker, the trusted set is empty and every saved piece needs a hash.
     #[must_use]
     pub fn validate_against(
         &self,
@@ -196,7 +226,11 @@ impl ResumeData {
         mut pieces_for_file: impl FnMut(usize) -> Range<u32>,
     ) -> Validation {
         let mut result = Validation {
-            trusted_pieces: self.have.clone(),
+            trusted_pieces: if self.needs_revalidation {
+                Bitfield::new(self.have.len())
+            } else {
+                self.have.clone()
+            },
             files_to_recheck: Vec::new(),
         };
         for index in 0..self.files.len().max(files_on_disk.len()) {

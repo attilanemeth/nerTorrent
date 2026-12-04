@@ -19,8 +19,10 @@ use nt_session::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::oneshot;
 
 const PIECE: usize = 32 * 1024;
+const SOCKS5_CONNECTED: [u8; 10] = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
 
 // ---- captured logs -----------------------------------------------------------------------
 
@@ -151,6 +153,22 @@ async fn socks5(
     targets: Arc<Mutex<Vec<String>>>,
     failures: Arc<AtomicUsize>,
 ) -> io::Result<()> {
+    let Some(target) = socks5_target(&mut s, creds, &failures).await? else {
+        return Ok(());
+    };
+    let Ok(mut upstream) = TcpStream::connect(&target).await else {
+        return s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+    };
+    targets.lock().unwrap().push(target);
+    s.write_all(&SOCKS5_CONNECTED).await?;
+    copy_bidirectional(&mut s, &mut upstream).await.map(|_| ())
+}
+
+async fn socks5_target(
+    s: &mut TcpStream,
+    creds: Option<(String, String)>,
+    failures: &AtomicUsize,
+) -> io::Result<Option<String>> {
     let mut head = [0u8; 2];
     s.read_exact(&mut head).await?;
     let mut methods = vec![0u8; head[1] as usize];
@@ -158,7 +176,8 @@ async fn socks5(
     if let Some((user, pass)) = creds {
         if !methods.contains(&2) {
             failures.fetch_add(1, Ordering::SeqCst);
-            return s.write_all(&[5, 0xff]).await;
+            s.write_all(&[5, 0xff]).await?;
+            return Ok(None);
         }
         s.write_all(&[5, 2]).await?;
         let mut v = [0u8; 2];
@@ -171,7 +190,8 @@ async fn socks5(
         s.read_exact(&mut p).await?;
         if u != user.as_bytes() || p != pass.as_bytes() {
             failures.fetch_add(1, Ordering::SeqCst);
-            return s.write_all(&[1, 1]).await;
+            s.write_all(&[1, 1]).await?;
+            return Ok(None);
         }
         s.write_all(&[1, 0]).await?;
     } else {
@@ -202,13 +222,7 @@ async fn socks5(
         }
         _ => return Err(io::Error::other("unsupported address type")),
     };
-    let Ok(upstream) = TcpStream::connect(&target).await else {
-        return s.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-    };
-    targets.lock().unwrap().push(target);
-    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    let mut upstream = upstream;
-    copy_bidirectional(&mut s, &mut upstream).await.map(|_| ())
+    Ok(Some(target))
 }
 
 fn base64(input: &[u8]) -> String {
@@ -311,19 +325,24 @@ fn data(len: usize) -> Vec<u8> {
         .collect()
 }
 
-fn torrent(file: &[u8], extra: Vec<(&str, V)>) -> Vec<u8> {
+fn torrent_info(file: &[u8]) -> V {
     let pieces: Vec<u8> = file
         .chunks(PIECE)
         .flat_map(|c| nt_hash::sha1(c).0)
         .collect();
-    let info = V::dict()
+    V::dict()
         .with("length", file.len() as i64)
         .with("name", "t.bin")
         .with("piece length", PIECE as i64)
-        .with("pieces", pieces);
+        .with("pieces", pieces)
+}
+
+fn torrent(file: &[u8], extra: Vec<(&str, V)>) -> Vec<u8> {
     extra
         .into_iter()
-        .fold(V::dict().with("info", info), |d, (k, v)| d.with(k, v))
+        .fold(V::dict().with("info", torrent_info(file)), |d, (k, v)| {
+            d.with(k, v)
+        })
         .to_bytes()
 }
 
@@ -628,6 +647,106 @@ async fn http_trackers_are_announced_to_through_the_proxy() {
             "the announce did not use the proxy"
         );
         h.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_private_tracker_cancels_its_pending_proxy_connect() {
+    replace_tracker_during_proxy_connect(false).await;
+}
+
+#[tokio::test]
+async fn readding_a_private_torrent_cancels_its_previous_pending_proxy_connect() {
+    replace_tracker_during_proxy_connect(true).await;
+}
+
+async fn replace_tracker_during_proxy_connect(readd: bool) {
+    let old = "127.0.0.1:61001";
+    let new = "127.0.0.1:61002";
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = tracker_config(ProxyConfig {
+        kind: ProxyKind::Socks5,
+        host: "127.0.0.1".into(),
+        port: proxy.local_addr().unwrap().port(),
+        force_proxy: true,
+        ..ProxyConfig::default()
+    });
+    let without_trackers =
+        V::dict().with("info", torrent_info(&data(PIECE * 2)).with("private", 1i64));
+    let file = without_trackers
+        .clone()
+        .with("announce", format!("http://{old}/announce").as_str())
+        .to_bytes();
+    let (connecting, old_connect) = oneshot::channel();
+    let (release, gate) = oneshot::channel();
+    let server = async {
+        let failures = AtomicUsize::new(0);
+        let (mut tunnel, _) = proxy.accept().await.unwrap();
+        let target = socks5_target(&mut tunnel, None, &failures).await.unwrap();
+        assert_eq!(target.as_deref(), Some(old));
+        connecting.send(()).unwrap();
+        gate.await.unwrap();
+        // The client may have closed already. Any HTTP byte here is a leaked announce.
+        let _ = tunnel.write_all(&SOCKS5_CONNECTED).await;
+        let mut byte = [0];
+        assert_old_tracker_tunnel_closed(tunnel.read(&mut byte).await);
+
+        let (mut tunnel, _) = proxy.accept().await.unwrap();
+        let target = socks5_target(&mut tunnel, None, &failures).await.unwrap();
+        assert_eq!(target.as_deref(), Some(new));
+        tunnel.write_all(&SOCKS5_CONNECTED).await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(tunnel.read_u8().await.unwrap());
+        }
+        let request = std::str::from_utf8(&request).unwrap();
+        let line = request.lines().next().unwrap();
+        assert!(line.starts_with("GET /announce?"));
+        assert!(line.contains("event=started"));
+    };
+    let client = async {
+        let (session, mut handle, dir) = leech(config, &file).await;
+        old_connect.await.unwrap();
+        if readd {
+            handle.shutdown().await;
+            handle = session
+                .add_torrent(
+                    Metainfo::from_bytes(&without_trackers.to_bytes()).unwrap(),
+                    dir.path(),
+                )
+                .unwrap();
+            while handle.stats().state != TorrentState::Downloading {
+                assert!(handle.changed().await, "re-added torrent stopped");
+            }
+        }
+        handle
+            .replace_trackers(vec![vec![format!("http://{new}/announce")]])
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        (session, handle, dir)
+    };
+    let ((session, _handle, _dir), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(client, server)
+    })
+    .await
+    .expect("proxy and tracker edit completed");
+    session.shutdown().await;
+}
+
+fn assert_old_tracker_tunnel_closed(read: io::Result<usize>) {
+    match read {
+        Ok(n) => assert_eq!(
+            n, 0,
+            "removed tracker received HTTP announce bytes after the edit"
+        ),
+        // Winsock can report WSAECONNABORTED after the client closes the tunnel.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ) => {}
+        Err(error) => panic!("read old tracker tunnel: {error}"),
     }
 }
 

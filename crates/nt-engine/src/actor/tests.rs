@@ -8,8 +8,41 @@ use nt_storage::create::{BuildInput, BuildOptions, CancellationToken, TorrentFil
 use super::*;
 
 mod alerts;
+mod durability;
+mod initial_selection;
+mod removal;
+mod removal_identity;
 mod sampling;
 mod security;
+
+impl Actor {
+    async fn command(&mut self, cmd: Command) -> CommandResult {
+        if let Command::Remove { id, delete_files } = cmd {
+            let (reply, result) = oneshot::channel();
+            self.begin_remove(id, delete_files, reply).await;
+            await_command_reply(self, result).await
+        } else {
+            self.command_scoped(cmd, None).await
+        }
+    }
+}
+
+fn claim_worker(actor: &Actor) -> oneshot::Receiver<Option<String>> {
+    let (observed, worker) = oneshot::channel();
+    actor.outputs.after_next_snapshot(move || {
+        let _ = observed.send(std::thread::current().name().map(str::to_owned));
+    });
+    worker
+}
+
+fn assert_disk_worker(mut worker: oneshot::Receiver<Option<String>>) {
+    let name = worker.try_recv().unwrap();
+    assert!(
+        name.as_deref()
+            .is_some_and(|name| name.starts_with("nt-disk-")),
+        "{name:?}"
+    );
+}
 
 /// Waits for the background removals to finish and takes their outcome, as the run loop does.
 async fn settle_removals(actor: &mut Actor) {
@@ -67,22 +100,34 @@ async fn offline_actor_session(
     Actor {
         moves_tx,
         moves_rx,
+        removal_preparations: JoinSet::new(),
         session: Arc::new(session),
         outputs: Arc::default(),
         removals_tx,
         removals_rx,
         removing: Vec::new(),
+        pending_deletes: Vec::new(),
+        completed_deletes: Vec::new(),
+        recovery: VecDeque::new(),
+        recovery_synced: Arc::default(),
+        unsynced_removals: None,
         removal_gate: None,
+        sync_state_dir,
+        publish_state,
         state_dir,
         entries: Vec::new(),
+        rate_history: RateHistoryBuffer::default(),
+        history_started: tokio::time::Instant::now(),
         next_id: 1,
         alerts: AlertQueue::default(),
         shared: Arc::new(Shared::default()),
         queue: SessionConfig::default().queue,
         startup_seeding_goals: SeedingGoalsView::default(),
         session_seeding_goals: None,
+        seed_time_migrated: true,
         list_dirty: false,
         list_save_failed: false,
+        network_outages_seen: 0,
         sampling: SamplingCounters::default(),
     }
 }
@@ -108,6 +153,7 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
             save_path: work.path().join("download"),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -124,7 +170,7 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
 
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored).await;
+    restored.restore(stored, false).await;
     restored.start_restored(0).await;
     assert!(Arc::ptr_eq(
         restored.entries[0].meta.as_ref().unwrap(),
@@ -134,6 +180,120 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
     restored.save_torrent(id, export.clone()).await.unwrap();
     assert_eq!(fs::read(export).unwrap(), built.torrent);
     restored.stop().await;
+}
+
+#[tokio::test]
+async fn tracker_exports_use_replaced_and_cleared_lists() {
+    let work = tempfile::tempdir().unwrap();
+    let save_path = work.path().join("payload");
+    let data = data::build(
+        &save_path,
+        "exports",
+        &Layout::uniform(1, 100),
+        16 * 1024,
+        17,
+    )
+    .unwrap();
+    let meta = Metainfo::from_bytes(&data.torrent).unwrap();
+    let old = "https://old.example/announce?passkey=export-secret".to_owned();
+    let replacement = vec![vec![
+        "https://new.example/announce?passkey=replacement".to_owned(),
+    ]];
+    let mut actor = offline_actor(work.path().join("state")).await;
+    let CommandOutcome::Added { id: file } = actor
+        .command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(torrent_file_bytes(&meta, &[vec![old.clone()]], &[])),
+            save_path,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected torrent id")
+    };
+
+    // Use a different hash so both source types can coexist in the same library.
+    let magnet_data = data::build(
+        &work.path().join("seed"),
+        "magnet",
+        &Layout::uniform(1, 101),
+        16 * 1024,
+        18,
+    )
+    .unwrap();
+    let magnet_meta = Arc::new(Metainfo::from_bytes(&magnet_data.torrent).unwrap());
+    let uri = Magnet {
+        info_hash: magnet_meta.info_hash,
+        display_name: Some("magnet".into()),
+        trackers: vec![old.clone()],
+        web_seeds: Vec::new(),
+        peers: Vec::new(),
+        select_only: Vec::new(),
+    }
+    .to_uri();
+    let CommandOutcome::Added { id: magnet } = actor
+        .command(Command::AddMagnet {
+            uri,
+            save_path: work.path().join("magnet"),
+            paused: true,
+            preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected magnet id")
+    };
+
+    let export = work.path().join("export.torrent");
+    for tiers in [replacement, Vec::new()] {
+        for id in [file, magnet] {
+            actor
+                .command(Command::ReplaceTrackers {
+                    id,
+                    tiers: tiers.clone(),
+                    if_current: None,
+                })
+                .await
+                .unwrap();
+            let entry = &actor.entries[actor.require(id).unwrap()];
+            let uri = entry.magnet_uri().unwrap();
+            assert!(!uri.contains("export-secret"));
+            assert_eq!(
+                Magnet::parse(&uri).unwrap().trackers,
+                tiers.iter().flatten().cloned().collect::<Vec<_>>()
+            );
+        }
+        let magnet_index = actor.require(magnet).unwrap();
+        actor.entries[magnet_index].meta = Some(Arc::clone(&magnet_meta));
+        for (id, original) in [(file, &meta), (magnet, magnet_meta.as_ref())] {
+            let uri = actor.entries[actor.require(id).unwrap()]
+                .magnet_uri()
+                .unwrap();
+            assert_eq!(
+                Magnet::parse(&uri).unwrap().trackers,
+                tiers.iter().flatten().cloned().collect::<Vec<_>>()
+            );
+            actor.save_torrent(id, export.clone()).await.unwrap();
+            let bytes = fs::read(&export).unwrap();
+            assert!(
+                !bytes
+                    .windows(b"export-secret".len())
+                    .any(|window| window == b"export-secret")
+            );
+            let saved = Metainfo::from_bytes(&bytes).unwrap();
+            assert_eq!(saved.trackers, tiers);
+            assert_eq!(saved.info_hash, original.info_hash);
+            assert_eq!(saved.raw_info(), original.raw_info());
+        }
+        actor.entries[magnet_index].meta = None;
+    }
+    actor.stop().await;
 }
 
 #[tokio::test]
@@ -157,6 +317,7 @@ async fn add_torrent_reports_save_directory_errors() {
             save_path,
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -196,6 +357,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
             save_path,
             paused: true,
             preallocation: Some(Preallocation::Full),
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -213,7 +375,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
     }
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored).await;
+    restored.restore(stored, false).await;
     restored.start_restored(0).await;
     assert_preallocated(
         restored.running_handle(0).unwrap().clone(),
@@ -346,6 +508,7 @@ async fn removing_with_files_deletes_only_links_the_torrent_created() {
                 save_path: save_path.clone(),
                 paused: false,
                 preallocation: None,
+                file_priorities: Vec::new(),
                 labels: Vec::new(),
             })
             .await
@@ -429,6 +592,7 @@ async fn detail_reports_failed_link_creation_after_completion() {
             save_path,
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -485,6 +649,7 @@ async fn a_plain_remove_deletes_the_torrents_state_and_keeps_the_payload_and_lin
                 save_path: save_path.clone(),
                 paused: false,
                 preallocation: None,
+                file_priorities: Vec::new(),
                 labels: Vec::new(),
             })
             .await
@@ -577,6 +742,7 @@ async fn removing_a_torrent_without_a_handle_with_files_removes_its_recorded_lin
                 save_path: save_path.clone(),
                 paused: false,
                 preallocation: None,
+                file_priorities: Vec::new(),
                 labels: Vec::new(),
             })
             .await
@@ -703,6 +869,8 @@ async fn get_torrent_detail_maps_the_session_tables_and_honours_the_filter() {
                 peers: true,
                 trackers: true,
                 files: true,
+                pieces: false,
+                rate_history: false,
             },
         })
         .await
@@ -845,10 +1013,11 @@ fn detail_conversion_maps_peers_trackers_and_progress() {
                 priority: nt_session::FilePriority::Skip,
             },
         ],
+        pieces: None,
     };
     let d = detail_snapshot(
         TorrentId(5),
-        &data,
+        data,
         Limits::default(),
         SeedingGoalsView::default(),
         SymlinkCounts::default(),
@@ -902,6 +1071,7 @@ async fn add(actor: &mut Actor, save_path: &Path, paths: &[&[&str]]) -> TorrentI
             save_path: save_path.to_path_buf(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -935,6 +1105,7 @@ async fn add_empty(actor: &mut Actor, work: &Path, seed: u64) -> TorrentId {
             save_path: save,
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -1395,6 +1566,7 @@ async fn add_seeding(actor: &mut Actor, work: &Path, seed: u64) -> (TorrentId, P
             save_path: src.clone(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -1408,6 +1580,351 @@ async fn add_seeding(actor: &mut Actor, work: &Path, seed: u64) -> (TorrentId, P
         .unwrap();
     assert!(stats.is_durable_complete());
     (id, src)
+}
+
+#[tokio::test]
+async fn paused_restore_reads_the_queue_stop_cause_only_when_the_list_omits_it() {
+    let work = tempfile::tempdir().unwrap();
+    let state_dir = work.path().join("state");
+    let mut actor = start_goals_actor(&state_dir, None).await;
+    let (id, _) = add_seeding(&mut actor, work.path(), 25).await;
+    let hash = actor.entries[0].key.clone();
+    actor.command(Command::Pause { id }).await.unwrap();
+    actor.stop().await;
+
+    fs::write(
+        state_dir.join("queue.state"),
+        format!("nt-queue 1\n{hash} - 1 - - 0 1\n"),
+    )
+    .unwrap();
+    let mut stored = load_state(&state_dir).unwrap();
+    for (saved, reached) in [(None, true), (Some(false), false)] {
+        stored.torrents[0].seeding_goal_reached = saved;
+        save_state(&state_dir, &stored).unwrap();
+        let mut actor = start_goals_actor(&state_dir, None).await;
+        assert!(actor.entries[0].handle.is_none());
+        let row = &actor.shared.snapshot_with_status().0.torrents[&id].row;
+        assert_eq!(row.state, nt_api::snapshot::TorrentState::Paused);
+        assert_eq!(row.wanted_verified_bytes, row.wanted_bytes);
+        assert!(row.wanted_bytes > 0);
+        assert_eq!(row.seeding_goal_reached, reached);
+        actor.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn path_only_move_clears_a_restored_magnets_checkpoint_progress() {
+    let work = tempfile::tempdir().unwrap();
+    let state_dir = work.path().join("state");
+    let mut actor = start_goals_actor(&state_dir, None).await;
+    let (id, src) = add_seeding(&mut actor, work.path(), 26).await;
+    let meta = actor.entries[0].meta.as_ref().unwrap();
+    let hash = meta.info_hash.wire_id();
+    let total = meta.total_length;
+    let resume_dir = state_dir.join("resume");
+    fs::create_dir_all(&resume_dir).unwrap();
+    fs::write(resume_dir.join(format!("{hash}.info")), meta.raw_info()).unwrap();
+    actor.command(Command::Pause { id }).await.unwrap();
+    actor.stop().await;
+
+    let mut stored = load_state(&state_dir).unwrap();
+    let entry = &mut stored.torrents[0];
+    entry.source = StoredSource::Magnet {
+        uri: format!("magnet:?xt=urn:btih:{hash}"),
+    };
+    entry.seeding_goal_reached = Some(true);
+    entry.verified_bytes = 0;
+    entry.selection = None;
+    save_state(&state_dir, &stored).unwrap();
+
+    let mut actor = start_goals_actor(&state_dir, None).await;
+    assert!(actor.entries[0].handle.is_none());
+    {
+        let row = &actor.shared.snapshot_with_status().0.torrents[&id].row;
+        assert_eq!(row.wanted_verified_bytes, total);
+        assert!(row.seeding_goal_reached);
+    }
+    #[cfg(unix)]
+    {
+        let alias = work.path().join("alias");
+        std::os::unix::fs::symlink(work.path(), &alias).unwrap();
+        let same_root = alias.join(src.file_name().unwrap());
+        let (tx, rx) = oneshot::channel();
+        actor
+            .handle(Msg::Command(
+                Command::MoveStorage {
+                    id,
+                    save_path: same_root.clone(),
+                },
+                tx,
+            ))
+            .await;
+        rx.await.unwrap().unwrap();
+        let row = &actor.shared.snapshot_with_status().0.torrents[&id].row;
+        assert_eq!(row.save_path, same_root);
+        assert_eq!(row.wanted_verified_bytes, total);
+        assert!(row.seeding_goal_reached);
+    }
+    let dst = work.path().join("dst");
+    let (tx, rx) = oneshot::channel();
+    actor
+        .handle(Msg::Command(
+            Command::MoveStorage {
+                id,
+                save_path: dst.clone(),
+            },
+            tx,
+        ))
+        .await;
+    rx.await.unwrap().unwrap();
+
+    let assert_moved = |actor: &Actor| {
+        let row = &actor.shared.snapshot_with_status().0.torrents[&id].row;
+        assert_eq!(row.state, nt_api::snapshot::TorrentState::Paused);
+        assert_eq!(row.save_path, dst);
+        assert_eq!(row.wanted_bytes, total);
+        assert_eq!(row.wanted_verified_bytes, 0);
+        assert_eq!(row.verified_bytes, 0);
+        assert_eq!(row.progress, nt_api::snapshot::Progress::ZERO);
+        assert!(!row.seeding_goal_reached);
+    };
+    assert_moved(&actor);
+    assert_eq!(count_files(&src), 2);
+    assert_eq!(count_files(&dst), 0);
+    actor.stop().await;
+
+    let mut restarted = start_goals_actor(&state_dir, None).await;
+    assert_moved(&restarted);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters() {
+    use nt_api::FileIndex;
+    use nt_api::command::FilePriority;
+
+    const PIECE: u32 = 16_384;
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let session_actor = || {
+        offline_actor_session(
+            state.clone(),
+            None,
+            nt_session::SymlinkPolicy::Skip,
+            Some(state.clone()),
+        )
+    };
+    let mut actor = session_actor().await;
+    let built = data::build(
+        work.path(),
+        "selected",
+        &Layout {
+            sizes: vec![u64::from(PIECE), 7],
+        },
+        PIECE,
+        23,
+    )
+    .unwrap();
+    let [dir, name] = Layout::path(1);
+    fs::remove_file(work.path().join(&built.name).join(dir).join(name)).unwrap();
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(built.torrent),
+            save_path: work.path().into(),
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let priority = |priority| Command::SetFilePriority {
+        id,
+        file_index: FileIndex(1),
+        priority,
+    };
+    actor.command(priority(FilePriority::Skip)).await.unwrap();
+    let mut handle = actor.running_handle(0).unwrap().clone();
+    let done = tokio::time::timeout(Duration::from_secs(10), handle.wait_complete())
+        .await
+        .unwrap();
+    assert_eq!(
+        (done.wanted_bytes, done.wanted_verified_bytes),
+        (u64::from(PIECE), u64::from(PIECE))
+    );
+    actor.stop().await;
+    let complete_list = load_state(&state).unwrap().torrents.remove(0);
+
+    let assert_paused_progress = |restored: &mut Actor, wanted_bytes| {
+        assert!(restored.entries[0].handle.is_none());
+        restored.publish();
+        let row = &restored.shared.snapshot_with_status().0.torrents[&id].row;
+        assert_eq!(row.state, nt_api::snapshot::TorrentState::Paused);
+        assert_eq!(row.verified_bytes, u64::from(PIECE));
+        assert_eq!(row.wanted_verified_bytes, u64::from(PIECE));
+        assert_eq!(row.wanted_bytes, wanted_bytes);
+    };
+
+    let mut legacy_list = complete_list.clone();
+    legacy_list.selection = None;
+    let mut restored = session_actor().await;
+    restored.restore(legacy_list, false).await;
+    restored.start_restored(0).await;
+    assert_paused_progress(&mut restored, u64::from(PIECE));
+
+    restored.command(Command::Resume { id }).await.unwrap();
+    let mut handle = restored.running_handle(0).unwrap().clone();
+    let done = tokio::time::timeout(Duration::from_secs(10), handle.wait_active_seeding())
+        .await
+        .unwrap();
+    assert!(done.is_active_seeding());
+    restored.command(Command::Pause { id }).await.unwrap();
+    restored
+        .command(priority(FilePriority::Normal))
+        .await
+        .unwrap();
+    restored.stop().await;
+
+    // Load the list from before the selection change with its newer resume record.
+    let mut restored = session_actor().await;
+    restored.restore(complete_list, false).await;
+    restored.start_restored(0).await;
+    assert_paused_progress(&mut restored, u64::from(PIECE) + 7);
+    restored.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_then_manual_pause_during_move_clears_the_seeding_goal_stop() {
+    let work = tempfile::tempdir().unwrap();
+    let gate = Arc::new(nt_session::MoveGate::default());
+    let _open = OpenOnDrop(Arc::clone(&gate));
+    let mut actor = offline_actor_with(work.path().join("state"), Some(Arc::clone(&gate))).await;
+    let (id, _) = add_seeding(&mut actor, work.path(), 24).await;
+    actor
+        .command(Command::SetSeedingGoals {
+            id,
+            goals: SeedingGoals {
+                ratio_milli: Some(0),
+                ..SeedingGoals::default()
+            },
+        })
+        .await
+        .unwrap();
+    let mut handle = actor.running_handle(0).unwrap().clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !handle.stats().seeding_goal_reached {
+            assert!(handle.changed().await);
+        }
+    })
+    .await
+    .unwrap();
+    actor.publish_command_effects();
+    assert!(actor.entries[0].seeding_goal_reached);
+
+    let (tx, rx) = oneshot::channel();
+    actor
+        .handle(Msg::Command(
+            Command::MoveStorage {
+                id,
+                save_path: work.path().join("moved"),
+            },
+            tx,
+        ))
+        .await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !gate.reached() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    actor.command(Command::Resume { id }).await.unwrap();
+    actor.publish_command_effects();
+    actor.command(Command::Pause { id }).await.unwrap();
+    actor.publish_command_effects();
+    gate.open();
+    await_command_reply(&mut actor, rx).await.unwrap();
+    let row = &actor.shared.snapshot_with_status().0.torrents[&id].row;
+    assert_eq!(row.state, nt_api::snapshot::TorrentState::Paused);
+    assert!(!row.seeding_goal_reached);
+    assert!(!handle.stats().seeding_goal_reached);
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn file_priority_changes_during_move_return_busy_and_allow_shutdown() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let gate = Arc::new(nt_session::MoveGate::default());
+    let _open = OpenOnDrop(Arc::clone(&gate));
+    let mut actor = offline_actor_with(state.clone(), Some(Arc::clone(&gate))).await;
+    let (id, _) = add_seeding(&mut actor, work.path(), 21).await;
+    let dst = work.path().join("dst");
+    let (tx, rx) = mpsc::channel(8);
+    let mut task = tokio::spawn(actor.run(rx));
+    let (move_tx, move_rx) = oneshot::channel();
+    tx.send(
+        Msg::Command(
+            Command::MoveStorage {
+                id,
+                save_path: dst.clone(),
+            },
+            move_tx,
+        )
+        .into(),
+    )
+    .await
+    .unwrap();
+    let timeout = Duration::from_secs(10);
+    tokio::time::timeout(timeout, async {
+        while !gate.reached() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the move did not reach the relocation gate");
+
+    for command in [
+        Command::SetFilePriority {
+            id,
+            file_index: FileIndex(0),
+            priority: FilePriority::High,
+        },
+        Command::SetFilePriorities {
+            id,
+            files: vec![(FileIndex(1), FilePriority::Skip)],
+        },
+    ] {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(Msg::Command(command, reply_tx).into())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(timeout, reply_rx)
+            .await
+            .expect("the priority change waited for the move")
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, CommandErrorCode::Busy);
+    }
+
+    gate.open();
+    let result = tokio::time::timeout(timeout, move_rx)
+        .await
+        .expect("the move did not settle")
+        .unwrap();
+    assert_eq!(result.unwrap(), CommandOutcome::Accepted);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tx.send(Msg::Shutdown(shutdown_tx).into()).await.unwrap();
+    tokio::time::timeout(timeout, async {
+        shutdown_rx.await.unwrap();
+        (&mut task).await.unwrap();
+    })
+    .await
+    .expect("the engine did not shut down");
+    assert_eq!(load_state(&state).unwrap().torrents[0].save_path, dst);
 }
 
 /// `Remove { delete_files }` while the files are being relocated waits for the move and then
@@ -1470,13 +1987,8 @@ async fn removing_during_a_move_deletes_the_files_under_the_new_root() {
     assert!(actor.find(id).is_some());
 
     gate.open();
-    let done = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    actor.on_move_done(done).await;
-    mrx.await.unwrap().unwrap();
-    rrx.await.unwrap().unwrap();
+    await_command_reply(&mut actor, mrx).await.unwrap();
+    await_command_reply(&mut actor, rrx).await.unwrap();
     settle_removals(&mut actor).await;
     assert!(actor.find(id).is_none());
     assert_eq!(count_files(&dst), 0, "the moved payload is deleted");
@@ -1484,54 +1996,21 @@ async fn removing_during_a_move_deletes_the_files_under_the_new_root() {
     actor.stop().await;
 }
 
-/// The move succeeded on disk but the torrent list cannot be saved: the move says so (instead
-/// of `Accepted` with the old path stored) and the list is saved again once it can be.
-#[cfg(unix)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_move_whose_list_cannot_be_saved_reports_it_and_retries() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let work = tempfile::tempdir().unwrap();
-    let state = work.path().join("state");
-    fs::create_dir_all(&state).unwrap();
-    let mut actor = offline_actor(state.clone()).await;
-    let (id, _src) = add_seeding(&mut actor, work.path(), 22).await;
-    let dst = work.path().join("dst");
-
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
-    if fs::write(state.join("probe"), b"x").is_ok() {
-        // A process that ignores permissions cannot make the save fail.
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
-        actor.stop().await;
-        return;
-    }
-    let (mtx, mrx) = oneshot::channel();
-    actor
-        .handle(Msg::Command(
-            Command::MoveStorage {
-                id,
-                save_path: dst.clone(),
-            },
-            mtx,
-        ))
-        .await;
-    let done = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    actor.on_move_done(done).await;
-    let err = mrx.await.unwrap().unwrap_err();
-    assert_eq!(err.code, CommandErrorCode::Io, "{err:?}");
-    assert!(err.message.contains("torrent list"), "{err:?}");
-    assert!(count_files(&dst) > 0, "the files did move");
-    assert!(actor.list_dirty);
-
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
-    actor.persist().await;
-    assert!(!actor.list_dirty);
-    let saved = load_state(&state).unwrap();
-    assert_eq!(saved.torrents[0].save_path, dst);
-    actor.stop().await;
+async fn await_command_reply(
+    actor: &mut Actor,
+    mut reply: oneshot::Receiver<CommandResult>,
+) -> CommandResult {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            tokio::select! {
+                reply = &mut reply => return reply.unwrap(),
+                Some(done) = actor.moves_rx.recv() => actor.on_move_done(done).await,
+                Some(done) = actor.removal_preparations.join_next_with_id() => actor.on_removal_prepared(done).await,
+            }
+        }
+    })
+    .await
+    .expect("command did not finish")
 }
 
 /// Builds two torrents with seeded payloads (each in its own source directory) and adds both.
@@ -1550,6 +2029,7 @@ async fn add_two_seeded(
                 save_path: src.clone(),
                 paused: false,
                 preallocation: None,
+                file_priorities: Vec::new(),
                 labels: Vec::new(),
             })
             .await
@@ -1557,6 +2037,11 @@ async fn add_two_seeded(
         else {
             panic!("expected Added");
         };
+        let handle = actor.entries.last_mut().unwrap().handle.as_mut().unwrap();
+        let stats = tokio::time::timeout(Duration::from_secs(20), handle.wait_complete())
+            .await
+            .unwrap();
+        assert!(stats.is_durable_complete());
         out.push((id, src, built.torrent));
     }
     let [a, b]: [_; 2] = out.try_into().unwrap();
@@ -1571,6 +2056,7 @@ async fn add_paused(actor: &mut Actor, torrent: &[u8], save_path: &Path) -> Comm
             save_path: save_path.to_path_buf(),
             paused: true,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -1580,6 +2066,199 @@ fn gate_removals(actor: &mut Actor) -> Arc<tokio::sync::Semaphore> {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     actor.removal_gate = Some(Arc::clone(&gate));
     gate
+}
+
+#[test]
+fn pending_deletion_survives_a_crash_after_the_library_save() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let save_path = work.path().join("downloads");
+    let payload = save_path.join("shared/nested/file");
+    fs::create_dir_all(payload.parent().unwrap()).unwrap();
+    fs::write(&payload, b"torrent data").unwrap();
+    let unrelated = save_path.join("unrelated");
+    fs::write(&unrelated, b"keep").unwrap();
+
+    // Drop the first runtime with the removal still behind its gate. There is
+    // no orderly shutdown, and the restarted actor only has the on-disk state.
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let id = runtime().block_on(async {
+        let mut actor = offline_actor(state.clone()).await;
+        let id = add(&mut actor, &save_path, &[&["nested", "file"]]).await;
+        let _gate = gate_removals(&mut actor);
+        actor
+            .command(Command::Remove {
+                id,
+                delete_files: true,
+            })
+            .await
+            .unwrap();
+        let saved = load_state(&state).unwrap();
+        assert!(saved.torrents.is_empty());
+        assert_eq!(saved.pending_deletes.len(), 1);
+        assert_eq!(saved.pending_deletes[0].id, id);
+        assert!(payload.exists());
+        id
+    });
+
+    runtime().block_on(async {
+        let mut actor = start_goals_actor(&state, None).await;
+        assert!(actor.find(id).is_none());
+        settle_removals(&mut actor).await;
+        actor.on_tick().await;
+        assert!(!payload.exists());
+        assert!(!save_path.join("shared").exists());
+        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+        assert!(load_state(&state).unwrap().pending_deletes.is_empty());
+        assert_eq!(fs::read_dir(state.join(TORRENT_DIR)).unwrap().count(), 0);
+        actor.stop().await;
+    });
+}
+
+#[tokio::test]
+async fn failed_deletion_waits_for_the_next_start_to_retry() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let save_path = work.path().join("downloads");
+    let content = save_path.join("shared");
+    fs::create_dir_all(&content).unwrap();
+    let blocked = content.join("blocked");
+    fs::write(&blocked, b"torrent data").unwrap();
+    fs::write(content.join("already-removed"), b"torrent data").unwrap();
+    let mut actor = offline_actor(state.clone()).await;
+    let id = add(
+        &mut actor,
+        &save_path,
+        &[&["blocked"], &["already-removed"]],
+    )
+    .await;
+    actor.command(Command::Pause { id }).await.unwrap();
+    let gate = gate_removals(&mut actor);
+    actor
+        .command(Command::Remove {
+            id,
+            delete_files: true,
+        })
+        .await
+        .unwrap();
+    fs::rename(&blocked, work.path().join("original")).unwrap();
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("unrelated"), b"keep").unwrap();
+    gate.add_permits(1);
+    settle_removals(&mut actor).await;
+    assert_eq!(fs::read(blocked.join("unrelated")).unwrap(), b"keep");
+    assert!(!content.join("already-removed").exists());
+    let saved = load_state(&state).unwrap();
+    let [pending] = saved.pending_deletes.as_slice() else {
+        panic!("expected a pending removal");
+    };
+    let kept = fs::read(pending.metadata_path(&state).unwrap()).unwrap();
+    assert_eq!(
+        add_paused(&mut actor, &kept, &save_path)
+            .await
+            .unwrap_err()
+            .code,
+        CommandErrorCode::Busy
+    );
+    assert!(
+        std::iter::from_fn(|| actor.alerts.pop())
+            .any(|alert| matches!(alert, Alert::TorrentError { id: failed, .. } if failed == id))
+    );
+
+    fs::remove_dir_all(&blocked).unwrap();
+    fs::write(&blocked, b"torrent data").unwrap();
+    actor.on_tick().await;
+    assert!(actor.removing.is_empty());
+    assert!(actor.removals_rx.try_recv().is_err());
+    assert!(blocked.exists());
+    actor.stop().await;
+    drop(actor);
+
+    let mut restarted = start_goals_actor(&state, None).await;
+    settle_removals(&mut restarted).await;
+    restarted.on_tick().await;
+    assert_eq!(fs::read(&blocked).unwrap(), b"torrent data");
+    assert_eq!(load_state(&state).unwrap().pending_deletes.len(), 1);
+    restarted.stop().await;
+}
+
+#[test]
+fn pending_magnet_deletion_keeps_the_verified_layout_without_the_session_cache() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let built = data::build(
+        work.path(),
+        "magnet",
+        &Layout::uniform(1, 100),
+        16 * 1024,
+        27,
+    )
+    .unwrap();
+    let payload = work.path().join("magnet");
+    let meta = Arc::new(Metainfo::from_bytes(&built.torrent).unwrap());
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+
+    runtime().block_on(async {
+        let mut actor = offline_actor(state.clone()).await;
+        let CommandOutcome::Added { id } = actor
+            .command(Command::AddMagnet {
+                uri: format!("magnet:?xt=urn:btih:{}", meta.info_hash.wire_id()),
+                save_path: work.path().to_path_buf(),
+                paused: true,
+                preallocation: None,
+                select_files_before_download: false,
+                file_priorities: Vec::new(),
+                labels: Vec::new(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Added");
+        };
+        // Simulate the output being reserved just before the handle can publish
+        // the verified metainfo or the session can save its cache.
+        actor
+            .outputs
+            .adopt(id, &meta, actor.entries[0].storage_path())
+            .unwrap();
+        let _gate = gate_removals(&mut actor);
+        actor
+            .command(Command::Remove {
+                id,
+                delete_files: true,
+            })
+            .await
+            .unwrap();
+        assert!(payload.exists());
+        let saved = load_state(&state).unwrap();
+        assert!(saved.pending_deletes[0].info_dictionary);
+        assert!(
+            saved.pending_deletes[0]
+                .metadata_path(&state)
+                .unwrap()
+                .exists()
+        );
+    });
+
+    runtime().block_on(async {
+        let mut actor = start_goals_actor(&state, None).await;
+        settle_removals(&mut actor).await;
+        actor.on_tick().await;
+        assert_eq!(count_files(&payload), 0);
+        assert!(payload.is_dir());
+        assert!(load_state(&state).unwrap().pending_deletes.is_empty());
+        actor.stop().await;
+    });
 }
 
 /// A removal with its files whose shutdown is slow answers at once; the torrent is gone from
@@ -1609,7 +2288,7 @@ async fn a_removal_with_files_does_not_block_the_actor() {
     )
     .await
     .expect("the removal must not wait for the torrent's shutdown");
-    assert!(rrx.await.unwrap().is_ok());
+    assert!(await_command_reply(&mut actor, rrx).await.is_ok());
 
     // Gone at once: entries, snapshot, stored list. Nothing deleted yet; the task waits.
     let version = actor.shared.snapshot().version;
@@ -1654,6 +2333,7 @@ async fn a_removal_with_files_does_not_block_the_actor() {
     gate.add_permits(1);
     settle_removals(&mut actor).await;
     assert!(!payload.exists());
+    actor.on_tick().await;
     assert!(matches!(
         add_paused(&mut actor, &torrent, &src).await,
         Ok(CommandOutcome::Added { .. })
@@ -1772,6 +2452,8 @@ async fn adds_that_clash_with_a_pending_removal_are_busy() {
         save_path,
         paused: true,
         preallocation: None,
+        select_files_before_download: false,
+        file_priorities: Vec::new(),
         labels: Vec::new(),
     };
     assert_eq!(
@@ -1879,6 +2561,8 @@ async fn actor_settings_patch_uses_the_latest_limits_and_seeding_goals() {
             save_path: work.path().join("downloads"),
             paused: true,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -1920,6 +2604,7 @@ async fn actor_settings_patch_uses_the_latest_limits_and_seeding_goals() {
                         ratio_milli: None,
                         seed_time_secs: goals.seed_time_secs,
                         action_on_reach: goals.action_on_reach,
+                        ..SeedingGoals::default()
                     })),
                 }
             }),
@@ -1939,4 +2624,188 @@ async fn actor_settings_patch_uses_the_latest_limits_and_seeding_goals() {
     assert_eq!(settings.seeding_goals.ratio_milli, None);
     assert_eq!(settings.seeding_goals.seed_time_secs, Some(437));
     actor.stop().await;
+}
+
+#[tokio::test]
+async fn saved_tracker_override_still_requires_live_confirmation_on_retry() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let mut actor = offline_actor(state.clone()).await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddMagnet {
+            uri: format!("magnet:?xt=urn:btih:{}", "2a".repeat(20)),
+            save_path: work.path().join("downloads"),
+            paused: false,
+            preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected a live magnet");
+    };
+    // Keep the handle in the entry while its actor stops, so no live reply is possible.
+    actor.entries[0].handle.as_ref().unwrap().shutdown().await;
+    let tiers = vec![vec!["https://updated.example/announce".to_owned()]];
+    let original = actor.entries[0].tracker_revision;
+    let replace = |revision| Command::ReplaceTrackers {
+        id,
+        tiers: tiers.clone(),
+        if_current: Some(revision),
+    };
+    let error = actor.command(replace(original)).await.unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::InvalidState);
+    let saved_revision = actor.entries[0].tracker_revision;
+    assert_ne!(saved_revision, original);
+    assert_eq!(
+        load_state(&state).unwrap().torrents[0]
+            .tracker_override
+            .as_ref(),
+        Some(&tiers)
+    );
+
+    let error = actor.command(replace(saved_revision)).await.unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::InvalidState);
+    assert_eq!(actor.entries[0].tracker_revision, saved_revision);
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let file_dir = work.path().join("file");
+    let magnet_dir = work.path().join("magnet");
+    let file = data::build(
+        &file_dir,
+        "tracker-edit",
+        &Layout::uniform(1, 100),
+        16 * 1024,
+        7,
+    )
+    .unwrap();
+    let meta = Metainfo::from_bytes(&file.torrent).unwrap();
+    let original = vec![vec!["https://original.example/announce".to_owned()]];
+    let tiers = vec![
+        vec![
+            "https://first.example/announce".to_owned(),
+            "https://backup.example/announce".to_owned(),
+        ],
+        vec!["udp://second.example:6969/announce".to_owned()],
+    ];
+    let mut actor = offline_actor(state.clone()).await;
+    let CommandOutcome::Added { id: file } = actor
+        .command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(torrent_file_bytes(&meta, &original, &[])),
+            save_path: file_dir,
+            paused: false,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected torrent id")
+    };
+    let CommandOutcome::Added { id: magnet } = actor.command(Command::AddMagnet {
+        uri: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&tr=https%3A%2F%2Fmagnet.example%2Fannounce".into(),
+        save_path: magnet_dir,
+        paused: true,
+        preallocation: None,
+        select_files_before_download: false,
+        file_priorities: Vec::new(),
+        labels: Vec::new(),
+    }).await.unwrap() else { panic!("expected magnet id") };
+    let replace = |id, tiers, if_current| Command::ReplaceTrackers {
+        id,
+        tiers,
+        if_current,
+    };
+
+    assert_eq!(actor.entries[0].detail(false).trackers, original);
+    let original_revision = actor.entries[0].detail(false).tracker_revision;
+    assert!(!actor.entries[1].detail(false).trackers.is_empty());
+    assert!(!actor.entries[1].detail(false).has_metadata);
+    actor
+        .command(replace(file, tiers.clone(), Some(original_revision)))
+        .await
+        .unwrap();
+    actor
+        .command(replace(magnet, Vec::new(), None))
+        .await
+        .unwrap();
+    let conflict = actor
+        .command(replace(file, Vec::new(), Some(original_revision)))
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code, CommandErrorCode::InvalidState);
+    let invalid = actor
+        .command(replace(
+            file,
+            vec![vec!["udp://missing-port.example/announce".into()]],
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code, CommandErrorCode::InvalidInput);
+    let parts = nt_api::command::DetailParts {
+        trackers: true,
+        ..Default::default()
+    };
+    let table = |detail: nt_api::snapshot::TorrentDetail| {
+        detail
+            .trackers
+            .into_iter()
+            .map(|row| (row.tier, row.url))
+            .collect::<Vec<_>>()
+    };
+    let expected = vec![
+        (0, tiers[0][0].clone()),
+        (0, tiers[0][1].clone()),
+        (1, tiers[1][0].clone()),
+    ];
+    assert_eq!(
+        table(actor.torrent_detail(file, parts, 0).await.unwrap().0),
+        expected
+    );
+    assert_eq!(actor.entries[0].detail(false).trackers, tiers);
+    assert!(actor.entries[1].detail(false).trackers.is_empty());
+
+    actor.stop().await;
+    drop(actor);
+    let mut restored = offline_actor(state.clone()).await;
+    let saved = load_state(&state).unwrap();
+    assert_eq!(saved.torrents[0].tracker_override.as_ref(), Some(&tiers));
+    assert_eq!(saved.torrents[1].tracker_override, Some(Vec::new()));
+    for torrent in saved.torrents {
+        restored.restore(torrent, false).await;
+    }
+    restored.start_restored(0).await;
+    assert_eq!(
+        table(restored.torrent_detail(file, parts, 0).await.unwrap().0),
+        expected
+    );
+    assert_eq!(restored.entries[0].detail(false).trackers, tiers);
+    assert!(restored.entries[1].detail(false).trackers.is_empty());
+    assert_ne!(
+        restored.entries[0].detail(false).tracker_revision,
+        original_revision
+    );
+    restored
+        .command(Command::Resume { id: magnet })
+        .await
+        .unwrap();
+    assert!(
+        restored
+            .torrent_detail(magnet, parts, 0)
+            .await
+            .unwrap()
+            .0
+            .trackers
+            .is_empty()
+    );
+    restored.stop().await;
 }

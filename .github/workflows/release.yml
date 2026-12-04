@@ -366,8 +366,11 @@ jobs:
           fi
           for file in "${files[@]}"; do
             cargo tauri signer sign --app-version "$VERSION" "$file"
-            test -s "$file.sig"
           done
+      - name: Verify updater signatures with the embedded public key
+        run: |
+          cargo run --locked --release -p nt-updater-sigcheck -- \
+            --config apps/nertorrent-desktop/tauri.conf.json --version "$VERSION" dist/release
       - name: Generate release notes and updater JSON
         run: |
           python3 - <<'PY'

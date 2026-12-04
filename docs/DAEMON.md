@@ -40,10 +40,12 @@ Sonarr's logic on those fields (what our values must satisfy):
 - Status: `errorString` non-empty → warning; `totalSize == 0` → queued;
   `leftUntilDone == 0` and status stopped/seed-wait/seed → **completed (import starts)**;
   `isFinished` and not checking → completed; status 3 → queued; else downloading.
-- Ratio = `uploadedEver / downloadedEver` (must be all-time).
+- Sonarr and Radarr calculate the ratio from lifetime transfers as `uploadedEver / downloadedEver`.
+  They use zero when `downloadedEver` is zero.
 - Removal after import (if enabled) when stopped and ratio ≥ `seedRatioLimit` (mode 1), or
-  stopped/seeding and `secondsSeeding > seedIdleLimit * 60` (mode 1). Sonarr uses the idle
-  limit as a seed-time limit.
+  stopped/seeding and `secondsSeeding > seedIdleLimit * 60` (mode 1). In mode 0, they compare
+  the ratio with the enabled session ratio limit and accept a stopped torrent when the
+  session idle limit is enabled.
 - Right after `torrent-add` it calls `torrent-set` **by hash**. The hash must resolve at once,
   not only after the next snapshot.
 - Protocol: HTTP Basic auth; `X-Transmission-Session-Id` header. A request without the current
@@ -89,8 +91,10 @@ send commands and read the snapshot `Arc`.
 ## 3. Configuration
 
 `ntd --config <path>`; default `$XDG_CONFIG_HOME/ntd/ntd.toml` (Linux), the platform config
-dir elsewhere. A missing file means defaults. `ntd --print-default-config` writes a commented
-template.
+dir elsewhere. A missing default config file means defaults. An explicit `--config` path
+must point to a readable config file. Startup also fails when the default path points to an
+unreadable file or traverses a dangling symlink. `ntd --print-default-config` writes a
+commented template.
 
 On macOS, `ntd` re-execs at startup with `MallocSpaceEfficient=1` when the variable is unset.
 Set `MallocSpaceEfficient=0` to opt out on direct launches.
@@ -119,9 +123,19 @@ check = true                       # NTD_UPDATE_CHECK=0 disables GitHub requests
 interval_hours = 24                # 1 to 168 hours
 
 [engine]                           # nt_engine::EngineSettings, every field optional (serde default)
+# network_interface = "any"         # or { interface = "wg0" } or { address = "10.8.0.2" }
 listen_port = 6881
 tcp_recv_lowat = true              # reduce TCP Piece read wakeups on Linux and Android
+announce_to_all_tiers = true       # public torrents announce to every tracker tier
+announce_to_all_trackers = false   # one working tracker per selected tier for public torrents
 ```
+
+Disable `announce_to_all_tiers` to use lower tracker tiers as fallbacks. Enable
+`announce_to_all_trackers` to contact every tracker in each selected tier. Private
+torrents always use BEP 12 fallback. Changes to these keys in the config file take
+effect on daemon restart. Web settings apply live and save per-field overrides in
+`ntd.json`, which take precedence over `[engine]` values on subsequent starts. If
+`ntd.json` exists but cannot be read or parsed, the daemon exits before restoring torrents.
 
 Validation at start (refuse to run with a clear message):
 - Non-loopback `bind` without a password requires `allow_unauthenticated = true`.
@@ -166,7 +180,20 @@ on shared hosts.
 
 `state_dir/ntd.json` keeps the live download directory override, global speed limits, queue
 sizes, and default seeding goals from either API. The daemon applies it after every start
-and writes it atomically on change.
+and writes it atomically on change. It loads the file after the engine locks the state directory.
+A single writer applies live updates and saves them in the order they enter its bounded queue.
+
+### Torrent network binding
+
+On Linux and macOS, set `network_interface = { interface = "wg0" }` under
+`[engine]` to select a VPN interface, or `network_interface = { address = "10.8.0.2" }`
+to select its exact local IP. Restart `ntd` to apply the setting. Windows rejects both
+restricted modes at startup because strict device pinning is unavailable. The default `"any"`
+uses normal OS routing. With a selection configured, torrent traffic stops while the binding is unavailable
+and resumes automatically when the interface or address returns. The RPC and web listeners
+keep their own bind settings. The native web API exposes the configured value, platform
+support, and the unavailable status. See [Engine API](ENGINE_API.md#torrent-network-binding)
+for platform, proxy, port mapping, and DNS behavior.
 
 ### Release notifications
 
@@ -217,8 +244,9 @@ Optional query parameters are `paused` (`true` or `false`, default `false`) and
 object and returns JSON `null` on success. The fields are `download_dir`,
 `speed_limit_{up,down}` in kB/s and their `_enabled` flags,
 `{download,seed}_queue_size` and `{download,seed}_queue_enabled`,
-`seed_ratio_limit` and `seed_ratio_limited`, and
-`idle_seeding_limit` in minutes and `idle_seeding_limit_enabled`.
+`seed_ratio_limit` and `seed_ratio_limited`,
+`idle_seeding_limit` in minutes and `idle_seeding_limit_enabled`, and
+`announce_to_all_tiers` and `announce_to_all_trackers` (booleans).
 `get_session_settings` also returns the read-only `allowed_dirs` (absolute paths, the
 effective list: `[download_dir]` when `web.allowed_dirs` is empty); `set_session_settings`
 ignores it.
@@ -245,8 +273,10 @@ See [the web API design](WEBUI.md#3-http-api-apiv1) for the command list.
 
 ## 5. Ids and the hash index
 
-`ids` may be absent (all torrents), a number, a hash string, an array of those, or
-`"recently-active"` (torrents whose row changed in the last 60 s; good enough for remotes).
+`ids` may be a number, a hash string, an array of those, or `"recently-active"`
+(torrents whose row changed in the last 60 s). `id` is an alias used when `ids` is absent.
+Omitting both keys selects all torrents. A malformed selector, including `null`,
+returns `"invalid ids"`.
 Numbers are `TorrentId.0`. Hashes match case-insensitively against `TorrentRow::info_hash`
 (40 hex for v1 and hybrid, the 40-hex truncated v2 wire id for v2-only, as BEP 52 trackers use).
 Unknown ids are skipped silently (Transmission does the same).
@@ -261,20 +291,59 @@ That makes Sonarr's immediate `torrent-set` by hash reliable.
 
 ### session-get / session-set / session-stats
 
-| Transmission field | Source |
-|---|---|
-| `version` | `"4.0.6 (nertorrent <crate version>)"`. Sonarr extracts the first number outside parentheses; 4.0.6 makes it use labels. |
-| `rpc-version`, `rpc-version-minimum` | 17, 14 |
-| `download-dir` | config / `ntd.json` |
-| `seedRatioLimit`, `seedRatioLimited` | session seeding goals (`ratio_milli / 1000`) |
-| `idle-seeding-limit`, `idle-seeding-limit-enabled` | session `seed_time_secs / 60` (we have seed time, not idle time; Sonarr treats it as seed time) |
-| `speed-limit-down/up` (kB/s, 1 kB = 1000 B), `speed-limit-*-enabled` | global limits from `ntd.json` |
-| `download-queue-size/-enabled`, `seed-queue-size/-enabled` | queue slots from `ntd.json` |
-| `peer-port`, `dht-enabled`, `pex-enabled`, `lpd-enabled`, `utp-enabled`, `encryption` | `EngineSettings` (read only) |
-| `config-dir`, `units`, `alt-speed-*` (disabled), `rename-partial-files` (false), `start-added-torrents` (true) | constants for remote apps |
+The keys below are returned by `session-get`. Supplying `fields` selects a subset.
+Each writable setting takes effect immediately and is saved to `ntd.json`.
 
-`session-set` accepts `download-dir`, the speed-limit pair, queue sizes and the seeding limits
-(→ `SetLimits { Global }`, `SetSessionSettings`), persists to `ntd.json`, ignores other keys.
+| Writable keys | Value |
+|---|---|
+| `download-dir` | Default directory for new torrents, from the config or its live override. |
+| `speed-limit-down`, `speed-limit-down-enabled`, `speed-limit-up`, `speed-limit-up-enabled` | Global speed caps in kB/s (1 kB = 1000 B) and their enabled flags. |
+| `download-queue-size`, `download-queue-enabled`, `seed-queue-size`, `seed-queue-enabled` | Download and seeding queue slots and their enabled flags. |
+| `seedRatioLimit`, `seedRatioLimited` | Default seeding ratio and its enabled flag. The engine applies the ratio in thousandths. |
+| `idle-seeding-limit`, `idle-seeding-limit-enabled` | Default active seeding time limit in minutes and its enabled flag. |
+
+| Read-only keys | Value |
+|---|---|
+| `version` | `"4.0.6 (nertorrent <crate version>)"`. Sonarr uses the Transmission compatibility version to enable labels. |
+| `rpc-version`, `rpc-version-minimum`, `rpc-version-semver`, `units` | RPC compatibility identifiers (17, 14, 5.3.0) and unit conventions. |
+| `config-dir`, `download-dir-free-space` | Daemon state directory and available bytes at the current download directory. |
+| `peer-limit-global`, `peer-limit-per-torrent` | Engine connection ceilings. The global ceiling reflects the available file descriptors. |
+| `cache-size-mb` | Engine download store-buffer budget in MiB, from `engine.store_buffer_mib` or automatic tuning. |
+| `peer-port`, `peer-port-random-on-start` | Bound port (0 if no listener) and whether startup selected it dynamically. |
+| `dht-enabled`, `lpd-enabled`, `utp-enabled`, `port-forwarding-enabled` | Network services active in the running engine. |
+| `pex-enabled`, `encryption` | Startup peer-exchange and encryption policies. |
+| `blocklist-enabled`, `blocklist-size` | Whether a local IP filter file is configured and the number of merged ranges it blocks. A configured file can have zero ranges. |
+| `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). Payload files use their final names. |
+| `alt-speed-enabled`, `alt-speed-down`, `alt-speed-up`, `alt-speed-time-begin`, `alt-speed-time-day`, `alt-speed-time-enabled`, `alt-speed-time-end` | No alternate rates or schedule. The enable flags are false and all associated numbers are zero. |
+| `incomplete-dir`, `incomplete-dir-enabled` | No separate staging directory (`""`, false). |
+| `queue-stalled-enabled`, `queue-stalled-minutes` | No stalled-torrent exemption or timer (false, 0). |
+
+Other fields are omitted, including `blocklist-url`, `default-trackers`, the `script-torrent-*`
+fields and `trash-original-torrent-files`. Transmission Web applies the preference keys it
+receives. Transmission Remote GUI reads several values with typed lookups, so the daemon
+includes the connection and cache ceilings and the disabled feature values above.
+[Transmission Web preferences](https://github.com/transmission/transmission/blob/4.0.6/web/src/prefs-dialog.js#L102-L155) ·
+[Transmission Remote GUI preferences](https://github.com/transmission-remote-gui/transgui/blob/master/main.pas#L3496-L3616)
+
+The public tracker announce policy is available in native settings. Transmission has no
+equivalent for `announce_to_all_tiers` or `announce_to_all_trackers`, so `session-get`
+omits both keys and `session-set` reports them as unsupported.
+
+`session-set` applies the writable keys through the engine and saves them. Clients can echo
+read-only values unchanged, as Transmission Remote GUI does on each preferences save.
+Its stalled-queue timer control displays a minimum of one minute, so the daemon also accepts
+`queue-stalled-minutes: 1` alongside `queue-stalled-enabled: false` as an echo of the disabled timer.
+[Transmission Remote GUI timer control](https://github.com/transmission-remote-gui/transgui/blob/master/daemonoptions.lfm#L541-L551)
+
+If a valid request also changes read-only values or includes unknown keys, the daemon applies
+the supported changes and returns a non-success `result`, for example
+`"unsupported arguments: alt-speed-enabled, cache-size-mb"`. Any request without writable changes
+leaves the settings file untouched. Sonarr and Radarr
+read session settings with `session-get` and write per-torrent goals with `torrent-set`,
+so their regular workflow needs no exception.
+[Sonarr Transmission proxy](https://github.com/Sonarr/Sonarr/blob/develop/src/NzbDrone.Core/Download/Clients/Transmission/TransmissionProxy.cs) ·
+[Radarr Transmission proxy](https://github.com/Radarr/Radarr/blob/develop/src/NzbDrone.Core/Download/Clients/Transmission/TransmissionProxy.cs)
+
 `session-stats` maps `SessionSnapshot` (`downloadSpeed`, `uploadSpeed`, `torrentCount`,
 `activeTorrentCount`, `pausedTorrentCount`, `cumulative-stats`/`current-stats` byte counters;
 cumulative = current until totals are persisted).
@@ -286,41 +355,74 @@ cumulative = current until totals are persisted).
   → error `"unsupported filename"`: Sonarr downloads .torrent files itself, and reading
   local paths or fetching URLs on behalf of a remote caller is a risk we don't need.
 - `download-dir` or the default; `paused`; `labels` (validated as in §7).
+- `files-unwanted` and `files-wanted` take arrays of zero-based file indices. Files in
+  both arrays are wanted. `priority-low`, `priority-normal` and `priority-high` use the
+  same indices, with high winning over normal and normal over low. Priorities leave
+  explicitly unwanted files skipped. Empty arrays make no changes. The engine
+  rejects out-of-range indices when metainfo is available and applies the selection
+  before checking or transferring payload. [Transmission 4 add constructor](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/torrent-ctor.cc#L124-L157)
 - Success: `{"torrent-added": {"id", "name", "hashString"}}` from the post-add detail.
-- `Duplicate` → `result: "success"`, `{"torrent-duplicate": {...}}` with the existing torrent
-  if the hash is known (magnet: `xt=urn:btih` parsed by the daemon; metainfo: the error has no
-  id, so the field is `{}`). Sonarr ignores the body.
-- Other errors: `result` = the engine message.
+- An existing info hash returns `result: "success"` and
+  `{"torrent-duplicate": {"id", "name", "hashString"}}` for both metainfo and magnet adds.
+  The daemon reads the identity from the snapshot using the engine's existing torrent ID.
+- For output-path conflicts and other errors, `result` contains the engine's message.
 
 ### torrent-get
 
 Supports `format: "objects"` (default) and `"table"`. Unknown field names are omitted from
 objects. Row = `TorrentRow`, cache = `cache.rs`.
+With `ids: "recently-active"`, `removed` next to `torrents` lists the numeric IDs removed
+in the last 60 seconds. The RPC actor records confirmed removals from both Transmission
+RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldest first.
 
 | Field | Value |
 |---|---|
 | `id` | `row.id.0` |
 | `hashString` | `row.info_hash` (lowercase) |
 | `name`, `downloadDir` | `row.name`, `row.save_path` |
-| `totalSize`, `sizeWhenDone` | `row.total_bytes` (0 before metadata) |
-| `leftUntilDone` | `total_bytes - verified_bytes` (skipped files count as left; Sonarr never skips) |
-| `haveValid`, `percentDone` | `verified_bytes`, `progress / 1e6` |
+| `totalSize` | `row.total_bytes` (0 before metadata) |
+| `sizeWhenDone` | Verified bytes plus the remaining wanted bytes. This includes already verified data in pieces that are now skipped. |
+| `leftUntilDone` | `wanted_bytes - wanted_verified_bytes`, in whole pieces including those that cross a file boundary |
+| `desiredAvailable` | Remaining wanted bytes offered by connected BitTorrent peers, from the latest session stats |
+| `haveValid` | All verified bytes |
+| `percentDone`, `percentComplete` | Verified bytes divided by `sizeWhenDone` and `totalSize`, respectively. Zero when the corresponding size is zero. |
 | `status` | see below |
-| `isFinished` | `progress == complete && state == Paused` |
+| `isFinished` | True when a seeding goal stopped the torrent and the current wanted selection is complete. Resume clears the stop cause. |
 | `eta` | `eta_secs` or −1 |
 | `rateDownload`, `rateUpload` | rates |
+| `downloadLimit`, `downloadLimited`, `uploadLimit`, `uploadLimited` | Rate caps in whole kB/s and their enabled flags. An enabled cap comes from the engine. A disabled cap shows the last configured RPC rate for this daemon run, or 100 kB/s if none was set. |
+| `honorsSessionLimits` | Always true. The engine applies global caps to every torrent. |
+| `peer-limit`, `maxConnectedPeers` | Read-only connection ceiling shared by every torrent. Per-torrent overrides are unsupported. |
 | `uploadedEver`, `downloadedEver` | `row.total_uploaded`, `row.total_downloaded` (all-time, new) |
-| `uploadRatio` | from the totals, −1 when downloaded is 0 |
-| `secondsSeeding`, `secondsDownloading` | `row.seeding_secs`, `active_secs − seeding_secs` (new) |
+| `uploadRatio` | `uploadedEver / sizeWhenDone` as in Transmission 4.0.6. For zero size, −1 if nothing was uploaded or −2 if bytes were uploaded. |
+| `secondsSeeding`, `secondsDownloading` | Exact lifetime seconds from `Engine::transfer_seconds`, including running transfer intervals |
 | `addedDate`, `doneDate` | `row.added_at`, `row.completed_at` or 0 (new) |
 | `error`, `errorString` | 3 and the message when `row.error` is set, else 0 and `""` |
-| `seedRatioLimit`, `seedRatioMode`, `seedIdleLimit`, `seedIdleMode` | current engine `SeedingGoalsView`: `Custom` → mode 1 for each set threshold, 2 for a missing one; `Inherited` → 0. Ratio = milli / 1000, idle = secs / 60 |
-| `fileCount`, `file-count` | cache (from detail once metadata is known), 0 before |
+| `seedRatioLimit`, `seedRatioMode`, `seedIdleLimit`, `seedIdleMode` | Engine `SeedingGoalsView` with independent modes. 0 follows the session, 1 uses a torrent threshold and 2 is unlimited. Ratio = milli / 1000, time = secs / 60. |
+| `fileCount`, `file-count` | Metainfo file count, cached once known, 0 before metadata |
 | `labels` | `row.labels` (new) |
 | `queuePosition` | `queue_position` or −1 |
 | `peersConnected`, `peersSendingToUs`, `peersGettingFromUs` | `peers`, `peers_sending`, `peers_receiving` |
 | `metadataPercentComplete` | 0 while `FetchingMetadata`, else 1 |
-| `isPrivate`, `files`, `fileStats`, `peers`, `trackers`, `trackerStats` | phase 2 (remotes), from detail |
+| `files` | Objects with `name`, `length`, and `bytesCompleted`. Names are relative to the download directory and include the torrent's root directory for multi-file torrents. |
+| `fileStats` | Objects with `bytesCompleted`, boolean `wanted`, and numeric `priority`. |
+| `wanted`, `priorities` | Parallel arrays. `wanted` uses 0/1 in both row formats, as in Transmission 4.0.6. Priorities are −1, 0, and 1 for low, normal, and high. |
+| `trackerList` | Announce URLs separated by newlines, with a blank line between tiers and a final newline for a nonempty list |
+| `trackers` | Configured tracker rows containing `id`, `announce`, `scrape`, `sitename`, and zero-based `tier`. IDs are opaque, scoped to the daemon run and retired when their entry is removed or rebuilt. |
+| `isPrivate`, `peers`, `trackerStats` | phase 2 (remotes), from detail |
+
+File arrays use the same zero-based metainfo order as `torrent-add`, including explicit v1
+padding entries. Zero-length entries keep their metainfo indices as well.
+[Transmission 4.0.6 omits zero-length v1 entries](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/torrent-metainfo.cc#L446-L464).
+The arrays are empty until metadata is available. `bytesCompleted`
+counts verified bytes and any received blocks within each file's byte range. Torrents
+restored while paused report data recorded in the matching resume checkpoint. Skipped
+files report unwanted with normal priority.
+
+The daemon samples file rows only for these four fields and copies paths only for `files`.
+Requests beyond 16,384 file rows across the selected torrents or the 32 MiB file
+projection budget return `too many files requested`. Narrow the torrent IDs if a
+combined request exceeds the budget. [Transmission 4.0.6 file fields](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L293-L314)
 
 Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait, 4 download,
 5 seed-wait, 6 seed):
@@ -330,26 +432,73 @@ Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait,
 | `Paused`, `Error` | 0 | |
 | `Checking` | 2 | |
 | `Moving` | 1 | Not stopped/seeding, so Sonarr does not import while files move |
-| `Queued` | 5 if complete, else 3 | |
+| `Queued` | 5 if all wanted pieces are verified, else 3 | |
 | `FetchingMetadata`, `Downloading` | 4 | |
 | `Seeding` | 6 | |
 
-The daemon caches file counts from torrent detail once metadata is available and drops
-the entry on removal. When requested, seeding goal fields are read from the engine so
-an edit through either API is visible on the next request.
+The daemon caches metainfo file counts once metadata is available and drops
+the entry on removal. When requested, rate caps and seeding goals are read from the
+engine in one batch so an edit through either API is visible on the next request.
+
+Transmission's idle limit measures minutes without seeding activity. Sonarr and Radarr
+use a per-torrent `seedIdleLimit` as a total seeding time goal. The daemon maps both the
+per-torrent and session idle fields to cumulative active seeding time. It excludes time
+spent paused, held in the queue, or shut down. Verification is excluded from both transfer
+clocks. A time goal stops the torrent in the first whole seeding second beyond the limit.
+On the first start after upgrading, completed legacy torrents stopped by a goal exactly at
+their minute-aligned time limit receive the first second beyond the limit. A manual pause
+keeps its original count. The stored count is available after restart.
+[Transmission RPC specification](https://github.com/transmission/transmission/blob/main/docs/rpc-spec.md) ·
+[Sonarr removal logic](https://github.com/Sonarr/Sonarr/blob/develop/src/NzbDrone.Core/Download/Clients/Transmission/TransmissionBase.cs#L130-L161) ·
+[Radarr removal logic](https://github.com/Radarr/Radarr/blob/develop/src/NzbDrone.Core/Download/Clients/Transmission/TransmissionBase.cs#L130-L161)
+
+For pre-existing payloads, `downloadedEver` remains zero until the torrent actually downloads
+bytes. Sonarr and Radarr therefore cannot verify a positive ratio-only goal for a pure local
+seed, even if `uploadRatio` shows it has been met. A per-torrent time-only goal gives them
+an elapsed-time condition for these seeds.
+[Transmission 4.0.6 statistics](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/torrent.cc#L1404-L1413) ·
+[Sonarr transfer ratio](https://github.com/Sonarr/Sonarr/blob/develop/src/NzbDrone.Core/Download/Clients/Transmission/TransmissionBase.cs#L78) ·
+[Radarr transfer ratio](https://github.com/Radarr/Radarr/blob/develop/src/NzbDrone.Core/Download/Clients/Transmission/TransmissionBase.cs#L78)
 
 ### torrent-set
 
 - `labels` → `SetLabels`.
 - Seeding: start from the engine’s current goals, apply the given `seedRatioLimit/Mode` and
-  `seedIdleLimit/Mode` (mode 0 = follow session, 1 = this value, 2 = unlimited). If both end up
-  0 → `ClearSeedingGoals`; else `SetSeedingGoals` with the per-torrent values, and for a
-  threshold still in mode 0 the session's current value (the engine override replaces both;
-  documented limitation). Ratio → `ratio_milli` (×1000, clamp to `u32`), idle minutes → secs.
+  `seedIdleLimit/Mode` (mode 0 = follow session, 1 = this value, 2 = unlimited). An omitted
+  mode keeps its current setting. If both modes are 0, use `ClearSeedingGoals`. Otherwise
+  use `SetSeedingGoals` with per-torrent thresholds and independent inheritance flags.
+  A threshold in mode 0 follows later session changes. Ratio → `ratio_milli` (×1000, clamp
+  to `u32`), idle minutes → seconds.
 - `downloadLimit`/`uploadLimit` (kB/s) with `downloadLimited`/`uploadLimited` patch
   the supplied direction on the engine actor. The daemon remembers the last configured
   rates for disabled caps during its run.
-- `queuePosition`, `files-wanted/-unwanted`, `priority-*`, `trackerAdd` etc.: phase 2.
+- `peer-limit` can echo the engine's per-torrent peer ceiling and `honorsSessionLimits` can
+  echo `true`. A request to change either value returns a non-success `result` before any
+  edits take effect.
+- `files-unwanted`, `files-wanted`, `priority-high`, `priority-low`, and
+  `priority-normal` apply in the order shown. They take the same zero-based metainfo
+  indices as `torrent-add`. An empty list applies to every file. An out-of-range index
+  returns `file index out of range` after applying the valid indices in that list.
+- The torrent actor resolves the lists against its current selection in one transaction
+  per torrent. The engine stores unwanted files as `Skip`, which discards their previous
+  priority. Re-selecting a skipped file uses normal priority unless the request also
+  provides a priority. Priority edits to files that remain unwanted leave them skipped.
+  A write can address every file in the metainfo.
+- Tracker edits run in the Transmission 4.0.6 order. `trackerAdd` takes URL strings,
+  `trackerRemove` takes tracker IDs, and `trackerReplace` takes a flat array of
+  alternating tracker ID and URL. Addition starts a new tier unless a tracker at
+  the same host and path supplies a tier. Replacement uses the removed tracker's
+  tier by default and assigns a new ID. Each legacy operation skips invalid
+  elements and returns `error setting announce list` if it made no change.
+- `trackerList` replaces the full list and takes a newline-separated string.
+  A blank line separates tiers, and the empty string clears the list. Rebuilding
+  assigns fresh tracker IDs, including for URLs that were already configured.
+  Invalid or duplicate URLs yield `Invalid tracker list`. All tracker edits are
+  saved in the torrent library, including for magnets awaiting metadata.
+  The engine accepts up to 32 distinct HTTP, HTTPS or UDP URLs of at most
+  4,096 UTF-8 bytes each. UDP requires an explicit nonzero port.
+  [Transmission 4.0.6 tracker RPC](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L1018-L1093)
+- `queuePosition`: phase 2.
 - Several ids are processed in order and the first error ends the request.
 
 ### Lifecycle
@@ -363,7 +512,12 @@ an edit through either API is visible on the next request.
 | `torrent-reannounce` | `ForceReannounce` |
 | `torrent-set-location` (`move: true`) | `MoveStorage`; `move: false` → error (not supported) |
 | `queue-move-top/up/down/bottom` | `QueueMove` |
-| `free-space` | `{path, size-bytes: -1}` in phase 1 |
+| `free-space` | `{path, size-bytes, total_size}` for an allowed directory |
+
+`free-space` reports bytes available to the daemon user and total filesystem bytes. For a
+missing directory it uses the nearest existing ancestor within `web.allowed_dirs`. Disallowed
+paths and failed queries return an RPC error. `session-get` reports the available bytes for the
+current default download directory and returns `-1` for that field when the query fails.
 
 ## 7. Engine changes
 
@@ -375,10 +529,9 @@ Both change the public `nt-api`, so each PR updates `docs/ARCHITECTURE.md` and
   names). Static, so no extra diff traffic.
 - `total_uploaded`, `total_downloaded: u64`: all-time (`TorrentStats::total_*`). The existing
   `uploaded`/`downloaded` stay run-scoped.
-- `active_secs`, `seeding_secs: u64`: all-time, from the resume base plus the current run
-  (`Checkpoint::base`, `started`, `seeding_since` in `nt-session/src/torrent.rs`), exported
-  through `TorrentStats`. **Rounded down to whole minutes** so that idle torrents do not produce
-  a row patch every second (Sonarr's limit is in minutes anyway).
+- `active_secs`, `seeding_secs: u64`: whole lifetime seconds from completed transfer
+  intervals. `torrent-get` reads the exact clocks separately, so a running clock alone
+  does not publish a row change.
 - `added_at`, `completed_at: Option<i64>` (Unix seconds), from the resume base.
 - Paused or not-yet-started torrents show no live stats today (`Sample::idle` zeroes them).
   `StoredTorrent` remembers the last seen totals, times and timestamps (like `verified_bytes`)
@@ -396,8 +549,9 @@ Both change the public `nt-api`, so each PR updates `docs/ARCHITECTURE.md` and
 
 ## 8. Shutdown, signals, logging
 
-SIGINT/SIGTERM (Ctrl-C on Windows): stop accepting, finish in-flight requests (2 s), then
-`engine.shutdown().await`. `tracing` to stderr, level from `RUST_LOG` or `--log-level`.
+SIGINT/SIGTERM (Ctrl-C on Windows): stop accepting, give in-flight requests up to 2 s,
+then drain admitted live settings writes before `engine.shutdown().await` releases the
+state directory lock. `tracing` to stderr, level from `RUST_LOG` or `--log-level`.
 The Debian package includes an opt-in systemd service. See the
 [package documentation](../apps/ntd/README.md#debian--ubuntu-package) for installation and configuration.
 
@@ -415,6 +569,8 @@ The Debian package includes an opt-in systemd service. See the
   field list (asserts types and values) → `torrent-set` labels → `torrent-remove` with data.
   A complete torrent is made by creating the payload first and adding a .torrent made with
   `nt_engine::create`, so it checks to `Seeding` without peers.
+- **File selection replay:** `tests/sonarr/file_selection.rs` checks object and table
+  file projections and file selection updates through the RPC HTTP handler.
 - **Manual (Attila's Mac, optional):** point a local Sonarr at `ntd` and use "Test" in the
   download-client dialog. Real swarm traffic stays off cloud machines.
 
@@ -425,7 +581,7 @@ The Debian package includes an opt-in systemd service. See the
 3. `nt-engine: add torrent labels` (E2).
 4. `ntd: add daemon skeleton with config, HTTP auth and session RPC` (§2–4, session-*).
 5. `ntd: add Transmission torrent methods and Sonarr replay tests` (§5–6, §9).
-6. Phase 2, later: remote-app fields (files, peers, trackers), `free-space`, launchd plist,
+6. Phase 2, later: remote-app fields (files, peers, trackers), launchd plist,
    optional qBittorrent facade.
 
 PR 4 can be built in parallel with 2–3; PR 5 needs all of them.

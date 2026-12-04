@@ -1,4 +1,4 @@
-//! `ntd.json`: the live settings `session-set` changes and the engine does not persist.
+//! `ntd.json`: the live settings the daemon updates through its RPC and web API.
 //!
 //! Global limits and queue slots are applied again after every engine start, as the desktop
 //! app's `apply_live` does.
@@ -16,8 +16,8 @@ pub const FILE_NAME: &str = "ntd.json";
 /// Slots when a queue is switched off (the engine has no "unlimited" other than a huge count).
 const UNLIMITED_SLOTS: u32 = u32::MAX;
 
-/// Settings in Transmission's units: speed limits in kB/s (1 kB = 1000 B), seeding idle limit
-/// in minutes, ratio as a decimal number.
+/// Live settings. Speed limits use kB/s (1 kB = 1000 B), seeding idle limits use minutes,
+/// and seeding ratios are decimal numbers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveSettings {
@@ -47,6 +47,12 @@ pub struct LiveSettings {
     pub idle_seeding_limit: u64,
     /// `idle-seeding-limit-enabled`.
     pub idle_seeding_limit_enabled: bool,
+    /// Web override for announcing to every tracker tier of public torrents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce_to_all_tiers: Option<bool>,
+    /// Web override for announcing to every tracker in each selected tier of public torrents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce_to_all_trackers: Option<bool>,
 }
 
 impl Default for LiveSettings {
@@ -66,6 +72,8 @@ impl Default for LiveSettings {
             seed_ratio_limited: false,
             idle_seeding_limit: 30,
             idle_seeding_limit_enabled: false,
+            announce_to_all_tiers: None,
+            announce_to_all_trackers: None,
         }
     }
 }
@@ -127,8 +135,20 @@ impl LiveSettings {
         }
     }
 
+    /// Effective public tracker policy as `(all tiers, all trackers in each selected tier)`.
+    #[must_use]
+    pub fn tracker_announce_policy(&self, engine: &EngineSettings) -> (bool, bool) {
+        (
+            self.announce_to_all_tiers
+                .unwrap_or(engine.announce_to_all_tiers),
+            self.announce_to_all_trackers
+                .unwrap_or(engine.announce_to_all_trackers),
+        )
+    }
+
     fn session_settings(&self, engine: &EngineSettings) -> SessionSettings {
         let slots = |enabled: bool, size: u32| if enabled { size } else { UNLIMITED_SLOTS };
+        let (all_tiers, all_trackers) = self.tracker_announce_policy(engine);
         SessionSettings {
             active_downloads: Some(slots(self.download_queue_enabled, self.download_queue_size)),
             active_seeds: Some(slots(self.seed_queue_enabled, self.seed_queue_size)),
@@ -139,6 +159,8 @@ impl LiveSettings {
             }),
             active_limit: Some(UNLIMITED_SLOTS),
             seeding_goals: Some(self.seeding_goals()),
+            announce_to_all_tiers: Some(all_tiers),
+            announce_to_all_trackers: Some(all_trackers),
         }
     }
 }
@@ -181,7 +203,7 @@ pub fn save(path: &Path, settings: &LiveSettings) -> std::io::Result<()> {
 }
 
 /// Applies the settings that take effect without a restart: global rate limits, queue slots
-/// and the default seeding goals.
+/// default seeding goals and public tracker announce policy.
 ///
 /// # Errors
 /// The engine rejected a command (its message).
@@ -219,8 +241,14 @@ mod tests {
             speed_limit_down: 500,
             speed_limit_down_enabled: true,
             download_dir: Some(PathBuf::from("/data")),
+            announce_to_all_tiers: Some(false),
             ..LiveSettings::default()
         };
+        let engine = EngineSettings {
+            announce_to_all_trackers: true,
+            ..EngineSettings::default()
+        };
+        assert_eq!(s.tracker_announce_policy(&engine), (false, true));
         save(&path, &s).unwrap();
         assert_eq!(load(&path).unwrap(), Some(s));
         assert!(
@@ -231,6 +259,7 @@ mod tests {
         let partial = load(&path).unwrap().unwrap();
         assert_eq!(partial.seed_queue_size, 9);
         assert_eq!(partial.download_queue_size, 3);
+        assert_eq!(partial.tracker_announce_policy(&engine), (true, true));
         std::fs::write(&path, "garbage").unwrap();
         assert!(load(&path).unwrap_err().contains("fix or delete"));
     }

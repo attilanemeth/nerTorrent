@@ -13,10 +13,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nt_core::Id20;
+use nt_net::http_client::Response;
 use tokio::net::UdpSocket;
+use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::ResponseLimits;
+use nt_net::binding::Binding;
+
 use crate::dns::Resolver;
 use crate::http::{
     build_announce_url_with_ips, build_scrape_url, parse_announce_response_with_limits,
@@ -36,7 +40,7 @@ use crate::udp::{
 mod dual;
 mod http_transport;
 pub use dual::{DualAnnounce, DualAnnounceOptions, UdpAnnounceEndpoints};
-use http_transport::{HttpTransport, check_http_target, http_err};
+use http_transport::{HttpTransport, body_error, check_http_target, http_err};
 
 /// Settings for [`TrackerClient`] and [`HttpTracker`].
 #[derive(Clone, Debug)]
@@ -175,6 +179,7 @@ impl HttpTracker {
                 limits,
                 &Resolver::new(limits.dns_lookups),
                 None,
+                None,
             )?),
             announce_url,
             cfg,
@@ -253,7 +258,7 @@ impl HttpTracker {
                 check_http_target(&url, allow_local)?;
                 let resp = client.get(url).send().await.map_err(http_err)?;
                 // The remote address could belong to a proxy instead of the tracker.
-                (resp, HttpTrackerSource::Unknown)
+                (Response::Reqwest(resp), HttpTrackerSource::Unknown)
             }
         };
         let status = resp.status();
@@ -267,7 +272,7 @@ impl HttpTracker {
         while let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| status_error(status, http_err(e)))?
+            .map_err(|e| status_error(status, body_error(e)))?
         {
             if chunk.len() > self.limits.http_body_bytes - body.len() {
                 return Err(status_error(status, TrackerError::ResponseTooLarge));
@@ -383,7 +388,7 @@ fn check_status<T>(
 }
 
 fn status_error(status: reqwest::StatusCode, error: TrackerError) -> TrackerError {
-    if status.is_success() {
+    if status.is_success() || error == TrackerError::NetworkClosed {
         return error;
     }
     TrackerError::HttpStatus {
@@ -471,6 +476,17 @@ impl fmt::Debug for UdpTracker {
     }
 }
 
+fn literal_host(host: Host<&str>) -> Host<String> {
+    // URL parsing treats dotted IPv4 as an opaque host for the non-special UDP scheme.
+    match host {
+        Host::Domain(domain) => match domain.parse::<Ipv4Addr>() {
+            Ok(ip) => Host::Ipv4(ip),
+            Err(_) => Host::Domain(domain.to_owned()),
+        },
+        literal => literal.to_owned(),
+    }
+}
+
 impl UdpTracker {
     /// Parses a `udp://` URL. Uses the BEP 15 schedule and a private connection cache.
     pub fn new(url: &str) -> Result<Self, TrackerError> {
@@ -517,8 +533,8 @@ impl UdpTracker {
         }
         let host = u
             .host()
-            .ok_or_else(|| TrackerError::BadUrl("missing host".into()))?
-            .to_owned();
+            .map(literal_host)
+            .ok_or_else(|| TrackerError::BadUrl("missing host".into()))?;
         let port = u
             .port()
             .filter(|&port| port != 0)
@@ -570,6 +586,11 @@ impl UdpTracker {
             .await?
             .into_iter()
             .filter(|addr| self.allow_local || is_public_ip(addr.ip()))
+            .filter(|addr| {
+                self.resolver
+                    .binding()
+                    .is_none_or(|binding| binding.supports(addr.ip()))
+            })
             .peekable();
         if allowed.peek().is_none() {
             return Err(TrackerError::Network(
@@ -603,7 +624,7 @@ impl UdpTracker {
         let request_string = self.request_string.as_deref().map_err(Clone::clone)?;
         let ipv6 = addr.is_ipv6();
         announce_packet_len(request_string.len(), ipv6)?;
-        let socket = connect_udp_socket(addr).await?;
+        let socket = connect_udp_socket(addr, self.resolver.binding()).await?;
         self.exchange(
             &socket,
             addr,
@@ -650,7 +671,7 @@ impl UdpTracker {
             return Ok(Vec::new());
         }
         let addr = self.resolve_address().await?;
-        let socket = connect_udp_socket(addr).await?;
+        let socket = connect_udp_socket(addr, self.resolver.binding()).await?;
         let ipv6 = addr.is_ipv6();
         let mut result = Vec::with_capacity(hashes.len());
         for batch in hashes.chunks(scrape_batch_size(ipv6)) {
@@ -731,13 +752,23 @@ impl UdpTracker {
     }
 }
 
-async fn connect_udp_socket(addr: SocketAddr) -> Result<UdpSocket, TrackerError> {
+async fn connect_udp_socket(
+    addr: SocketAddr,
+    binding: Option<&Binding>,
+) -> Result<UdpSocket, TrackerError> {
     let local: SocketAddr = if addr.is_ipv4() {
         (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
     } else {
         (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
     };
-    let socket = UdpSocket::bind(local).await.map_err(net_err)?;
+    let socket = match binding {
+        Some(binding) if !binding.supports(addr.ip()) => {
+            return Err(TrackerError::NoAddressForFamily);
+        }
+        Some(binding) => binding.udp(addr.is_ipv6()),
+        None => UdpSocket::bind(local).await,
+    }
+    .map_err(net_err)?;
     socket.connect(addr).await.map_err(net_err)?;
     Ok(socket)
 }
@@ -816,7 +847,7 @@ impl TrackerClient {
         limits: ClientLimits,
         policy: TrackerPolicy,
     ) -> Result<Self, TrackerError> {
-        Self::build(cfg, limits, policy, None)
+        Self::build(cfg, limits, policy, None, None)
     }
 
     /// Builds a client whose HTTP(S) requests all go through `proxy` (a SOCKS5 or HTTP proxy
@@ -832,7 +863,27 @@ impl TrackerClient {
         proxy: reqwest::Proxy,
     ) -> Result<Self, TrackerError> {
         let limits = ClientLimits::for_config(&cfg);
-        Self::build(cfg, limits, policy, Some(&proxy))
+        Self::build(cfg, limits, policy, Some(&proxy), None)
+    }
+
+    /// Builds a client whose DNS, HTTP(S), and one-off UDP exchanges use the resolved binding.
+    pub fn new_with_binding(
+        cfg: ClientConfig,
+        policy: TrackerPolicy,
+        binding: Binding,
+    ) -> Result<Self, TrackerError> {
+        Self::new_with_binding_generation(cfg, policy, binding, CancellationToken::new())
+    }
+
+    /// Builds a bound client whose HTTP exchanges close when the generation retires.
+    pub fn new_with_binding_generation(
+        cfg: ClientConfig,
+        policy: TrackerPolicy,
+        binding: Binding,
+        cancel: CancellationToken,
+    ) -> Result<Self, TrackerError> {
+        let limits = ClientLimits::for_config(&cfg);
+        Self::build(cfg, limits, policy, None, Some((binding, cancel)))
     }
 
     fn build(
@@ -840,10 +891,12 @@ impl TrackerClient {
         limits: ClientLimits,
         policy: TrackerPolicy,
         proxy: Option<&reqwest::Proxy>,
+        bound: Option<(Binding, CancellationToken)>,
     ) -> Result<Self, TrackerError> {
-        let resolver = Resolver::new(limits.dns_lookups);
+        let (binding, cancel) = bound.unzip();
+        let resolver = Resolver::with_binding(limits.dns_lookups, binding);
         Ok(Self {
-            http: HttpTransport::new(&cfg, limits, &resolver, proxy)?,
+            http: HttpTransport::new(&cfg, limits, &resolver, proxy, cancel)?,
             cfg,
             cache: ConnectionCache::with_capacity_limit(limits.udp_cached_endpoints),
             resolver,
@@ -964,6 +1017,8 @@ mod security_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -973,6 +1028,91 @@ mod tests {
         UdpRequest, decode_request, encode_announce_response_v4, encode_connect_response,
         encode_error_response,
     };
+
+    #[test]
+    fn ip_literal_tracker_hosts_use_strict_ipv4_syntax() {
+        let ipv4 = UdpTracker::new("udp://93.184.216.34:6969/announce").unwrap();
+        assert_eq!(
+            ipv4.host,
+            Host::<String>::Ipv4(Ipv4Addr::new(93, 184, 216, 34))
+        );
+        let ipv6 = UdpTracker::new("udp://[2001:db8::1]:6969/announce").unwrap();
+        assert_eq!(
+            ipv6.host,
+            Host::<String>::Ipv6("2001:db8::1".parse().unwrap())
+        );
+        for host in [
+            "tracker.example",
+            "0177.0.0.1",
+            "0x7f.0.0.1",
+            "127.1",
+            "127.0.0.1.",
+        ] {
+            let tracker = UdpTracker::new(&format!("udp://{host}:6969/announce")).unwrap();
+            assert_eq!(tracker.host, Host::Domain(host.to_owned()));
+        }
+    }
+
+    fn tracker_with_failing_dns(
+        url: &str,
+        policy: TrackerPolicy,
+        lookups: Arc<AtomicUsize>,
+    ) -> UdpTracker {
+        let resolver = Resolver::with_lookup(
+            1,
+            Arc::new(move |_| {
+                lookups.fetch_add(1, Ordering::Relaxed);
+                Err(std::io::ErrorKind::NotFound.into())
+            }),
+        );
+        UdpTracker::from_url(
+            &Url::parse(url).unwrap(),
+            RetransmitSchedule::BEP15,
+            ConnectionCache::default(),
+            resolver,
+            ClientLimits::default(),
+            policy,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn ip_literal_udp_tracker_resolves_without_dns() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let tracker = tracker_with_failing_dns(
+            "udp://93.184.216.34:6969/announce",
+            TrackerPolicy::default(),
+            Arc::clone(&lookups),
+        );
+        let addr = tracker.resolve(Some(false)).await;
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            addr.unwrap(),
+            Some(SocketAddr::from(([93, 184, 216, 34], 6969)))
+        );
+        assert_eq!(tracker.resolve(Some(true)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ip_literal_udp_tracker_with_query_requires_local_opt_in() {
+        let url = "udp://127.0.0.1:6969/announce?x=1";
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let tracker = tracker_with_failing_dns(url, TrackerPolicy::default(), Arc::clone(&lookups));
+        assert!(matches!(
+            tracker.resolve_address().await,
+            Err(TrackerError::Network(message)) if message == "no permitted UDP tracker address"
+        ));
+
+        let opt_in = TrackerPolicy {
+            allow_local_trackers: true,
+        };
+        let tracker = tracker_with_failing_dns(url, opt_in, Arc::clone(&lookups));
+        assert_eq!(
+            tracker.resolve_address().await.unwrap(),
+            SocketAddr::from(([127, 0, 0, 1], 6969))
+        );
+        assert_eq!(lookups.load(Ordering::Relaxed), 0);
+    }
 
     pub(super) fn req() -> AnnounceRequest {
         let mut r = AnnounceRequest::new(Id20([0xAB; 20]), Id20(*b"-NT0001-abcdefghijkl"), 6881);

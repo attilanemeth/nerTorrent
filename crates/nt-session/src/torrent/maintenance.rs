@@ -2,10 +2,12 @@
 
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::sleep_until;
 
-use super::{Actor, FilePreparation, IoEvent, PieceState, TorrentMsg, TorrentState};
+use super::{
+    Actor, FilePreparation, IoEvent, PieceState, ShutdownRequest, TorrentMsg, TorrentState,
+};
 
 const ACTIVE: Duration = Duration::from_secs(1);
 const QUIET: Duration = Duration::from_secs(10);
@@ -87,9 +89,7 @@ impl Actor {
 
     fn publish_quiet_changes(&self, now: Instant) {
         let mut next = self.stats_snapshot(now);
-        let queue = self
-            .queue_stats
-            .snapshot(&next, !self.pending_incoming.is_empty());
+        let queue = self.queue_snapshot(&next);
         self.stats_tx.send_if_modified(|current| {
             // Lifetime counters advance on the heartbeat and accompany other changes.
             let clocks = (next.active_secs, next.seeding_secs);
@@ -108,20 +108,29 @@ impl Actor {
         &mut self,
         rx: &mut mpsc::Receiver<TorrentMsg>,
         io_rx: &mut mpsc::UnboundedReceiver<IoEvent>,
-    ) -> Option<oneshot::Sender<()>> {
+    ) -> Option<ShutdownRequest> {
+        let mut network = self.shared.network.subscribe();
+        self.replace_network(network.borrow_and_update().clone());
         let mut deadline = now();
         let mut quiet = false;
         let tick = sleep_until(deadline.into());
         tokio::pin!(tick);
 
         let shutdown = loop {
+            if self.removal_ready()
+                && let Some(shutdown) = self.hold_payload_for_removal().await
+            {
+                break Some(shutdown);
+            }
             // A ready mailbox and a due timer can be selected in either order. Check the
             // deadline before going back to select so traffic cannot starve maintenance.
             let at = now();
             if at >= deadline {
                 self.maintenance.total += 1;
                 self.maintenance.quiet += u64::from(quiet);
-                self.on_tick(at);
+                if !self.awaiting_move_commit() {
+                    self.on_tick(at);
+                }
                 let after = now();
                 let was_quiet = quiet;
                 quiet = self.quiet_eligible();
@@ -140,20 +149,45 @@ impl Actor {
 
             let stream_poll = self.stream_poll_at();
             let incoming_deadline = self.pending_incoming.front().map(|p| p.deadline);
+            let awaiting_commit = self.awaiting_move_commit();
             let changed = tokio::select! {
+                Ok(()) = network.changed() => {
+                    let current = network.borrow_and_update().clone();
+                    self.replace_network(current);
+                    true
+                }
+                saved = Self::move_decision(&mut self.mv), if awaiting_commit => {
+                    self.settle_move(saved);
+                    true
+                }
                 msg = rx.recv() => match msg {
                     Some(TorrentMsg::Shutdown(reply)) => break Some(reply),
                     Some(m) => {
-                        let read_only = matches!(&m, TorrentMsg::Detail(..));
-                        self.on_msg(m);
+                        let read_only = matches!(&m, TorrentMsg::Detail(..) | TorrentMsg::FileTable(..));
+                        self.on_msg(m).await;
                         self.advance_move();
                         !read_only
                     }
                     None => break None,
                 },
-                Some(ev) = io_rx.recv() => {
+                // In particular, a magnet must bind newly received metadata at
+                // the path selected by the library save.
+                Some(ev) = io_rx.recv(), if !awaiting_commit => {
                     self.on_io(ev);
                     self.advance_move();
+                    true
+                }
+                change = async {
+                    match self.tracker_selection.as_mut() {
+                        Some(selection) => selection.changed().await,
+                        None => std::future::pending().await,
+                    }
+                }, if self.private => {
+                    if change.is_ok() {
+                        self.sync_private_tracker();
+                    } else {
+                        self.tracker_selection = None;
+                    }
                     true
                 }
                 _ = &mut tick => false,

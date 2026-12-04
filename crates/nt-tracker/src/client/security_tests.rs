@@ -263,3 +263,109 @@ async fn transport_errors_and_tracker_debug_hide_credentials_and_passkeys() {
         Some("udp://[::1]:6969".into())
     );
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn http_tracker_uses_bound_source_and_refuses_other_family() {
+    let address = std::net::Ipv4Addr::LOCALHOST;
+    let binding =
+        Binding::resolve(&nt_net::binding::NetworkInterface::Address(address.into())).unwrap();
+    let client = TrackerClient::new_with_binding(test_cfg(), LAN_POLICY, binding).unwrap();
+    let request = req();
+    assert!(matches!(
+        client.announce("http://[::1]:1/announce", &request).await,
+        Err(TrackerError::NoAddressForFamily)
+    ));
+
+    let listener = TcpListener::bind((address, 0)).await.unwrap();
+    let url = format!(
+        "http://localhost:{}/announce",
+        listener.local_addr().unwrap().port()
+    );
+    let server = async {
+        let (mut socket, peer) = listener.accept().await.unwrap();
+        assert_eq!(peer.ip(), address);
+        receive_http_request(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\nd8:intervali42ee")
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(client.announce(&url, &request), server);
+        assert_eq!(result.unwrap().interval, 42);
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn bound_announce_and_scrape_close_redirected_connects_and_bodies() {
+    use tokio::io::AsyncReadExt as _;
+
+    for scrape in [false, true] {
+        for hold_tls in [false, true] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let address = Ipv4Addr::LOCALHOST;
+                let binding = Binding::resolve(&nt_net::binding::NetworkInterface::Address(
+                    address.into(),
+                )).unwrap();
+                let cancel = CancellationToken::new();
+                let client = TrackerClient::new_with_binding_generation(
+                    test_cfg(), LAN_POLICY, binding, cancel.clone(),
+                )
+                .unwrap();
+                let listener = TcpListener::bind((address, 0)).await.unwrap();
+                let endpoint = listener.local_addr().unwrap();
+                let tracker = client.http_tracker(&format!(
+                    "http://u%2B:p%3A@{endpoint}/announce?passkey=fixture"
+                ));
+                let server = async {
+                    let (mut first, source) = listener.accept().await.unwrap();
+                    assert_eq!(source.ip(), address);
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(first.read_u8().await.unwrap());
+                    }
+                    let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+                    let path = if scrape { "/scrape?" } else { "/announce?" };
+                    assert!(request.starts_with(&format!("get {path}passkey=fixture&")));
+                    assert!(request.contains("\r\nauthorization: basic dss6cdo=\r\n"));
+                    assert!(request.contains(&format!("\r\nuser-agent: {}\r\n", test_cfg().user_agent)));
+                    let scheme = if hold_tls { "https" } else { "http" };
+                    first.write_all(format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {scheme}://localhost:{}/held\r\nContent-Length: 0\r\n\r\n",
+                        endpoint.port()
+                    ).as_bytes()).await.unwrap();
+                    assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+
+                    let (mut pending, source) = listener.accept().await.unwrap();
+                    assert_eq!(source.ip(), address);
+                    if hold_tls {
+                        assert_eq!(pending.read_u8().await.unwrap(), 22); // ClientHello
+                    } else {
+                        receive_http_request(&mut pending).await;
+                        pending.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 16\r\n\r\nd").await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                    cancel.cancel();
+                    let mut rest = Vec::new();
+                    if let Err(error) = pending.read_to_end(&mut rest).await {
+                        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+                    }
+                };
+                let request = async {
+                    let req = req();
+                    let result = if scrape {
+                        tracker.scrape(&[req.info_hash]).await.map(|_| ())
+                    } else {
+                        tracker.announce_with_source_over(&req, false).await.map(|_| ())
+                    };
+                    assert_eq!(result, Err(TrackerError::NetworkClosed));
+                };
+                tokio::join!(server, request);
+            }).await.unwrap();
+        }
+    }
+}

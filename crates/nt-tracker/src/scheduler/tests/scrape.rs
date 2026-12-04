@@ -27,6 +27,62 @@ fn state(scheduler: &AnnounceScheduler, id: Id20) -> ScrapeView<'_> {
 }
 
 #[test]
+fn ip_literal_scrapes_share_a_batch_and_keep_numeric_dns_names_distinct() {
+    let now = Instant::now();
+    let mut scheduler = with_interval(60);
+    let reply = response(3600, None);
+    for (number, url) in [
+        (1, "udp://93.184.216.34:6969/announce?x=1"),
+        (2, "udp://93.184.216.34:6969"),
+        (3, "udp://93.184.216.34.:6969/announce"),
+    ] {
+        contact(&mut scheduler, hash(number), url, &reply, now);
+    }
+
+    let due = now + seconds(60);
+    let name = scheduler
+        .poll_scrape_where(due, |url| url.host_str() == Some("93.184.216.34."))
+        .expect("numeric DNS name has a separate scrape endpoint");
+    assert_eq!(name.info_hashes, [hash(3)]);
+    let literal = scheduler.poll_scrape(due).expect("literal endpoint batch");
+    assert_eq!(literal.url.as_str(), "udp://93.184.216.34:6969/");
+    assert_eq!(literal.info_hashes, [hash(1), hash(2)]);
+    assert!(scheduler.poll_scrape(due).is_none());
+}
+
+#[test]
+fn numeric_udp_scrapes_keep_short_ipv4_and_dns_names_distinct() {
+    assert_distinct_numeric_udp_scrapes("8.8");
+}
+
+#[test]
+fn numeric_udp_scrapes_keep_hexadecimal_ipv4_and_dns_names_distinct() {
+    assert_distinct_numeric_udp_scrapes("8.0x8");
+}
+
+fn assert_distinct_numeric_udp_scrapes(host: &str) {
+    let now = Instant::now();
+    let mut scheduler = with_interval(60);
+    let reply = response(3600, None);
+    let dns = format!("udp://{host}.:6969/");
+    let numeric = format!("udp://{host}:6969/");
+    contact(&mut scheduler, hash(1), &dns, &reply, now);
+    contact(&mut scheduler, hash(2), &numeric, &reply, now);
+
+    let due = now + seconds(60);
+    let mut batches = [
+        scheduler.poll_scrape(due).expect("first scrape batch"),
+        scheduler.poll_scrape(due).expect("second scrape batch"),
+    ];
+    batches.sort_unstable_by(|a, b| a.url.as_str().cmp(b.url.as_str()));
+    assert_eq!(batches[0].url.as_str(), dns);
+    assert_eq!(batches[0].info_hashes, [hash(1)]);
+    assert_eq!(batches[1].url.as_str(), numeric);
+    assert_eq!(batches[1].info_hashes, [hash(2)]);
+    assert!(scheduler.poll_scrape(due).is_none());
+}
+
+#[test]
 fn http_minimum_gates_all_batches_at_the_endpoint() {
     let now = Instant::now();
     let mut scheduler = with_interval(60);

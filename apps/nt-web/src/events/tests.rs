@@ -438,6 +438,8 @@ async fn add_paused(engine: &Engine, save_path: PathBuf, digit: char) -> Torrent
             save_path,
             paused: true,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await

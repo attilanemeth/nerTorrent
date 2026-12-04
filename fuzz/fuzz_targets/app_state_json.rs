@@ -8,6 +8,9 @@ mod settings;
 #[path = "../../crates/nt-engine/src/store.rs"]
 mod store;
 
+// `store.rs` names this type as `crate::SavePathScope`, the engine's crate-root re-export.
+use nt_engine::SavePathScope;
+
 use std::fmt::Debug;
 
 use libfuzzer_sys::fuzz_target;

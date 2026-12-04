@@ -8,6 +8,9 @@ rust-version.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+test-util = ["tokio/test-util"]
+
 [dependencies]
 nt-api.workspace = true
 nt-metainfo.workspace = true
@@ -17,6 +20,14 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The platform O_NOFOLLOW flag for opening the state lock with std.
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Safe, handle-based link counts for the state lock (std's API is still unstable).
+winapi-util.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 # Plain fsync for state files whose durability a later full flush completes (std's
@@ -29,6 +40,8 @@ nt-bench = { path = "../nt-bench" }
 # Hash a piece and index it when building a BEP 47 test torrent.
 nt-core.workspace = true
 nt-hash.workspace = true
+# Verifies the old checkpoint is still on disk during a library move commit.
+nt-resume.workspace = true
 tempfile.workspace = true
 
 [lints]

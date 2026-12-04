@@ -64,14 +64,153 @@ fn register(task: &mut Task, ih: Id20, state: TorrentState, queued: bool) -> Reg
     reg
 }
 
-fn controls(rx: &mut mpsc::Receiver<TorrentMsg>) -> Vec<String> {
+fn controls(rx: &mut mpsc::Receiver<TorrentMsg>) -> Vec<Ctl> {
     let mut out = Vec::new();
     while let Ok(m) = rx.try_recv() {
         if let TorrentMsg::Control(c, _) = m {
-            out.push(format!("{c:?}"));
+            out.push(c);
         }
     }
     out
+}
+
+fn take_grant(reg: &mut Reg, generation: u64) -> oneshot::Sender<()> {
+    let TorrentMsg::Control(ctl, ack) = reg.rx.try_recv().expect("expected queue grant") else {
+        panic!("expected queue control");
+    };
+    assert_eq!(
+        ctl,
+        Ctl::Queue {
+            held: false,
+            generation,
+        }
+    );
+    ack
+}
+
+#[test]
+fn a_discarded_checking_grant_retries_after_the_download_slot_is_free() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_downloads: 1,
+        ..QueueConfig::unlimited()
+    });
+    let b_hash = Id20([8; 20]);
+    let b = register(&mut t, b_hash, TorrentState::Downloading, false);
+    let mut a = register(&mut t, IH, TorrentState::Checking, true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    assert!(t.mgr.is_active(QId(t.by_hash[&b_hash])));
+    let stale = take_grant(&mut a, 0);
+
+    a.stats.send_modify(|s| {
+        s.state = TorrentState::Downloading;
+        s.generation = 1;
+    });
+    t.step_at(now, Duration::ZERO);
+    assert!(a.rx.is_empty());
+    stale.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    assert!(a.rx.is_empty(), "B still holds the download slot");
+
+    b.stats.send_modify(|s| s.state = TorrentState::Paused);
+    t.step_at(now, Duration::ZERO);
+    take_grant(&mut a, 1).send(()).unwrap();
+}
+
+#[test]
+fn a_magnet_handoff_receives_a_hold_even_while_queued() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_downloads: 1,
+        ..QueueConfig::unlimited()
+    });
+    let b_hash = Id20([8; 20]);
+    let b = register(&mut t, b_hash, TorrentState::Downloading, false);
+    let mut a = register(&mut t, IH, TorrentState::Checking, false);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    assert!(t.mgr.is_active(QId(t.by_hash[&b_hash])));
+    assert!(t.mgr.is_active(QId(t.by_hash[&IH])));
+
+    a.stats.send_modify(|s| {
+        s.state = TorrentState::Downloading;
+        s.queued = true;
+        s.generation = 1;
+        s.metadata_handoff = true;
+    });
+    t.step_at(now, Duration::ZERO);
+    let TorrentMsg::Control(ctl, ack) = a.rx.try_recv().expect("expected explicit hold") else {
+        panic!("expected queue control");
+    };
+    assert_eq!(
+        ctl,
+        Ctl::Queue {
+            held: true,
+            generation: 1,
+        }
+    );
+    a.stats.send_modify(|s| s.metadata_handoff = false);
+    ack.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    assert!(a.rx.is_empty());
+
+    b.stats.send_modify(|s| s.state = TorrentState::Paused);
+    t.step_at(now, Duration::ZERO);
+    take_grant(&mut a, 1).send(()).unwrap();
+}
+
+#[test]
+fn a_coalesced_download_resume_loses_its_slow_transfer_exemption() {
+    let mut t = task();
+    let config = QueueConfig {
+        active_downloads: 1,
+        active_limit: 2,
+        ..QueueConfig::unlimited()
+    };
+    t.mgr.set_config(config);
+    let b_hash = Id20([8; 20]);
+    let mut b = register(&mut t, b_hash, TorrentState::Paused, false);
+    let mut a = register(&mut t, IH, TorrentState::Downloading, true);
+    let start = t.clock.borrow().at;
+    t.step_at(start, Duration::ZERO);
+    let stale = take_grant(&mut a, 0);
+
+    // B is first in download order. A retains its old grant as a slow transfer.
+    b.stats.send_modify(|s| {
+        s.state = TorrentState::Downloading;
+        s.queued = true;
+    });
+    let elapsed = config.slow_grace_period;
+    let now = start + elapsed;
+    t.step_at(now, elapsed);
+    let b_ack = take_grant(&mut b, 0);
+    b.stats.send_modify(|s| s.queued = false);
+    b_ack.send(()).unwrap();
+    let a_id = QId(t.by_hash[&IH]);
+    assert!(t.mgr.is_active(a_id));
+
+    let before = *a.stats.borrow();
+    a.stats.send_modify(|s| {
+        s.state = TorrentState::Paused;
+        s.queued = false;
+    });
+    a.stats.send_replace(before.with_generation(1));
+    assert!(before.needs_wake(*a.stats.borrow()));
+    t.step_at(now, elapsed);
+    assert!(a.rx.is_empty());
+    stale.send(()).unwrap();
+    t.step_at(now, elapsed);
+    assert!(
+        a.rx.is_empty(),
+        "A must wait for B to release the download slot"
+    );
+    assert_eq!(t.mgr.position(QId(t.by_hash[&b_hash])), Some(0));
+    assert_eq!(t.mgr.position(a_id), Some(1));
+
+    b.stats.send_modify(|s| s.state = TorrentState::Paused);
+    t.step_at(now, elapsed);
+    take_grant(&mut a, 1).send(()).unwrap();
 }
 
 #[test]
@@ -122,7 +261,7 @@ fn the_final_unseen_value_settles_goal_flags_before_retirement() {
     let mut reg = register(&mut t, IH, TorrentState::Seeding, false);
     t.global_ratio = Some(0.0);
     t.step();
-    let TorrentMsg::Control(Ctl::Pause, reply) = reg.rx.try_recv().unwrap() else {
+    let TorrentMsg::Control(Ctl::PauseForSeedingGoal, reply) = reg.rx.try_recv().unwrap() else {
         panic!("expected the goal pause");
     };
     reg.stats.send_modify(|s| s.state = TorrentState::Paused);
@@ -170,7 +309,8 @@ fn a_re_registration_replaces_the_dead_one_and_gets_a_grant() {
     assert!(t.entries[&raw].tx.same_channel(&new.tx));
     let msgs = controls(&mut new.rx);
     assert!(
-        msgs.iter().any(|m| m.contains("Queue(false)")),
+        msgs.iter()
+            .any(|m| matches!(m, Ctl::Queue { held: false, .. })),
         "the new actor never got a grant: {msgs:?}"
     );
     // A repeat of the same registration changes nothing.
@@ -219,6 +359,27 @@ fn seeding_past_old_time_goal(t: &mut Task) -> Reg {
 }
 
 #[test]
+fn time_goal_waits_until_the_reported_second_exceeds_the_limit() {
+    let mut t = task();
+    let mut reg = register(&mut t, IH, TorrentState::Seeding, false);
+    let limit = Duration::from_secs(60);
+    t.global_time = Some(limit);
+    // The queue and resume records can contain different totals after a restart.
+    let restored = 59;
+    let raw = t.by_hash[&IH];
+    t.entries.get_mut(&raw).unwrap().seeded = Duration::from_secs(70);
+    reg.stats
+        .send_modify(|snap| *snap = snap.with_seed_base(restored));
+
+    let origin = t.clock.borrow().at;
+    let almost = Duration::from_millis(1999);
+    t.step_at(origin + almost, almost);
+    assert!(!controls(&mut reg.rx).contains(&Ctl::PauseForSeedingGoal));
+    t.step_at(origin + Duration::from_secs(2), Duration::from_secs(2));
+    assert!(controls(&mut reg.rx).contains(&Ctl::PauseForSeedingGoal));
+}
+
+#[test]
 fn two_separate_goal_messages_can_pause_in_between() {
     // What the single message exists to prevent: the first of two messages re-arms the
     // goals and the step in between pauses on the old time limit.
@@ -230,7 +391,7 @@ fn two_separate_goal_messages_can_pause_in_between() {
     );
     t.step();
     let msgs = controls(&mut reg.rx);
-    assert!(msgs.iter().any(|m| m.contains("Pause")), "{msgs:?}");
+    assert!(msgs.contains(&Ctl::PauseForSeedingGoal), "{msgs:?}");
 }
 
 #[test]
@@ -244,7 +405,7 @@ fn both_goals_apply_in_one_message_before_the_policy_looks() {
     );
     t.step();
     let msgs = controls(&mut reg.rx);
-    assert!(!msgs.iter().any(|m| m.contains("Pause")), "{msgs:?}");
+    assert!(!msgs.contains(&Ctl::PauseForSeedingGoal), "{msgs:?}");
     for (reply, ok) in t.replies.drain(..) {
         let _ = reply.send(ok);
     }
@@ -341,8 +502,20 @@ fn periodic_and_dirty_evaluations_refresh_seed_rank_with_no_new_stats() {
             step(&mut t, &mut eager, deadline);
         }
         assert!(t.mgr.is_active(b_id));
-        assert_eq!(controls(&mut a.rx), ["Queue(true)"]);
-        assert_eq!(controls(&mut b.rx), ["Queue(false)"]);
+        assert_eq!(
+            controls(&mut a.rx),
+            [Ctl::Queue {
+                held: true,
+                generation: 0
+            }]
+        );
+        assert_eq!(
+            controls(&mut b.rx),
+            [Ctl::Queue {
+                held: false,
+                generation: 0
+            }]
+        );
         assert_eq!(
             t.counts,
             StepCounts {

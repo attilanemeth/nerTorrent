@@ -181,6 +181,14 @@ fn full_allocation_propagates_enospc_without_extending_or_writing() {
     let error = storage.prepare_files().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert!(error.to_string().contains("payload"));
+    let context = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<PrepareFileError>())
+        .unwrap();
+    assert_eq!(
+        context.io_error().raw_os_error(),
+        Some(Errno::NOSPC.raw_os_error())
+    );
     let error = write_start(&storage).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     assert_eq!(error.raw_os_error(), Some(Errno::NOSPC.raw_os_error()));

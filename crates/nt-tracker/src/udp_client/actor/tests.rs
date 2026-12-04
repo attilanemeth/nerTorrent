@@ -17,6 +17,7 @@ use crate::udp::{
     ANNOUNCE_REQUEST_LEN, RetransmitSchedule, UdpRequest, decode_request,
     encode_announce_response_v4, encode_connect_response,
 };
+use crate::udp_client::UdpTrackerHandle;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 const RNG_SEED: u64 = 52;
@@ -38,8 +39,49 @@ fn command(
         _slot: Arc::new(Semaphore::new(1))
             .try_acquire_owned()
             .expect("one request slot"),
+        _lifetime: None,
     };
     (command, response)
+}
+
+#[test]
+fn announce_receipt_covers_pending_send_and_permit() {
+    let (commands, mut queue) = mpsc::channel(1);
+    let slots = Arc::new(Semaphore::new(1));
+    let client = UdpTrackerHandle {
+        commands,
+        slots: slots.clone(),
+    };
+    let addr = (Ipv4Addr::LOCALHOST, 80).into();
+    let request = AnnounceRequest::new(Id20([1; 20]), Id20([2; 20]), 6881);
+    let mut receipt = None;
+    let mut cx = Context::from_waker(Waker::noop());
+    {
+        let mut announce = pin!(client.announce_with_receipt(addr, request, &mut receipt));
+        assert!(announce.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(slots.available_permits(), 0);
+    }
+
+    let mut receipt = receipt.expect("command admitted");
+    let mut pending = Pending::new(queue.try_recv().expect("actor owns the command"));
+    let (send_guard, mut send_dropped) = oneshot::channel::<()>();
+    pending.exchange.send = Some(Box::pin(async move {
+        let _guard = send_guard;
+        std::future::pending().await
+    }));
+    assert!(pending.command.reply.is_closed());
+    assert_eq!(receipt.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    drop(pending);
+
+    assert_eq!(
+        receipt.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    assert_eq!(
+        send_dropped.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    );
+    assert_eq!(slots.available_permits(), 1);
 }
 
 #[test]

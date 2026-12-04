@@ -2,7 +2,13 @@
 
 use std::{error::Error as _, io, net::SocketAddr, sync::Arc};
 
-use reqwest::{Client, Response, StatusCode, header::LOCATION, redirect::Policy};
+use nt_net::http_client::{BodyError, BoundClient, BoundError, Response};
+use reqwest::{
+    Client, StatusCode,
+    header::{HeaderMap, HeaderValue, LOCATION, USER_AGENT},
+    redirect::Policy,
+};
+use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::dns::{HttpResolver, NoAddressForFamily, Resolver};
@@ -13,12 +19,22 @@ use super::{ClientConfig, ClientLimits};
 
 #[derive(Clone, Debug)]
 pub(super) struct HttpTransport {
-    /// Clients by `[allow_local][family]`, family 0 = any, 1 = IPv4 only, 2 = IPv6 only.
-    clients: [[Client; 3]; 2],
+    clients: Clients,
     redirects: usize,
     /// Requests go through a proxy: the peer address of a response is the proxy's, not the
     /// tracker's, so it says nothing about where the tracker is.
     proxied: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Clients {
+    /// Indexed by `[allow_local][family]`, family 0 = any, 1 = IPv4 only, 2 = IPv6 only.
+    Reqwest([[Client; 3]; 2]),
+    Bound {
+        client: BoundClient,
+        resolver: Resolver,
+        user_agent: HeaderValue,
+    },
 }
 
 impl HttpTransport {
@@ -27,14 +43,39 @@ impl HttpTransport {
         limits: ClientLimits,
         resolver: &Resolver,
         proxy: Option<&reqwest::Proxy>,
+        cancel: Option<CancellationToken>,
     ) -> Result<Self, TrackerError> {
         if cfg.system_proxy {
             return Err(TrackerError::Network(
                 "system proxies are unsupported for tracker destination validation".into(),
             ));
         }
-        let build = |public_only, ipv6| {
-            nt_net::http_client::build(|| {
+        let clients = if let Some(binding) = resolver.binding() {
+            let user_agent = cfg.user_agent.parse().map_err(|_| {
+                TrackerError::Network("HTTP client or request construction failed".into())
+            })?;
+            Clients::Bound {
+                client: BoundClient::new(binding.clone(), cancel.unwrap_or_default()),
+                resolver: resolver.clone(),
+                user_agent,
+            }
+        } else {
+            Clients::Reqwest(Self::reqwest_clients(cfg, resolver, proxy)?)
+        };
+        Ok(Self {
+            clients,
+            redirects: limits.http_redirects,
+            proxied: proxy.is_some(),
+        })
+    }
+
+    fn reqwest_clients(
+        cfg: &ClientConfig,
+        resolver: &Resolver,
+        proxy: Option<&reqwest::Proxy>,
+    ) -> Result<[[Client; 3]; 2], TrackerError> {
+        let build = |public_only, ipv6: Option<bool>| {
+            let builder = || {
                 let builder = Client::builder()
                     .timeout(cfg.http_timeout)
                     .dns_resolver(Arc::new(HttpResolver {
@@ -54,8 +95,8 @@ impl HttpTransport {
                     Some(proxy) => builder.proxy(proxy.clone()),
                     None => builder,
                 }
-            })
-            .map_err(http_err)
+            };
+            nt_net::http_client::build(builder).map_err(http_err)
         };
         let family = |public_only| -> Result<[Client; 3], TrackerError> {
             Ok([
@@ -64,11 +105,7 @@ impl HttpTransport {
                 build(public_only, Some(true))?,
             ])
         };
-        Ok(Self {
-            clients: [family(true)?, family(false)?],
-            redirects: limits.http_redirects,
-            proxied: proxy.is_some(),
-        })
+        Ok([family(true)?, family(false)?])
     }
 
     pub(super) async fn get(
@@ -78,24 +115,53 @@ impl HttpTransport {
         policy: TrackerPolicy,
         ipv6: Option<bool>,
     ) -> Result<(Response, HttpTrackerSource), TrackerError> {
-        // Through a proxy the proxy picks the address family; the restriction is moot.
-        let family = match ipv6 {
-            _ if self.proxied => 0,
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        };
         let mut redirects = Redirects {
             remaining: self.redirects,
             previously_public: false,
         };
         loop {
+            if let Clients::Bound { client, .. } = &self.clients
+                && client.cancellation().is_cancelled()
+            {
+                return Err(TrackerError::NetworkClosed);
+            }
             check_http_target(&url, allow_local)?;
             if !self.proxied {
                 check_family(&url, ipv6)?;
             }
-            let client = &self.clients[usize::from(allow_local)][family];
-            let response = client.get(url.clone()).send().await.map_err(http_err)?;
+            let family = if self.proxied { None } else { ipv6 };
+            let response = match &self.clients {
+                Clients::Reqwest(clients) => {
+                    let index = family.map_or(0, |v6| 1 + usize::from(v6));
+                    clients[usize::from(allow_local)][index]
+                        .get(url.clone())
+                        .send()
+                        .await
+                        .map(Response::Reqwest)
+                        .map_err(http_err)?
+                }
+                Clients::Bound {
+                    client,
+                    resolver,
+                    user_agent,
+                } => {
+                    if family.is_some_and(|v6| client.binding().local_addr(v6, 0).is_none()) {
+                        return Err(TrackerError::NoAddressForFamily);
+                    }
+                    let resolver = HttpResolver {
+                        resolver: resolver.clone(),
+                        public_only: !allow_local,
+                        ipv6: family,
+                    };
+                    let mut headers = HeaderMap::new();
+                    headers.insert(USER_AGENT, user_agent.clone());
+                    client
+                        .get(&url, headers, &resolver, family)
+                        .await
+                        .map(Response::Bound)
+                        .map_err(bound_error)?
+                }
+            };
             match redirects.on_response(
                 &url,
                 redirect_location(&response)?,
@@ -244,6 +310,34 @@ pub(super) fn http_err(error: reqwest::Error) -> TrackerError {
         "HTTP request failed"
     };
     TrackerError::Network(message.into())
+}
+
+fn bound_error(error: BoundError) -> TrackerError {
+    let message = match error {
+        BoundError::Closed => return TrackerError::NetworkClosed,
+        BoundError::NoAddressForFamily => return TrackerError::NoAddressForFamily,
+        BoundError::Dns(ref source) if source.is::<NoAddressForFamily>() => {
+            return TrackerError::NoAddressForFamily;
+        }
+        BoundError::Connect(ref source) if source.kind() == io::ErrorKind::ConnectionRefused => {
+            "HTTP connection refused"
+        }
+        BoundError::Connect(_) | BoundError::Tls(_) => "HTTP connection failed",
+        BoundError::Dns(_) => "tracker DNS lookup failed or yielded no permitted address",
+        BoundError::Request => "HTTP client or request construction failed",
+        BoundError::Http(_) => "HTTP request failed",
+    };
+    TrackerError::Network(message.into())
+}
+
+pub(super) fn body_error(error: BodyError) -> TrackerError {
+    match error {
+        BodyError::Reqwest(error) => http_err(error),
+        BodyError::Bound(BoundError::Http(_)) => {
+            TrackerError::Network("HTTP response body failed".into())
+        }
+        BodyError::Bound(error) => bound_error(error),
+    }
 }
 
 #[cfg(test)]

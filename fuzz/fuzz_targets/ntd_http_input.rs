@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 //! Request-controlled input of the `ntd` HTTP layer: the `Authorization` and `Host` header
-//! values, the `ids` and other torrent-method arguments of the RPC methods, and magnet
-//! links read for duplicate detection. None of them may panic.
+//! values, the `ids` selector (a single hash or id string) and other torrent-method arguments
+//! of the RPC methods. None of them may panic.
 
 use libfuzzer_sys::fuzz_target;
 use ntdaemon::http::{Credentials, host_allowed, parse_basic};
@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
         }
         2 => {
             if let Ok(text) = std::str::from_utf8(rest) {
-                let _ = ids::magnet_hash(text);
+                let _ = ids::parse(&serde_json::json!({ "ids": text }));
             }
         }
         3 => {

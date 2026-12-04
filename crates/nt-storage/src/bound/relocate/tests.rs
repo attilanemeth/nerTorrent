@@ -3,11 +3,12 @@ mod rollback;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use nt_core::PieceIndex;
 
-use super::{HOOK, Hook, Step, TEMP_PREFIX};
+use super::{HOOK, Hook, RelocateVerification, Step, TEMP_PREFIX};
 use crate::bound::{BoundFilePool, BoundFileStorage, PreparedLayout, SaveDirectory};
 use crate::{LayoutFile, Storage, StorageLayout};
 
@@ -105,9 +106,22 @@ fn rename_nested_files_closes_handles_and_prunes_only_created_empty_directories(
         .unwrap()
         .file_identity();
     let destination = fixture.destination();
-    let moved = storage.relocate(&destination.root, &destination).unwrap();
+    let (moved, journal) = storage
+        .relocate_reversibly(&destination.root, &destination)
+        .unwrap();
 
     assert_eq!(fixture.pool.open_files(), 0);
+    use RelocateVerification::{Missing, Renamed};
+    assert_eq!(
+        journal.verification(&moved),
+        [
+            Some(Renamed(4)),
+            Some(Renamed(4)),
+            Some(Renamed(4)),
+            Some(Missing),
+            None
+        ],
+    );
     assert_eq!(moved.keys().count(), 4);
     assert_eq!(moved.keys().next().unwrap().file_identity(), source_id);
     assert_eq!(
@@ -187,8 +201,14 @@ fn copy_syncs_file_and_directory_before_publish_and_source_removal() {
         .unwrap()
         .file_identity();
     let destination = fixture.destination();
-    let moved = storage.relocate(&destination.root, &destination).unwrap();
+    let (moved, journal) = storage
+        .relocate_reversibly(&destination.root, &destination)
+        .unwrap();
     assert_ne!(moved.keys().next().unwrap().file_identity(), old_identity);
+    assert_eq!(
+        journal.verification(&moved),
+        [Some(RelocateVerification::Recheck)]
+    );
     assert_eq!(
         *steps.lock().unwrap(),
         [
@@ -291,7 +311,16 @@ fn retry_recognizes_a_short_source_that_was_already_copied() {
     }
     assert!(!fixture.old.join("a").exists());
     assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"ab");
-    storage.relocate(&destination.root, &destination).unwrap();
+    let (fresh, journal) = storage
+        .relocate_reversibly(&destination.root, &destination)
+        .unwrap();
+    assert_eq!(
+        journal.verification(&fresh),
+        [
+            Some(RelocateVerification::Recheck),
+            Some(RelocateVerification::Renamed(4)),
+        ]
+    );
     assert_eq!(fs::read(fixture.new.join("b")).unwrap(), b"data");
 }
 
@@ -329,12 +358,122 @@ fn existing_different_file_is_never_overwritten() {
     fs::write(fixture.new.join("a"), b"else").unwrap();
     let storage = fixture.source();
     let destination = fixture.destination();
-    let error = storage
-        .relocate(&destination.root, &destination)
+    let failure = storage
+        .relocate_with_journal(&destination.root, &destination)
         .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(failure.source.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        failure.journal.verification(&destination),
+        [Some(RelocateVerification::Recheck)]
+    );
     assert_eq!(fs::read(fixture.old.join("a")).unwrap(), b"data");
     assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"else");
+}
+
+#[test]
+fn adoption_and_duplicates_behind_padding_require_verification() {
+    let fixture = Fixture::new(vec![
+        LayoutFile {
+            pad: true,
+            ..payload("padding")
+        },
+        payload("duplicate"),
+        payload("adopted"),
+        payload("missing"),
+        payload("short"),
+    ]);
+    fs::write(fixture.old.join("duplicate"), b"same").unwrap();
+    fs::write(fixture.new.join("duplicate"), b"same").unwrap();
+    fs::write(fixture.new.join("adopted"), b"away").unwrap();
+    fs::write(fixture.old.join("short"), b"ok").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let (moved, mut journal) = storage
+        .relocate_reversibly(&destination.root, &destination)
+        .unwrap();
+    use RelocateVerification::{Missing, Recheck, Renamed};
+    assert_eq!(
+        journal.verification(&moved),
+        [
+            None,
+            Some(Recheck),
+            Some(Recheck),
+            Some(Missing),
+            Some(Renamed(2))
+        ]
+    );
+    let restored = journal.undo().unwrap();
+    assert_eq!(
+        restored.relocation_verification(),
+        [
+            None,
+            Some(Recheck),
+            Some(Missing),
+            Some(Missing),
+            Some(Recheck)
+        ]
+    );
+    assert_eq!(fs::read(fixture.new.join("duplicate")).unwrap(), b"same");
+    assert_eq!(fs::read(fixture.new.join("adopted")).unwrap(), b"away");
+}
+
+#[test]
+fn a_replacement_before_fresh_binding_has_no_rename_evidence() {
+    let fixture = Fixture::new(vec![payload("a"), payload("b")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    fs::write(fixture.old.join("b"), b"next").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let new = fixture.new.clone();
+    let mut renames = 0;
+    let _hook = TestHook::install(move |step| {
+        assert_eq!(step, Step::RenamePayload);
+        renames += 1;
+        if renames == 2 {
+            fs::rename(new.join("a"), new.join("original"))?;
+            fs::write(new.join("a"), b"else")?;
+        }
+        Ok(())
+    });
+    let (moved, journal) = storage
+        .relocate_reversibly(&destination.root, &destination)
+        .unwrap();
+    use RelocateVerification::{Recheck, Renamed};
+    assert_eq!(
+        journal.verification(&moved),
+        [Some(Recheck), Some(Renamed(4))]
+    );
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"else");
+}
+
+#[test]
+fn same_length_overwrite_after_rename_requires_verification() {
+    let fixture = Fixture::new(vec![payload("a"), payload("b")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    fs::write(fixture.old.join("b"), b"next").unwrap();
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let (fresh, journal) = storage
+        .relocate_reversibly(&destination.root, &destination)
+        .unwrap();
+    use RelocateVerification::{Recheck, Renamed};
+    assert_eq!(
+        journal.verification(&fresh),
+        [Some(Renamed(4)), Some(Renamed(4))]
+    );
+
+    let path = fixture.new.join("a");
+    fs::write(&path, b"else").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    assert_eq!(
+        journal.verification(&fresh),
+        [Some(Recheck), Some(Renamed(4))]
+    );
 }
 
 #[test]

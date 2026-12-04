@@ -37,7 +37,7 @@ fn request_encodes_basic_auth_and_user_agent() {
         ("", "", "Og=="),
         ("a", "", "YTo="),
         ("a", "b", "YTpi"),
-        ("user", "secret", "dXNlcjpzZWNyZXQ="), // gitleaks:allow (test vector)
+        ("user", "sample", "dXNlcjpzYW1wbGU="),
         ("u", "p:x", "dTpwOng="),
     ] {
         let auth = Credentials::new(username, password).unwrap();

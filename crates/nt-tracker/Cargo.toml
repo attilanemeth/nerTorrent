@@ -16,6 +16,7 @@ rand.workspace = true
 reqwest.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 url.workspace = true
 
 [dev-dependencies]

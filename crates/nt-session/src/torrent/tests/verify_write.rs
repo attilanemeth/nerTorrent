@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
+mod move_verification;
+
 use std::sync::mpsc as thread_channel;
 
 use nt_core::BLOCK_SIZE;
@@ -182,10 +184,16 @@ async fn full_16_and_256_kib_pieces_complete_with_one_verify_write() {
         ));
         actor.on_io(write);
         let lengths = next_io(&mut io).await;
-        assert!(matches!(lengths, IoEvent::LengthsVerified(_, Ok(()))));
+        assert!(matches!(
+            lengths,
+            IoEvent::LengthsVerified { result: Ok(()), .. }
+        ));
         actor.on_io(lengths);
         let flushed = next_io(&mut io).await;
-        assert!(matches!(flushed, IoEvent::CompleteSynced { error: None }));
+        assert!(matches!(
+            flushed,
+            IoEvent::CompleteSynced { error: None, .. }
+        ));
         actor.on_io(flushed);
 
         assert!(actor.durable);

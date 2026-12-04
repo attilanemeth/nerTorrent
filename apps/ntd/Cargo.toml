@@ -57,6 +57,7 @@ path = "src/main.rs"
 # The only engine-facing dependencies: the data model and the adapter.
 nt-api.workspace = true
 nt-engine.workspace = true
+nt-ops.workspace = true
 nt-web.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -76,6 +77,7 @@ tracing-subscriber.workspace = true
 workspace = true
 
 [dev-dependencies]
+nt-engine = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 url.workspace = true

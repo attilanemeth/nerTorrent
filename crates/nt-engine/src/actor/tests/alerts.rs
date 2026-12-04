@@ -93,6 +93,7 @@ async fn observed_torrent_error_is_reported_once() {
             save_path: src,
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         })
         .await
@@ -152,12 +153,7 @@ async fn storage_moves_report_state_changes_and_typed_failures() {
                 tx,
             ))
             .await;
-        let done = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        actor.on_move_done(done).await;
-        let result = rx.await.unwrap();
+        let result = await_command_reply(&mut actor, rx).await;
         let mut expected = vec![Alert::TorrentStateChanged {
             id,
             state: TorrentState::Moving,
@@ -209,18 +205,28 @@ async fn alert_reads_share_a_fifo_and_overflow_is_counted_in_snapshots() {
     let mut actor = offline_actor(work.path().join("state")).await;
     actor.alerts = AlertQueue::with_capacity(2);
     let (tx, rx) = mpsc::channel(8);
+    let (done, stopped) = tokio::sync::watch::channel(());
     let engine = crate::Engine {
-        runtime: Default::default(),
+        _stop_on_drop: oneshot::channel().0,
+        stopped,
         tx,
+        mailbox_payload: Arc::new(tokio::sync::Semaphore::new(crate::MAILBOX_PAYLOAD_BYTES)),
         shared: Arc::clone(&actor.shared),
+        state_dir: actor.state_dir.clone(),
+        runtime: tokio::runtime::Handle::current(),
     };
-    let task = tokio::spawn(actor.run(rx));
+    let task = tokio::spawn(async move {
+        actor.run(rx).await;
+        drop(done);
+    });
 
     let add = |hash: u8| Command::AddMagnet {
         uri: format!("magnet:?xt=urn:btih:{hash:040x}"),
         save_path: work.path().join("downloads"),
         paused: true,
         preallocation: None,
+        select_files_before_download: false,
+        file_priorities: Vec::new(),
         labels: Vec::new(),
     };
     let CommandOutcome::Added { id: first } = engine.command(add(1)).await.unwrap() else {

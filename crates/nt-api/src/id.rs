@@ -21,6 +21,18 @@ id!(
     /// Zero-based metainfo file index, scoped to its torrent.
     FileIndex
 );
+id!(
+    /// Opaque version of a torrent's configured tracker list, scoped to one engine run.
+    TrackerRevision
+);
+
+impl TrackerRevision {
+    /// Successor used when the configured list changes.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
 
 // JSON numbers cannot represent every u64 in a JavaScript client. String IDs also work
 // as JSON object keys, so keys and standalone IDs share a wire representation.

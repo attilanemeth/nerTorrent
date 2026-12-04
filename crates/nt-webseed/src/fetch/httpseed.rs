@@ -1,7 +1,7 @@
 use std::sync::{Arc, MutexGuard, PoisonError};
 
 use bytes::Bytes;
-use reqwest::Response;
+use nt_net::http_client::Response;
 use reqwest::header;
 
 use super::{
@@ -62,7 +62,7 @@ impl HttpseedRedirect {
 }
 
 impl Fetcher {
-    /// Fetches one BEP 17 piece request using the shared connection pool and byte budget.
+    /// Fetches one BEP 17 piece request using the shared HTTP transport and byte budget.
     /// A successful data response contains the entire validated body in one chunk.
     /// The caller owns retry scheduling, integrity verification and downstream buffering.
     /// A 503 body counts against the body and in-flight byte limits, up to 20 bytes. Its delay
@@ -73,6 +73,13 @@ impl Fetcher {
     /// identical parameters. A stale target is evicted and the original URL is tried once
     /// if no body bytes were received.
     pub async fn fetch_httpseed(
+        &self,
+        request: &Request,
+    ) -> Result<Outcome<Vec<Bytes>>, FetchError> {
+        self.while_open(self.fetch_httpseed_inner(request)).await
+    }
+
+    async fn fetch_httpseed_inner(
         &self,
         request: &Request,
     ) -> Result<Outcome<Vec<Bytes>>, FetchError> {
@@ -152,11 +159,11 @@ impl Fetcher {
         state: &mut GetState,
         cached: bool,
     ) -> Result<(Outcome<Vec<Bytes>>, Option<RedirectTarget>), FetchError> {
-        let body = HttpseedBody {
+        let mut body = HttpseedBody {
             expected_len: request.expected_len(),
             retry_limit,
         };
-        let (outcome, redirect) = self.get(target, None, state, cached, &body).await?;
+        let (outcome, redirect) = self.get(target, None, state, cached, &mut body).await?;
         let redirect = redirect.filter(|_| matches!(outcome, Outcome::Data(_)));
         Ok((outcome, redirect))
     }
@@ -171,7 +178,7 @@ impl ReadBody for HttpseedBody {
     type Output = Outcome<Vec<Bytes>>;
 
     async fn read_body(
-        &self,
+        &mut self,
         fetcher: &Fetcher,
         mut response: Response,
         state: &mut GetState,

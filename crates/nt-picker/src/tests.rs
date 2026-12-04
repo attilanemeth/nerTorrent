@@ -91,6 +91,28 @@ fn rarest_first_after_random_phase() {
 }
 
 #[test]
+fn missing_available_bytes_include_short_pieces_and_have_all_peers() {
+    let piece_len = 16_384;
+    let mut picker = Picker::new(3, piece_len, u64::from(piece_len) * 3);
+    let peer = bf(3, &[0, 1]);
+    picker.add_peer_bitfield(&peer);
+    picker.set_priority(PieceIndex(0), Priority::Skip);
+    let mut picker = picker.with_short_pieces(std::sync::Arc::from([(1, 7), (2, 13)]));
+    assert_eq!(picker.available_missing_bytes(), 7);
+    picker.peer_has_all();
+    assert_eq!(picker.available_missing_bytes(), 20);
+    picker.set_have(PieceIndex(1));
+    assert_eq!(picker.available_missing_bytes(), 13);
+    picker.peer_lost_all();
+    assert_eq!(picker.available_missing_bytes(), 0);
+    picker.set_priority(PieceIndex(0), Priority::High);
+    assert_eq!(picker.available_missing_bytes(), u64::from(piece_len));
+    picker.remove_peer_bitfield(&peer);
+    assert_eq!(picker.available_missing_bytes(), 0);
+    picker.check_invariants().unwrap();
+}
+
+#[test]
 fn prefers_partial_within_same_availability() {
     let n = 10;
     let mut p = picker(n);

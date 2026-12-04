@@ -89,7 +89,10 @@ async fn publication_after_a_consumed_poke_releases_the_check_slot() {
     let h = spawn(cfg).await;
     let mut a = LiveReg::new(&h, IH, TorrentState::Checking, true, 1);
     let mut b = LiveReg::new(&h, Id20([8; 20]), TorrentState::Checking, true, 1);
-    assert!(matches!(a.control().await.0, Ctl::Queue(false)));
+    assert!(matches!(
+        a.control().await.0,
+        Ctl::Queue { held: false, .. }
+    ));
     a.set_state(TorrentState::Checking, false);
     advance(Duration::ZERO).await;
 
@@ -101,8 +104,14 @@ async fn publication_after_a_consumed_poke_releases_the_check_slot() {
     let now = tokio::time::Instant::now();
     // Initial check completes and the actor self-holds. Both decisions must see the publication.
     a.set_state(TorrentState::Seeding, true);
-    assert!(matches!(a.control().await.0, Ctl::Queue(false)));
-    assert!(matches!(b.control().await.0, Ctl::Queue(false)));
+    assert!(matches!(
+        a.control().await.0,
+        Ctl::Queue { held: false, .. }
+    ));
+    assert!(matches!(
+        b.control().await.0,
+        Ctl::Queue { held: false, .. }
+    ));
     assert_eq!(tokio::time::Instant::now(), now);
     h.close().await;
 }
@@ -131,7 +140,7 @@ async fn final_upload_wakes_goal_pause_retries_and_a_coalesced_resume_waives_the
     assert_eq!(tokio::time::Instant::now(), now);
     assert!(matches!(a.control().await.0, Ctl::Reannounce));
     let (cmd, ack) = a.control().await;
-    assert!(matches!(cmd, Ctl::Pause));
+    assert!(matches!(cmd, Ctl::PauseForSeedingGoal));
     assert!(count(&h, StepCause::ControlRetry) > 0);
 
     advance(CONTROL_RETRY * 2).await;
@@ -139,12 +148,15 @@ async fn final_upload_wakes_goal_pause_retries_and_a_coalesced_resume_waives_the
     a.set_state(TorrentState::Paused, false);
     ack.send(()).unwrap();
     a.set_state(TorrentState::Seeding, true);
-    assert!(matches!(a.control().await.0, Ctl::Queue(false)));
+    assert!(matches!(
+        a.control().await.0,
+        Ctl::Queue { held: false, .. }
+    ));
     a.set_state(TorrentState::Seeding, false);
     advance(CONTROL_RETRY * 2).await;
     assert!(a.rx.is_empty());
     h.set_global_goals(Some(1.0), None);
-    assert!(matches!(a.control().await.0, Ctl::Pause));
+    assert!(matches!(a.control().await.0, Ctl::PauseForSeedingGoal));
     h.close().await;
 }
 
@@ -166,7 +178,10 @@ async fn incoming_wait_arms_a_deadline_and_full_grant_mailbox_retries_inside_gra
     h.set_config(QueueConfig::unlimited());
     advance(Duration::ZERO).await;
     assert!(matches!(a.control().await.0, Ctl::Reannounce));
-    assert!(matches!(a.control().await.0, Ctl::Queue(false)));
+    assert!(matches!(
+        a.control().await.0,
+        Ctl::Queue { held: false, .. }
+    ));
     assert!(tokio::time::Instant::now() - start < Duration::from_secs(2));
     a.incoming = false;
     a.set_state(TorrentState::Seeding, false);
@@ -187,7 +202,10 @@ async fn goals_fire_without_heartbeats_and_max_disables_the_session_goal() {
         assert!(h.request(|ack| Msg::SeedTime(IH, Some(goal), ack)).await);
         assert!(a.rx.is_empty(), "a held partial seed cannot meet a goal");
         h.set_config(QueueConfig::unlimited());
-        assert!(matches!(a.control().await.0, Ctl::Queue(false)));
+        assert!(matches!(
+            a.control().await.0,
+            Ctl::Queue { held: false, .. }
+        ));
         a.set_state(TorrentState::Finished, false);
         advance(Duration::ZERO).await;
         if goal == Duration::MAX {
@@ -200,13 +218,11 @@ async fn goals_fire_without_heartbeats_and_max_disables_the_session_goal() {
             assert!(a.rx.is_empty());
             assert_eq!(count(&h, StepCause::Goal), 0);
         } else {
-            if !goal.is_zero() {
-                advance(goal - 2 * MILLIS).await;
-                assert!(a.rx.is_empty());
-                advance(4 * MILLIS).await;
-                assert_eq!(count(&h, StepCause::Goal), 1);
-            }
-            assert!(matches!(a.control().await.0, Ctl::Pause));
+            advance(SECOND - 2 * MILLIS).await;
+            assert!(a.rx.is_empty());
+            advance(4 * MILLIS).await;
+            assert_eq!(count(&h, StepCause::Goal), 1);
+            assert!(matches!(a.control().await.0, Ctl::PauseForSeedingGoal));
         }
         h.close().await;
     }
@@ -230,13 +246,17 @@ async fn coalesced_pause_and_hold_intervals_preserve_only_applied_seed_time() {
     advance(SECOND).await;
     a.set_state(TorrentState::Finished, true);
     advance(2 * SECOND).await;
-    assert!(controls(&mut a.rx).iter().all(|c| c == "Queue(false)"));
+    assert!(
+        controls(&mut a.rx)
+            .iter()
+            .all(|c| matches!(c, Ctl::Queue { held: false, .. }))
+    );
     a.set_state(TorrentState::Finished, false);
     advance(Duration::ZERO).await;
-    advance(2 * SECOND - 2 * MILLIS).await;
+    advance(3 * SECOND - 2 * MILLIS).await;
     assert!(a.rx.is_empty());
     advance(4 * MILLIS).await;
-    assert!(matches!(a.control().await.0, Ctl::Pause));
+    assert!(matches!(a.control().await.0, Ctl::PauseForSeedingGoal));
     h.close().await;
 }
 
@@ -251,10 +271,10 @@ async fn long_stall_caps_credit_and_rearms_the_goal() {
     assert!(h.request(|ack| Msg::AutoManaged(IH, false, ack)).await);
     advance(60 * SECOND).await;
     assert!(a.rx.is_empty());
-    advance(98 * MILLIS).await;
+    advance(SECOND - 2 * MILLIS).await;
     assert!(a.rx.is_empty());
     advance(4 * MILLIS).await;
-    assert!(matches!(a.control().await.0, Ctl::Pause));
+    assert!(matches!(a.control().await.0, Ctl::PauseForSeedingGoal));
     h.close().await;
 }
 
@@ -276,8 +296,8 @@ async fn busy_command_lane_cannot_starve_a_due_goal() {
             .unwrap();
         replies.push(ack);
     }
-    advance(deadline + MILLIS).await;
-    assert!(matches!(a.control().await.0, Ctl::Pause));
+    advance(SECOND + MILLIS).await;
+    assert!(matches!(a.control().await.0, Ctl::PauseForSeedingGoal));
     for reply in replies {
         assert!(!reply.await.unwrap());
     }
@@ -324,10 +344,13 @@ async fn closure_and_replacement_keep_seed_time_and_restart_restores_whole_secon
     assert!(restarted.rx.is_empty());
     restarted.set_state(TorrentState::Seeding, false);
     advance(Duration::ZERO).await;
-    advance(SECOND - 10 * MILLIS).await;
+    advance(2 * SECOND - 10 * MILLIS).await;
     assert!(restarted.rx.is_empty());
     advance(20 * MILLIS).await;
-    assert!(matches!(restarted.control().await.0, Ctl::Pause));
+    assert!(matches!(
+        restarted.control().await.0,
+        Ctl::PauseForSeedingGoal
+    ));
     h.close().await;
 }
 
@@ -434,7 +457,10 @@ async fn periodic_policy_reverses_seed_rank_with_no_new_publications() {
     let policy = count(&h, StepCause::Policy);
     advance(SECOND + MILLIS).await;
     assert_eq!(count(&h, StepCause::Policy), policy + 1);
-    assert!(matches!(a.control().await.0, Ctl::Queue(true)));
-    assert!(matches!(b.control().await.0, Ctl::Queue(false)));
+    assert!(matches!(a.control().await.0, Ctl::Queue { held: true, .. }));
+    assert!(matches!(
+        b.control().await.0,
+        Ctl::Queue { held: false, .. }
+    ));
     h.close().await;
 }

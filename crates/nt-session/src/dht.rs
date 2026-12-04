@@ -17,7 +17,7 @@
 //! The driver is built the moment the task starts, with the node ID derived from the local
 //! address and the nodes saved by the last run (`dht_state.rs`, optional). Torrents that
 //! want to be tracked start their cold-start lookups at once. The bootstrap names are
-//! resolved in the background (`tokio::net::lookup_host`, in parallel, 5 s each, retried
+//! resolved in the background (in parallel, 5 s each, retried
 //! after 30 s doubling to 5 min while nothing resolves, e.g. when offline) and handed to the
 //! driver with `set_bootstrap_nodes` as they arrive; the saved nodes are probed with their
 //! known IDs and stay part of the bootstrap seeds.
@@ -39,6 +39,8 @@
 //!
 //! With a state directory, `good_nodes()` is written to `dht.dat` on [`DhtHandle::save`]
 //! (session shutdown) and every [`SAVE_EVERY`], so a crash keeps a recent table.
+
+use nt_net::binding::Binding;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -158,8 +160,8 @@ struct Counters {
 
 #[derive(Debug)]
 pub(crate) enum Cmd {
-    Track(InfoHash, mpsc::Sender<TorrentMsg>),
-    Untrack(InfoHash),
+    Track(Id20, mpsc::Sender<TorrentMsg>),
+    Untrack(Id20),
     Refresh(InfoHash),
     Node(SocketAddr),
     /// Write the routing table to the state directory, then signal.
@@ -173,6 +175,25 @@ pub(crate) struct DhtHandle {
     counters: Arc<Counters>,
     udp_port: u16,
     v6: bool,
+    order: Arc<Mutex<Order>>,
+}
+
+/// The latest track/untrack request per swarm id that did not fit into the command queue.
+///
+/// Requests for one swarm id coalesce here (the newest wins) and one flusher task per handle
+/// sends them as the queue drains, so a stale `Track` can never overtake a newer `Untrack`
+/// and the number of waiting tasks and entries stays bounded. An id has an entry only while
+/// its request is waiting.
+#[derive(Debug, Default)]
+struct Order {
+    pending: HashMap<Id20, Desired>,
+    flusher: bool,
+}
+
+#[derive(Debug)]
+enum Desired {
+    Track(mpsc::Sender<TorrentMsg>),
+    Untrack,
 }
 
 impl DhtHandle {
@@ -185,6 +206,7 @@ impl DhtHandle {
                 counters: Arc::default(),
                 udp_port: 6881,
                 v6: false,
+                order: Arc::default(),
             },
             rx,
         )
@@ -203,12 +225,16 @@ impl DhtHandle {
     /// Looks up and announces each swarm in `info_hash`; found peers arrive at `events` as
     /// [`TorrentMsg::DhtPeers`].
     pub(crate) fn track(&self, info_hash: InfoHash, events: mpsc::Sender<TorrentMsg>) {
-        self.reliable(Cmd::Track(info_hash, events));
+        for (_, id) in info_hash.swarm_ids() {
+            self.reliable(id, Desired::Track(events.clone()));
+        }
     }
 
     /// Stops looking up and announcing `info_hash`.
     pub(crate) fn untrack(&self, info_hash: InfoHash) {
-        self.reliable(Cmd::Untrack(info_hash));
+        for (_, id) in info_hash.swarm_ids() {
+            self.reliable(id, Desired::Untrack);
+        }
     }
 
     /// Asks for an early lookup (the driver allows one per minute and hash).
@@ -259,24 +285,68 @@ impl DhtHandle {
         }
     }
 
-    /// Sends a command that must not be lost: waits for room in a helper task if the queue
-    /// is full (at most one per torrent registration, so bounded by the torrent count).
-    fn reliable(&self, cmd: Cmd) {
-        if let Err(mpsc::error::TrySendError::Full(cmd)) = self.cmds.try_send(cmd) {
+    /// Sends a track/untrack request that must not be lost. While an older request for the
+    /// same swarm id still waits for queue room, the new one replaces it in `pending`;
+    /// otherwise it is queued directly. At most one flusher task per handle (so bounded by
+    /// one, not by the number of calls) moves waiting requests into the queue, and the lock
+    /// is never held across an await.
+    fn reliable(&self, id: Id20, want: Desired) {
+        let Ok(mut order) = self.order.lock() else {
+            return;
+        };
+        if !order.pending.contains_key(&id) {
+            let cmd = match &want {
+                Desired::Track(events) => Cmd::Track(id, events.clone()),
+                Desired::Untrack => Cmd::Untrack(id),
+            };
+            match self.cmds.try_send(cmd) {
+                Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+            }
+        }
+        order.pending.insert(id, want);
+        if !order.flusher {
+            order.flusher = true;
             let tx = self.cmds.clone();
-            tokio::spawn(async move {
-                let _ = tx.send(cmd).await;
+            let shared = Arc::clone(&self.order);
+            tokio::spawn(flush(tx, shared));
+        }
+    }
+}
+
+/// Moves waiting requests into the command queue as room appears.
+async fn flush(tx: mpsc::Sender<Cmd>, shared: Arc<Mutex<Order>>) {
+    loop {
+        let permit = tx.reserve().await;
+        let Ok(mut order) = shared.lock() else {
+            return;
+        };
+        let Ok(permit) = permit else {
+            order.pending.clear();
+            order.flusher = false;
+            return;
+        };
+        let Some(id) = order.pending.keys().next().copied() else {
+            order.flusher = false;
+            return;
+        };
+        if let Some(want) = order.pending.remove(&id) {
+            permit.send(match want {
+                Desired::Track(events) => Cmd::Track(id, events),
+                Desired::Untrack => Cmd::Untrack(id),
             });
         }
     }
 }
 
 /// Starts the DHT task for one UDP socket.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     sender: UdpSender,
     receiver: Receiver,
     local: SocketAddr,
     bootstrap: Vec<String>,
+    binding: Option<Binding>,
     announce_port: watch::Receiver<u16>,
     state_dir: Option<PathBuf>,
     unlimited_queries: bool,
@@ -315,12 +385,13 @@ pub(crate) fn spawn(
         counts_at: Instant::now(),
         counts_stale: false,
     };
-    let task = tokio::spawn(task.run(cmds_rx, receiver, bootstrap));
+    let task = tokio::spawn(task.run(cmds_rx, receiver, bootstrap, binding));
     let handle = DhtHandle {
         cmds: cmds_tx,
         counters: handle_counters,
         udp_port: local.port(),
         v6: local.is_ipv6(),
+        order: Arc::default(),
     };
     (handle, task)
 }
@@ -400,9 +471,14 @@ impl Task {
         mut cmds: mpsc::Receiver<Cmd>,
         mut rx: Receiver,
         bootstrap: Vec<String>,
+        binding: Option<Binding>,
     ) {
         let (res_tx, mut res_rx) = mpsc::channel::<Vec<SocketAddr>>(1);
-        tokio::spawn(resolve(bootstrap, self.v6, res_tx));
+        // The resolver future is owned by this task, so retiring a socket generation also
+        // drops its pending DNS exchanges.
+        let resolve = resolve(bootstrap, self.v6, res_tx, binding);
+        tokio::pin!(resolve);
+        let mut resolve_running = true;
         let mut resolving = true;
         let mut rx_open = true;
         let mut port_open = true;
@@ -419,6 +495,7 @@ impl Task {
                 wake = wake.min((self.counts_at + COUNTS_EVERY).max(now + MIN_TIMER_GAP));
             }
             tokio::select! {
+                () = &mut resolve, if resolve_running => resolve_running = false,
                 r = res_rx.recv(), if resolving => {
                     resolving = false;
                     self.routers = r.unwrap_or_default();
@@ -535,21 +612,17 @@ impl Task {
 
     fn on_cmd(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Track(info_hash, events) => {
+            Cmd::Track(ih, events) => {
                 let now = Instant::now();
                 let port = Some(*self.port.borrow());
-                for (_, ih) in info_hash.swarm_ids() {
-                    self.tracked.insert(ih, events.clone());
-                    if !self.driver.track(NodeId(ih.0), port, now) {
-                        debug!(info_hash = %ih, "DHT tracking capacity reached");
-                    }
+                self.tracked.insert(ih, events);
+                if !self.driver.track(NodeId(ih.0), port, now) {
+                    debug!(info_hash = %ih, "DHT tracking capacity reached");
                 }
             }
-            Cmd::Untrack(info_hash) => {
-                for (_, ih) in info_hash.swarm_ids() {
-                    self.tracked.remove(&ih);
-                    self.driver.untrack(NodeId(ih.0));
-                }
+            Cmd::Untrack(ih) => {
+                self.tracked.remove(&ih);
+                self.driver.untrack(NodeId(ih.0));
             }
             Cmd::Refresh(info_hash) => {
                 let now = Instant::now();
@@ -706,16 +779,54 @@ impl Task {
     }
 }
 
+async fn resolve_bootstrap(
+    name: &str,
+    binding: Option<&Binding>,
+) -> std::io::Result<Vec<SocketAddr>> {
+    if let Ok(addr) = name.parse::<SocketAddr>() {
+        return Ok(vec![addr]);
+    }
+    let Some(binding) = binding else {
+        return Ok(tokio::net::lookup_host(name).await?.collect());
+    };
+    let (host, port) = name
+        .rsplit_once(':')
+        .and_then(|(host, port)| Some((host, port.parse().ok()?)))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid bootstrap address",
+            )
+        })?;
+    Ok(binding
+        .lookup(host)
+        .await?
+        .into_iter()
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect())
+}
+
 /// Resolves the bootstrap names (all in parallel) and sends the addresses of the socket's
 /// family once there is at least one, or at once when there are no names.
-async fn resolve(names: Vec<String>, v6: bool, tx: mpsc::Sender<Vec<SocketAddr>>) {
+async fn resolve(
+    names: Vec<String>,
+    v6: bool,
+    tx: mpsc::Sender<Vec<SocketAddr>>,
+    binding: Option<Binding>,
+) {
     let mut delay = RESOLVE_RETRY_START;
     loop {
         let mut set = tokio::task::JoinSet::new();
         for name in names.clone() {
+            let binding = binding.clone();
             set.spawn(async move {
-                match tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host(&name)).await {
-                    Ok(Ok(it)) => it.collect::<Vec<_>>(),
+                match tokio::time::timeout(
+                    RESOLVE_TIMEOUT,
+                    resolve_bootstrap(&name, binding.as_ref()),
+                )
+                .await
+                {
+                    Ok(Ok(addrs)) => addrs,
                     Ok(Err(e)) => {
                         debug!(%name, error = %e, "cannot resolve DHT bootstrap name");
                         Vec::new()
@@ -748,5 +859,128 @@ async fn resolve(names: Vec<String>, v6: bool, tx: mpsc::Sender<Vec<SocketAddr>>
             () = tx.closed() => return,
         }
         delay = (delay * 2).min(RESOLVE_RETRY_MAX);
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn v1() -> Id20 {
+        Id20([7; 20])
+    }
+
+    fn v2() -> (Id20, nt_core::Id32) {
+        let full = nt_core::Id32([9; 32]);
+        (InfoHash::V2(full).v2_swarm_id().unwrap(), full)
+    }
+
+    fn fill(dht: &DhtHandle) {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        while dht.cmds.try_send(Cmd::Node(addr)).is_ok() {}
+    }
+
+    /// Reads until the channel is idle (no flusher left, nothing queued) and returns the
+    /// track/untrack commands in arrival order.
+    async fn drain(dht: &DhtHandle, rx: &mut mpsc::Receiver<Cmd>) -> Vec<(bool, Id20)> {
+        let mut out = Vec::new();
+        for _ in 0..1000 {
+            while let Ok(cmd) = rx.try_recv() {
+                match cmd {
+                    Cmd::Track(id, _) => out.push((true, id)),
+                    Cmd::Untrack(id) => out.push((false, id)),
+                    _ => {}
+                }
+            }
+            if !dht.order.lock().unwrap().flusher {
+                while let Ok(cmd) = rx.try_recv() {
+                    match cmd {
+                        Cmd::Track(id, _) => out.push((true, id)),
+                        Cmd::Untrack(id) => out.push((false, id)),
+                        _ => {}
+                    }
+                }
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(dht.order.lock().unwrap().pending.is_empty());
+        out
+    }
+
+    fn last_state(cmds: &[(bool, Id20)], id: Id20) -> Option<bool> {
+        cmds.iter().rev().find(|(_, i)| *i == id).map(|(t, _)| *t)
+    }
+
+    #[tokio::test]
+    async fn late_track_does_not_undo_untrack() {
+        let (dht, mut rx) = DhtHandle::test_channel();
+        let (events, _keep) = mpsc::channel(1);
+        fill(&dht);
+        dht.track(InfoHash::V1(v1()), events);
+        // Free one slot; `untrack` finds the swarm waiting and replaces the request.
+        assert!(matches!(rx.recv().await, Some(Cmd::Node(_))));
+        dht.untrack(InfoHash::V1(v1()));
+        let cmds = drain(&dht, &mut rx).await;
+        assert_eq!(
+            cmds,
+            [(false, v1())],
+            "the Untrack must arrive, the Track must not"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_untrack_does_not_undo_track() {
+        let (dht, mut rx) = DhtHandle::test_channel();
+        let (events, _keep) = mpsc::channel(1);
+        fill(&dht);
+        dht.untrack(InfoHash::V1(v1()));
+        assert!(matches!(rx.recv().await, Some(Cmd::Node(_))));
+        dht.track(InfoHash::V1(v1()), events);
+        let cmds = drain(&dht, &mut rx).await;
+        assert_eq!(cmds, [(true, v1())]);
+    }
+
+    #[tokio::test]
+    async fn repeated_toggles_use_one_flusher_and_one_entry() {
+        let (dht, mut rx) = DhtHandle::test_channel();
+        let (events, _keep) = mpsc::channel(1);
+        fill(&dht);
+        for _ in 0..1000 {
+            dht.track(InfoHash::V1(v1()), events.clone());
+            dht.untrack(InfoHash::V1(v1()));
+        }
+        assert_eq!(dht.order.lock().unwrap().pending.len(), 1);
+        let cmds = drain(&dht, &mut rx).await;
+        assert_eq!(cmds, [(false, v1())]);
+    }
+
+    #[tokio::test]
+    async fn hybrid_untrack_beats_late_single_topic_track() {
+        let (dht, mut rx) = DhtHandle::test_channel();
+        let (events, _keep) = mpsc::channel(1);
+        let (v2_id, full) = v2();
+        let hybrid = InfoHash::Hybrid { v1: v1(), v2: full };
+        assert_eq!(hybrid.swarm_ids().count(), 2);
+        fill(&dht);
+        // A magnet with only the v1 topic is tracked while the queue is full ...
+        dht.track(InfoHash::V1(v1()), events.clone());
+        dht.track(InfoHash::V2(full), events.clone());
+        // ... then it learns the other half, becomes hybrid and is untracked as private.
+        assert!(matches!(rx.recv().await, Some(Cmd::Node(_))));
+        dht.untrack(hybrid);
+        let cmds = drain(&dht, &mut rx).await;
+        assert_eq!(last_state(&cmds, v1()), Some(false));
+        assert_eq!(last_state(&cmds, v2_id), Some(false));
+    }
+
+    #[tokio::test]
+    async fn queued_commands_keep_their_order() {
+        let (dht, mut rx) = DhtHandle::test_channel();
+        let (events, _keep) = mpsc::channel(1);
+        dht.track(InfoHash::V1(v1()), events);
+        dht.untrack(InfoHash::V1(v1()));
+        let cmds = drain(&dht, &mut rx).await;
+        assert_eq!(cmds, [(true, v1()), (false, v1())]);
     }
 }

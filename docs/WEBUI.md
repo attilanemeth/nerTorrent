@@ -54,16 +54,18 @@ with the engine's message.
 | `POST /api/v1/logout` | | 204, session dropped |
 | `GET /api/v1/events` | | SSE stream, see §4 |
 | `POST /api/v1/cmd/<name>` | the command's arguments, exactly as the desktop UI passes them to `invoke` | the command's result as JSON (`null` for `()`) |
-| `POST /api/v1/torrents` | raw `.torrent` bytes (`application/x-bittorrent`), query `save_path`, `paused`, `labels` | `{id}`; body limit 32 MiB, checked before reading |
+| `POST /api/v1/torrents` | raw `.torrent` bytes (`application/x-bittorrent`) with query `save_path`, `paused`, `labels`, or a JSON upload body (see below) | `{id}`; metainfo limit 32 MiB |
+| `POST /api/v1/torrents/preview` | raw `.torrent` bytes (`application/x-bittorrent`) | `{name, total_size, info_hash, files}`; metainfo limit 32 MiB |
 | `GET /api/v1/torrents/<id>/torrent` | | the `.torrent` file (`Content-Disposition: attachment`), replaces the desktop "Save .torrent…" |
 | `GET /`, `/login`, static files | | embedded `ui/` files |
 
 `<name>` is a fixed allow-list (unknown → 404). v1 list, same names as today's Tauri commands:
-`get_snapshot, get_detail, get_torrent_settings, add_magnet, pause, resume, remove, recheck,
-force_reannounce, move_storage, set_sequential, set_auto_managed, queue_move,
+`get_snapshot, get_detail, get_session_rate_history, get_torrent_settings, add_magnet, add_magnet_for_selection,
+get_magnet_files, confirm_file_selection, cancel_file_selection, pause, resume, remove, recheck,
+force_reannounce, replace_trackers, move_storage, set_sequential, set_auto_managed, queue_move,
 set_torrent_limits, set_seeding_goals, clear_seeding_goals, set_file_priorities, magnet_uri`,
-`set_labels` (new, added in W8 to both apps) plus web-only `get_session_settings, set_session_settings` (download dir, global
-speed limits, queue sizes, default seeding goals: what `session-set` changes today, persisted
+`set_labels, get_network_interfaces` plus web-only `get_session_settings, set_session_settings` (download dir, global
+speed limits, queue sizes, default seeding goals and public tracker announce policy, persisted
 in `ntd.json` for the daemon and `settings.json` for the desktop host. `get_session_settings` also returns the read-only effective `allowed_dirs`,
 which the UI offers first in its folder suggestions). Desktop-only and not exposed: `reveal, save_torrent, create_torrent_cmd,
 cancel_create, take_pending, restart_engine, get_settings, set_settings, add_torrent_file`
@@ -71,6 +73,85 @@ cancel_create, take_pending, restart_engine, get_settings, set_settings, add_tor
 
 `get_detail` returns up to 2,000 rows in `parts.files` when the file table is requested.
 The reply includes `files_total` so clients can report how many additional files the torrent contains.
+
+**Editing trackers.** Read the current tiers and revision from `detail.trackers` and `detail.tracker_revision` in
+`get_detail` with `general: true`. Send `{id, tiers, ifCurrent}` to
+`POST /api/v1/cmd/replace_trackers` or to the Tauri command of the same name.
+`tiers` is an ordered array of URL arrays. Use `[]` to clear the list. The
+optional `ifCurrent` is the previously read revision string and protects concurrent edits.
+The engine persists the new tiers and applies them to any running torrent.
+
+**Piece map and speed history.** Send `{id, general: false, parts: {pieces: true, rateHistory: true}}`
+to `POST /api/v1/cmd/get_detail` or the Tauri `get_detail` command. Select either part independently.
+The responses use snake_case field names.
+
+- `parts.pieces` has the shape `{"piece_count": 4, "packed": "5A=="}`. Decode `packed`
+  with standard padded base64. Piece `i` is `(bytes[i >> 2] >> (2 * (i & 3))) & 3`.
+  The codes are 0 missing, 1 verified, 2 downloading (requested or received blocks awaiting
+  verification), and 3 skipped (the piece only touches skipped content files). A verified piece
+  stays verified after its files are skipped. Unused high bits of the last byte are zero.
+  The decoded length is exactly `Math.ceil(piece_count / 4)` bytes. The maximum is
+  2,097,152 pieces, or 512 KiB before base64 encoding. The field is omitted when it was
+  not requested or the torrent has no actor with an installed picker yet.
+- `parts.rate_history` is an object with `sampled_through`, `one_second` and `ten_seconds`.
+  Each array contains `{download, upload}` pairs in payload bytes per second, oldest first.
+  `one_second` contains up to 300 consecutive samples. `ten_seconds` contains up to 180
+  completed ten-second averages. `sampled_through` is the elapsed engine second at the end of
+  the newest one-second sample. The newest ten-second bucket ends at
+  `Math.floor(sampled_through / 10) * 10`. Rates are rounded down to a multiple of
+  1,024 B/s after summing or averaging and capped at 4,398,046,510,080 B/s.
+  Before the first nonzero sample, both arrays are empty and `sampled_through` is zero.
+  Idle and missed ticks after history starts contribute zeros. History resets on engine restart.
+
+`POST /api/v1/cmd/get_session_rate_history` with `{}` or the Tauri `get_session_rate_history`
+command with no arguments returns the same history object at the top level, summed across
+torrents at each tick. The snapshot and event stream contain neither piece maps nor rate histories.
+
+**Previewing a torrent.** The preview endpoint validates metainfo using the same parser as add.
+It requires the usual authentication and request header and does not add a torrent.
+`total_size` is the payload size in bytes and `info_hash` is the hexadecimal wire info hash.
+Each file is `{index, path, size}`, with a metainfo index as a decimal string, an array of
+sanitized path components relative to the download directory, and a byte count. Padding is
+omitted and can leave gaps in the indices. Use these indices when submitting file priorities.
+
+**Choosing files from a magnet.** `POST /api/v1/cmd/add_magnet_for_selection` accepts
+`{uri, savePath, paused}` and an optional `preallocation` override. It returns `{id}` and
+starts metadata discovery with all payload work on hold. The snapshot row's
+`awaiting_file_selection` flag survives reloads and engine restarts. Subscribe to
+`GET /api/v1/events` for snapshots or poll `POST /api/v1/cmd/get_detail` with
+`{id, general: true, parts: {}}` for `detail.has_metadata` and `detail.stats.peers`.
+Once metadata is available, `POST /api/v1/cmd/get_magnet_files` with `{id}` returns the complete
+file table with the same row format as `get_detail` and with padding omitted.
+
+Send `{id, files: [["1", "skip"], ["3", "high"]], paused}` to
+`POST /api/v1/cmd/confirm_file_selection` to apply the initial selection and release the hold
+in one request. Unlisted files use normal priority. An empty `files` list selects all files
+and can be submitted before metadata arrives. Send `{id}` to
+`POST /api/v1/cmd/cancel_file_selection` to remove the held entry and preserve any existing
+files in the destination. Both commands require an active hold. The JSON body limit for
+`confirm_file_selection` and `set_file_priorities` is 24 MiB.
+
+**Adding with a file selection.** Send `Content-Type: application/json` to
+`POST /api/v1/torrents` with the base64-encoded `.torrent` in `metainfo` and the
+upload options in the body.
+
+```json
+{
+  "metainfo": "<standard base64 .torrent>",
+  "savePath": "/data/downloads",
+  "paused": true,
+  "filePriorities": [["1", "skip"], ["3", "high"]]
+}
+```
+
+`paused`, `labels`, `preallocation` and `filePriorities` are optional. The
+request limit for JSON uploads is the base64 size of 32 MiB plus 24 MiB for upload options. The `add_magnet` command body also accepts `filePriorities`.
+Each pair contains a zero-based metainfo file index as a decimal string and
+one of `skip`, `low`, `normal` or `high`. Later pairs for the same index win.
+For magnets, explicit pairs override `so=` at the named indices. An invalid
+index returns an engine error (HTTP 422) if the metainfo is already available.
+For a magnet without cached metadata, the engine reports it after fetching
+the file list.
 
 **Torrent settings.** `set_torrent_limits` changes a direction when `setDownload` or
 `setUpload` is true. The corresponding value uses KiB/s, and null removes that cap.
@@ -83,7 +164,7 @@ to follow the session defaults again.
 configured allowed directory or its canonical form before the server resolves the requested
 path and checks its longest existing prefix for symlink escapes. The daemon reads
 `[web] allowed_dirs` and the desktop reads `remote_access.allowed_dirs` (default:
-`[download_dir]`). A rejected path returns 403. The same validation applies to Transmission
+the download folder chosen in desktop Settings; a web edit of the default folder does not move it). A rejected path returns 403. The same validation applies to Transmission
 RPC save paths. The web UI never lists server directories in v1. The
 folder field is a text input with a datalist of the allowed dirs and recent save paths.
 
@@ -148,8 +229,8 @@ DNS rebinding.
   `sheets.js` move to classes or `element.style`, which CSP allows).
 - **Input.** Command arguments deserialize into typed structs (`deny_unknown_fields`), so a
   bad body is a 400, never a panic. Magnet and `.torrent` parsing is the engine's (already
-  fuzzed targets). Uploads are limited to 32 MiB and command JSON to 1 MiB. Login bodies are
-  limited to 4 KiB and must arrive within 10 seconds. Native batches accept at most 10,000
+  fuzzed targets). Raw metainfo is limited to 32 MiB. Command JSON is limited to 1 MiB,
+  with a 24 MiB limit for file-priority batches. Login bodies are limited to 4 KiB and must arrive within 10 seconds. Native batches accept at most 10,000
   torrent IDs per request and process each distinct ID in order of first appearance.
 - **No server paths are read for the client.** No URL fetch on the client's behalf, no file
   listing, no "add from path".
@@ -186,7 +267,7 @@ In v1 (works in both apps unless noted):
   Seeding Goals…, Move…, Labels…, Copy Magnet Link, Save .torrent (web: download).
 - Detail pane: General, Peers, Trackers, Files (priorities), as on the desktop.
 - Status bar: counts, totals, rates; web: a small "disconnected, retrying" state.
-- Settings (web): download dir, global speed limits, queue sizes, default seeding goals,
+- Settings (web): download dir, global speed limits, queue sizes, default seeding goals, tracker announce policy,
   appearance (System/Light/Dark, stored in `localStorage`), Log out.
 - Phone layout (≤ 640 px wide), see §7.
 
@@ -200,8 +281,9 @@ The desktop backend serves the embedded UI and native API on the desktop engine.
 `remote_access` block in `settings.json` defaults to disabled, port `9092`, username `admin`,
 and loopback IPv4 (`127.0.0.1`). Enabling it requires a password. The file stores a salted
 password verifier and is written with mode `0600` on Unix. An empty `allowed_dirs` list uses
-the current download directory. With `allow_lan` enabled, it listens on `0.0.0.0` using plain
-HTTP and logs a warning. Port `0` requests an OS-assigned port.
+the download folder selected in desktop Settings. Changing the default download folder in the
+web UI preserves that allowed root across restarts. With `allow_lan` enabled, it listens on
+`0.0.0.0` using plain HTTP and logs a warning. Port `0` requests an OS-assigned port.
 
 Tauri `get_remote_access` reports `enabled`, `port`, `allowLan`, `username`, `passwordSet`,
 `allowedDirs`, `running`, `urls`, and `error`. The URLs show the bound port while the server is
@@ -253,7 +335,8 @@ Differences between the design above and what shipped:
 - `get_session_settings` and `set_session_settings` use flat snake_case fields: `download_dir`,
   `speed_limit_down`, `speed_limit_down_enabled`, `speed_limit_up`, `speed_limit_up_enabled`,
   queue sizes with `*_enabled` flags, `seed_ratio_limit`, `seed_ratio_limited`,
-  `idle_seeding_limit`, `idle_seeding_limit_enabled`. Speed limits are in kB/s (1000 bytes per
+  `idle_seeding_limit`, `idle_seeding_limit_enabled`, `announce_to_all_tiers`,
+  `announce_to_all_trackers`. Speed limits are in kB/s (1000 bytes per
   second) and the idle seeding limit is in minutes. `get_session_settings` also returns the
   read-only `allowed_dirs`.
 - The filter bar also has a Labels filter, next to state and name search.
@@ -262,3 +345,40 @@ Differences between the design above and what shipped:
 - Save .torrent is a plain download link to `GET /api/v1/torrents/<id>/torrent`.
 - The event stream sends at most 4 toasts per tick, followed by one "N more notices not shown."
   toast when more were pending.
+
+
+### Torrent network binding data
+
+`get_session_settings` includes `network_interface`. Its values are `"any"`,
+`{"interface":"wg0"}`, or `{"address":"10.8.0.2"}`. The desktop host persists a value
+supplied to `set_session_settings` and applies it on the next engine restart. Desktop IPC
+also includes the field in `engine` in `get_settings` and `set_settings`. Edits merge by
+field, so saving a changed listen port preserves a binding set by the web API. For `ntd`,
+edit `[engine].network_interface` and restart the daemon. The running daemon rejects a
+different value submitted through `set_session_settings`.
+
+The read-only `network_interface_supported` field in `get_session_settings` and desktop
+`get_settings` reports whether the engine host supports strict device pinning. Use it to
+disable or hide Interface and Address mode on Windows and explain that strict binding is
+unavailable there. The engine rejects those modes on unsupported hosts.
+
+The read-only `network_interface_editable` field in `get_session_settings` is true on
+the desktop remote-access host and false on `ntd`. The latter displays the configured
+selection and its live status alongside the config-file instructions.
+
+`POST /api/v1/cmd/get_network_interfaces` with `{}` or the desktop `get_network_interfaces`
+command with no arguments returns a list such as
+`[{"name":"wg0","addresses":["10.8.0.2","fd00::2"]}]`. Names and addresses are sorted,
+with IPv4 addresses first. Interfaces can have an empty address list. The web endpoint
+uses the native API's authentication and request header rules and lists the engine host's
+interfaces. Unsupported platforms return an empty list. Presence in the list does not
+establish that a binding is usable.
+
+The session snapshot, snapshot changes, and engine status publish
+`network_interface_unavailable` while a configured binding is unavailable. The status
+object in snapshots and events also includes `network_binding` for restricted mode.
+It contains `interface` and `address` (either can be null during an outage) and reflects
+the running engine even when the saved setting is pending restart. Torrent networking
+resumes automatically when the binding returns. An outage produces the engine
+alert `"network_interface_unavailable"`. See [Engine API](ENGINE_API.md#torrent-network-binding)
+for supported platforms and DNS behavior.

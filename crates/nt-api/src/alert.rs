@@ -52,6 +52,8 @@ pub enum Alert {
         /// The kind of failure.
         code: CommandErrorCode,
     },
+    /// Network interface unavailable. The engine is waiting for the configured binding.
+    NetworkInterfaceUnavailable,
     /// A session-wide failure, such as the torrent list not being saved.
     SessionError {
         /// The kind of failure.

@@ -195,6 +195,10 @@ enum QueuedJob {
     Disk(DiskJob),
     ReadBlocks(ReadBlocksJob),
     FileCheck(FileCheckJob),
+    Maintenance {
+        bytes: usize,
+        work: Box<dyn FnOnce() + Send>,
+    },
     CreateRead {
         bytes: usize,
         read: Box<dyn FnOnce() + Send>,
@@ -202,10 +206,10 @@ enum QueuedJob {
 }
 
 impl QueuedJob {
-    fn read_bytes(&self) -> usize {
+    fn queued_bytes(&self) -> usize {
         match self {
             Self::ReadBlocks(job) => job.batch.requested_bytes(),
-            Self::CreateRead { bytes, .. } => *bytes,
+            Self::CreateRead { bytes, .. } | Self::Maintenance { bytes, .. } => *bytes,
             Self::Disk(DiskJob::Read { len, .. } | DiskJob::VerifyRead { len, .. }) => {
                 *len as usize
             }
@@ -220,6 +224,7 @@ impl QueuedJob {
         match self {
             Self::Disk(job) => run(job),
             Self::CreateRead { read, .. } => read(),
+            Self::Maintenance { work, .. } => work(),
             Self::FileCheck(FileCheckJob {
                 storage,
                 check,
@@ -297,7 +302,7 @@ impl Drop for ReadPermit {
 /// Default number of disk threads (SSD).
 pub const DEFAULT_DISK_THREADS: usize = 4;
 
-/// Default read queue budget, large enough for the maximum supported metainfo piece.
+/// Default queue byte budget, large enough for the maximum supported metainfo piece.
 pub const DEFAULT_QUEUED_READ_BYTES: usize = 256 * 1024 * 1024;
 
 impl DiskPool {
@@ -307,9 +312,9 @@ impl DiskPool {
         Self::with_read_queue_bytes(threads, queue_cap, DEFAULT_QUEUED_READ_BYTES)
     }
 
-    /// Limits queued read payload bytes in addition to the queue's job count.
+    /// Limits queued read payload and maintenance bytes in addition to the queue's job count.
     /// Jobs exceeding the full budget must be split by the caller. A zero budget
-    /// admits only jobs with no read payload. Workers release bytes on dequeue.
+    /// admits only jobs with no byte charge. Workers release bytes on dequeue.
     #[must_use]
     pub fn with_read_queue_bytes(
         threads: usize,
@@ -392,6 +397,31 @@ impl DiskPool {
             .map_err(|job| DiskQueueFull(job.into_disk_job()))
     }
 
+    /// Maximum byte charge for one queued maintenance job.
+    #[must_use]
+    pub fn maintenance_budget(&self) -> usize {
+        self.read_budget.capacity
+    }
+
+    /// Submit filesystem maintenance, charging the closure and `heap_bytes` of owned
+    /// allocations captured by it to the queue's byte budget. Call from a blocking thread.
+    /// Returns false if the charge exceeds the budget or the pool is unavailable.
+    pub fn submit_maintenance(
+        &self,
+        heap_bytes: usize,
+        work: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let bytes = heap_bytes.saturating_add(size_of_val(&work)).max(1);
+        self.enqueue(
+            QueuedJob::Maintenance {
+                bytes,
+                work: Box::new(work),
+            },
+            true,
+        )
+        .is_ok()
+    }
+
     pub(crate) fn submit_create_read(
         &self,
         bytes: usize,
@@ -411,7 +441,7 @@ impl DiskPool {
         if self.threads.is_empty() {
             return Err(job);
         }
-        let bytes = job.read_bytes();
+        let bytes = job.queued_bytes();
         let read_permit = if bytes == 0 {
             None
         } else {
@@ -551,6 +581,38 @@ mod tests {
         }));
         let worker = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         assert_ne!(worker, std::thread::current().id());
+    }
+
+    #[test]
+    fn maintenance_reserves_bytes_until_dequeued() {
+        const CAPACITY: usize = 1024;
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let disk = DiskPool::with_read_queue_bytes(1, 2, CAPACITY);
+        assert!(!disk.submit_maintenance(CAPACITY + 1, || {}));
+
+        let (release, gate) = mpsc::channel::<()>();
+        let (started, worker) = mpsc::channel();
+        assert!(disk.submit_maintenance(0, move || {
+            started.send(()).unwrap();
+            let _ = gate.recv_timeout(TIMEOUT);
+        }));
+        worker.recv_timeout(TIMEOUT).unwrap();
+        assert!(disk.submit_maintenance(CAPACITY, || {}));
+        assert_eq!(disk.queued(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let read = DiskJob::Read {
+            storage: make(dir.path()),
+            piece: PieceIndex(0),
+            offset: 0,
+            len: 1,
+            on_done: Box::new(|_| {}),
+        };
+        assert!(disk.try_submit(read).is_err());
+
+        release.send(()).unwrap();
+        let (done, result) = mpsc::channel();
+        assert!(disk.submit_create_read(CAPACITY, move || done.send(()).unwrap()));
+        result.recv_timeout(TIMEOUT).unwrap();
     }
 
     #[test]

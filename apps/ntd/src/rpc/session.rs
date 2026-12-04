@@ -1,48 +1,71 @@
 //! `session-get`, `session-set` and `session-stats`.
 
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 
-use nt_engine::{Encryption, Utp};
+use nt_engine::Encryption;
 use ntweb::SessionSettings;
 use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot, watch};
 
-use super::arguments::{invalid, opt_bool, opt_f64, opt_u64};
-use super::{Context, RPC_VERSION, RPC_VERSION_MINIMUM, version_string};
+use super::arguments::{opt_bool, opt_f64, opt_str, opt_u64};
+use super::{Context, RPC_VERSION, RPC_VERSION_MINIMUM, disk_space, version_string};
 use crate::state;
 
 /// `session-get`. An optional `fields` array limits the keys, as in Transmission 4.
-#[must_use]
-pub fn get(ctx: &Context, arguments: &Value) -> Value {
+///
+/// # Errors
+/// The engine has stopped.
+pub async fn get(ctx: &Context, arguments: &Map<String, Value>) -> Result<Value, String> {
+    let fields = arguments.get("fields").and_then(Value::as_array);
+    values(ctx, |key| {
+        fields.is_none_or(|fields| fields.iter().any(|field| field.as_str() == Some(key)))
+    })
+    .await
+}
+
+async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value, String> {
     let live = ctx.live();
     let settings = &ctx.engine_settings;
-    let peer_port = ctx
+    let download_dir = live
+        .download_dir
+        .as_ref()
+        .unwrap_or(&ctx.default_download_dir);
+    let mut download_dir_free_space = json!(-1);
+    if includes("download-dir-free-space")
+        && let Ok(space) = disk_space::query(ctx, download_dir.clone()).await
+    {
+        download_dir_free_space = json!(space.available);
+    }
+    let network = ctx
         .engine
-        .status()
-        .listen_port
-        .unwrap_or(settings.listen_port);
+        .session_network_status()
+        .await
+        .map_err(|error| error.message)?;
+    let (snapshot, status) = ctx.engine.snapshot_with_status();
     let encryption = match settings.encryption {
         Encryption::Required => "required",
         Encryption::Enabled => "preferred",
         Encryption::Disabled => "tolerated",
     };
+    // Remote GUI uses typed lookups for these disabled features. Zero and empty
+    // values represent the absence of alternate rates, a schedule and a staging directory.
     let mut all = json!({
-        "alt-speed-down": 50,
+        "alt-speed-down": 0,
         "alt-speed-enabled": false,
-        "alt-speed-time-begin": 540,
-        "alt-speed-time-day": 127,
+        "alt-speed-time-begin": 0,
+        "alt-speed-time-day": 0,
         "alt-speed-time-enabled": false,
-        "alt-speed-time-end": 1020,
-        "alt-speed-up": 50,
-        "blocklist-enabled": false,
-        "blocklist-size": 0,
-        "blocklist-url": "",
-        "cache-size-mb": 4,
+        "alt-speed-time-end": 0,
+        "alt-speed-up": 0,
+        "blocklist-enabled": settings.ip_filter_path.is_some(),
+        "blocklist-size": network.blocked_ip_ranges,
+        "cache-size-mb": snapshot.session.memory.store_limit_bytes / (1024 * 1024),
         "config-dir": ctx.state_dir.to_string_lossy(),
-        "default-trackers": "",
-        "dht-enabled": settings.enable_dht,
-        "download-dir": ctx.download_dir().to_string_lossy(),
-        "download-dir-free-space": -1,
+        "dht-enabled": network.dht_enabled,
+        "download-dir": download_dir.to_string_lossy(),
+        "download-dir-free-space": download_dir_free_space,
         "download-queue-enabled": live.download_queue_enabled,
         "download-queue-size": live.download_queue_size,
         "encryption": encryption,
@@ -50,25 +73,19 @@ pub fn get(ctx: &Context, arguments: &Value) -> Value {
         "idle-seeding-limit-enabled": live.idle_seeding_limit_enabled,
         "incomplete-dir": "",
         "incomplete-dir-enabled": false,
-        "lpd-enabled": settings.enable_lsd,
-        "peer-limit-global": 200,
-        "peer-limit-per-torrent": settings.max_peers_per_torrent,
-        "peer-port": peer_port,
-        "peer-port-random-on-start": false,
+        "lpd-enabled": network.lsd_enabled,
+        "peer-limit-global": network.peer_limit_global,
+        "peer-limit-per-torrent": network.peer_limit_per_torrent,
+        "peer-port": status.listen_port.unwrap_or_default(),
+        "peer-port-random-on-start": status.listen_port.is_some() && settings.listen_port == 0,
         "pex-enabled": settings.enable_pex,
-        "port-forwarding-enabled": settings.enable_portmap,
+        "port-forwarding-enabled": network.port_forwarding_enabled,
         "queue-stalled-enabled": false,
-        "queue-stalled-minutes": 30,
+        "queue-stalled-minutes": 0,
         "rename-partial-files": false,
         "rpc-version": RPC_VERSION,
         "rpc-version-minimum": RPC_VERSION_MINIMUM,
         "rpc-version-semver": "5.3.0",
-        "script-torrent-added-enabled": false,
-        "script-torrent-added-filename": "",
-        "script-torrent-done-enabled": false,
-        "script-torrent-done-filename": "",
-        "script-torrent-done-seeding-enabled": false,
-        "script-torrent-done-seeding-filename": "",
         "seed-queue-enabled": live.seed_queue_enabled,
         "seed-queue-size": live.seed_queue_size,
         "seedRatioLimit": live.seed_ratio_limit,
@@ -78,7 +95,6 @@ pub fn get(ctx: &Context, arguments: &Value) -> Value {
         "speed-limit-up": live.speed_limit_up,
         "speed-limit-up-enabled": live.speed_limit_up_enabled,
         "start-added-torrents": true,
-        "trash-original-torrent-files": false,
         "units": {
             "memory-bytes": 1024,
             "memory-units": ["B", "KiB", "MiB", "GiB", "TiB"],
@@ -87,16 +103,13 @@ pub fn get(ctx: &Context, arguments: &Value) -> Value {
             "speed-bytes": 1000,
             "speed-units": ["B/s", "kB/s", "MB/s", "GB/s", "TB/s"],
         },
-        "utp-enabled": settings.utp != Utp::Disabled,
+        "utp-enabled": network.utp_enabled,
         "version": version_string(),
     });
-    if let (Some(fields), Some(map)) = (
-        arguments.get("fields").and_then(Value::as_array),
-        all.as_object_mut(),
-    ) {
-        map.retain(|key, _| fields.iter().any(|f| f.as_str() == Some(key)));
+    if let Some(map) = all.as_object_mut() {
+        map.retain(|key, _| includes(key));
     }
-    all
+    Ok(all)
 }
 
 /// `session-stats`.
@@ -128,56 +141,155 @@ fn opt_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>, String> 
 }
 
 /// `session-set`: the download directory, speed limits, queue sizes and seeding limits.
-/// Other keys are ignored. The change is applied to the engine and then saved to `ntd.json`.
+/// Supported changes are applied to the engine and then saved to `ntd.json`.
 ///
 /// # Errors
-/// An argument of the wrong type, a disallowed or uncreatable `download-dir`, the engine
-/// rejecting the limits, or `ntd.json` not being writable (the change is then in effect but
-/// will not survive a restart).
-pub async fn set(ctx: &Arc<Context>, arguments: &Value) -> Result<Value, String> {
-    let empty = Map::new();
-    let args = arguments.as_object().unwrap_or(&empty);
-
-    // Validate everything before changing anything.
-    let download_dir = match args.get("download-dir") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(PathBuf::from(s)),
-        Some(_) => return Err(invalid("download-dir")),
-    };
-    let mut update = SessionSettings {
-        download_dir,
-        speed_limit_down: opt_u64(args, "speed-limit-down")?,
-        speed_limit_down_enabled: opt_bool(args, "speed-limit-down-enabled")?,
-        speed_limit_up: opt_u64(args, "speed-limit-up")?,
-        speed_limit_up_enabled: opt_bool(args, "speed-limit-up-enabled")?,
-        download_queue_size: opt_u32(args, "download-queue-size")?,
-        download_queue_enabled: opt_bool(args, "download-queue-enabled")?,
-        seed_queue_size: opt_u32(args, "seed-queue-size")?,
-        seed_queue_enabled: opt_bool(args, "seed-queue-enabled")?,
-        seed_ratio_limit: opt_f64(args, "seedRatioLimit")?,
-        seed_ratio_limited: opt_bool(args, "seedRatioLimited")?,
-        idle_seeding_limit: opt_u64(args, "idle-seeding-limit")?,
-        idle_seeding_limit_enabled: opt_bool(args, "idle-seeding-limit-enabled")?,
-        allowed_dirs: None,
-    };
-    if let Some(dir) = update.download_dir.take() {
-        update.download_dir = Some(ctx.checked_save_path(dir, "download-dir").await?.path);
+/// Changes to read-only values and unknown keys are reported after applying supported
+/// changes. Clients can echo the original read-only values on a preferences save.
+/// Invalid values, a disallowed directory, or engine and persistence failures also return an error.
+pub async fn set(ctx: &Arc<Context>, args: &Map<String, Value>) -> Result<Value, String> {
+    let mut update = SessionSettings::default();
+    let mut unsupported = Vec::new();
+    let mut has_update = false;
+    for (key, value) in args {
+        let key = key.as_str();
+        match key {
+            "download-dir" => update.download_dir = opt_str(args, key)?.map(PathBuf::from),
+            "speed-limit-down" => update.speed_limit_down = opt_u64(args, key)?,
+            "speed-limit-down-enabled" => update.speed_limit_down_enabled = opt_bool(args, key)?,
+            "speed-limit-up" => update.speed_limit_up = opt_u64(args, key)?,
+            "speed-limit-up-enabled" => update.speed_limit_up_enabled = opt_bool(args, key)?,
+            "download-queue-size" => update.download_queue_size = opt_u32(args, key)?,
+            "download-queue-enabled" => update.download_queue_enabled = opt_bool(args, key)?,
+            "seed-queue-size" => update.seed_queue_size = opt_u32(args, key)?,
+            "seed-queue-enabled" => update.seed_queue_enabled = opt_bool(args, key)?,
+            "seedRatioLimit" => update.seed_ratio_limit = opt_f64(args, key)?,
+            "seedRatioLimited" => update.seed_ratio_limited = opt_bool(args, key)?,
+            "idle-seeding-limit" => update.idle_seeding_limit = opt_u64(args, key)?,
+            "idle-seeding-limit-enabled" => {
+                update.idle_seeding_limit_enabled = opt_bool(args, key)?
+            }
+            _ => {
+                unsupported.push(key);
+                continue;
+            }
+        }
+        has_update |= !value.is_null();
     }
-    apply(ctx, update).await?;
-    Ok(json!({}))
+
+    if !unsupported.is_empty() {
+        let current = values(ctx, |key| unsupported.contains(&key)).await?;
+        retain_unsupported(&mut unsupported, args, &current);
+    }
+
+    let applied = if has_update {
+        async {
+            if let Some(dir) = update.download_dir.take() {
+                update.download_dir = Some(ctx.checked_save_path(dir, "download-dir").await?.path);
+            }
+            apply(ctx, update).await
+        }
+        .await
+    } else {
+        Ok(())
+    };
+    if unsupported.is_empty() {
+        applied?;
+        return Ok(json!({}));
+    }
+    unsupported.sort_unstable();
+    let unsupported = format!("unsupported arguments: {}", unsupported.join(", "));
+    Err(match applied {
+        Ok(()) => unsupported,
+        Err(error) => format!("{error} ({unsupported})"),
+    })
+}
+
+fn retain_unsupported(keys: &mut Vec<&str>, submitted: &Map<String, Value>, current: &Value) {
+    // Remote GUI's minute control displays 1 when the disabled timer reports 0.
+    let unchanged_disabled_timer = current["queue-stalled-minutes"] == 0
+        && submitted
+            .get("queue-stalled-enabled")
+            .and_then(Value::as_bool)
+            == Some(false)
+        && submitted
+            .get("queue-stalled-minutes")
+            .and_then(Value::as_u64)
+            == Some(1);
+    keys.retain(|&key| {
+        current.get(key) != submitted.get(key)
+            && !(key == "queue-stalled-minutes" && unchanged_disabled_timer)
+    });
 }
 
 /// Applies settings from either transport after the supplied directory has been checked.
 pub(crate) async fn apply(ctx: &Arc<Context>, update: SessionSettings) -> Result<(), String> {
-    // Acquire before spawning so only one update can survive a disconnect at a time.
-    let guard = Arc::clone(&ctx.set_lock).lock_owned().await;
-    let ctx = Arc::clone(ctx);
-    tokio::spawn(async move {
-        let _guard = guard;
-        apply_update(&ctx, update).await
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let context = Arc::clone(ctx);
+    ctx.settings_writes()
+        .run(async move { apply_update(&context, update).await })
+        .await
+}
+
+const SETTINGS_WRITES_CLOSED: &str = "live settings writes are closed for shutdown";
+
+struct SettingsWrite {
+    update: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
+    reply: oneshot::Sender<Result<(), String>>,
+}
+
+/// Serializes updates and keeps admitted updates alive through an HTTP disconnect.
+pub(super) struct SettingsWrites {
+    tx: mpsc::Sender<SettingsWrite>,
+    shutdown: watch::Sender<bool>,
+}
+
+impl SettingsWrites {
+    pub(super) fn start() -> Self {
+        // One waiting update, bounded by the HTTP request body limit. Further requests
+        // wait on their connection and can be cancelled before admission.
+        let (tx, mut rx) = mpsc::channel::<SettingsWrite>(1);
+        let (shutdown, mut stop) = watch::channel(false);
+        tokio::spawn(async move {
+            while let Some(write) = tokio::select! {
+                biased;
+                _ = stop.changed(), if !rx.is_closed() => {
+                    rx.close();
+                    rx.recv().await
+                }
+                write = rx.recv() => write,
+            } {
+                let _ = write.reply.send(write.update.await);
+            }
+            // Keep the receiver until all writes have completed so drain can await its drop.
+            drop(stop);
+        });
+        Self { tx, shutdown }
+    }
+
+    async fn run(
+        &self,
+        update: impl Future<Output = Result<(), String>> + Send + 'static,
+    ) -> Result<(), String> {
+        if *self.shutdown.borrow() {
+            return Err(SETTINGS_WRITES_CLOSED.into());
+        }
+        let (reply, result) = oneshot::channel();
+        self.tx
+            .send(SettingsWrite {
+                update: Box::pin(update),
+                reply,
+            })
+            .await
+            .map_err(|_| SETTINGS_WRITES_CLOSED.to_owned())?;
+        result
+            .await
+            .map_err(|_| SETTINGS_WRITES_CLOSED.to_owned())?
+    }
+
+    pub(super) async fn drain(&self) {
+        self.shutdown.send_replace(true);
+        self.shutdown.closed().await;
+    }
 }
 
 async fn apply_update(ctx: &Context, update: SessionSettings) -> Result<(), String> {
@@ -211,6 +323,10 @@ async fn apply_update(ctx: &Context, update: SessionSettings) -> Result<(), Stri
         idle_seeding_limit,
         idle_seeding_limit_enabled,
     }
+    next.announce_to_all_tiers = update.announce_to_all_tiers.or(next.announce_to_all_tiers);
+    next.announce_to_all_trackers = update
+        .announce_to_all_trackers
+        .or(next.announce_to_all_trackers);
 
     if let Err(e) = state::apply(&ctx.engine, &next, &ctx.engine_settings).await {
         // `apply` is two engine commands; if the second failed the first is already in
@@ -234,11 +350,94 @@ async fn apply_update(ctx: &Context, update: SessionSettings) -> Result<(), Stri
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use serde_json::json;
 
+    use super::{SETTINGS_WRITES_CLOSED, SettingsWrites, retain_unsupported, state};
     use crate::rpc::version_string;
     use crate::state::LiveSettings;
-    use crate::testutil::TestDaemon;
+    use crate::testutil::{TestDaemon, offline_settings};
+
+    #[tokio::test]
+    async fn shutdown_closes_admission_and_drains_cancelled_requests_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = state::path(dir.path());
+        let destination = path.clone();
+        let settings = LiveSettings {
+            download_queue_size: 42,
+            ..LiveSettings::default()
+        };
+        let writes = Arc::new(SettingsWrites::start());
+        let (writing, started) = tokio::sync::oneshot::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let request = tokio::spawn({
+            let writes = Arc::clone(&writes);
+            async move {
+                writes
+                    .run(async move {
+                        tokio::task::spawn_blocking(move || {
+                            writing.send(()).unwrap();
+                            if gate.recv().is_ok() {
+                                state::save(&destination, &settings).unwrap();
+                            }
+                        })
+                        .await
+                        .unwrap();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+        started.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+
+        let expected = LiveSettings {
+            download_queue_size: 43,
+            ..LiveSettings::default()
+        };
+        {
+            let path = path.clone();
+            let next = expected.clone();
+            let queued = writes.run(async move {
+                tokio::task::spawn_blocking(move || {
+                    assert_eq!(state::load(&path).unwrap().unwrap().download_queue_size, 42);
+                    state::save(&path, &next).unwrap();
+                })
+                .await
+                .unwrap();
+                Ok(())
+            });
+            tokio::pin!(queued);
+            tokio::select! {
+                biased;
+                _ = &mut queued => panic!("queued write ran ahead of the active write"),
+                () = std::future::ready(()) => {}
+            }
+            // Drop this request after polling it into the single waiting slot.
+        }
+
+        let drain = writes.drain();
+        tokio::pin!(drain);
+        tokio::select! {
+            biased;
+            () = &mut drain => panic!("drain returned with a settings save still running"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(!path.exists());
+        tokio::select! {
+            biased;
+            result = writes.run(async { panic!("admission reopened during shutdown") }) => {
+                assert_eq!(result.unwrap_err(), SETTINGS_WRITES_CLOSED);
+            }
+            () = std::future::ready(()) => panic!("new request waited on the active write"),
+        }
+        release.send(()).unwrap();
+        drain.await;
+        assert_eq!(state::load(&path).unwrap(), Some(expected));
+        assert!(writes.run(async { Ok(()) }).await.is_err());
+    }
 
     #[test]
     fn version_string_has_the_shape_sonarr_parses() {
@@ -247,6 +446,39 @@ mod tests {
             v,
             format!("4.0.6 (nertorrent {})", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn read_only_echoes_are_accepted_but_changes_and_unknown_keys_are_reported() {
+        let current = json!({"cache-size-mb": 64, "peer-port": 51413, "alt-speed-enabled": false});
+        let submitted = json!({
+            "cache-size-mb": 64, "peer-port": 51413, "alt-speed-enabled": 0, "unknown": null
+        });
+        let submitted = submitted.as_object().unwrap();
+        let mut keys = vec!["cache-size-mb", "peer-port", "alt-speed-enabled", "unknown"];
+        retain_unsupported(&mut keys, submitted, &current);
+        assert_eq!(keys, ["alt-speed-enabled", "unknown"]);
+    }
+
+    #[test]
+    fn remote_gui_can_echo_the_minimum_of_its_disabled_stall_timer_control() {
+        let current = json!({"queue-stalled-enabled": false, "queue-stalled-minutes": 0});
+        for (enabled, minutes, expected) in [
+            (false, 0, vec![]),
+            (false, 1, vec![]),
+            (false, 2, vec!["queue-stalled-minutes"]),
+            (
+                true,
+                1,
+                vec!["queue-stalled-enabled", "queue-stalled-minutes"],
+            ),
+        ] {
+            let submitted =
+                json!({"queue-stalled-enabled": enabled, "queue-stalled-minutes": minutes});
+            let mut keys = vec!["queue-stalled-enabled", "queue-stalled-minutes"];
+            retain_unsupported(&mut keys, submitted.as_object().unwrap(), &current);
+            assert_eq!(keys, expected, "{submitted}");
+        }
     }
 
     #[tokio::test]
@@ -277,13 +509,44 @@ mod tests {
         assert_eq!(a["utp-enabled"], true);
         assert_eq!(a["start-added-torrents"], true);
         assert_eq!(a["alt-speed-enabled"], false);
+        assert_eq!(a["alt-speed-down"], 0);
+        assert_eq!(a["alt-speed-time-day"], 0);
+        assert_eq!(a["queue-stalled-enabled"], false);
+        assert_eq!(a["queue-stalled-minutes"], 0);
+        assert_eq!(a["incomplete-dir-enabled"], false);
+        assert_eq!(a["incomplete-dir"], "");
         assert_eq!(a["units"]["speed-bytes"], 1000);
+        let engine = &d.context().engine;
+        let network = engine.session_network_status().await.unwrap();
+        assert_eq!(a["peer-limit-global"], network.peer_limit_global);
+        assert_eq!(a["peer-limit-per-torrent"], network.peer_limit_per_torrent);
+        assert_eq!(
+            a["cache-size-mb"],
+            engine.snapshot().session.memory.store_limit_bytes / (1024 * 1024)
+        );
+        assert_eq!(a["blocklist-enabled"], false);
+        assert_eq!(a["blocklist-size"], 0);
+        assert_eq!(a["port-forwarding-enabled"], false);
+        for key in [
+            "announce_to_all_tiers",
+            "announce_to_all_trackers",
+            "blocklist-url",
+            "default-trackers",
+            "script-torrent-done-enabled",
+            "trash-original-torrent-files",
+        ] {
+            assert!(!a.as_object().unwrap().contains_key(key), "{key}");
+        }
         // A real engine on port 0 reports the port it bound.
         assert!(a["peer-port"].as_u64().is_some_and(|p| p > 0));
+        assert_eq!(a["peer-port-random-on-start"], true);
 
         let r = d
             .rpc()
-            .handle(json!({"method": "session-get", "arguments": {"fields": ["version", "rpc-version"]}}))
+            .handle(json!({"method": "session-get", "arguments": {"fields": [
+                "version", "rpc-version", "default-trackers",
+                "announce_to_all_tiers", "announce_to_all_trackers"
+            ]}}))
             .await;
         assert_eq!(r["arguments"].as_object().unwrap().len(), 2);
         d.stop().await;
@@ -306,33 +569,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_blocklist_stays_enabled_with_no_valid_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ipfilter.dat");
+        std::fs::write(&path, "# no ranges\ninvalid range\n").unwrap();
+        let d = TestDaemon::start_with_settings(
+            dir,
+            nt_engine::EngineSettings {
+                ip_filter_path: Some(path),
+                ..offline_settings()
+            },
+        );
+        let reply = d
+            .rpc()
+            .handle(json!({"method": "session-get", "arguments": {
+                "fields": ["blocklist-enabled", "blocklist-size"]
+            }}))
+            .await;
+        assert_eq!(reply["result"], "success", "{reply}");
+        assert_eq!(
+            reply["arguments"],
+            json!({"blocklist-enabled": true, "blocklist-size": 0})
+        );
+        d.stop().await;
+    }
+
+    #[tokio::test]
     async fn session_set_applies_saves_and_reads_back() {
         let d = TestDaemon::start();
         let rpc = d.rpc();
         let new_dir = d.download_dir().join("elsewhere");
+        let expected = json!({
+            "download-dir": new_dir.to_string_lossy(),
+            "speed-limit-down": 250,
+            "speed-limit-down-enabled": true,
+            "speed-limit-up": 125,
+            "speed-limit-up-enabled": true,
+            "download-queue-size": 4,
+            "download-queue-enabled": false,
+            "seed-queue-size": 9,
+            "seed-queue-enabled": false,
+            "seedRatioLimit": 1.5,
+            "seedRatioLimited": true,
+            "idle-seeding-limit": 10,
+            "idle-seeding-limit-enabled": true,
+        });
+        let mut arguments = expected.clone();
+        arguments["seed-queue-size"] = json!(9.0);
         let r = rpc
-            .handle(json!({"method": "session-set", "arguments": {
-                "download-dir": new_dir.to_string_lossy(),
-                "speed-limit-down": 250,
-                "speed-limit-down-enabled": true,
-                "seed-queue-size": 9.0,
-                "seedRatioLimit": 1.5,
-                "seedRatioLimited": true,
-                "idle-seeding-limit": 10,
-                "idle-seeding-limit-enabled": true,
-                "unknown-key": "ignored",
-            }}))
+            .handle(json!({"method": "session-set", "arguments": arguments}))
             .await;
         assert_eq!(r["result"], "success", "{r}");
         assert!(new_dir.is_dir(), "download-dir is created");
 
-        let a = rpc.handle(json!({"method": "session-get"})).await["arguments"].clone();
-        assert_eq!(a["download-dir"], new_dir.to_string_lossy().as_ref());
-        assert_eq!(a["speed-limit-down"], 250);
-        assert_eq!(a["speed-limit-down-enabled"], true);
-        assert_eq!(a["seed-queue-size"], 9);
-        assert_eq!(a["seedRatioLimit"], 1.5);
-        assert_eq!(a["idle-seeding-limit"], 10);
+        let fields: Vec<_> = expected.as_object().unwrap().keys().collect();
+        let r = rpc
+            .handle(json!({"method": "session-get", "arguments": {"fields": fields}}))
+            .await;
+        assert_eq!(r["result"], "success", "{r}");
+        assert_eq!(r["arguments"], expected);
 
         // Persisted for the next start.
         let saved = crate::state::load(&crate::state::path(&d.state_dir()))
@@ -342,6 +637,97 @@ mod tests {
         assert_eq!(saved.download_dir, Some(new_dir));
         assert_eq!(saved, d.context().live());
         assert_ne!(saved, LiveSettings::default());
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_set_reports_unsupported_keys_and_applies_supported_edits() {
+        let d = TestDaemon::start();
+        let rpc = d.rpc();
+        let before = rpc.handle(json!({"method": "session-get"})).await;
+        let global_peers = before["arguments"]["peer-limit-global"].as_u64().unwrap();
+        let cache = before["arguments"]["cache-size-mb"].as_u64().unwrap();
+        let r = rpc
+            .handle(json!({"method": "session-set", "arguments": {
+                "peer-limit-global": global_peers + 1, "alt-speed-up": 20,
+                "script-torrent-done-enabled": true,
+                "announce_to_all_tiers": false, "announce_to_all_trackers": true,
+            }}))
+            .await;
+        assert_eq!(
+            r["result"],
+            concat!(
+                "unsupported arguments: alt-speed-up, announce_to_all_tiers, ",
+                "announce_to_all_trackers, peer-limit-global, script-torrent-done-enabled"
+            )
+        );
+        assert!(!d.context().state_file().exists());
+
+        let r = rpc
+            .handle(json!({"method": "session-set", "arguments": {
+                "speed-limit-up": 125, "cache-size-mb": cache + 1,
+            }}))
+            .await;
+        assert_eq!(r["result"], "unsupported arguments: cache-size-mb");
+        let r = rpc.handle(json!({"method": "session-get"})).await;
+        assert_eq!(r["arguments"]["speed-limit-up"], 125);
+        assert_eq!(r["arguments"]["alt-speed-up"], 0);
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn remote_gui_can_save_a_speed_limit_with_read_only_preferences() {
+        let d = TestDaemon::start();
+        let rpc = d.rpc();
+        let fields = [
+            "encryption",
+            "port-forwarding-enabled",
+            "peer-limit-global",
+            "peer-port",
+            "pex-enabled",
+            "peer-port-random-on-start",
+            "dht-enabled",
+            "blocklist-enabled",
+            "alt-speed-enabled",
+            "alt-speed-down",
+            "alt-speed-up",
+            "alt-speed-time-enabled",
+            "incomplete-dir-enabled",
+            "rename-partial-files",
+            "lpd-enabled",
+            "cache-size-mb",
+            "utp-enabled",
+            "queue-stalled-enabled",
+            "queue-stalled-minutes",
+        ];
+        let initial = rpc
+            .handle(json!({"method": "session-get", "arguments": {"fields": fields}}))
+            .await;
+        assert_eq!(initial["result"], "success", "{initial}");
+        assert_eq!(
+            initial["arguments"].as_object().unwrap().len(),
+            fields.len()
+        );
+
+        let mut args = initial["arguments"].clone();
+        args["queue-stalled-minutes"] = json!(1);
+        let echo = rpc
+            .handle(json!({"method": "session-set", "arguments": args}))
+            .await;
+        assert_eq!(echo["result"], "success", "{echo}");
+        assert!(!d.context().state_file().exists());
+
+        args["speed-limit-down"] = json!(240);
+        args["speed-limit-down-enabled"] = json!(true);
+        let saved = rpc
+            .handle(json!({"method": "session-set", "arguments": args}))
+            .await;
+        assert_eq!(saved["result"], "success", "{saved}");
+        let current = rpc.handle(json!({"method": "session-get"})).await;
+        args["queue-stalled-minutes"] = json!(0);
+        for key in args.as_object().unwrap().keys() {
+            assert_eq!(current["arguments"][key], args[key], "{key}");
+        }
         d.stop().await;
     }
 

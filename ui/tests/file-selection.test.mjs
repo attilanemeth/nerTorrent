@@ -1,0 +1,73 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { fileSelection } from '../file-selection.js';
+
+const files = [
+  { index: '0', path: ['Pack', 'a.iso'], size: 10 },
+  { index: '2', path: ['Pack', 'Extras', 'b.iso'], size: 20 },
+  { index: '3', path: ['Pack', 'Extras', 'c.txt'], size: 30 },
+];
+
+test('preserves metainfo indices and collapses directories independently of selection', () => {
+  const tree = fileSelection(files);
+  const [pack] = tree.roots;
+  const [a, extras] = pack.children;
+  assert.equal(pack.size, 60);
+  assert.equal(extras.size, 50);
+  assert.deepEqual(tree.visible(new Set([pack])), [pack, a, extras]);
+  assert.deepEqual(tree.visible(new Set([pack, extras])).map((node) => node.index), [undefined, '0', undefined, '2', '3']);
+});
+
+test('folder checkboxes aggregate descendants and setting a folder priority applies to all of them', () => {
+  const tree = fileSelection(files);
+  const [pack] = tree.roots;
+  const [, extras] = pack.children;
+  tree.setPriority(extras.children[0], 'high');
+  tree.setChecked(extras.children[1], false);
+  assert.deepEqual(tree.state(pack), { count: 3, checked: 'mixed', priority: 'mixed' });
+  assert.deepEqual(tree.payload(), [['2', 'high'], ['3', 'skip']]);
+  tree.setChecked(extras, false);
+  assert.deepEqual(tree.state(extras), { count: 2, checked: false, priority: 'skip' });
+  tree.setChecked(extras, true);
+  assert.deepEqual(tree.state(extras), { count: 2, checked: true, priority: 'mixed' });
+  assert.deepEqual(tree.payload(), [['2', 'high']]);
+  tree.setChecked(extras.children[1], false);
+  tree.setPriority(extras, 'low');
+  assert.deepEqual(tree.state(extras), { count: 2, checked: true, priority: 'low' });
+  assert.deepEqual(tree.payload(), [['2', 'low'], ['3', 'low']]);
+});
+
+test('case-insensitive substring filtering expands only matching paths and preserves hidden selection', () => {
+  const tree = fileSelection(files);
+  const [pack] = tree.roots;
+  const [, extras] = pack.children;
+  const [b, c] = extras.children;
+  assert.deepEqual(tree.visible(new Set(), 'XTRAS/B'), [pack, extras, b]);
+  assert.deepEqual(tree.visible(new Set(), 'xtras', new Set([extras])), [pack, extras]);
+  assert.deepEqual(tree.visible(new Set(), 'xtras'), [pack, extras, b, c]);
+  assert.deepEqual(tree.visible(new Set(), 'missing'), []);
+  tree.setChecked(extras, false);
+  assert.deepEqual(tree.summary, { selected: 1, count: 3, size: 10, total: 60 });
+});
+
+test('Add requires a file selection, including for zero-byte content', () => {
+  const tree = fileSelection([...files, { index: '7', path: ['empty'], size: 0 }]);
+  tree.setAll(false);
+  assert.equal(tree.canAdd, false);
+  assert.deepEqual(tree.payload(), [['0', 'skip'], ['2', 'skip'], ['3', 'skip'], ['7', 'skip']]);
+  tree.setChecked(tree.roots[1], true);
+  assert.equal(tree.canAdd, true);
+  assert.deepEqual(tree.summary, { selected: 1, count: 4, size: 0, total: 60 });
+  tree.setAll(true);
+  assert.deepEqual(tree.payload(), []);
+  assert.equal(fileSelection([]).canAdd, false);
+});
+
+test('a confirmation sends priorities relative to normal', () => {
+  const tree = fileSelection([
+    { ...files[0], priority: 'skip' }, { ...files[1], priority: 'high' }, files[2],
+  ]);
+  assert.deepEqual(tree.payload(), [['0', 'skip'], ['2', 'high']]);
+  tree.setAll(true);
+  assert.deepEqual(tree.payload(), [['2', 'high']]);
+});

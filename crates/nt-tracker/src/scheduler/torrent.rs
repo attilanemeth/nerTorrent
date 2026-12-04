@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,17 +6,17 @@ use nt_core::{Id20, SwarmKind};
 use rand::{RngExt, SeedableRng, rngs::SmallRng, seq::SliceRandom};
 use url::Url;
 
-use crate::policy::is_bare_announce;
 use crate::{AnnounceResponse, Event, TrackerError, http};
 
 use super::queue::Queued;
-use super::{SchedulerConfig, ScrapeCounts, ScrapeError, ScrapeSample, Transport};
+use super::{AnnouncePolicy, SchedulerConfig, ScrapeCounts, ScrapeError, ScrapeSample, Transport};
 
 const BACKOFF_CAP_MS: u64 = 3_600_000;
 
 #[derive(Clone, Debug)]
 pub(super) struct Tracker {
     pub tier: usize,
+    pub source_index: usize,
     previous_in_tier: Option<usize>,
     next_in_tier: Option<usize>,
     pub url: Arc<Url>,
@@ -32,7 +32,7 @@ pub(super) struct Tracker {
     // A started announce succeeded in the current tracker session.
     pub registered: bool,
     completed_sent: bool,
-    failures: u32,
+    pub failures: u32,
     min_interval: Duration,
     // Minimum-interval gate and requested schedule, respectively. An overflowing
     // instant is represented by None.
@@ -53,17 +53,16 @@ pub(super) struct Flight {
     pub event: Option<Event>,
     // Expiring a stop window disarms a late started response while retaining its slot.
     pub register_on_success: bool,
+    // A policy change can move this tracker to standby while the request runs.
+    pub selection_invalidated: bool,
 }
 
 impl Tracker {
     fn new(mut url: Url, tier: usize, now: Instant, min_interval: Duration) -> Option<Self> {
         url.set_fragment(None);
         let url = Arc::new(url);
-        let host: Arc<str> = url
-            .host_str()?
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-            .into();
+        let url_host = url.host_str()?;
+        let host: Arc<str> = url_host.trim_end_matches('.').to_ascii_lowercase().into();
         let (transport, scrape_url) = match url.scheme() {
             "http" | "https" => (
                 Transport::Http,
@@ -71,13 +70,33 @@ impl Tracker {
             ),
             "udp" => {
                 let port = url.port()?;
-                let endpoint = Url::parse(&format!("udp://{host}:{port}/")).ok()?;
+                let last_label = host
+                    .rsplit_once('.')
+                    .map_or(host.as_ref(), |(_, label)| label);
+                let numeric_label = match last_label.strip_prefix("0x") {
+                    Some(hex) => {
+                        !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }
+                    None => {
+                        !last_label.is_empty()
+                            && last_label.bytes().all(|byte| byte.is_ascii_digit())
+                    }
+                };
+                // System resolvers may treat a numeric name without its root dot
+                // as an IPv4 address, including legacy short and hex forms.
+                let endpoint_host = if url_host.ends_with('.') && numeric_label {
+                    url_host
+                } else {
+                    &host
+                };
+                let endpoint = Url::parse(&format!("udp://{endpoint_host}:{port}/")).ok()?;
                 (Transport::Udp, Some(Arc::new(endpoint)))
             }
             _ => return None,
         };
         Some(Self {
             tier,
+            source_index: 0,
             previous_in_tier: None,
             next_in_tier: None,
             url,
@@ -166,9 +185,18 @@ impl Tracker {
             token,
             event,
             register_on_success: event == Some(Event::Started),
+            selection_invalidated: false,
         };
         self.flight = Some(flight);
         flight
+    }
+
+    pub fn cancel_unstarted(&mut self, flight: Flight, now: Instant) {
+        self.flight = None;
+        self.earliest = Some(now);
+        if flight.event == Some(Event::Completed) {
+            self.completed_sent = false;
+        }
     }
 
     pub fn start(&mut self, now: Instant) {
@@ -261,6 +289,20 @@ pub(super) struct StopWindow {
     pub remaining: usize,
 }
 
+pub(super) struct Torrent {
+    pub swarms: Vec<Swarm>,
+    /// Unknown until a magnet verifies its metadata.
+    pub private: Option<bool>,
+    /// The last endpoint selected by fallback, shared by both swarms.
+    pub active_tracker: Option<usize>,
+}
+
+impl Torrent {
+    pub fn is_public(&self) -> bool {
+        self.private == Some(false)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Swarm {
     pub id: Id20,
@@ -294,19 +336,21 @@ impl Swarm {
     ) -> Self {
         let mut rng = SmallRng::seed_from_u64(seed);
         let mut trackers: Vec<Tracker> = Vec::new();
-        let mut tracker_indices: HashMap<_, usize> = HashMap::new();
+        let mut seen: HashSet<Arc<Url>> = HashSet::new();
         let mut tier_heads = Vec::new();
         let mut remaining_urls = limits.urls;
-        // Even after filling the endpoint budget, look for preferred UDP aliases
-        // within the metadata scan limits.
         for tier in tiers.into_iter().take(limits.tiers) {
             let mut indices = Vec::new();
             for url in tier.into_iter().take(remaining_urls) {
+                if trackers.len() == config.max_trackers_per_torrent {
+                    break;
+                }
                 remaining_urls -= 1;
                 if url.as_str().len() > limits.url_bytes {
                     continue;
                 }
-                let Some(tracker) = Tracker::new(url, tier_heads.len(), now, config.min_interval)
+                let Some(mut tracker) =
+                    Tracker::new(url, tier_heads.len(), now, config.min_interval)
                 else {
                     continue;
                 };
@@ -316,27 +360,11 @@ impl Swarm {
                 } {
                     continue;
                 }
-                let key = tracker.scrape_url.as_ref().unwrap_or(&tracker.url);
-                match tracker_indices.entry(Arc::clone(key)) {
-                    Entry::Occupied(entry) => {
-                        let kept = &mut trackers[*entry.get()];
-                        // Prefer the URL eligible for the LAN exception without knowing
-                        // the client policy or DNS result. UDP sends neither path nor query,
-                        // so this also works for clients that opt in to local trackers.
-                        if tracker.transport == Transport::Udp
-                            && is_bare_announce(&tracker.url)
-                            && !is_bare_announce(&kept.url)
-                        {
-                            kept.url = tracker.url;
-                        }
-                    }
-                    Entry::Vacant(entry) if trackers.len() < config.max_trackers_per_torrent => {
-                        let index = trackers.len();
-                        entry.insert(index);
-                        indices.push(index);
-                        trackers.push(tracker);
-                    }
-                    Entry::Vacant(_) => {}
+                if seen.insert(Arc::clone(&tracker.url)) {
+                    let index = trackers.len();
+                    tracker.source_index = index;
+                    indices.push(index);
+                    trackers.push(tracker);
                 }
             }
             if !indices.is_empty() {
@@ -348,7 +376,7 @@ impl Swarm {
                 }
                 tier_heads.push(indices[0]);
             }
-            if remaining_urls == 0 {
+            if remaining_urls == 0 || trackers.len() == config.max_trackers_per_torrent {
                 break;
             }
         }
@@ -362,6 +390,18 @@ impl Swarm {
             completed: None,
             stopping: None,
         }
+    }
+
+    /// Reuse a tracker session with its new tier links and queue position.
+    pub fn restore_tracker(&mut self, index: usize, mut previous: Tracker) {
+        let target = &mut self.trackers[index];
+        previous.tier = target.tier;
+        previous.previous_in_tier = target.previous_in_tier;
+        previous.next_in_tier = target.next_in_tier;
+        if let Some(flight) = &mut previous.flight {
+            flight.selection_invalidated = true;
+        }
+        *target = previous;
     }
 
     pub fn set_identity(&mut self, kind: SwarmKind, id: Id20, rng: &mut SmallRng) {
@@ -379,12 +419,27 @@ impl Swarm {
         self.tier_heads.len()
     }
 
+    pub fn invalidate_selection(&mut self) {
+        for tracker in &mut self.trackers {
+            if let Some(flight) = &mut tracker.flight {
+                flight.selection_invalidated = true;
+            }
+        }
+    }
+
     fn tier_members(&self, head: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(Some(head), |&index| self.trackers[index].next_in_tier)
     }
 
-    fn choice(&self, head: usize, config: &SchedulerConfig) -> TierChoice {
-        if !config.announce_to_all_trackers
+    /// Tracker indices in tier and promotion order.
+    pub fn ordered_trackers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.tier_heads
+            .iter()
+            .flat_map(|&head| self.tier_members(head))
+    }
+
+    fn choice(&self, head: usize, policy: AnnouncePolicy, config: &SchedulerConfig) -> TierChoice {
+        if !policy.all_trackers
             && let Some(index) = self
                 .tier_members(head)
                 .find(|&index| self.trackers[index].flight.is_some())
@@ -402,7 +457,7 @@ impl Swarm {
             let busy = tracker.announce_in_flight();
             let next = tracker.deadline(self.completed, config);
             let working = busy || (next.is_some() && tracker.failures == 0);
-            if !config.announce_to_all_trackers && working {
+            if !policy.all_trackers && working {
                 return TierChoice {
                     tracker: Some(index),
                     next,
@@ -424,7 +479,7 @@ impl Swarm {
 
     /// Pick one tier. An earlier tier with only cooling-down trackers can recover on
     /// its retry deadline. A live request keeps the rest of the tiers on standby.
-    fn preferred_tier(&self, config: &SchedulerConfig) -> Option<usize> {
+    fn preferred_tier(&self, policy: AnnouncePolicy, config: &SchedulerConfig) -> Option<usize> {
         if let Some(tier) = self.tier_heads.iter().position(|&head| {
             self.tier_members(head)
                 .any(|index| self.trackers[index].announce_in_flight())
@@ -434,7 +489,7 @@ impl Swarm {
         let mut best = None;
         let mut earliest = None;
         for (tier, &head) in self.tier_heads.iter().enumerate() {
-            let choice = self.choice(head, config);
+            let choice = self.choice(head, policy, config);
             if choice.busy {
                 return Some(tier);
             }
@@ -456,16 +511,17 @@ impl Swarm {
         config: &SchedulerConfig,
         mut update: impl FnMut(usize, &mut Tracker, Option<Instant>),
     ) {
-        let preferred = if config.announce_to_all_tiers {
+        let policy = AnnouncePolicy::public(config);
+        let preferred = if policy.all_tiers {
             None
         } else {
-            self.preferred_tier(config)
+            self.preferred_tier(policy, config)
         };
         for (tier, &head) in self.tier_heads.iter().enumerate() {
-            let selected = self.activity == Activity::Active
-                && (config.announce_to_all_tiers || preferred == Some(tier));
-            let chosen = if selected && !config.announce_to_all_trackers {
-                self.choice(head, config).tracker
+            let selected =
+                self.activity == Activity::Active && (policy.all_tiers || preferred == Some(tier));
+            let chosen = if selected && !policy.all_trackers {
+                self.choice(head, policy, config).tracker
             } else {
                 None
             };
@@ -473,44 +529,29 @@ impl Swarm {
             while let Some(index) = next {
                 let tracker = &mut self.trackers[index];
                 next = tracker.next_in_tier;
-                let deadline =
-                    if selected && (config.announce_to_all_trackers || chosen == Some(index)) {
-                        tracker.deadline(self.completed, config)
-                    } else {
-                        None
-                    };
+                let deadline = if selected && (policy.all_trackers || chosen == Some(index)) {
+                    tracker.deadline(self.completed, config)
+                } else {
+                    None
+                };
                 update(index, tracker, deadline);
             }
         }
     }
 
-    /// Read-only view of every tracker in tier and promotion order. `next` is set only for the
-    /// tracker the scheduler would announce to next in its tier (a standby tier has none).
-    pub fn views(&self, config: &SchedulerConfig) -> Vec<super::TrackerView> {
-        let preferred = if config.announce_to_all_tiers {
-            None
-        } else {
-            self.preferred_tier(config)
-        };
+    /// Read-only view of every tracker in tier and promotion order, with queued deadlines.
+    pub fn views(&self) -> Vec<super::TrackerView> {
         let mut out = Vec::with_capacity(self.trackers.len());
         for (tier, &head) in self.tier_heads.iter().enumerate() {
-            let selected = self.activity == Activity::Active
-                && (config.announce_to_all_tiers || preferred == Some(tier));
-            let chosen = if selected && !config.announce_to_all_trackers {
-                self.choice(head, config).tracker
-            } else {
-                None
-            };
             for index in self.tier_members(head) {
                 let tracker = &self.trackers[index];
-                let next = if selected && (config.announce_to_all_trackers || chosen == Some(index))
-                {
-                    tracker.deadline(self.completed, config)
-                } else {
-                    None
-                };
+                let next = tracker
+                    .queued
+                    .filter(|q| q.schedule.regular)
+                    .map(|q| q.schedule.when);
                 out.push(super::TrackerView {
                     url: Arc::clone(&tracker.url),
+                    endpoint_index: tracker.source_index,
                     tier,
                     registered: tracker.registered,
                     in_flight: tracker.announce_in_flight(),
@@ -568,47 +609,53 @@ mod tests {
     }
 
     #[test]
-    fn udp_duplicates_prefer_bare_announce_in_either_order() {
+    fn udp_announce_urls_keep_paths_and_serialized_queries() {
         let announce = "udp://10.0.0.5:6969/announce";
-        for custom in [
-            "udp://10.0.0.5:6969/abc?key=1",
+        let urls = [
+            "udp://10.0.0.5:6969/custom",
+            announce,
             "udp://10.0.0.5:6969/announce?",
             "udp://10.0.0.5:6969/announce/",
-        ] {
-            for urls in [[custom, announce], [announce, custom]] {
-                let torrent = build(
-                    &[&urls],
-                    &SchedulerConfig::default(),
-                    MetadataLimits::default(),
-                );
-                assert_eq!(announce_urls(&torrent), [announce]);
-                assert_eq!(
-                    torrent.trackers[0].scrape_url.as_ref().unwrap().as_str(),
-                    "udp://10.0.0.5:6969/"
-                );
-            }
-        }
+            "udp://10.0.0.5:6969/announce?key=%2f&x=1",
+            "udp://10.0.0.5:6969/announce?x=1&key=%2f",
+            "udp://10.0.0.5:6969/announce?key=%2F&x=1",
+        ];
+        let torrent = build(
+            &[&urls],
+            &SchedulerConfig::default(),
+            MetadataLimits::default(),
+        );
+        assert_eq!(announce_urls(&torrent), urls);
+        assert!(torrent.trackers.iter().all(|tracker| {
+            tracker.scrape_url.as_ref().unwrap().as_str() == "udp://10.0.0.5:6969/"
+        }));
     }
 
     #[test]
-    fn custom_udp_paths_still_deduplicate_and_http_keeps_distinct_urls() {
+    fn duplicate_announce_urls_keep_the_first_tier_and_ignore_fragments() {
         let first_udp = "udp://tracker.example:6969/first";
         let second_udp = "udp://tracker.example:6969/second";
+        let fragmented_first_udp = "udp://tracker.example:6969/first#ignored";
         let first_http = "https://tracker.example/announce?key=1";
         let second_http = "https://tracker.example/announce";
         let torrent = build(
-            &[&[first_udp, second_udp, first_http, first_http, second_http]],
+            &[
+                &[fragmented_first_udp, first_http],
+                &[first_udp, second_udp, first_http, second_http],
+            ],
             &SchedulerConfig::default(),
             MetadataLimits::default(),
         );
         assert_eq!(
             announce_urls(&torrent),
-            [first_udp, first_http, second_http]
+            [first_udp, first_http, second_udp, second_http]
         );
+        assert_eq!(torrent.trackers[0].tier, 0);
+        assert_eq!(torrent.trackers[2].tier, 1);
     }
 
     #[test]
-    fn later_udp_duplicate_updates_the_first_slot_even_at_capacity() {
+    fn later_udp_announce_urls_cannot_displace_the_first_admitted_at_capacity() {
         let custom = "udp://tracker.lan:6969/custom";
         let announce = "udp://tracker.lan:6969/announce";
         let same_tier = "udp://same-tier.example:6969/announce";
@@ -621,9 +668,9 @@ mod tests {
         let limits = MetadataLimits::default();
         let tiers: &[&[&str]] = &[&[custom, same_tier], &[next_tier], &[overflow, announce]];
         let torrent = build(tiers, &config, limits);
-        let expected = build(&[&[announce, same_tier], &[next_tier]], &config, limits);
+        let expected = build(&[&[custom, same_tier], &[next_tier]], &config, limits);
 
-        assert_eq!(announce_urls(&torrent), [announce, same_tier, next_tier]);
+        assert_eq!(announce_urls(&torrent), [custom, same_tier, next_tier]);
         assert_eq!(torrent.tier_heads, expected.tier_heads);
         for (&head, &expected_head) in torrent.tier_heads.iter().zip(&expected.tier_heads) {
             assert!(

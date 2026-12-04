@@ -3,7 +3,7 @@ use nt_api::snapshot::{SeedingGoalsSource, SeedingGoalsView};
 use serde_json::{Map, Value};
 
 use super::super::arguments::{invalid, opt_f64, opt_u64};
-use super::super::fields::goal_mode;
+use super::super::fields::{idle_mode, ratio_mode};
 
 #[derive(Debug, Clone)]
 pub(super) struct Update {
@@ -33,25 +33,18 @@ impl Update {
         .then_some(update))
     }
 
-    /// A mixed override captures the inherited threshold at the time of this update.
     pub fn merge(
         &self,
         current: SeedingGoalsView,
         live: &crate::state::LiveSettings,
     ) -> Option<SeedingGoals> {
-        let ratio_mode = self
-            .ratio_mode
-            .unwrap_or_else(|| goal_mode(current.source, current.ratio_milli.is_some()));
-        let idle_mode = self
-            .idle_mode
-            .unwrap_or_else(|| goal_mode(current.source, current.seed_time_secs.is_some()));
+        let ratio_mode = self.ratio_mode.unwrap_or_else(|| ratio_mode(current));
+        let idle_mode = self.idle_mode.unwrap_or_else(|| idle_mode(current));
         if ratio_mode == 0 && idle_mode == 0 {
             return None;
         }
 
-        let session = live.seeding_goals();
         let ratio_milli = match ratio_mode {
-            0 => session.ratio_milli,
             1 => Some(
                 self.ratio
                     .or_else(|| {
@@ -64,7 +57,6 @@ impl Update {
             _ => None,
         };
         let seed_time_secs = match idle_mode {
-            0 => session.seed_time_secs,
             1 => Some(
                 self.idle
                     .or(current.seed_time_secs)
@@ -75,6 +67,8 @@ impl Update {
         Some(SeedingGoals {
             ratio_milli,
             seed_time_secs,
+            inherit_ratio: ratio_mode == 0,
+            inherit_time: idle_mode == 0,
             action_on_reach: current.action_on_reach,
         })
     }
@@ -115,26 +109,36 @@ mod tests {
         let mixed = merge(json!({"seedRatioLimit": 1.25, "seedRatioMode": 1}), global)
             .expect("mixed override");
         assert_eq!(mixed.ratio_milli, Some(1250));
-        assert_eq!(mixed.seed_time_secs, Some(900));
+        assert_eq!(mixed.seed_time_secs, None);
+        assert!(mixed.inherit_time);
 
-        let custom = view(mixed, SeedingGoalsSource::Custom);
-        let idle_unlimited = merge(json!({"seedIdleMode": 2}), custom).expect("override");
+        let current = SeedingGoalsView {
+            seed_time_secs: Some(900),
+            ..view(mixed, SeedingGoalsSource::TimeInherited)
+        };
+        let idle_unlimited = merge(json!({"seedIdleMode": 2}), current).expect("override");
         assert_eq!(idle_unlimited.ratio_milli, Some(1250));
         assert_eq!(idle_unlimited.seed_time_secs, None);
+        assert!(!idle_unlimited.inherit_time);
 
         let changed = merge(
             json!({"seedRatioLimit": 2.75, "seedIdleMode": 1, "seedIdleLimit": 10}),
-            custom,
+            current,
         )
         .expect("override");
         assert_eq!(changed.ratio_milli, Some(2750));
         assert_eq!(changed.seed_time_secs, Some(600));
 
-        let ratio_inherited = merge(json!({"seedRatioMode": 0}), custom).expect("mixed override");
-        assert_eq!(ratio_inherited.ratio_milli, Some(3000));
-        assert_eq!(ratio_inherited.seed_time_secs, Some(900));
+        let ratio_inherited = merge(
+            json!({"seedRatioMode": 0}),
+            view(changed, SeedingGoalsSource::Custom),
+        )
+        .expect("mixed override");
+        assert!(ratio_inherited.inherit_ratio);
+        assert_eq!(ratio_inherited.ratio_milli, None);
+        assert_eq!(ratio_inherited.seed_time_secs, Some(600));
         assert_eq!(
-            merge(json!({"seedRatioMode": 0, "seedIdleMode": 0}), custom),
+            merge(json!({"seedRatioMode": 0, "seedIdleMode": 0}), current),
             None
         );
         assert_eq!(merge(json!({"seedRatioLimit": 2.0}), global), None);

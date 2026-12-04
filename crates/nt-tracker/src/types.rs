@@ -181,6 +181,9 @@ pub enum TrackerError {
     /// No (valid) response within the deadline or retransmit schedule.
     #[error("tracker timed out")]
     Timeout,
+    /// The restricted HTTP generation has been retired.
+    #[error("tracker network closed")]
+    NetworkClosed,
     /// This optional announce address family has no permitted tracker address.
     #[error("no permitted tracker address in this address family")]
     NoAddressForFamily,

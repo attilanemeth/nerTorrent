@@ -5,9 +5,12 @@ use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use nt_api::TorrentId;
-use nt_api::command::{Limits, Preallocation, SeedingGoals};
-use nt_metainfo::{Metainfo, path::is_sanitized_component};
+use nt_api::command::{FilePriority, Limits, Preallocation, SeedingGoals};
+use nt_api::{FileIndex, TorrentId};
+use nt_metainfo::{FileEntry, MAX_FILES, Metainfo, path::is_sanitized_component};
+use nt_storage::bound::{
+    OwnedDirectory, PayloadRemoval, RemovalAttempt, RemovalEvidence, RemovalKind, SaveDirectory,
+};
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +18,8 @@ pub(crate) const STATE_FILE: &str = "torrents.json";
 pub(crate) const TORRENT_DIR: &str = "torrents";
 const VERSION: u32 = 1;
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
+// Includes paths near the Windows extended-length limit encoded as UTF-8.
+const MAX_DELETE_ROOT_BYTES: usize = 96 * 1024;
 pub(crate) const MAX_TORRENTS: usize = 100_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +72,62 @@ impl StoredTotals {
             completed_at: s.completed_at,
         }
     }
+
+    pub(crate) fn from_settled_stats(s: &nt_session::TorrentStats) -> Self {
+        let seeding_secs = s.seeding_clock.elapsed.as_secs();
+        Self {
+            active_secs: seeding_secs.saturating_add(s.downloading_clock.elapsed.as_secs()),
+            seeding_secs,
+            ..Self::from_stats(s)
+        }
+    }
+
+    pub(crate) fn transfer_seconds(self) -> (u64, u64) {
+        (
+            self.active_secs.saturating_sub(self.seeding_secs),
+            self.seeding_secs,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredSelection {
+    pub pieces_total: u32,
+    pub total_bytes: u64,
+    pub wanted_bytes: u64,
+    pub wanted_verified_bytes: u64,
+}
+
+impl StoredSelection {
+    pub fn from_stats(s: &nt_session::TorrentStats) -> Self {
+        Self {
+            pieces_total: s.pieces_total,
+            total_bytes: s.total_bytes,
+            wanted_bytes: s.wanted_bytes,
+            wanted_verified_bytes: s.wanted_verified_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MagnetSelection {
+    #[default]
+    Default,
+    Awaiting,
+    Confirmed,
+    /// An empty selection was confirmed before the output paths were known.
+    ConfirmedUnresolved,
+}
+
+impl MagnetSelection {
+    pub(crate) fn is_confirmed(self) -> bool {
+        matches!(self, Self::Confirmed | Self::ConfirmedUnresolved)
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,20 +137,47 @@ pub(crate) struct StoredTorrent {
     pub save_path: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_scope: Option<crate::SavePathScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_root: Option<DeleteRoot>,
+    /// The other root of an unsettled move. Keep it until the entry is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_move_root: Option<DeleteRoot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_volume: Option<nt_session::SaveVolume>,
+    /// The save path was absent when the library bound its existing ancestor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_save_root: bool,
     pub paused: bool,
+    #[serde(default, skip_serializing_if = "MagnetSelection::is_default")]
+    pub magnet_selection: MagnetSelection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preallocation: Option<Preallocation>,
+    /// Selection fallback before the session has written its first resume record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_priorities: Vec<(FileIndex, FilePriority)>,
     #[serde(default)]
     pub limits: Limits,
+    /// A configured empty list disables all trackers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker_override: Option<Vec<Vec<String>>>,
     /// Absent for torrents whose overrides are known only to the session queue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeding_override: Option<SeedingOverride>,
     /// Last observed sequential mode, available before the session opens the torrent.
     #[serde(default)]
     pub sequential: bool,
+    /// Explicit library setting, authoritative over an older session checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequential_override: Option<bool>,
     /// Verified bytes when the torrent was last stopped, to show progress while paused.
     #[serde(default)]
     pub verified_bytes: u64,
+    /// Last observed selection counters, for paused torrents without a running actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<StoredSelection>,
+    /// Absent in older lists, whose stop cause comes from the session's queue state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeding_goal_reached: Option<bool>,
     /// All-time totals and times when the torrent was last stopped.
     #[serde(default)]
     pub totals: StoredTotals,
@@ -101,51 +189,268 @@ pub(crate) struct StoredTorrent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredState {
     pub version: u32,
+    /// Absent in lists saved before the strict seeding-time goal.
+    #[serde(default)]
+    pub seed_time_migrated: bool,
     pub next_id: u64,
     /// The most recent session default from an API command, when supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeding_goals: Option<SeedingGoals>,
     #[serde(deserialize_with = "deserialize_torrents")]
     pub torrents: Vec<StoredTorrent>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "pending_deletes_v2",
+        deserialize_with = "deserialize_torrents"
+    )]
+    pub pending_deletes: Vec<StoredDelete>,
+    #[serde(
+        default,
+        rename = "pending_deletes",
+        skip_serializing,
+        deserialize_with = "deserialize_torrents"
+    )]
+    // Drained into the in-memory pending list on load. The old field is never written.
+    pub legacy_pending_deletes: Vec<StoredDelete>,
 }
 
-fn deserialize_torrents<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<StoredTorrent>, D::Error> {
-    struct Torrents;
+/// The metadata backing this record remains in the state directory until the
+/// deletion is complete and the record's removal is durable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredDelete {
+    pub id: TorrentId,
+    pub key: String,
+    /// The other wire ID of a hybrid. Both registrations use the same checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_key: Option<String>,
+    pub roots: Vec<DeleteRoot>,
+    /// Parallel to roots. Older pending records lack a deletion-time snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<RootEvidence>>,
+    /// File torrents normally reuse their kept .torrent. Resolved magnets have
+    /// a private copy of the verified info dictionary, independent of the cache.
+    pub info_dictionary: bool,
+}
 
-    impl<'de> Visitor<'de> for Torrents {
-        type Value = Vec<StoredTorrent>;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RootEvidence {
+    pub root: RemovalEvidence,
+    #[serde(deserialize_with = "deserialize_entries")]
+    pub entries: Vec<DeleteEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeleteEntry {
+    pub index: u32,
+    /// Null explicitly records a missing leaf or relative parent.
+    pub evidence: Option<RemovalEvidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned_link: bool,
+}
+
+impl StoredDelete {
+    /// Heap allocations moved into a disk job with this record.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = self.key.capacity()
+            + self.other_key.as_ref().map_or(0, String::capacity)
+            + self.roots.capacity() * size_of::<DeleteRoot>();
+        for root in &self.roots {
+            bytes += root.path.capacity()
+                + root.allowed_root.capacity()
+                + root.directories.capacity() * size_of::<OwnedDirectory>();
+            bytes += root
+                .directories
+                .iter()
+                .map(|(path, _, _)| path.capacity())
+                .sum::<usize>();
+        }
+        if let Some(evidence) = &self.evidence {
+            bytes += evidence.capacity() * size_of::<RootEvidence>();
+            bytes += evidence
+                .iter()
+                .map(|root| root.entries.capacity() * size_of::<DeleteEntry>())
+                .sum::<usize>();
+        }
+        bytes
+    }
+
+    pub(crate) fn validate_evidence(&self, meta: &Metainfo) -> io::Result<&[RootEvidence]> {
+        let snapshots = self.evidence.as_deref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "legacy pending deletion has no filesystem identity evidence",
+            )
+        })?;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid pending deletion evidence",
+            )
+        };
+        if !(1..=2).contains(&snapshots.len())
+            || snapshots.len() != self.roots.len()
+            || meta.files.len() > MAX_FILES
+        {
+            return Err(invalid());
+        }
+        for snapshot in snapshots {
+            if snapshot.root.kind != RemovalKind::Directory || !snapshot.root.is_usable() {
+                return Err(invalid());
+            }
+            let mut observed = snapshot.entries.iter();
+            for (index, file) in removal_entries(meta) {
+                let entry = observed.next().ok_or_else(invalid)?;
+                if entry.index as usize != index
+                    || entry.evidence.is_some_and(|evidence| {
+                        !evidence.is_usable() || evidence.kind == RemovalKind::Directory
+                    })
+                    || (entry.owned_link
+                        && (file.symlink_target.is_none()
+                            || !entry.evidence.is_some_and(|evidence| {
+                                matches!(
+                                    evidence.kind,
+                                    RemovalKind::Symlink | RemovalKind::DirectorySymlink
+                                )
+                            })))
+                {
+                    return Err(invalid());
+                }
+                removal_path(meta, file)?;
+            }
+            if observed.next().is_some() {
+                return Err(invalid());
+            }
+        }
+        Ok(snapshots)
+    }
+
+    pub(crate) fn validate_roots(&self) -> io::Result<()> {
+        // A live command records its primary root and at most one interrupted move target.
+        if !(1..=2).contains(&self.roots.len())
+            || self.roots.iter().any(|root| !root.is_valid())
+            || matches!(self.roots.as_slice(), [first, second] if first.path == second.path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid pending deletion roots",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_key(&self, key: &str) -> bool {
+        self.key == key || self.other_key.as_deref() == Some(key)
+    }
+
+    pub(crate) fn metadata_path(&self, dir: &Path) -> io::Result<PathBuf> {
+        if self.key.len() != 40 || !self.key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid removal info hash",
+            ));
+        }
+        Ok(if self.info_dictionary {
+            dir.join(format!("pending-delete-{}.info", self.id.0))
+        } else {
+            dir.join(TORRENT_DIR).join(format!("{}.torrent", self.key))
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeleteRoot {
+    pub path: PathBuf,
+    pub allowed_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub directories: Vec<OwnedDirectory>,
+}
+
+impl DeleteRoot {
+    pub(crate) fn is_valid(&self) -> bool {
+        let valid_path = |path: &Path| {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            bytes.len() <= MAX_DELETE_ROOT_BYTES
+                && !bytes.contains(&0)
+                && path.is_absolute()
+                && !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+        };
+        valid_path(&self.path)
+            && valid_path(&self.allowed_root)
+            && self.path.starts_with(&self.allowed_root)
+    }
+
+    pub(crate) fn remember_directories(&mut self, directories: Vec<OwnedDirectory>) {
+        if directories.is_empty() {
+            return;
+        }
+        let by_path: std::collections::BTreeMap<_, _> = self
+            .directories
+            .drain(..)
+            .chain(directories)
+            .map(|(path, id, created)| (path, (id, created)))
+            .collect();
+        self.directories = by_path
+            .into_iter()
+            .map(|(path, (id, created))| (path, id, created))
+            .collect();
+    }
+}
+
+fn deserialize_torrents<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    deserialize_bounded::<_, _, MAX_TORRENTS>(deserializer)
+}
+
+fn deserialize_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<DeleteEntry>, D::Error> {
+    deserialize_bounded::<_, _, MAX_FILES>(deserializer)
+}
+
+fn deserialize_bounded<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>, const MAX: usize>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    struct Bounded<T, const MAX: usize>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for Bounded<T, MAX> {
+        type Value = Vec<T>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "a list with at most {MAX_TORRENTS} torrents")
+            write!(f, "a list with at most {MAX} items")
         }
 
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            let mut torrents = Vec::new();
-            while torrents.len() < MAX_TORRENTS {
-                let Some(torrent) = seq.next_element()? else {
-                    return Ok(torrents);
+            let mut items = Vec::new();
+            while items.len() < MAX {
+                let Some(item) = seq.next_element()? else {
+                    return Ok(items);
                 };
-                torrents.push(torrent);
+                items.push(item);
             }
             if seq.next_element::<IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom("torrent list has too many entries"));
+                return Err(de::Error::custom("list has too many entries"));
             }
-            Ok(torrents)
+            Ok(items)
         }
     }
 
-    deserializer.deserialize_seq(Torrents)
+    deserializer.deserialize_seq(Bounded::<T, MAX>(std::marker::PhantomData))
 }
 
 impl Default for StoredState {
     fn default() -> Self {
         Self {
             version: VERSION,
+            seed_time_migrated: true,
             next_id: 1,
             seeding_goals: None,
             torrents: Vec::new(),
+            pending_deletes: Vec::new(),
+            legacy_pending_deletes: Vec::new(),
         }
     }
 }
@@ -174,18 +479,46 @@ pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
             serde_json::from_slice::<StoredState>(&bytes).map_err(|e| e.to_string())
         }
     };
-    match state.and_then(|s| {
+    match state.and_then(|mut s| {
+        if s.pending_deletes.len() + s.legacy_pending_deletes.len() > MAX_TORRENTS {
+            return Err("pending deletion list has too many entries".into());
+        }
+        s.pending_deletes
+            .extend(s.legacy_pending_deletes.drain(..).map(|mut record| {
+                record.evidence = None;
+                record
+            }));
         if s.version != VERSION {
             return Err(format!("unsupported torrent list version {}", s.version));
         }
         // IDs also identify output claims and the row omitted by a removal.
         let mut ids = HashSet::with_capacity(s.torrents.len());
-        if s.torrents.iter().any(|torrent| !ids.insert(torrent.id)) {
+        if s.torrents
+            .iter()
+            .map(|torrent| torrent.id)
+            .chain(s.pending_deletes.iter().map(|pending| pending.id))
+            .any(|id| !ids.insert(id))
+        {
             return Err("torrent list contains duplicate IDs".into());
         }
         Ok(s)
     }) {
-        Ok(state) => Ok(state),
+        Ok(mut state) => {
+            for torrent in &mut state.torrents {
+                if let StoredSource::File { path } = &mut torrent.source
+                    && path.is_relative()
+                {
+                    // Legacy entries stored `<relative state_dir>/torrents/<hash>.torrent`.
+                    // Replace the old directory prefix with the library being restored.
+                    let name = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or_default();
+                    *path = dir.join(format!("{TORRENT_DIR}/{name}"));
+                }
+            }
+            Ok(state)
+        }
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "ignoring invalid torrent list");
             if let Err(error) = fs::rename(&path, dir.join(format!("{STATE_FILE}.corrupt"))) {
@@ -205,12 +538,49 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_replacing(path, bytes, fs::File::sync_all)
 }
 
-/// [`write_atomic`] for a file in the state directory that the next [`save_state`] makes
-/// durable: the data reaches the device, but the drive-cache flush is left to the full flush
-/// that `save_state` ends with. A crash in between loses at most this file, which no saved
-/// torrent list refers to yet.
+/// Like [`write_atomic`], leaving the drive-cache flush to [`sync_state_dir`].
+/// A library record that references a file in a nested directory also syncs that
+/// directory before publishing the list.
 pub(crate) fn write_state_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_replacing(path, bytes, sync_to_device)
+}
+
+/// Creates unreferenced metainfo without replacing another file. The library
+/// only publishes its path after the contents and the parent entry are synced.
+pub(crate) fn create_kept_metainfo(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(parent)?;
+    let mut file = fs::File::create_new(path)?;
+    let result = file.write_all(bytes).and_then(|()| sync_to_device(&file));
+    drop(file);
+    let result = result.and_then(|()| sync_kept_metainfo(path));
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+pub(crate) fn sync_existing_metainfo(path: &Path) -> io::Result<()> {
+    let mut options = fs::File::options();
+    options.read(true);
+    // FlushFileBuffers requires a handle opened for writing.
+    #[cfg(windows)]
+    options.write(true);
+    sync_to_device(&options.open(path)?)?;
+    sync_kept_metainfo(path)
+}
+
+/// Commit the rename of kept metainfo before saving a list that depends on it.
+pub(crate) fn sync_kept_metainfo(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // On Apple platforms save_state's final full flush covers this earlier fsync.
+    #[cfg(unix)]
+    return sync_to_device(&fs::File::open(parent)?);
+    #[cfg(not(unix))]
+    SaveDirectory::open_within(parent, None, false)?.sync_entries()
 }
 
 /// `fsync` without Apple's `F_FULLFSYNC` drive-cache flush, which `File::sync_all` adds and
@@ -256,188 +626,98 @@ fn write_replacing(
     result
 }
 
-pub(crate) fn save_state(dir: &Path, state: &StoredState) -> io::Result<()> {
+/// Publishes the state by atomic rename. On success, the caller must sync the directory.
+pub(crate) fn publish_state(dir: &Path, state: &StoredState) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(state).map_err(json_err)?;
-    if bytes.len() as u64 > MAX_STATE_BYTES || state.torrents.len() > MAX_TORRENTS {
+    if bytes.len() as u64 > MAX_STATE_BYTES
+        || state.torrents.len() > MAX_TORRENTS
+        || state.pending_deletes.len() > MAX_TORRENTS
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "torrent list is too large",
         ));
     }
-    // One full flush per save: the directory sync below (`F_FULLFSYNC` on Apple platforms)
+    write_state_file(&dir.join(STATE_FILE), &bytes)
+}
+
+pub(crate) fn sync_state_dir(dir: &Path) -> io::Result<()> {
+    // One full flush per save: the directory sync (`F_FULLFSYNC` on Apple platforms)
     // commits the rename and flushes the drive cache, which also covers the list's data and
-    // any `write_state_file` written before it.
-    write_state_file(&dir.join(STATE_FILE), &bytes)?;
+    // earlier file and directory syncs.
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
-/// Delete each real output in the same layout used by the session. Parsed metainfo already
-/// sanitizes components. Recheck them with the storage layout's validator before joining.
-pub(crate) fn delete_content(
-    save_path: &Path,
-    allowed_root: Option<&Path>,
-    meta: &Metainfo,
-) -> io::Result<()> {
-    if save_path.as_os_str().is_empty() || !is_sanitized_component(&meta.name) {
+#[cfg(test)]
+pub(crate) fn save_state(dir: &Path, state: &StoredState) -> io::Result<()> {
+    publish_state(dir, state)?;
+    sync_state_dir(dir)
+}
+
+pub(crate) fn removal_entries(meta: &Metainfo) -> impl Iterator<Item = (usize, &FileEntry)> {
+    meta.files.iter().enumerate().filter(|(_, file)| !file.pad)
+}
+
+/// Use the same validated metainfo mapping at capture, validation and cleanup.
+pub(crate) fn removal_path(meta: &Metainfo, file: &FileEntry) -> io::Result<PathBuf> {
+    let single = meta.is_single_file();
+    if (!single && !is_sanitized_component(&meta.name))
+        || file.path.is_empty()
+        || !file.path.iter().all(|part| is_sanitized_component(part))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "missing save directory or unsafe torrent name",
+            "unsafe torrent file path",
         ));
     }
-    let root: PathBuf = save_path.components().collect();
-    if allowed_root.is_some() {
-        match nt_storage::bound::SaveDirectory::open_within(&root, allowed_root, false) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-            result => {
-                result?;
-            }
-        }
+    let mut path = PathBuf::new();
+    if !single {
+        path.push(&meta.name);
     }
-    match check_directory(&root) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        result => result?,
-    }
-    let canonical_root = root.canonicalize()?;
-    if allowed_root
-        .is_some_and(|allowed| canonical_root != root || !canonical_root.starts_with(allowed))
-    {
-        return Err(outside_save_root(&root));
-    }
-    let directory = (!meta.is_single_file()).then_some(meta.name.as_str());
-    let mut first_error = None;
-    // BEP 47 link entries are never unlinked by name: a link at that path may be the
-    // user's own. The ones the torrent created are removed through its ownership record
-    // (`TorrentHandle::remove_symlinks`); here only the directories they leave empty go.
-    for file in meta.files.iter().filter(|file| !file.pad) {
-        if let Err(error) = delete_output(
-            &root,
-            &canonical_root,
-            directory,
-            &file.path,
-            !file.is_symlink(),
-        ) {
-            first_error.get_or_insert(error);
-        }
-    }
-    first_error.map_or(Ok(()), Err)
+    path.extend(&file.path);
+    Ok(path)
 }
 
-fn delete_output(
-    root: &Path,
-    canonical_root: &Path,
-    directory: Option<&str>,
-    components: &[String],
-    unlink: bool,
+pub(crate) fn delete_content(
+    root: &SaveDirectory,
+    directories: &[OwnedDirectory],
+    entries: &[DeleteEntry],
+    meta: &Metainfo,
+    attempt: RemovalAttempt,
 ) -> io::Result<()> {
-    let (name, parents) = components
-        .split_last()
-        .filter(|_| components.iter().all(|part| is_sanitized_component(part)))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsafe torrent file path"))?;
-    let mut path = root.to_path_buf();
-    for part in directory
-        .into_iter()
-        .chain(parents.iter().map(String::as_str))
-    {
-        path.push(part);
-        match check_directory(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                path.pop();
-                return prune_empty_parents(root, canonical_root, path);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-
-    if !unlink {
-        return prune_empty_parents(root, canonical_root, path);
-    }
-    check_parent_containment(&path, canonical_root)?;
-    path.push(name);
-    match unlink_payload(&path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    path.pop();
-    prune_empty_parents(root, canonical_root, path)
+    delete_content_with_sync(root, directories, entries, meta, attempt, |removal| {
+        removal.sync()
+    })
 }
 
-fn check_directory(path: &Path) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err(io::ErrorKind::NotADirectory.into());
+fn delete_content_with_sync(
+    root: &SaveDirectory,
+    directories: &[OwnedDirectory],
+    entries: &[DeleteEntry],
+    meta: &Metainfo,
+    attempt: RemovalAttempt,
+    sync: impl FnOnce(PayloadRemoval<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut removal = PayloadRemoval::new(root, directories, attempt);
+    let mut first_error = None;
+    for ((_, file), entry) in removal_entries(meta).zip(entries) {
+        let result = removal_path(meta, file)
+            .and_then(|path| removal.remove(&path, entry.evidence, !file.is_symlink()));
+        if let Err(error) = result {
+            first_error.get_or_insert_with(|| {
+                io::Error::new(
+                    error.kind(),
+                    format!("payload index {}: {error}", entry.index),
+                )
+            });
         }
     }
-    if metadata.is_dir() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::NotADirectory,
-            format!("torrent output parent is not a directory: {path:?}"),
-        ))
-    }
-}
-
-fn unlink_payload(path: &Path) -> io::Result<()> {
-    let file_type = fs::symlink_metadata(path)?.file_type();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt as _;
-        if file_type.is_symlink_dir() {
-            return fs::remove_dir(path);
-        }
-    }
-    if file_type.is_file() || file_type.is_symlink() {
-        fs::remove_file(path)
-    } else {
-        let kind = if file_type.is_dir() {
-            io::ErrorKind::IsADirectory
-        } else {
-            io::ErrorKind::InvalidData
-        };
-        Err(io::Error::new(
-            kind,
-            format!("torrent output is not a file or symlink: {path:?}"),
-        ))
-    }
-}
-
-fn outside_save_root(path: &Path) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("torrent output parent is outside the save root: {path:?}"),
-    )
-}
-
-fn check_parent_containment(path: &Path, canonical_root: &Path) -> io::Result<()> {
-    let resolved = path.canonicalize()?;
-    if !resolved.starts_with(canonical_root) {
-        return Err(outside_save_root(path));
-    }
-    Ok(())
-}
-
-fn prune_empty_parents(root: &Path, canonical_root: &Path, mut path: PathBuf) -> io::Result<()> {
-    while path != root {
-        if let Some(parent) = path.parent() {
-            check_parent_containment(parent, canonical_root)?;
-        }
-        match fs::remove_dir(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => break,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        path.pop();
-    }
-    Ok(())
+    let synced = sync(removal);
+    first_error.map_or(synced, Err)
 }
 
 #[cfg(test)]
@@ -450,6 +730,30 @@ mod tests {
     };
 
     use super::*;
+
+    fn captured(root: &SaveDirectory, meta: &Metainfo) -> io::Result<Vec<DeleteEntry>> {
+        removal_entries(meta)
+            .map(|(index, file)| {
+                let path = removal_path(meta, file)?;
+                Ok(DeleteEntry {
+                    index: u32::try_from(index).unwrap(),
+                    evidence: root.removal_entry_evidence(&path)?,
+                    owned_link: false,
+                })
+            })
+            .collect()
+    }
+
+    fn delete_content_within(
+        root: &Path,
+        allowed_root: Option<&Path>,
+        directories: &[OwnedDirectory],
+        meta: &Metainfo,
+    ) -> io::Result<()> {
+        let root = SaveDirectory::open_within(root, allowed_root, false)?;
+        let entries = captured(&root, meta)?;
+        delete_content(&root, directories, &entries, meta, RemovalAttempt::Live)
+    }
 
     fn multi_file(format: TorrentFormat, paths: &[&[&str]]) -> Metainfo {
         let source = tempfile::NamedTempFile::new().unwrap();
@@ -476,7 +780,10 @@ mod tests {
         assert_eq!(load_state(dir.path()).unwrap(), StoredState::default());
         let state = StoredState {
             version: VERSION,
+            seed_time_migrated: true,
             next_id: 7,
+            pending_deletes: Vec::new(),
+            legacy_pending_deletes: Vec::new(),
             seeding_goals: Some(SeedingGoals {
                 ratio_milli: Some(1500),
                 ..SeedingGoals::default()
@@ -485,19 +792,34 @@ mod tests {
                 StoredTorrent {
                     id: TorrentId(3),
                     source: StoredSource::File {
-                        path: "a.torrent".into(),
+                        path: dir.path().join(TORRENT_DIR).join("a.torrent"),
                     },
                     save_path: "/dl".into(),
                     save_scope: None,
+                    output_root: None,
+                    interrupted_move_root: None,
+                    save_volume: None,
+                    create_save_root: false,
                     paused: true,
+                    magnet_selection: MagnetSelection::Default,
                     preallocation: Some(Preallocation::Full),
+                    file_priorities: Vec::new(),
                     limits: Limits {
                         upload: Some(0),
                         download: Some(1024),
                     },
+                    tracker_override: Some(vec![vec!["https://example.org/announce".into()]]),
                     seeding_override: Some(SeedingOverride::Inherited),
                     sequential: true,
+                    sequential_override: Some(true),
                     verified_bytes: 12,
+                    selection: Some(StoredSelection {
+                        pieces_total: 4,
+                        total_bytes: 16,
+                        wanted_bytes: 12,
+                        wanted_verified_bytes: 12,
+                    }),
+                    seeding_goal_reached: Some(true),
                     totals: StoredTotals {
                         uploaded: 5,
                         downloaded: 4,
@@ -515,12 +837,22 @@ mod tests {
                     },
                     save_path: "/dl".into(),
                     save_scope: None,
+                    output_root: None,
+                    interrupted_move_root: None,
+                    save_volume: None,
+                    create_save_root: false,
                     paused: false,
+                    magnet_selection: MagnetSelection::Default,
                     preallocation: None,
+                    file_priorities: Vec::new(),
                     limits: Limits::default(),
+                    tracker_override: None,
                     seeding_override: Some(SeedingOverride::Custom(SeedingGoals::default())),
                     sequential: false,
+                    sequential_override: None,
                     verified_bytes: 0,
+                    selection: None,
+                    seeding_goal_reached: Some(false),
                     totals: StoredTotals::default(),
                     labels: Vec::new(),
                 },
@@ -531,6 +863,22 @@ mod tests {
         std::fs::write(dir.path().join(STATE_FILE), b"{nope").unwrap();
         assert_eq!(load_state(dir.path()).unwrap(), StoredState::default());
         assert!(dir.path().join("torrents.json.corrupt").exists());
+    }
+
+    #[test]
+    fn legacy_metainfo_path_is_rebased_to_the_loaded_library() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(STATE_FILE),
+            br#"{"version":1,"next_id":2,"torrents":[{"id":"1","source":{"type":"file","path":"old/location/torrents/a.torrent"},"save_path":"downloads","paused":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_state(dir.path()).unwrap().torrents[0].source,
+            StoredSource::File {
+                path: dir.path().join(TORRENT_DIR).join("a.torrent"),
+            }
+        );
     }
 
     #[test]
@@ -607,7 +955,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = StoredState {
             version: VERSION,
+            seed_time_migrated: true,
             next_id: 2,
+            pending_deletes: Vec::new(),
+            legacy_pending_deletes: Vec::new(),
             seeding_goals: None,
             torrents: vec![StoredTorrent {
                 id: TorrentId(1),
@@ -616,12 +967,22 @@ mod tests {
                 },
                 save_path: "/dl".into(),
                 save_scope: None,
+                output_root: None,
+                interrupted_move_root: None,
+                save_volume: None,
+                create_save_root: false,
                 paused: false,
+                magnet_selection: MagnetSelection::Default,
                 preallocation: Some(Preallocation::Full),
+                file_priorities: Vec::new(),
                 limits: Limits::default(),
+                tracker_override: None,
                 seeding_override: None,
                 sequential: false,
+                sequential_override: None,
                 verified_bytes: 0,
+                selection: None,
+                seeding_goal_reached: Some(false),
                 totals: StoredTotals::default(),
                 labels: Vec::new(),
             }],
@@ -633,6 +994,7 @@ mod tests {
         }
         std::fs::write(dir.path().join(STATE_FILE), json.to_string()).unwrap();
         let state = load_state(dir.path()).unwrap();
+        assert!(state.pending_deletes.is_empty());
         assert_eq!(state.torrents.len(), 1, "{state:?}");
         assert_eq!(state.seeding_goals, None);
         assert_eq!(state.torrents[0].preallocation, None);
@@ -644,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn deletes_nested_payload_and_prunes_empty_parents_in_all_formats() {
+    fn deletes_nested_payload_and_preserves_unowned_parents_in_all_formats() {
         for format in [TorrentFormat::V1, TorrentFormat::V2, TorrentFormat::Hybrid] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("downloads");
@@ -663,11 +1025,35 @@ mod tests {
                 ],
             );
 
-            delete_content(&root, None, &meta).unwrap();
-            assert!(!content.exists(), "{format:?}");
+            delete_content_within(&root, None, &[], &meta).unwrap();
+            assert!(!content.join("nested/inner/one").exists(), "{format:?}");
+            assert!(!content.join("nested/two").exists(), "{format:?}");
+            assert!(content.join("nested/inner").is_dir(), "{format:?}");
+            assert!(content.join("partial").is_dir(), "{format:?}");
             assert!(root.is_dir());
-            delete_content(&root, None, &meta).unwrap();
+            delete_content_within(&root, None, &[], &meta).unwrap();
         }
+    }
+
+    #[test]
+    fn directory_flush_failure_fails_the_payload_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("torrent/nested");
+        fs::create_dir_all(&data).unwrap();
+        let payload = data.join("file");
+        fs::write(&payload, b"x").unwrap();
+        let meta = multi_file(TorrentFormat::V1, &[&["nested", "file"]]);
+        let root = SaveDirectory::open(dir.path()).unwrap();
+        let evidence = captured(&root, &meta).unwrap();
+        let error =
+            delete_content_with_sync(&root, &[], &evidence, &meta, RemovalAttempt::Live, |_| {
+                assert!(!payload.exists());
+                Err(io::Error::other("injected directory flush failure"))
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected directory flush failure");
+        delete_content(&root, &[], &evidence, &meta, RemovalAttempt::Live).unwrap();
+        assert!(data.is_dir());
     }
 
     #[test]
@@ -683,7 +1069,7 @@ mod tests {
         fs::write(content.join("one"), b"x").unwrap();
         fs::write(content.join("two"), b"x").unwrap();
 
-        delete_content(dir.path(), None, &meta).unwrap();
+        delete_content_within(dir.path(), None, &[], &meta).unwrap();
         assert!(!content.join("one").exists());
         assert!(!content.join("two").exists());
         assert_eq!(fs::read(pad_path).unwrap(), b"user data");
@@ -699,17 +1085,19 @@ mod tests {
         assert!(meta.is_single_file());
         let payload = dir.path().join("a_b");
         fs::write(&payload, b"").unwrap();
-        delete_content(dir.path(), None, &meta).unwrap();
+        delete_content_within(dir.path(), None, &[], &meta).unwrap();
         assert!(!payload.exists());
 
         fs::create_dir(&payload).unwrap();
         assert_eq!(
-            delete_content(dir.path(), None, &meta).unwrap_err().kind(),
+            delete_content_within(dir.path(), None, &[], &meta)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::IsADirectory
         );
         assert!(payload.is_dir());
         fs::write(payload.join("user"), b"keep").unwrap();
-        assert!(delete_content(dir.path(), None, &meta).is_err());
+        assert!(delete_content_within(dir.path(), None, &[], &meta).is_err());
         assert_eq!(fs::read(payload.join("user")).unwrap(), b"keep");
     }
 
@@ -726,7 +1114,9 @@ mod tests {
             let mut bad_name = meta.clone();
             bad_name.name = hostile.into();
             assert_eq!(
-                delete_content(&root, None, &bad_name).unwrap_err().kind(),
+                delete_content_within(&root, None, &[], &bad_name)
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::InvalidInput,
             );
 
@@ -734,17 +1124,19 @@ mod tests {
             bad_path.files[0].path = vec![hostile.into(), "..".into(), "keep".into()];
             fs::write(content.join("valid"), b"x").unwrap();
             assert_eq!(
-                delete_content(&root, None, &bad_path).unwrap_err().kind(),
+                delete_content_within(&root, None, &[], &bad_path)
+                    .unwrap_err()
+                    .kind(),
                 io::ErrorKind::InvalidInput,
             );
-            assert!(!content.join("valid").exists());
+            assert!(content.join("valid").exists());
             assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
             fs::create_dir_all(&content).unwrap();
         }
     }
 
     #[test]
-    fn rejects_non_directory_parent_and_continues_deleting_other_files() {
+    fn capture_refuses_a_non_directory_parent_before_deleting_any_file() {
         let dir = tempfile::tempdir().unwrap();
         let content = dir.path().join("torrent");
         fs::create_dir(&content).unwrap();
@@ -752,11 +1144,13 @@ mod tests {
         fs::write(content.join("valid"), b"x").unwrap();
         let meta = multi_file(TorrentFormat::V1, &[&["blocked", "file"], &["valid"]]);
         assert_eq!(
-            delete_content(dir.path(), None, &meta).unwrap_err().kind(),
+            delete_content_within(dir.path(), None, &[], &meta)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::NotADirectory,
         );
         assert_eq!(fs::read(content.join("blocked")).unwrap(), b"keep");
-        assert!(!content.join("valid").exists());
+        assert!(content.join("valid").exists());
     }
 
     #[cfg(unix)]
@@ -786,8 +1180,10 @@ mod tests {
             ],
         );
 
-        assert!(delete_content(&root, None, &meta).is_err());
+        assert!(delete_content_within(&root, None, &[], &meta).is_err());
         assert_eq!(fs::read_link(content.join("blocked")).unwrap(), outside);
+        fs::remove_file(content.join("blocked")).unwrap();
+        delete_content_within(&root, None, &[], &meta).unwrap();
         for removed in ["dir-link", "file-link", "dangling-link"] {
             assert_eq!(
                 fs::symlink_metadata(content.join(removed))
@@ -812,7 +1208,7 @@ mod tests {
         symlink(dir.path(), &link).unwrap();
         let meta = multi_file(TorrentFormat::V1, &[&["file"]]);
 
-        assert!(delete_content(&link.join(""), None, &meta).is_err());
+        assert!(delete_content_within(&link.join(""), None, &[], &meta).is_err());
         assert_eq!(fs::read_link(link).unwrap(), dir.path());
         assert_eq!(fs::read(content.join("file")).unwrap(), b"keep");
     }

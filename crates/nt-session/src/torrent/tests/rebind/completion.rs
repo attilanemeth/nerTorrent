@@ -1,0 +1,623 @@
+use std::io;
+use std::sync::mpsc as blocking_channel;
+
+use super::*;
+use nt_storage::{Storage, StorageLayout};
+
+#[cfg(unix)]
+pub(super) const DEVICE_LOST: i32 = 6; // ENXIO
+#[cfg(windows)]
+pub(super) const DEVICE_LOST: i32 = 1167; // ERROR_DEVICE_NOT_CONNECTED
+#[cfg(unix)]
+const FD_EXHAUSTED: i32 = 24; // EMFILE
+#[cfg(windows)]
+const FD_EXHAUSTED: i32 = 4; // ERROR_TOO_MANY_OPEN_FILES
+
+struct CompletionFaults {
+    inner: Arc<dyn Storage>,
+    code: i32,
+}
+
+impl Storage for CompletionFaults {
+    fn layout(&self) -> &StorageLayout {
+        self.inner.layout()
+    }
+
+    fn read(&self, piece: PieceIndex, offset: u32, len: u32) -> io::Result<Bytes> {
+        self.inner.read(piece, offset, len)
+    }
+
+    fn write(&self, piece: PieceIndex, offset: u32, blocks: &[Bytes]) -> io::Result<()> {
+        self.inner.write(piece, offset, blocks)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(self.code))
+    }
+
+    fn verify_file_lengths(&self) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(self.code))
+    }
+
+    fn prepare_files(&self) -> io::Result<()> {
+        self.inner.prepare_files()
+    }
+}
+
+struct HeldFlush {
+    inner: Arc<dyn Storage>,
+    gate: Mutex<Option<(oneshot::Sender<()>, blocking_channel::Receiver<()>)>>,
+}
+
+impl Storage for HeldFlush {
+    fn layout(&self) -> &StorageLayout {
+        self.inner.layout()
+    }
+
+    fn read(&self, piece: PieceIndex, offset: u32, len: u32) -> io::Result<Bytes> {
+        self.inner.read(piece, offset, len)
+    }
+
+    fn write(&self, piece: PieceIndex, offset: u32, blocks: &[Bytes]) -> io::Result<()> {
+        self.inner.write(piece, offset, blocks)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        self.inner.flush()
+    }
+}
+
+pub(super) fn inject_completion_fault(actor: &mut Actor, code: i32) {
+    let ctx = Arc::get_mut(&mut actor.ctx).unwrap();
+    ctx.storage = Arc::new(CompletionFaults {
+        inner: Arc::clone(&ctx.storage),
+        code,
+    });
+}
+
+fn set_have_all(actor: &mut Actor) {
+    for piece in 0..actor.ctx.num_pieces {
+        actor.mark_checked_piece(piece);
+    }
+}
+
+async fn recover_from_completion_loss(
+    actor: &mut Actor,
+    io: &mut mpsc::UnboundedReceiver<IoEvent>,
+) {
+    assert_eq!(actor.state, TorrentState::Error);
+    assert!(
+        actor
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("Save location unavailable"),
+        "{:?}",
+        actor.error
+    );
+    assert!(!actor.durable);
+    assert!(!actor.flush_retry);
+    let (due, interval, probing) = actor.probe_schedule().expect("a scheduled probe");
+    assert_eq!(due, now() + Duration::from_secs(5));
+    assert_eq!(interval, Duration::from_secs(5));
+    assert!(!probing);
+
+    advance(interval).await;
+    actor.storage_tick(now());
+    let probed = probe_reply(io).await;
+    assert!(probed.is_ok());
+    actor.on_io(IoEvent::StorageProbed(Box::new(probed)));
+    assert_eq!(actor.state, TorrentState::Checking);
+    assert!(actor.picker.we_have().none());
+    assert!(!actor.durable);
+    while actor.state == TorrentState::Checking {
+        actor.on_io(io.recv().await.unwrap());
+    }
+    assert_eq!(actor.state, TorrentState::Seeding);
+    assert!(actor.durable);
+    assert_eq!(actor.pieces_rechecked, 4);
+    assert_eq!(actor.pieces_resumed, 0);
+    assert!(actor.error.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_completion_flush_waits_and_rechecks_when_the_drive_returns() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    inject_completion_fault(&mut actor, DEVICE_LOST);
+    set_have_all(&mut actor);
+    actor.set_state(TorrentState::Downloading);
+    actor.lengths_ok = true;
+    actor.on_complete();
+    // A previous descriptor failure may have queued a retry for this binding.
+    actor.flush_retry = true;
+    let reply = io.recv().await.unwrap();
+    assert!(matches!(
+        reply,
+        IoEvent::CompleteSynced { error: Some(_), .. }
+    ));
+    actor.on_io(reply);
+    recover_from_completion_loss(&mut actor, &mut io).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_length_check_survives_a_selection_change_and_recovers() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    inject_completion_fault(&mut actor, DEVICE_LOST);
+    set_have_all(&mut actor);
+    actor.finish_check();
+    assert!(actor.lengths_pending);
+    let reply = io.recv().await.unwrap();
+    assert!(matches!(
+        reply,
+        IoEvent::LengthsVerified { result: Err(_), .. }
+    ));
+    actor.select.generation += 1;
+    actor.on_io(reply);
+    assert!(!actor.lengths_pending);
+    recover_from_completion_loss(&mut actor, &mut io).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_full_allocation_preserves_the_filename_and_recovers() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let session = Session::new(SessionConfig {
+        preallocation: Preallocation::Full,
+        test_full_allocator: Some(|_, _| Err(io::Error::from_raw_os_error(DEVICE_LOST))),
+        ..session_config()
+    })
+    .await
+    .unwrap();
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    actor.prepare_check();
+    assert!(!actor.prepare_files());
+    let reply = io.recv().await.unwrap();
+    assert!(matches!(
+        reply,
+        IoEvent::FilesPrepared { result: Err(_), .. }
+    ));
+    actor.select.generation += 1;
+    actor.on_io(reply);
+    assert!(matches!(actor.file_preparation, FilePreparation::Ready));
+    assert!(
+        actor
+            .error
+            .as_deref()
+            .unwrap()
+            .contains(&format!("{:?}", Path::new("pay").join("a")))
+    );
+    // The returned drive has the original files, so full preparation need not extend them.
+    write_payload(root.path(), &data);
+    recover_from_completion_loss(&mut actor, &mut io).await;
+}
+
+fn replace_binding(actor: &mut Actor, save: &Path) {
+    let old = actor.bound.clone().unwrap();
+    let root = SaveDirectory::open(save).unwrap();
+    let layout = actor.ctx.storage.layout().clone();
+    let prepared = layout.output_path_keys_in(&root).unwrap();
+    let storage = actor.shared.bound_storage(prepared, actor.preallocation);
+    actor.swap_storage(&old, storage, save.to_path_buf());
+}
+
+async fn assert_stale_flush_is_ignored(code: Option<i32>) {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    write_payload(&old, &data);
+    write_payload(&new, &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, &old, meta);
+    if let Some(code) = code {
+        inject_completion_fault(&mut actor, code);
+    }
+    actor.submit_complete_flush();
+    let stale = io.recv().await.unwrap();
+    assert!(matches!(stale, IoEvent::CompleteSynced { .. }));
+    replace_binding(&mut actor, &new);
+    set_have_all(&mut actor);
+    actor.set_state(TorrentState::Seeding);
+    actor.submit_complete_flush();
+
+    actor.on_io(stale);
+    assert_eq!(actor.state, TorrentState::Seeding);
+    assert!(!actor.durable);
+    assert!(!actor.flush_retry);
+    assert!(actor.fd_backoff_until.is_none());
+    assert!(actor.storage_lost.is_none());
+    assert!(actor.error.is_none());
+    actor.on_io(io.recv().await.unwrap());
+    assert!(actor.durable);
+}
+
+#[tokio::test]
+async fn stale_successful_flush_cannot_mark_the_new_binding_durable() {
+    assert_stale_flush_is_ignored(None).await;
+}
+
+#[tokio::test]
+async fn stale_unavailable_flush_cannot_fail_the_new_binding() {
+    assert_stale_flush_is_ignored(Some(DEVICE_LOST)).await;
+}
+
+#[tokio::test]
+async fn stale_descriptor_failure_cannot_queue_a_flush_retry_for_the_new_binding() {
+    assert_stale_flush_is_ignored(Some(FD_EXHAUSTED)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_flush_failure_does_not_replace_the_current_storage_loss() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    inject_completion_fault(&mut actor, 5); // EIO / ERROR_ACCESS_DENIED
+    set_have_all(&mut actor);
+    actor.set_state(TorrentState::Seeding);
+    actor.submit_complete_flush();
+    let reply = io.recv().await.unwrap();
+    assert!(matches!(
+        reply,
+        IoEvent::CompleteSynced { error: Some(_), .. }
+    ));
+
+    actor.fail_storage_unavailable(LOST);
+    let loss = actor.error.clone();
+    let schedule = actor.probe_schedule();
+    actor.on_io(reply);
+    assert_eq!(actor.error, loss);
+    assert_eq!(actor.probe_schedule(), schedule);
+    assert!(!actor.durable);
+    assert!(!actor.flush_retry);
+}
+
+#[tokio::test]
+async fn moving_a_partial_seed_waits_for_its_completion_flush() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    write_payload(&old, &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, &old, meta);
+    actor.file_prio[1] = nt_picker::Priority::Skip;
+    actor.apply_piece_priorities();
+    actor.mark_checked_piece(0);
+    actor.mark_checked_piece(1);
+    assert!(actor.picker.is_complete());
+    actor.lengths_ok = true;
+    actor.on_complete();
+    assert_eq!(actor.state, TorrentState::Finished);
+    let flushed = io.recv().await.unwrap();
+    assert!(matches!(
+        flushed,
+        IoEvent::CompleteSynced { error: None, .. }
+    ));
+
+    let (reply, result) = oneshot::channel();
+    actor.start_move(new.clone(), None, None, false, None, reply);
+    assert!(actor.mv.is_some());
+    assert!(
+        !actor.move_io_busy(),
+        "move started before the flush verdict"
+    );
+    actor.on_io(flushed);
+    actor.advance_move();
+    while actor.mv.is_some() {
+        actor.on_io(io.recv().await.unwrap());
+        actor.advance_move();
+    }
+    result.await.unwrap().unwrap();
+    assert_eq!(actor.save_dir, new);
+    assert_eq!(actor.state, TorrentState::Finished);
+    assert!(actor.durable);
+}
+
+async fn select_file(
+    actor: &mut Actor,
+    io: &mut mpsc::UnboundedReceiver<IoEvent>,
+    priority: Priority,
+) -> Result<(), crate::FilePriorityError> {
+    let (reply, result) = oneshot::channel();
+    actor.on_select(Change::One(1, priority), reply);
+    let applied = io.recv().await.unwrap();
+    assert!(matches!(applied, IoEvent::SelectionApplied { .. }));
+    actor.on_io(applied);
+    result.await.unwrap()
+}
+
+async fn start_partial_completion(actor: &mut Actor, io: &mut mpsc::UnboundedReceiver<IoEvent>) {
+    actor.set_state(TorrentState::Downloading);
+    select_file(actor, io, Priority::Skip).await.unwrap();
+    actor.mark_checked_piece(0);
+    actor.mark_checked_piece(1);
+    actor.lengths_ok = true;
+    actor.on_complete();
+    assert_eq!(actor.state, TorrentState::Finished);
+}
+
+#[tokio::test]
+async fn moving_after_selecting_a_missing_file_still_drains_the_completion_flush() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    write_payload(&old, &data);
+    fs::remove_file(old.join("pay/b")).unwrap();
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, &old, meta);
+    let (entered, running) = oneshot::channel();
+    let (release, wait) = blocking_channel::channel();
+    let ctx = Arc::get_mut(&mut actor.ctx).unwrap();
+    ctx.storage = Arc::new(HeldFlush {
+        inner: Arc::clone(&ctx.storage),
+        gate: Mutex::new(Some((entered, wait))),
+    });
+    start_partial_completion(&mut actor, &mut io).await;
+    running.await.unwrap();
+
+    select_file(&mut actor, &mut io, Priority::Normal)
+        .await
+        .unwrap();
+    assert_eq!(actor.state, TorrentState::Downloading);
+    let (reply, result) = oneshot::channel();
+    actor.start_move(new.clone(), None, None, false, None, reply);
+    assert!(actor.mv.is_some());
+    assert!(
+        !actor.move_io_busy(),
+        "move started while the disk worker was held"
+    );
+
+    release.send(()).unwrap();
+    let flushed = io.recv().await.unwrap();
+    assert!(matches!(
+        flushed,
+        IoEvent::CompleteSynced { error: None, .. }
+    ));
+    actor.on_io(flushed);
+    actor.advance_move();
+    while actor.mv.is_some() {
+        actor.on_io(io.recv().await.unwrap());
+        actor.advance_move();
+    }
+    result.await.unwrap().unwrap();
+    assert_eq!(actor.save_dir, new);
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert!(!actor.durable);
+    assert_eq!(fs::read(new.join("pay/a")).unwrap(), data[0]);
+}
+
+#[tokio::test]
+async fn an_earlier_flush_cannot_make_a_later_completion_durable_on_the_same_binding() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let missing = root.path().join("pay/b");
+    fs::remove_file(&missing).unwrap();
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    start_partial_completion(&mut actor, &mut io).await;
+    let earlier = io.recv().await.unwrap();
+    assert!(matches!(
+        earlier,
+        IoEvent::CompleteSynced { error: None, .. }
+    ));
+
+    select_file(&mut actor, &mut io, Priority::Normal)
+        .await
+        .unwrap();
+    assert_eq!(actor.state, TorrentState::Downloading);
+    for (piece, payload) in (2..).zip(data[1].as_chunks::<PIECE>().0) {
+        actor
+            .ctx
+            .storage
+            .write(PieceIndex(piece), 0, &[Bytes::copy_from_slice(payload)])
+            .unwrap();
+        actor.mark_checked_piece(piece);
+    }
+    actor.on_complete();
+    let lengths = io.recv().await.unwrap();
+    assert!(matches!(
+        lengths,
+        IoEvent::LengthsVerified { result: Ok(()), .. }
+    ));
+    actor.on_io(lengths);
+    assert_eq!(actor.state, TorrentState::Seeding);
+
+    actor.on_io(earlier);
+    assert!(
+        !actor.durable,
+        "an earlier flush did not cover the newly completed file"
+    );
+    let current = io.recv().await.unwrap();
+    assert!(matches!(
+        current,
+        IoEvent::CompleteSynced { error: None, .. }
+    ));
+    actor.on_io(current);
+    assert!(actor.durable);
+}
+
+#[tokio::test]
+async fn initial_skip_survives_storage_loss_applying_the_selection() {
+    assert_initial_skip_survives_storage_loss(false).await;
+}
+
+#[tokio::test]
+async fn initial_skip_survives_storage_loss_when_coalesced_with_a_caller_edit() {
+    assert_initial_skip_survives_storage_loss(true).await;
+}
+
+async fn assert_initial_skip_survives_storage_loss(coalesce_edit: bool) {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    fs::remove_file(root.path().join("pay/b")).unwrap();
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), Arc::clone(&meta));
+    let priorities = initial_priorities(
+        &meta,
+        actor.ctx.storage.layout(),
+        &[],
+        vec![(1, Priority::Skip)],
+        None,
+    );
+    actor.stage_initial_priorities(priorities);
+    actor
+        .select
+        .selection
+        .as_ref()
+        .unwrap()
+        .fail_next_selection_stat(io::Error::from_raw_os_error(DEVICE_LOST));
+    let edit = if coalesce_edit {
+        let (reply, result) = oneshot::channel();
+        actor.on_select(Change::One(0, Priority::High), reply);
+        Some(result)
+    } else {
+        actor.pump_select();
+        None
+    };
+    let applied = io.recv().await.unwrap();
+    assert!(matches!(
+        applied,
+        IoEvent::SelectionApplied { result: Err(_), .. }
+    ));
+    actor.on_io(applied);
+    if let Some(result) = edit {
+        assert!(matches!(
+            result.await.unwrap(),
+            Err(crate::FilePriorityError::Storage(_))
+        ));
+    }
+    assert_eq!(actor.state, TorrentState::Error);
+    assert_eq!(actor.file_prio[1], Priority::Normal);
+    assert!(actor.probe_schedule().is_some());
+
+    actor.resume();
+    actor.storage_tick(now());
+    let probed = probe_reply(&mut io).await.unwrap();
+    actor.on_io(IoEvent::StorageProbed(Box::new(Ok(probed))));
+    while actor.state == TorrentState::Checking {
+        actor.on_io(io.recv().await.unwrap());
+    }
+    assert_eq!(actor.file_prio, [Priority::Normal, Priority::Skip]);
+    assert_eq!(actor.state, TorrentState::Finished);
+    assert_eq!(actor.picker.wanted_count(), 2);
+}
+
+#[tokio::test]
+async fn selection_merge_sync_loss_recovers_with_the_last_applied_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let session = Session::new(config(state.path())).await.unwrap();
+    let meta = boundary_files();
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), Arc::clone(&meta));
+    let parts =
+        crate::select::parts_dir(state.path()).join(format!("{}.parts", meta.info_hash.wire_id()));
+    actor.set_state(TorrentState::Downloading);
+    select_file(&mut actor, &mut io, Priority::Skip)
+        .await
+        .unwrap();
+    actor
+        .ctx
+        .storage
+        .write(PieceIndex(0), 0, &[Bytes::from(vec![1; PIECE])])
+        .unwrap();
+    actor.ctx.storage.flush().unwrap();
+    assert!(parts.exists());
+    actor.mark_checked_piece(0);
+    actor.set_state(TorrentState::Finished);
+    let selection = actor.select.selection.as_ref().unwrap();
+    assert_eq!(selection.diverted(), 1);
+    selection.fail_next_merge_sync(io::Error::from_raw_os_error(DEVICE_LOST));
+
+    let error = select_file(&mut actor, &mut io, Priority::Normal)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, crate::FilePriorityError::Storage(_)));
+    assert_eq!(actor.state, TorrentState::Error);
+    assert!(actor.probe_schedule().is_some());
+    assert_eq!(actor.file_prio[1], Priority::Skip);
+    assert!(marker_reply(&mut actor, &mut io).await);
+    assert!(parts.exists());
+
+    // The returned file has the expected length, but the merge did not reach disk.
+    let payload = root.path().join("boundary/b");
+    fs::write(&payload, vec![0; PIECE / 2]).unwrap();
+
+    actor.resume();
+    actor.storage_tick(now());
+    let probed = probe_reply(&mut io).await.unwrap();
+    actor.on_io(IoEvent::StorageProbed(Box::new(Ok(probed))));
+    while actor.state == TorrentState::Checking {
+        actor.on_io(io.recv().await.unwrap());
+    }
+    assert_eq!(actor.file_prio[1], Priority::Skip);
+    assert!(
+        fs::read(payload).unwrap() == vec![1; PIECE / 2],
+        "the returned file still contains pre-merge boundary bytes"
+    );
+    assert!(!parts.exists());
+    assert_eq!(actor.state, TorrentState::Seeding);
+    assert_eq!(actor.pieces_rechecked, 1);
+    assert!(actor.durable);
+}
+
+#[tokio::test]
+async fn stale_file_jobs_leave_the_new_binding_jobs_pending() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("old");
+    let new = root.path().join("new");
+    write_payload(&old, &data);
+    write_payload(&new, &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, &old, meta);
+    inject_completion_fault(&mut actor, DEVICE_LOST);
+    actor.verify_lengths();
+    let old_lengths = io.recv().await.unwrap();
+    assert!(matches!(
+        old_lengths,
+        IoEvent::LengthsVerified { result: Err(_), .. }
+    ));
+    actor.file_preparation = FilePreparation::Needed;
+    assert!(!actor.prepare_files());
+    let old_prepare = io.recv().await.unwrap();
+    assert!(matches!(
+        old_prepare,
+        IoEvent::FilesPrepared { result: Ok(()), .. }
+    ));
+
+    // Both workers have finished. The actor can receive their old mailbox replies
+    // after binding B has submitted its own jobs.
+    replace_binding(&mut actor, &new);
+    actor.lengths_pending = false;
+    actor.verify_lengths();
+    actor.file_preparation = FilePreparation::Needed;
+    assert!(!actor.prepare_files());
+    actor.on_io(old_lengths);
+    actor.on_io(old_prepare);
+    assert!(actor.lengths_pending);
+    assert!(!actor.lengths_ok);
+    assert!(matches!(actor.file_preparation, FilePreparation::Pending));
+    assert_eq!(actor.state, TorrentState::Checking);
+    assert!(!actor.durable);
+    assert!(!actor.flush_retry);
+    assert!(actor.error.is_none());
+    assert!(actor.storage_lost.is_none());
+}

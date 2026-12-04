@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
+use std::fmt;
 use std::fs::File;
 use std::io;
+use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,8 +22,35 @@ use super::pool::{BorrowedHandle, Handle};
 use super::preallocation::{allocate_full, allocation_unsupported};
 use super::{
     Access, BoundFilePool, FileInfo, FileStat, Preallocation, PreparedLayout, RelocateError,
-    SaveDirectory, optional_file_stat, platform,
+    RelocateJournal, SaveDirectory, optional_file_stat, platform,
 };
+
+/// Path and original I/O error for a failed full payload preparation.
+#[derive(Debug)]
+pub struct PrepareFileError {
+    path: PathBuf,
+    source: io::Error,
+}
+
+impl PrepareFileError {
+    /// The original error, including any OS error code.
+    #[must_use]
+    pub fn io_error(&self) -> &io::Error {
+        &self.source
+    }
+}
+
+impl fmt::Display for PrepareFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "output {:?}: {}", self.path, self.source)
+    }
+}
+
+impl std::error::Error for PrepareFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// Plain-file backend with a bound root and lazily created payloads.
 /// Every opened handle is checked against the reservation. Writes check the
@@ -205,7 +234,8 @@ impl BoundFileStorage {
     /// left to normal length verification. Other modes only prepare empty files.
     ///
     /// # Errors
-    /// A wanted file cannot be opened, created, allocated or synced.
+    /// A wanted file cannot be opened, created, allocated or synced. In full
+    /// mode the error contains a [`PrepareFileError`] with the path and original cause.
     pub fn prepare_files_except(&self, skipped: &[bool]) -> io::Result<()> {
         if self.preallocation != Preallocation::Full {
             return self.create_empty_files_except(skipped);
@@ -219,8 +249,14 @@ impl BoundFileStorage {
             } else {
                 self.preallocate_file(index, file.length)
             };
-            prepared.map_err(|error| {
-                io::Error::new(error.kind(), format!("output {:?}: {error}", file.path))
+            prepared.map_err(|source| {
+                io::Error::new(
+                    source.kind(),
+                    PrepareFileError {
+                        path: file.path.clone(),
+                        source,
+                    },
+                )
             })?;
         }
         Ok(())
@@ -299,6 +335,21 @@ impl BoundFileStorage {
         new_root: &SaveDirectory,
         destination: &PreparedLayout,
     ) -> Result<PreparedLayout, RelocateError> {
+        self.relocate_reversibly(new_root, destination)
+            .map(|(fresh, _)| fresh)
+    }
+
+    /// Move payloads as in [Self::relocate], retaining the journal on success.
+    /// Keep both paths reserved and payload I/O paused until committing the move
+    /// (by discarding the journal) or undoing it with [RelocateJournal::undo].
+    ///
+    /// # Errors
+    /// Returns the relocation error and the journal of any changes already made.
+    pub fn relocate_reversibly(
+        &self,
+        new_root: &SaveDirectory,
+        destination: &PreparedLayout,
+    ) -> Result<(PreparedLayout, RelocateJournal), RelocateError> {
         super::relocate::relocate(&self.prepared, new_root, destination, || {
             self.flush()?;
             self.close_handles();
@@ -306,7 +357,17 @@ impl BoundFileStorage {
         })
     }
 
-    fn close_handles(&self) {
+    /// Closes the pooled file handles of this storage that no operation is using and that
+    /// hold no unsynced writes. Unlike [`Self::close_handles`] it may be called while
+    /// operations are in flight; what they hold or reopen stays open.
+    pub fn close_idle_handles(&self) {
+        self.pool.close_idle(self.id);
+    }
+
+    /// Closes every pooled file handle and upload read-cache entry of this storage. Later
+    /// operations reopen what they need, so this is also how a torrent lets go of
+    /// descriptors into a save location that has been replaced.
+    pub fn close_handles(&self) {
         self.pool.close_storage(self.id);
         self.pool.uploads.read_cache.close_storage(self.id);
     }
@@ -510,7 +571,8 @@ impl BoundFileStorage {
                 &handle.file,
                 &mut buffer.as_mut()[start..end],
                 slice.file_offset,
-            )?;
+            )
+            .map_err(|e| self.save_directory().explain_io_error(e))?;
             #[cfg(test)]
             self.read_bytes
                 .fetch_add(u64::from(slice.len), Ordering::Relaxed);
@@ -559,14 +621,19 @@ impl BoundFileStorage {
             retained,
         ))
     }
-}
 
-impl Storage for BoundFileStorage {
-    fn layout(&self) -> &StorageLayout {
-        &self.prepared.layout
-    }
-
-    fn write(&self, piece: PieceIndex, offset: u32, blocks: &[Bytes]) -> io::Result<()> {
+    /// Writes a piece range without extending skipped files beyond the written range.
+    /// The skip flags are indexed by layout file. Missing flags use normal allocation.
+    ///
+    /// # Errors
+    /// Returns an error if the range is invalid or a payload cannot be written.
+    pub fn write_with_skipped(
+        &self,
+        piece: PieceIndex,
+        offset: u32,
+        blocks: &[Bytes],
+        skipped: &[bool],
+    ) -> io::Result<()> {
         let total = blocks
             .iter()
             .try_fold(0u32, |sum, block| {
@@ -604,7 +671,7 @@ impl Storage for BoundFileStorage {
                 calls: 0,
             };
             let result = (|| {
-                if info.len < expected {
+                if info.len < expected && !skipped.get(slice.file).copied().unwrap_or(false) {
                     self.extend_payload(file, expected)?;
                 }
                 writer.write_slice(&mut chunks, len)
@@ -616,10 +683,22 @@ impl Storage for BoundFileStorage {
             }
             // Failed writes can still have changed the file.
             let durability = self.finish_write(slice.file, &handle);
-            result.and(durability)?;
+            result
+                .and(durability)
+                .map_err(|e| self.save_directory().explain_io_error(e))?;
         }
         self.note_written(total);
         Ok(())
+    }
+}
+
+impl Storage for BoundFileStorage {
+    fn layout(&self) -> &StorageLayout {
+        &self.prepared.layout
+    }
+
+    fn write(&self, piece: PieceIndex, offset: u32, blocks: &[Bytes]) -> io::Result<()> {
+        self.write_with_skipped(piece, offset, blocks, &[])
     }
 
     fn read(&self, piece: PieceIndex, offset: u32, len: u32) -> io::Result<Bytes> {

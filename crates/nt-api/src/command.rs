@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::snapshot::TorrentDetail;
-use crate::{FileIndex, PeerId, TorrentId};
+use crate::snapshot::{RateHistory, TorrentDetail};
+use crate::{FileIndex, PeerId, TorrentId, TrackerRevision};
 
 /// A request for the engine thread. File paths and input payloads are resolved by the
 /// engine, which also checks that the requested operation is valid for the target.
@@ -21,10 +21,13 @@ use crate::{FileIndex, PeerId, TorrentId};
 #[serde(rename_all = "snake_case")]
 pub enum Command {
     /// Adds a torrent from `.torrent` metainfo. Replies [`CommandOutcome::Added`] with the
-    /// new id once the metainfo is validated; the file check and download run afterwards.
+    /// new id after validation and a durable library save. File checks and downloads
+    /// start after the library is saved.
     ///
-    /// Fails with [`CommandErrorCode::Duplicate`] if the same info hash is already added and
-    /// [`CommandErrorCode::InvalidInput`] if the metainfo cannot be parsed.
+    /// An existing info hash returns [`CommandErrorCode::Duplicate`] with its
+    /// [`CommandError::existing_id`]. Overlapping output paths return
+    /// [`CommandErrorCode::InvalidState`]. Invalid metainfo returns
+    /// [`CommandErrorCode::InvalidInput`]. A failed library save returns [`CommandErrorCode::Io`].
     AddTorrent {
         /// The metainfo, as raw bytes or as a path to a `.torrent` file.
         source: MetainfoSource,
@@ -36,18 +39,26 @@ pub enum Command {
         /// If omitted, use the session's allocation mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preallocation: Option<Preallocation>,
+        /// Initial priorities by zero-based metainfo file index, applied before checking or
+        /// transfer. Unlisted files are normal, and the last entry for an index wins.
+        /// An out-of-range index returns [`CommandErrorCode::InvalidInput`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        file_priorities: Vec<(FileIndex, FilePriority)>,
         /// Labels to put on the torrent (validated and deduplicated as by
         /// [`normalize_labels`](crate::labels::normalize_labels)); fails with
         /// [`CommandErrorCode::InvalidInput`] if they break its rules.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         labels: Vec<String>,
     },
-    /// Adds a torrent from a `magnet:` link. Replies [`CommandOutcome::Added`] at once; the
-    /// torrent stays in [`FetchingMetadata`](crate::snapshot::TorrentState::FetchingMetadata)
+    /// Adds a torrent from a `magnet:` link. Replies [`CommandOutcome::Added`] after a durable
+    /// library save. The torrent stays in [`FetchingMetadata`](crate::snapshot::TorrentState::FetchingMetadata)
     /// until a peer sends the metadata.
     ///
-    /// Fails with [`CommandErrorCode::Duplicate`] if the same info hash is already added and
-    /// [`CommandErrorCode::InvalidInput`] if the link cannot be parsed.
+    /// An existing info hash returns [`CommandErrorCode::Duplicate`] with its
+    /// [`CommandError::existing_id`]. For an ordinary add, cached metadata that identifies
+    /// overlapping output paths returns [`CommandErrorCode::InvalidState`]. A held add checks
+    /// known output paths at confirmation. An invalid link returns [`CommandErrorCode::InvalidInput`].
+    /// A failed library save returns [`CommandErrorCode::Io`].
     AddMagnet {
         /// The `magnet:?xt=urn:btih:…` (or `urn:btmh:`) link.
         uri: String,
@@ -59,6 +70,19 @@ pub enum Command {
         /// If omitted, use the session's allocation mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preallocation: Option<Preallocation>,
+        /// Fetch verified metadata while holding all payload work. The hold survives restart
+        /// and is released by [`Command::ConfirmFileSelection`]. While held, `paused` only
+        /// records the preferred start mode and discovery is enabled until metadata arrives.
+        /// Set `file_priorities` when confirming instead of supplying them with this option.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        select_files_before_download: bool,
+        /// Initial priorities by zero-based metainfo file index. Entries override the
+        /// magnet's `so=` selection for those indices, and the last entry wins.
+        /// An out-of-range index returns [`CommandErrorCode::InvalidInput`] when metadata
+        /// is cached. Otherwise validation runs when metadata arrives and reports a
+        /// [`TorrentError`](crate::alert::Alert::TorrentError) with that code.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        file_priorities: Vec<(FileIndex, FilePriority)>,
         /// Labels to put on the torrent (validated and deduplicated as by
         /// [`normalize_labels`](crate::labels::normalize_labels)); fails with
         /// [`CommandErrorCode::InvalidInput`] if they break its rules.
@@ -83,13 +107,20 @@ pub enum Command {
     /// [`Alert::TorrentRemoved`](crate::alert::Alert::TorrentRemoved) is queued. (A torrent
     /// that is being moved is removed, and the reply sent, only when the move has finished.) Stopping it
     /// and deleting files finish in the background; if that fails, a later
-    /// [`Alert::TorrentError`](crate::alert::Alert::TorrentError) reports it. Adding the same
-    /// torrent again before the background part ends fails with [`CommandErrorCode::Busy`].
+    /// [`Alert::TorrentError`](crate::alert::Alert::TorrentError) reports it. Pending payload
+    /// deletions are saved with the list and retried in the background on the next start.
+    /// If syncing the published list fails, the command is accepted and background cleanup
+    /// waits for a durable save. A failure before publication returns [`CommandErrorCode::Io`].
+    /// Adding the same torrent or claiming overlapping output can return
+    /// [`CommandErrorCode::Busy`] until cleanup completes, including after a cleanup error.
+    /// With `delete_files`, a recovery reservation can also return
+    /// [`CommandErrorCode::Busy`] and leave the torrent in the library for a retry.
     Remove {
         /// The torrent to remove.
         id: TorrentId,
         /// Also delete the torrent's payload files (the files listed in its metainfo) from
-        /// the save path. Without it the payload stays on disk.
+        /// the save path. Without it the payload stays on disk. A pending file selection
+        /// preserves any existing payload regardless of this flag.
         #[serde(default)]
         delete_files: bool,
     },
@@ -118,7 +149,8 @@ pub enum Command {
     },
     /// Moves the payload to another directory. The torrent shows
     /// [`Moving`](crate::snapshot::TorrentState::Moving) while the files are copied, and the
-    /// reply arrives when the move has finished or failed.
+    /// reply arrives after the new path is durably saved or the move fails. A library save
+    /// failure returns [`CommandErrorCode::Io`] after the engine tries to move the files back.
     MoveStorage {
         /// The torrent to move.
         id: TorrentId,
@@ -134,21 +166,66 @@ pub enum Command {
         /// The torrent to announce.
         id: TorrentId,
     },
-    /// Poll a single torrent for the selected detail tables.
+
+    /// Replaces the configured tracker tiers and saves the override in the torrent library.
+    /// Accepts at most 32 distinct HTTP(S) or UDP URLs of at most 4096 UTF-8 bytes each.
+    /// UDP URLs require a port. A completely empty list removes all trackers.
+    /// Acceptance waits for removed trackers' in-flight announces to settle.
+    /// Requests already handed off for transmission can still arrive.
+    /// Existing URLs keep their announce state. A private torrent drops peers when its
+    /// active tracker is removed.
+    ReplaceTrackers {
+        /// Torrent to edit.
+        id: TorrentId,
+        /// Ordered tiers of announce URLs, with at least one URL per tier.
+        tiers: Vec<Vec<String>>,
+        /// Apply only if this tracker-list revision is still current. A mismatch returns
+        /// [`CommandErrorCode::InvalidState`]. Omit for an unconditional replacement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_current: Option<TrackerRevision>,
+    },
+    /// Poll a single torrent for the selected detail parts.
     ///
-    /// Replies [`CommandOutcome::TorrentDetail`]. This is how a UI reads the peer, tracker
-    /// and file tables; the snapshot only carries the list row.
+    /// Replies [`CommandOutcome::TorrentDetail`]. Read the tables, piece map and rate
+    /// history here independently of the list snapshot.
     GetTorrentDetail {
         /// The torrent to sample.
         id: TorrentId,
-        /// Which tables to fill.
+        /// Which parts to fill.
         include: DetailParts,
     },
-    /// Change priorities for multiple files in one request.
+    /// Reads the sampled session-wide transfer-rate history without advancing the snapshot.
+    /// Replies [`CommandOutcome::RateHistory`].
+    GetSessionRateHistory,
+    /// Durably saves a batch of priorities and releases a magnet's file selection hold.
+    /// Known output paths must be available before the library save. A failed save returns
+    /// [`CommandErrorCode::Io`] and leaves the active hold in place, unless the new library
+    /// was already published and restoring the old one also failed: then the confirmed
+    /// selection stays in effect (matching what a restart would load), the reply is still
+    /// [`CommandErrorCode::Io`], and the engine keeps retrying the save. Payload checking,
+    /// allocation and transfer start only after the selected priorities are installed.
+    /// Unlisted files start at normal priority.
+    ConfirmFileSelection {
+        /// The held torrent.
+        id: TorrentId,
+        /// Priorities by zero-based metainfo file index. Later entries win. An empty
+        /// list selects all files and can be sent while metadata is still fetching.
+        files: Vec<(FileIndex, FilePriority)>,
+        /// Whether to start paused after confirming.
+        paused: bool,
+    },
+    /// Cancels a pending file selection and removes its magnet entry.
+    CancelFileSelection {
+        /// The held torrent.
+        id: TorrentId,
+    },
+    /// Change priorities for multiple files in one request. A batch that exceeds available
+    /// mailbox capacity returns [`CommandErrorCode::Busy`].
     SetFilePriorities {
         /// The torrent that holds the files.
         id: TorrentId,
-        /// `(file index, priority)` pairs; files not listed keep their priority.
+        /// `(file index, priority)` pairs. Files not listed keep their priority. Later
+        /// entries win, and a bad index leaves the entire selection unchanged.
         files: Vec<(FileIndex, FilePriority)>,
     },
     /// Reorder an auto-managed torrent in the queue.
@@ -170,7 +247,7 @@ pub enum Command {
     SetSeedingGoals {
         /// The torrent to change.
         id: TorrentId,
-        /// The new goals; they override the session's default goals.
+        /// The new goals, including which thresholds follow the session defaults.
         goals: SeedingGoals,
     },
     /// Remove the override and follow the session's seeding goals again.
@@ -178,7 +255,7 @@ pub enum Command {
         /// The torrent to change.
         id: TorrentId,
     },
-    /// Changes session-wide queue limits and default seeding goals while the engine runs.
+    /// Changes queue limits, default seeding goals and public tracker policy while the engine runs.
     SetSessionSettings {
         /// The fields to change; `None` fields keep their value.
         settings: SessionSettings,
@@ -246,14 +323,20 @@ pub enum QueueMove {
     Bottom,
 }
 
-/// Seeding thresholds. Each missing threshold is disabled.
+/// Seeding thresholds. Each missing threshold is disabled unless it is inherited.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeedingGoals {
-    /// Uploaded / downloaded, in thousandths (1,000 represents a ratio of 1.0).
+    /// Uploaded / max(downloaded, verified), in thousandths (1,000 represents a ratio of 1.0).
     pub ratio_milli: Option<u32>,
-    /// Seconds spent seeding.
+    /// The torrent stops once its whole seeding seconds exceed this threshold.
     pub seed_time_secs: Option<u64>,
+    /// In a torrent override, use the session's ratio threshold instead of `ratio_milli`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_ratio: bool,
+    /// In a torrent override, use the session's time threshold instead of `seed_time_secs`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_time: bool,
     /// What happens when either threshold is reached.
     pub action_on_reach: SeedingGoalAction,
 }
@@ -287,6 +370,12 @@ pub struct SessionSettings {
     /// Default goals for torrents without an override. Replaces both thresholds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seeding_goals: Option<SeedingGoals>,
+    /// Announce to every tracker tier for public torrents. Applies to running torrents.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce_to_all_tiers: Option<bool>,
+    /// Announce to every tracker in each selected tier for public torrents. Applies live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub announce_to_all_trackers: Option<bool>,
 }
 
 /// A half-open byte range within one file. The engine validates it against the file length.
@@ -298,7 +387,7 @@ pub struct StreamingRange {
     pub len: u64,
 }
 
-/// Selects the tables to sample. Omitted parts default to `false`.
+/// Selects the detail parts to sample. Omitted parts default to `false`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DetailParts {
@@ -308,6 +397,11 @@ pub struct DetailParts {
     pub trackers: bool,
     /// Fill [`TorrentDetail::files`].
     pub files: bool,
+    /// Fill [`TorrentDetail::pieces`] when a picker is available.
+    pub pieces: bool,
+    /// Fill [`TorrentDetail::rate_history`].
+    #[serde(alias = "rateHistory")]
+    pub rate_history: bool,
 }
 
 /// Where [`Command::AddTorrent`] reads the metainfo from.
@@ -382,6 +476,8 @@ pub enum CommandOutcome {
     Accepted,
     /// The requested detail tables for one torrent.
     TorrentDetail(TorrentDetail),
+    /// Session-wide transfer-rate history for [`Command::GetSessionRateHistory`].
+    RateHistory(RateHistory),
 }
 
 /// A rejected command: a machine-readable code and a message for the user.
@@ -392,6 +488,9 @@ pub struct CommandError {
     pub code: CommandErrorCode,
     /// Human-readable explanation, suitable for an error dialog.
     pub message: String,
+    /// Existing library entry for a [`CommandErrorCode::Duplicate`] add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_id: Option<TorrentId>,
 }
 
 /// Failure categories of [`CommandError`] and of the error [alerts](crate::alert::Alert).
@@ -400,14 +499,14 @@ pub struct CommandError {
 pub enum CommandErrorCode {
     /// The input is malformed (bad metainfo or magnet link, empty path, bad range, …).
     InvalidInput,
-    /// The torrent is already in the engine.
+    /// An add matched an existing torrent by info hash.
     Duplicate,
     /// No torrent has the given id.
     NotFound,
     /// The engine does not implement the operation.
     Unsupported,
-    /// The operation does not fit the torrent's current state (for example, it has not been
-    /// started in this run, or a move is already running).
+    /// The operation conflicts with the current state (for example, an output path is
+    /// already claimed, the torrent has never started, or a move is already running).
     InvalidState,
     /// A file system operation failed.
     Io,

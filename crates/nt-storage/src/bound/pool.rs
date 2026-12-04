@@ -131,6 +131,23 @@ impl BoundFilePool {
             .collect()
     }
 
+    /// Closes this storage's idle, clean descriptors, as an eviction would. Borrowed or
+    /// dirty ones stay cached, so this is safe while operations are in flight (unlike
+    /// [`Self::close_storage`], which expects the storage to be quiet).
+    pub(super) fn close_idle(&self, storage: u64) {
+        let closed: Vec<Entry> = {
+            let mut state = self.lock();
+            let keys: Vec<Key> = state
+                .idle
+                .values()
+                .filter(|key| key.0 == storage)
+                .copied()
+                .collect();
+            keys.into_iter().map(|key| state.evict(key)).collect()
+        };
+        drop(closed);
+    }
+
     pub(super) fn close_storage(&self, storage: u64) {
         let removed = {
             let mut state = self.lock();

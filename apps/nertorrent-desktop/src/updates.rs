@@ -77,6 +77,8 @@ impl Offer {
 enum Lifecycle {
     Running,
     Applying,
+    #[cfg(any(windows, test))]
+    HandingOff,
     Quitting,
 }
 
@@ -111,12 +113,62 @@ impl Updates {
 
     pub(crate) fn can_quit(&self) -> bool {
         let mut lifecycle = lock(&self.lifecycle);
-        if matches!(*lifecycle, Lifecycle::Applying) {
-            // The installer may briefly move the old bundle aside to replace it.
+        match *lifecycle {
+            Lifecycle::Applying => false,
+            #[cfg(any(windows, test))]
+            Lifecycle::HandingOff => false,
+            _ => {
+                *lifecycle = Lifecycle::Quitting;
+                true
+            }
+        }
+    }
+
+    fn begin_install(&self) -> Res<()> {
+        let mut lifecycle = lock(&self.lifecycle);
+        if !matches!(*lifecycle, Lifecycle::Running) {
+            return Err("nerTorrent is closing.".into());
+        }
+        *lifecycle = Lifecycle::Applying;
+        Ok(())
+    }
+
+    #[cfg(any(windows, test))]
+    fn begin_handoff(&self, shutdown: impl FnOnce()) {
+        *lock(&self.lifecycle) = Lifecycle::HandingOff;
+        shutdown();
+    }
+
+    fn retry_after_install_failure(&self) -> bool {
+        let mut lifecycle = lock(&self.lifecycle);
+        #[cfg(any(windows, test))]
+        if matches!(*lifecycle, Lifecycle::HandingOff) {
             return false;
         }
-        *lifecycle = Lifecycle::Quitting;
+        *lifecycle = Lifecycle::Running;
         true
+    }
+
+    async fn apply_install(
+        &self,
+        install: impl FnOnce() -> tauri_plugin_updater::Result<()> + Send + 'static,
+        request_restart: impl FnOnce(),
+        report_handoff_failure: impl AsyncFnOnce(),
+    ) -> Res<InstallReply> {
+        match tokio::task::spawn_blocking(install).await {
+            Ok(Ok(())) => {
+                // macOS and Linux return after replacing the bundle. Windows exits from
+                // within the updater after launching its installer.
+                request_restart();
+                return Ok(InstallReply::Restarting);
+            }
+            Ok(Err(error)) => warn_updater(error, "update installation failed"),
+            Err(error) => tracing::warn!(%error, "update installation worker failed"),
+        }
+        if !self.retry_after_install_failure() {
+            report_handoff_failure().await;
+        }
+        Err("Could not install the update.".into())
     }
 
     async fn check(&self, app: &AppHandle, automatic: bool) -> Res<Option<UpdateInfo>> {
@@ -159,9 +211,21 @@ impl Updates {
 
     async fn fetch_offer(&self, app: &AppHandle) -> tauri_plugin_updater::Result<Option<Update>> {
         let builder = || {
-            app.updater_builder()
+            let builder = app
+                .updater_builder()
                 .timeout(CHECK_TIMEOUT)
-                .configure_client(|client| client.https_only(true))
+                .configure_client(|client| client.https_only(true));
+            #[cfg(windows)]
+            let builder = {
+                let app = app.clone();
+                builder.on_before_exit(move || {
+                    let state = app.state::<AppState>();
+                    state.updates.begin_handoff(|| state.shutdown_blocking());
+                    // This callback replaces the updater's default Tauri cleanup.
+                    app.cleanup_before_exit();
+                })
+            };
+            builder
         };
         let result = builder().build()?.check().await;
         #[cfg(target_os = "linux")]
@@ -187,6 +251,21 @@ fn warn_updater(error: Error, action: &'static str) {
         error => error.to_string(),
     };
     tracing::warn!(%reason, "{action}");
+}
+
+async fn report_handoff_failure() {
+    #[cfg(windows)]
+    let _ = tokio::task::spawn_blocking(|| {
+        rfd::MessageDialog::new()
+            .set_title("nerTorrent")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(
+                "The update installer could not start. Reopen nerTorrent to continue using the current version.",
+            )
+            .show();
+    })
+    .await;
+    std::process::exit(1);
 }
 
 pub(crate) fn schedule(app: &AppHandle) {
@@ -330,30 +409,21 @@ pub(crate) async fn update_install(
         }
         return Ok(InstallReply::Confirm);
     }
-    {
-        let mut lifecycle = lock(&updates.lifecycle);
-        if !matches!(*lifecycle, Lifecycle::Running) {
-            return Err("nerTorrent is closing.".into());
-        }
-        *lifecycle = Lifecycle::Applying;
-    }
+    updates.begin_install()?;
     let _ = progress.send(Progress::Applying);
-    match tokio::task::spawn_blocking(move || update.install(bytes)).await {
-        Ok(Ok(())) => {
-            // Like the process plugin, request a restart through RunEvent::Exit. It stops
-            // remote access and flushes engine resume data before Tauri relaunches.
-            app.request_restart();
-            return Ok(InstallReply::Restarting);
-        }
-        Ok(Err(error)) => warn_updater(error, "update installation failed"),
-        Err(error) => tracing::warn!(%error, "update installation worker failed"),
-    }
-    *lock(&updates.lifecycle) = Lifecycle::Running;
-    Err("Could not install the update.".into())
+    updates
+        .apply_install(
+            move || update.install(bytes),
+            || app.request_restart(),
+            report_handoff_failure,
+        )
+        .await
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -363,5 +433,72 @@ mod tests {
         assert!(!has_public_key(Some("REPLACE_WITH_UPDATER_PUBLIC_KEY")));
         assert!(!has_public_key(Some(" REPLACE_WITH_UPDATER_PUBLIC_KEY\n")));
         assert!(has_public_key(Some("configured-public-key")));
+    }
+
+    #[tokio::test]
+    async fn failures_allow_retry_until_the_handoff_stops_services() {
+        let updates = Arc::new(Updates::new(&Config::default()));
+        let services = Arc::new(Mutex::new(Some(())));
+        updates.begin_install().expect("start installation");
+        assert!(!updates.can_quit());
+
+        let result = updates
+            .apply_install(
+                || Err(Error::Io(std::io::Error::other("extraction failed"))),
+                || panic!("failed extraction must not restart"),
+                async || panic!("failed extraction must not exit"),
+            )
+            .await;
+        assert!(matches!(result, Err(error) if error == "Could not install the update."));
+        assert!(lock(&services).is_some());
+
+        updates
+            .begin_install()
+            .expect("retry after extraction error");
+        let worker_updates = Arc::clone(&updates);
+        let worker_services = Arc::clone(&services);
+        let mut reported_and_exited = false;
+        let result = updates
+            .apply_install(
+                move || {
+                    worker_updates.begin_handoff(|| {
+                        assert!(worker_updates.lifecycle.try_lock().is_ok());
+                        assert!(!worker_updates.can_quit());
+                        lock(&worker_services).take().expect("shutdown runs once");
+                    });
+                    Err(Error::Io(std::io::Error::other("launch failed")))
+                },
+                || panic!("failed launch must not restart"),
+                async || {
+                    assert!(lock(&services).is_none());
+                    reported_and_exited = true;
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(reported_and_exited);
+        assert!(!updates.can_quit());
+        assert!(updates.begin_install().is_err());
+    }
+
+    #[tokio::test]
+    async fn worker_failure_after_handoff_also_reports_and_exits() {
+        let updates = Arc::new(Updates::new(&Config::default()));
+        updates.begin_install().expect("start installation");
+        let worker_updates = Arc::clone(&updates);
+        let mut reported_and_exited = false;
+        let result = updates
+            .apply_install(
+                move || {
+                    worker_updates.begin_handoff(|| {});
+                    panic!("worker failed after handoff");
+                },
+                || panic!("failed worker must not restart"),
+                async || reported_and_exited = true,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(reported_and_exited);
+        assert!(!updates.can_quit());
     }
 }

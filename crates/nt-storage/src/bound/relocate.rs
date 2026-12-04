@@ -13,8 +13,8 @@ use nt_metainfo::path::component_key;
 
 use super::directory::{Directory, Entry};
 use super::{
-    Access, CreatedDirectories, CreationState, FileIdentity, FileInfo, PreparedLayout,
-    SaveDirectory, platform as bound_fs, reservation_changed,
+    Access, CreatedDirectories, CreationState, FileIdentity, FileInfo, FileStat, OutputPathKey,
+    PreparedLayout, SaveDirectory, platform as bound_fs, reservation_changed,
 };
 
 const TEMP_PREFIX: &str = ".nt-relocate-";
@@ -25,7 +25,9 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 #[error("{source}")]
 pub struct RelocateError {
     /// Changes that can be undone while both save locations remain reserved.
-    pub journal: RelocateJournal,
+    ///
+    /// Boxed so the `Err` variant stays small (on Windows the journal's save root is large).
+    pub journal: Box<RelocateJournal>,
     /// The I/O error with relocation progress and path context.
     pub source: io::Error,
 }
@@ -36,11 +38,105 @@ pub struct RelocateJournal {
     source: Arc<PreparedLayout>,
     destination: SaveDirectory,
     actions: Vec<RelocateAction>,
+    completed: bool,
+}
+
+/// What a relocation establishes about a payload in the layout being installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelocateVerification {
+    /// The same file was renamed. Only this prefix carries its previous verification.
+    Renamed(u64),
+    /// The payload may be present but its contents need verification.
+    Recheck,
+    /// The layout has no real file for this payload at its new location.
+    Missing,
+}
+
+impl PreparedLayout {
+    /// Conservative verification evidence for a restored layout after undo.
+    /// Entries follow the original layout indices. Padding and empty files have no evidence.
+    #[must_use]
+    pub fn relocation_verification(&self) -> Vec<Option<RelocateVerification>> {
+        self.layout
+            .files()
+            .iter()
+            .zip(&self.keys)
+            .map(|(file, key)| {
+                (!file.pad && file.length != 0).then(|| {
+                    if key
+                        .as_ref()
+                        .and_then(OutputPathKey::file_identity)
+                        .is_some()
+                    {
+                        RelocateVerification::Recheck
+                    } else {
+                        RelocateVerification::Missing
+                    }
+                })
+            })
+            .collect()
+    }
+}
+
+impl RelocateJournal {
+    /// Classifies the real payloads at their original indices in the installed layout.
+    /// Call on a blocking worker, with payload I/O quiesced. Reinspect renamed files so
+    /// a replacement or change since staging cannot inherit verified pieces.
+    /// Incomplete operations provide no rename evidence, even if publication began.
+    #[must_use]
+    pub fn verification(&self, fresh: &PreparedLayout) -> Vec<Option<RelocateVerification>> {
+        let mut evidence = fresh.relocation_verification();
+        if !self.completed
+            || fresh.root.identity != self.destination.identity
+            || fresh.layout.files() != self.source.layout.files()
+        {
+            return evidence;
+        }
+        for action in &self.actions {
+            let RelocateAction::Renamed { file, source } = action else {
+                continue;
+            };
+            if evidence[file.index].is_none() {
+                continue;
+            }
+            let path = &fresh.layout.files()[file.index].path;
+            let installed = fresh
+                .root
+                .open_file(path, Access::Inspect)
+                .and_then(|handle| {
+                    let info = bound_fs::file_info(&handle)?;
+                    Ok((info, bound_fs::stable_file_index(&handle)))
+                });
+            evidence[file.index] = Some(match installed {
+                Ok((info, true))
+                    if source.modified.is_some()
+                        && info.modified == source.modified
+                        && info.len == source.len
+                        && Some(info.identity)
+                            == fresh.keys[file.index]
+                                .as_ref()
+                                .and_then(OutputPathKey::file_identity)
+                        && info.identity == file.home_identity
+                        && info.identity == file.destination_identity =>
+                {
+                    RelocateVerification::Renamed(source.len)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    RelocateVerification::Missing
+                }
+                _ => RelocateVerification::Recheck,
+            });
+        }
+        evidence
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum RelocateAction {
-    Renamed(PayloadMove),
+    Renamed {
+        file: PayloadMove,
+        source: FileStat,
+    },
     Copied {
         file: PayloadMove,
         // False if an equal destination was already present when the source
@@ -76,18 +172,22 @@ pub(super) fn relocate(
     new_root: &SaveDirectory,
     destination: &PreparedLayout,
     prepare_source: impl FnOnce() -> io::Result<()>,
-) -> Result<PreparedLayout, RelocateError> {
+) -> Result<(PreparedLayout, RelocateJournal), RelocateError> {
     let mut actions = Vec::new();
-    relocate_inner(source, new_root, destination, prepare_source, &mut actions).map_err(|error| {
-        RelocateError {
-            journal: RelocateJournal {
-                source: Arc::clone(source),
-                destination: new_root.clone(),
-                actions,
-            },
-            source: error,
-        }
-    })
+    let result = relocate_inner(source, new_root, destination, prepare_source, &mut actions);
+    let journal = RelocateJournal {
+        source: Arc::clone(source),
+        destination: new_root.clone(),
+        actions,
+        completed: result.is_ok(),
+    };
+    match result {
+        Ok(fresh) => Ok((fresh, journal)),
+        Err(source) => Err(RelocateError {
+            journal: Box::new(journal),
+            source,
+        }),
+    }
 }
 
 fn relocate_inner(
@@ -184,10 +284,10 @@ fn record_progress(
     actions: &mut Vec<RelocateAction>,
     progress: &mut PayloadProgress,
 ) {
-    actions.extend(progress.directories.iter().map(|(path, &identity)| {
+    actions.extend(progress.directories.iter().map(|(path, directory)| {
         RelocateAction::CreatedDir {
             path: path.clone(),
-            identity,
+            identity: directory.identity,
         }
     }));
     directories.append(&mut progress.directories);
@@ -319,11 +419,19 @@ fn relocate_payload(
             *action = Some(copied_action(info.identity, false));
         } else {
             match rename_payload(source_entry, target, || {
-                *action = Some(RelocateAction::Renamed(PayloadMove {
-                    index,
-                    home_identity: source_info.identity,
-                    destination_identity: source_info.identity,
-                }));
+                *action = Some(RelocateAction::Renamed {
+                    file: PayloadMove {
+                        index,
+                        home_identity: source_info.identity,
+                        destination_identity: source_info.identity,
+                    },
+                    source: FileStat {
+                        len: source_info.len,
+                        modified: source_info
+                            .modified
+                            .filter(|_| bound_fs::stable_file_index(&source_file)),
+                    },
+                });
                 destination_key
                     .identity
                     .get_or_init(|| source_info.identity);
@@ -378,7 +486,8 @@ impl PreparedLayout {
         let mut creation = self.creation.lock().unwrap_or_else(PoisonError::into_inner);
         // Reverse path order visits descendants before their parents.
         let mut removed = Vec::new();
-        for (path, &identity) in creation.directories.iter().rev() {
+        for (path, directory) in creation.directories.iter().rev() {
+            let identity = directory.identity;
             if identity == destination_root {
                 continue;
             }

@@ -12,11 +12,13 @@
 //! Units: rates are bytes per second, sizes and counters are bytes, [`Progress`] is in
 //! millionths and ratios are in thousandths.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::command::{FilePriority, Limits, SeedingGoalAction};
 use crate::id::decimal;
@@ -318,6 +320,9 @@ patchable! {
             dht_nodes_good: u64,
             /// Routing-table nodes that are stale, unverified or have failed once.
             dht_nodes_questionable: u64,
+            /// All torrent networking is suspended because the configured network binding is unavailable.
+            #[serde(default)]
+            network_interface_unavailable: bool,
             /// Cumulative count of alerts discarded by the engine queue since startup.
             alerts_dropped: u64,
             /// Live memory gauges, in bytes unless stated otherwise.
@@ -392,6 +397,21 @@ patchable! {
             verified_bytes: u64,
             /// Total bytes in the piece space, including pad files.
             total_bytes: u64,
+            /// Total size of wanted pieces. A piece shared by wanted and skipped files
+            /// contributes its full length. Zero until metadata is known.
+            #[serde(default)]
+            wanted_bytes: u64,
+            /// Verified bytes in wanted pieces. At most [`wanted_bytes`](Self::wanted_bytes).
+            #[serde(default)]
+            wanted_verified_bytes: u64,
+            /// Whether a magnet is held for file selection. Metadata discovery can
+            /// run during this hold. Payload work waits for confirmation.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            awaiting_file_selection: bool,
+            /// Whether a seeding goal stopped this torrent. An explicit resume clears it.
+            /// The current selection can become incomplete after the stop.
+            #[serde(default)]
+            seeding_goal_reached: bool,
             /// Whether the session queue manages this torrent.
             #[serde(default)]
             auto_managed: bool,
@@ -411,13 +431,11 @@ patchable! {
             /// Payload bytes downloaded over the torrent's whole life (see `total_uploaded`).
             #[serde(default)]
             total_downloaded: u64,
-            /// Seconds the torrent has run over its whole life, rounded down to whole
-            /// minutes (a multiple of 60), so an idle torrent's row does not change every
-            /// second.
+            /// Whole lifetime seconds in completed downloading and seeding intervals.
+            /// Engine clients can query running intervals separately.
             #[serde(default)]
             active_secs: u64,
-            /// Seconds spent seeding over the torrent's whole life, rounded down to whole
-            /// minutes like `active_secs`.
+            /// Whole lifetime seconds in completed seeding intervals.
             #[serde(default)]
             seeding_secs: u64,
             /// User labels, in display order, without case-insensitive duplicates.
@@ -470,6 +488,10 @@ impl TorrentRow {
             pieces_total: 0,
             verified_bytes: 0,
             total_bytes: 0,
+            wanted_bytes: 0,
+            wanted_verified_bytes: 0,
+            awaiting_file_selection: false,
+            seeding_goal_reached: false,
             auto_managed: false,
             sequential: false,
             info_hash: String::new(),
@@ -536,7 +558,8 @@ patchable! {
 
 /// A point-in-time sample returned by [`GetTorrentDetail`](crate::command::Command::GetTorrentDetail).
 ///
-/// Each unrequested table is empty. Settings and counts are always included.
+/// Each unrequested table is empty and optional parts are omitted. Settings and counts
+/// are always included.
 /// Detail samples are polled independently of the versioned [`Snapshot`] stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TorrentDetail {
@@ -560,13 +583,112 @@ pub struct TorrentDetail {
     /// Files, if [`DetailParts::files`](crate::command::DetailParts::files) was set.
     #[serde(default)]
     pub files: Vec<FileSnapshot>,
+    /// Packed piece states. Available when requested and the torrent actor has metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pieces: Option<PieceMap>,
+    /// Transfer-rate history. Present when requested, even if it is empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_history: Option<RateHistory>,
+}
+
+/// Up to 2,097,152 pieces (512 KiB packed). Pieces appear in metainfo order.
+///
+/// Piece `i` is in byte `i / 4`, shifted right by `2 * (i % 4)` and masked
+/// with `3`. The codes are 0 missing, 1 verified, 2 downloading (requested or
+/// received blocks awaiting verification), 3 skipped (only skipped files).
+/// Verified takes precedence over skipped, then downloading.
+///
+/// Deserialization checks the padded base64 length before decoding and requires
+/// exactly `ceil(piece_count / 4)` decoded bytes and zero unused bits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PieceMap {
+    /// Number of pieces represented by the map.
+    pub piece_count: u32,
+    /// Packed bytes, serialized as a padded standard base64 string. The unused
+    /// high bits of the final byte are zero.
+    #[serde(serialize_with = "serialize_packed")]
+    pub packed: Vec<u8>,
+}
+
+fn serialize_packed<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&STANDARD.encode(bytes))
+}
+
+impl<'de> Deserialize<'de> for PieceMap {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        const MAX_PACKED_BYTES: u32 = 512 * 1024;
+
+        #[derive(Deserialize)]
+        #[serde(rename = "PieceMap")]
+        struct EncodedPieceMap<'a> {
+            piece_count: u32,
+            #[serde(borrow)]
+            packed: Cow<'a, str>,
+        }
+
+        let EncodedPieceMap {
+            piece_count,
+            packed,
+        } = EncodedPieceMap::deserialize(d)?;
+        let expected = piece_count.div_ceil(4);
+        if expected > MAX_PACKED_BYTES {
+            return Err(D::Error::custom("piece map exceeds 512 KiB"));
+        }
+        let expected = expected as usize;
+        if packed.len() != expected.div_ceil(3) * 4 {
+            return Err(D::Error::custom("incorrect base64 piece map length"));
+        }
+        let packed = STANDARD
+            .decode(packed.as_bytes())
+            .map_err(D::Error::custom)?;
+        if packed.len() != expected {
+            return Err(D::Error::custom("incorrect decoded piece map length"));
+        }
+        let last_pieces = piece_count % 4;
+        if last_pieces != 0
+            && packed
+                .last()
+                .is_some_and(|byte| byte >> (2 * last_pieces) != 0)
+        {
+            return Err(D::Error::custom("nonzero unused piece map bits"));
+        }
+        Ok(Self {
+            piece_count,
+            packed,
+        })
+    }
+}
+
+/// One transfer-rate sample in payload bytes per second.
+///
+/// Engine histories round rates down to a multiple of 1,024 B/s and cap each
+/// direction at `u32::MAX` KiB/s.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateSample {
+    /// Download rate.
+    pub download: u64,
+    /// Upload rate.
+    pub upload: u64,
+}
+
+/// In-memory transfer-rate samples ordered from oldest to newest.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateHistory {
+    /// Elapsed engine seconds at the end of the last one-second interval.
+    /// Zero if no traffic has been sampled yet. The last completed ten-second interval
+    /// ends at this value rounded down to a multiple of ten.
+    pub sampled_through: u64,
+    /// Up to 300 consecutive one-second samples. Missing ticks are zero.
+    pub one_second: Vec<RateSample>,
+    /// Up to 180 completed ten-second averages, rounded down, including idle seconds.
+    pub ten_seconds: Vec<RateSample>,
 }
 
 /// Effective seeding goals for the torrent. Missing thresholds are disabled.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeedingGoalsView {
-    /// Uploaded / downloaded, in thousandths (1,000 represents a ratio of 1.0). Wider than
+    /// Uploaded / max(downloaded, verified), in thousandths (1,000 represents 1.0). Wider than
     /// `SeedingGoals::ratio_milli` (`u32`): goals set through the API widen losslessly, while a
     /// ratio read from the session is converted with saturation (see `nt-engine`).
     pub ratio_milli: Option<u64>,
@@ -574,7 +696,7 @@ pub struct SeedingGoalsView {
     pub seed_time_secs: Option<u64>,
     /// What happens when a threshold is reached.
     pub action_on_reach: SeedingGoalAction,
-    /// Whether the goals are the session defaults or the torrent's own.
+    /// Which thresholds follow the session defaults.
     pub source: SeedingGoalsSource,
 }
 
@@ -587,6 +709,10 @@ pub enum SeedingGoalsSource {
     Inherited,
     /// Set for this torrent with [`Command::SetSeedingGoals`](crate::command::Command::SetSeedingGoals).
     Custom,
+    /// The ratio follows the session default and the time threshold is custom or disabled.
+    RatioInherited,
+    /// The time follows the session default and the ratio threshold is custom or disabled.
+    TimeInherited,
 }
 
 /// Latest BEP 47 symlink counts reported by the torrent.

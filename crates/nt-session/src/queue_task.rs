@@ -73,6 +73,7 @@ pub(crate) struct Settings {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct View {
     registered: bool,
+    goal_paused: bool,
     pub(crate) position: Option<u32>,
     pub(crate) auto_managed: bool,
     pub(crate) share_ratio_limit: Option<f64>,
@@ -83,6 +84,7 @@ impl View {
     fn offline(saved: Saved) -> Self {
         Self {
             registered: false,
+            goal_paused: saved.goal_paused,
             position: None,
             auto_managed: saved.auto_managed,
             share_ratio_limit: saved.ratio,
@@ -180,6 +182,13 @@ impl QueueHandle {
         ActorStats::new(stats, self.clock.clone(), Arc::clone(&self.wake))
     }
 
+    pub(crate) fn seed_seconds_at(&self, stats: &watch::Receiver<Snap>, now: Instant) -> u64 {
+        let snap = *stats.borrow();
+        snap.lifetime_seed_elapsed(self.clock.borrow().elapsed_at(now))
+            .unwrap_or_default()
+            .as_secs()
+    }
+
     /// The new queue limits; replaces any not yet applied ones.
     pub(crate) fn set_config(&self, config: QueueConfig) {
         self.slots
@@ -208,6 +217,11 @@ impl QueueHandle {
             .unwrap_or_else(PoisonError::into_inner)
             .get(ih)
             .copied()
+    }
+
+    pub(crate) fn saved_goal_pause(&self, ih: &Id20) -> bool {
+        self.view_with_saved(ih)
+            .is_some_and(|view| !view.registered && view.goal_paused)
     }
 
     /// Sends a request and waits until the task applied it. `false`: the torrent is not in
@@ -281,7 +295,9 @@ struct Entry {
 
 struct Sampled {
     state_changed: bool,
+    reentered: bool,
     settled_changed: bool,
+    explicit_resume: bool,
 }
 
 impl Entry {
@@ -304,11 +320,17 @@ impl Entry {
         self.ratio_dirty |= previous.is_none_or(|old| {
             !old.running_seed() && snap.running_seed() || old.ratio_inputs() != snap.ratio_inputs()
         });
+        let state = queue_state_of(snap.state).0;
+        let state_changed = previous.is_none_or(|old| queue_state_of(old.state).0 != state);
         let sampled = Sampled {
-            state_changed: previous
-                .is_none_or(|old| queue_state_of(old.state).0 != queue_state_of(snap.state).0),
+            state_changed,
+            reentered: !state_changed
+                && !snap.outside()
+                && previous.is_some_and(|old| old.generation != snap.generation),
             settled_changed: previous.map_or(Duration::ZERO, |old| old.seed.settled)
                 != snap.seed.settled,
+            explicit_resume: snap.explicit_resume
+                && previous.is_none_or(|old| !old.explicit_resume),
         };
         self.snap = Some(snap);
         (Some(sampled), closed)
@@ -328,9 +350,15 @@ impl Entry {
         true
     }
 
-    fn needs_hold(&self) -> bool {
-        self.snap
-            .is_some_and(|s| !s.outside() && s.queued != self.desired_hold)
+    fn hold_update(&self) -> Option<Ctl> {
+        let snap = self
+            .snap
+            .as_ref()
+            .filter(|s| !s.outside() && (s.metadata_handoff || s.queued != self.desired_hold))?;
+        Some(Ctl::Queue {
+            held: self.desired_hold,
+            generation: snap.generation,
+        })
     }
 
     fn poll_pause_ack(&mut self) {
@@ -358,15 +386,18 @@ impl Entry {
     }
 
     /// Records a goal pause or its subsequent user resume. The ack can prove the pause
-    /// even if the watch coalesced it with the user's resume.
-    fn observe_goal_pause(&mut self, state: TorrentState) -> bool {
+    /// even if the watch coalesced it with the user's resume. On a new registration an
+    /// explicit resume can supersede the restored pause before it is ever published.
+    fn observe_goal_pause(&mut self, state: TorrentState, explicit_resume: bool) -> bool {
         if !self.goal_paused {
             return false;
         }
         if state == TorrentState::Paused {
             self.seen_paused = true;
             self.pause_pending = false;
-        } else if self.seen_paused {
+        } else if self.seen_paused
+            || (explicit_resume && self.pause_ack.is_none() && !self.pause_pending)
+        {
             self.goal_paused = false;
             self.goal_waived = true;
             return true;
@@ -385,10 +416,12 @@ impl Entry {
             })
     }
 
-    fn time_limit(&self, global: Option<Duration>) -> Option<Duration> {
+    fn time_goal(&self, global: Option<Duration>) -> Option<Duration> {
         self.seed_time
             .or(global)
-            .filter(|&limit| limit != Duration::MAX)
+            // The first whole elapsed second strictly greater than the limit.
+            .and_then(|limit| limit.as_secs().checked_add(1))
+            .map(Duration::from_secs)
     }
 
     fn elapsed(&self, seed_now: Duration) -> Duration {
@@ -422,6 +455,9 @@ struct RatioInputs {
 pub(crate) struct Snap {
     state: TorrentState,
     queued: bool,
+    generation: u64,
+    /// A magnet waiting to promote or close its metadata connections needs an explicit decision.
+    metadata_handoff: bool,
     down_rate: u64,
     up_rate: u64,
     peers: usize,
@@ -432,7 +468,10 @@ pub(crate) struct Snap {
     complete: bool,
     durable: bool,
     incoming: bool,
+    explicit_resume: bool,
     seed: SeedRun,
+    /// Lifetime seed time carried into this actor from its resume record.
+    seed_base: Option<Duration>,
 }
 
 impl From<&TorrentStats> for Snap {
@@ -440,6 +479,8 @@ impl From<&TorrentStats> for Snap {
         Self {
             state: s.state,
             queued: s.queued,
+            generation: 0,
+            metadata_handoff: false,
             down_rate: s.download_rate,
             up_rate: s.upload_rate,
             peers: s.peers,
@@ -450,12 +491,34 @@ impl From<&TorrentStats> for Snap {
             complete: s.state != TorrentState::FetchingMetadata && s.pieces_remaining == 0,
             durable: s.is_durable_finished(),
             incoming: false,
+            explicit_resume: false,
             seed: SeedRun::default(),
+            seed_base: None,
         }
     }
 }
 
 impl Snap {
+    pub(crate) fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
+    }
+
+    pub(crate) fn with_metadata_handoff(mut self, pending: bool) -> Self {
+        self.metadata_handoff = pending;
+        self
+    }
+
+    pub(crate) fn with_seed_base(mut self, secs: u64) -> Self {
+        self.seed_base = Some(Duration::from_secs(secs));
+        self
+    }
+
+    fn lifetime_seed_elapsed(self, seed_now: Duration) -> Option<Duration> {
+        self.seed_base
+            .map(|base| base.saturating_add(self.seed.elapsed(seed_now)))
+    }
+
     fn running_seed(&self) -> bool {
         self.seed.since.is_some()
     }
@@ -472,10 +535,13 @@ impl Snap {
         // Rate and peer-count samples are consumed at the next policy evaluation.
         self.state != next.state
             || self.queued != next.queued
+            || self.generation != next.generation
+            || self.metadata_handoff != next.metadata_handoff
             || self.complete != next.complete
             || self.durable != next.durable
             || self.incoming != next.incoming
             || self.seed != next.seed
+            || self.seed_base != next.seed_base
             || (next.running_seed() && self.ratio_inputs() != next.ratio_inputs())
     }
 
@@ -916,9 +982,9 @@ impl Task {
                     return;
                 }
                 e.poll_pause_ack();
-                e.sample();
+                let (sampled, _) = e.sample();
                 if let Some(snap) = e.snap {
-                    e.observe_goal_pause(snap.state);
+                    e.observe_goal_pause(snap.state, sampled.is_some_and(|s| s.explicit_resume));
                 }
             }
             self.retire(&[old], true);
@@ -1056,7 +1122,10 @@ impl Task {
             }
             let Some(snap) = e.snap else { continue };
             self.persist_dirty |= sampled.as_ref().is_some_and(|s| s.settled_changed);
-            if e.observe_goal_pause(snap.state) {
+            if e.observe_goal_pause(
+                snap.state,
+                sampled.as_ref().is_some_and(|s| s.explicit_resume),
+            ) {
                 self.persist_dirty = true;
                 self.persist_urgent = true;
             }
@@ -1068,12 +1137,17 @@ impl Task {
             let id = QId(raw);
             incoming |= snap.incoming;
             if let Some(update) = &sampled {
-                if update.state_changed {
+                if update.state_changed || update.reentered {
                     let (state, _) = queue_state_of(snap.state);
                     let position = (!self.view_dirty).then(|| self.mgr.position(id));
                     #[cfg(test)]
                     {
                         self.counts.set_state += 1;
+                    }
+                    if update.reentered {
+                        // The watch coalesced a pause and resume. Reset the activity grace
+                        // period without moving the torrent in the download order.
+                        self.mgr.set_state(id, QState::Paused);
                     }
                     if self.mgr.set_state(id, state)
                         && let Some(position) = position
@@ -1087,7 +1161,7 @@ impl Task {
                 }
                 self.mgr
                     .update_stats(id, snap.queue_stats(e.elapsed(seed_now)));
-                if e.needs_hold() {
+                if e.hold_update().is_some() {
                     self.pending_holds.insert(raw);
                 }
             }
@@ -1102,12 +1176,16 @@ impl Task {
                 if !self.closing && !e.goal_waived && !e.pause_pending && e.pause_ack.is_none() {
                     let reason = if e.reached_ratio(self.global_ratio, &snap) {
                         Some("share ratio")
-                    } else if let Some(limit) = e.time_limit(self.global_time) {
-                        let elapsed = e.elapsed(seed_now);
-                        if elapsed >= limit {
+                    } else if let Some(target) = e.time_goal(self.global_time) {
+                        // The lifetime total (also sampled by RPC) uses the resume baseline.
+                        // The independently checkpointed queue total still governs ranking.
+                        let elapsed = snap
+                            .lifetime_seed_elapsed(seed_now)
+                            .unwrap_or_else(|| e.elapsed(seed_now));
+                        if elapsed >= target {
                             Some("seeding time")
                         } else {
-                            if let Some(at) = now.checked_add(limit - elapsed) {
+                            if let Some(at) = now.checked_add(target - elapsed) {
                                 goal = Some(goal.map_or(at, |earliest: Instant| earliest.min(at)));
                             }
                             None
@@ -1133,7 +1211,7 @@ impl Task {
                 }
                 if let Ok(permit) = e.tx.try_reserve() {
                     let (reply, ack) = oneshot::channel();
-                    permit.send(TorrentMsg::Control(Ctl::Pause, reply));
+                    permit.send(TorrentMsg::Control(Ctl::PauseForSeedingGoal, reply));
                     e.pause_pending = false;
                     e.pause_ack = Some(ack);
                 }
@@ -1156,7 +1234,7 @@ impl Task {
             for change in self.mgr.evaluate(now) {
                 if let Some(e) = self.entries.get_mut(&change.id.0) {
                     e.desired_hold = !change.active;
-                    if e.needs_hold() {
+                    if e.hold_update().is_some() {
                         self.pending_holds.insert(change.id.0);
                     }
                 }
@@ -1166,16 +1244,19 @@ impl Task {
             let Some(e) = self.entries.get_mut(raw) else {
                 return false;
             };
-            if e.hold_ack.is_some() || !e.needs_hold() {
-                return e.hold_ack.is_some();
+            if e.hold_ack.is_some() {
+                return true;
             }
+            let Some(control) = e.hold_update() else {
+                return false;
+            };
             #[cfg(test)]
             {
                 self.counts.hold_attempts += 1;
             }
             if let Ok(permit) = e.tx.try_reserve() {
                 let (reply, ack) = oneshot::channel();
-                permit.send(TorrentMsg::Control(Ctl::Queue(e.desired_hold), reply));
+                permit.send(TorrentMsg::Control(control, reply));
                 e.hold_ack = Some(ack);
             }
             // Keep retrying until the actor reports the desired state.
@@ -1215,6 +1296,7 @@ impl Task {
                 e.ih,
                 View {
                     registered: true,
+                    goal_paused: e.goal_paused,
                     position: self
                         .mgr
                         .position(QId(raw))

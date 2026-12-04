@@ -1,19 +1,21 @@
 //! The torrent actor's side of [`TorrentHandle::detail`](crate::TorrentHandle::detail):
-//! per-peer rates and the peer and file tables. Trackers are answered by the tracker driver
+//! per-peer rates, peer and file tables, and packed piece states. Trackers are answered by the tracker driver
 //! (it owns their state), see `Actor::on_detail`.
 
+use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use nt_core::Bitfield;
+use nt_core::{Bitfield, PieceIndex};
 use tokio::sync::oneshot;
 
 use super::addrbook::Source;
-use super::{Actor, PeerEntry};
+use super::{Actor, PeerEntry, PieceState};
 use crate::detail::{
-    DetailInclude, FileDetail, MAX_DETAIL_PEERS, PeerDetail, PeerSource, PeerTransport,
+    DetailInclude, FileDetail, MAX_DETAIL_PEERS, PeerDetail, PeerSource, PeerTransport, PieceMap,
     TorrentDetailData, TrackerDetail, TrackerState, client_from_peer_id,
 };
+use crate::file_table::{Coverage, FileTable, FileTableRequest};
 use crate::peer::PeerCounters;
 use crate::select;
 use crate::transport::TransportKind;
@@ -67,10 +69,10 @@ impl PeerRate {
 
 fn source_of(s: Source) -> PeerSource {
     match s {
-        Source::Tracker => PeerSource::Tracker,
+        Source::Tracker(_) => PeerSource::Tracker,
         Source::Dht => PeerSource::Dht,
         Source::Pex => PeerSource::Pex,
-        Source::Manual => PeerSource::Manual,
+        Source::Manual | Source::Magnet => PeerSource::Manual,
         Source::Incoming => PeerSource::Incoming,
         Source::Lsd => PeerSource::Lsd,
     }
@@ -92,6 +94,9 @@ impl Actor {
         max_files: usize,
         reply: oneshot::Sender<(TorrentDetailData, usize)>,
     ) {
+        if reply.is_closed() {
+            return;
+        }
         let mut data = TorrentDetailData::default();
         if include.peers {
             let (peers, total) = self.peer_details();
@@ -105,13 +110,24 @@ impl Actor {
         } else {
             0
         };
+        if include.pieces && self.meta.is_some() {
+            let piece_count = self.picker.num_pieces();
+            if piece_count <= nt_metainfo::MAX_PIECES {
+                data.pieces = Some(PieceMap {
+                    piece_count,
+                    packed: self
+                        .picker
+                        .packed_piece_states(self.stream.as_ref().map(super::Streaming::scheduler)),
+                });
+            }
+        }
         if !include.trackers {
             let _ = reply.send((data, files_total));
             return;
         }
         let configured = self.trackers.clone();
         let id = self.ctx.info_hash;
-        let driver = self.shared.trackers.clone();
+        let driver = self.network.as_ref().and_then(|n| n.trackers.clone());
         tokio::spawn(async move {
             let live = match &driver {
                 // The driver answers at once; the bound only keeps a stalled one from
@@ -121,11 +137,22 @@ impl Actor {
                     .unwrap_or_default(),
                 None => Vec::new(),
             };
-            data.trackers = if live.is_empty() {
-                configured_trackers(&configured, driver.is_some())
-            } else {
-                live
-            };
+            let mut live: std::collections::HashMap<_, _> =
+                live.into_iter().map(|row| (row.url.clone(), row)).collect();
+            data.trackers = configured_trackers(&configured, driver.is_some());
+            for row in &mut data.trackers {
+                if live.is_empty() {
+                    break;
+                }
+                if let Ok(mut url) = url::Url::parse(&row.url) {
+                    url.set_fragment(None);
+                    if let Some(mut status) = live.remove(url.as_str()) {
+                        status.url = std::mem::take(&mut row.url);
+                        status.tier = row.tier;
+                        *row = status;
+                    }
+                }
+            }
             let _ = reply.send((data, files_total));
         });
     }
@@ -184,6 +211,66 @@ impl Actor {
             down_rate: p.rate.down,
             up_rate: p.rate.up,
             progress_ppm,
+        }
+    }
+
+    pub(super) fn file_table(&self, mut request: FileTableRequest) -> FileTable {
+        let Some(meta) = self.meta.as_ref() else {
+            return FileTable::default();
+        };
+        let v2_only = crate::v2::is_v2_only(meta);
+        let mut v2_priorities = self
+            .ctx
+            .storage
+            .layout()
+            .files()
+            .iter()
+            .zip(&self.file_prio)
+            .filter(|(file, _)| !select::is_v2_layout_padding(file))
+            .map(|(_, priority)| *priority);
+        let have = self.picker.we_have();
+        request.completed_bytes &=
+            !have.none() || !self.pieces.is_empty() || !self.restored_partial.is_empty();
+        FileTable::sample(
+            meta,
+            request,
+            |index| {
+                if v2_only {
+                    v2_priorities.next()
+                } else {
+                    self.file_prio.get(index).copied()
+                }
+                .unwrap_or_default()
+            },
+            have.is_full(),
+            |piece| self.file_coverage(piece),
+        )
+    }
+
+    fn file_coverage(&self, piece: PieceIndex) -> Coverage<'_> {
+        if self.picker.have(piece) {
+            return Coverage::Full;
+        }
+        match self.pieces.get(&piece.0) {
+            Some(
+                PieceState::Hashing { .. }
+                | PieceState::Writing
+                | PieceState::VerifyWriting {
+                    senders: Some(_), ..
+                },
+            ) => Coverage::Full,
+            Some(PieceState::Spill(spill)) if spill.draining || spill.failed => Coverage::Missing,
+            Some(PieceState::Spill(spill)) if spill.complete => Coverage::Full,
+            Some(PieceState::Mem(_) | PieceState::Spill(_)) => self
+                .picker
+                .partial_blocks(piece)
+                .map_or(Coverage::Missing, |bits| Coverage::Blocks(Cow::Owned(bits))),
+            _ => self
+                .restored_partial
+                .get(&piece)
+                .map_or(Coverage::Missing, |bits| {
+                    Coverage::Blocks(Cow::Borrowed(bits))
+                }),
         }
     }
 

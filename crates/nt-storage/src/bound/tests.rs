@@ -1125,3 +1125,16 @@ fn a_read_only_bind_mount_over_the_path_does_not_borrow_the_writable_handle() {
     assert_eq!(error.raw_os_error(), Some(30), "EROFS expected: {error}");
     write(&writable, "a").unwrap();
 }
+
+#[test]
+fn io_errors_of_a_live_directory_are_returned_unchanged() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = SaveDirectory::open(temp.path()).unwrap();
+    #[cfg(unix)]
+    {
+        let eio = root.explain_io_error(std::io::Error::from_raw_os_error(5));
+        assert_eq!(eio.raw_os_error(), Some(5), "{eio}");
+    }
+    let other = root.explain_io_error(std::io::Error::from_raw_os_error(28));
+    assert_eq!(other.raw_os_error(), Some(28));
+}

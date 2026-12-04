@@ -9,7 +9,7 @@ use crate::{
     BanMetadata, FILE_STATE_BYTES, FORMAT_VERSION, FileState, MAX_BANNED_PEERS, MAX_FILES,
     MAX_LAYERS, MAX_PARTIAL_PIECES, MAX_PATH_BYTES, MAX_PIECES, MAX_PRIORITY, MAX_RECORD_BYTES,
     MAX_TRACKERS, MAX_URL_BYTES, MAX_URL_SEEDS, MISSING_MTIME_NANOS, NANOS_PER_SECOND, ResumeData,
-    ResumeRecord, Stats, Timestamp, check_ban_metadata, save_path,
+    ResumeRecord, SaveVolume, Stats, Timestamp, check_ban_metadata, save_path,
 };
 
 // nt-bencode allocates one node per container entry. Budget tokens before passing
@@ -40,6 +40,28 @@ pub enum ResumeError {
 }
 
 use ResumeError::{FieldLimit, InvalidField, MissingField};
+
+fn save_volume(bytes: &[u8]) -> Result<SaveVolume, ResumeError> {
+    let Some((tag, id)) = bytes.split_first_chunk::<1>() else {
+        return Err(InvalidField("save_volume"));
+    };
+    if *tag == [3] {
+        let (&encoding, path) = id.split_first().ok_or(InvalidField("save_volume"))?;
+        limit(path.len(), MAX_PATH_BYTES, "save_volume")?;
+        let path = save_path::decode(path, (encoding != 0).then_some(i64::from(encoding)))
+            .map_err(|_| InvalidField("save_volume"))?;
+        if !path.has_root() {
+            return Err(InvalidField("save_volume"));
+        }
+        return Ok(SaveVolume::UnixMount(path));
+    }
+    let id = u64::from_be_bytes(id.try_into().map_err(|_| InvalidField("save_volume"))?);
+    match *tag {
+        [1] => Ok(SaveVolume::Unix(id)),
+        [2] => Ok(SaveVolume::Windows(id)),
+        _ => Err(InvalidField("save_volume")),
+    }
+}
 
 pub(crate) fn decode(bytes: &[u8]) -> Result<ResumeRecord, ResumeError> {
     if bytes.len() > MAX_RECORD_BYTES {
@@ -88,8 +110,12 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<ResumeRecord, ResumeError> {
     let data = ResumeData {
         info_hash,
         save_path,
+        save_volume: optional(dict, "save_volume", Value::as_bytes)?
+            .map(save_volume)
+            .transpose()?,
         have,
         hybrid_verified: flag(dict, "hybrid_verified")?,
+        needs_revalidation: flag(dict, "needs_revalidation")?,
         files,
         partial_pieces,
         piece_layers,

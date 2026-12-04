@@ -17,8 +17,20 @@ export const HTTP_CAPS = Object.freeze({
 
 export const API = '/api/v1';
 const JSON_HEADERS = { 'Content-Type': 'application/json', 'X-NT-Request': '1' };
+const TORRENT_HEADERS = { 'Content-Type': 'application/x-bittorrent', 'X-NT-Request': '1' };
+const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
 /** Reconnect delays in seconds: 1, 2, 4, … capped at 30. */
 export const BACKOFF_SECS = [1, 2, 4, 8, 16, 30];
+
+function base64Torrent(file) {
+  if (file.size > MAX_TORRENT_BYTES) throw new Error('Torrent body exceeds 32 MiB.');
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
 
 /** Reads the error message of a failed reply: `{"error": "…"}`, else the status text. */
 export async function replyError(reply) {
@@ -98,10 +110,10 @@ export async function createHttpTransport(deps = {}) {
     return true;
   };
 
-  const retry = (visible) => {
+  const retry = () => {
     closeSource();
     last = null;
-    if (visible) setState('reconnecting');
+    setState('reconnecting');
     if (timer != null || !wanted()) return;
     const delay = BACKOFF_SECS[Math.min(attempts, BACKOFF_SECS.length - 1)] * 1000;
     attempts += 1;
@@ -111,7 +123,7 @@ export async function createHttpTransport(deps = {}) {
   const onFailure = async () => {
     closeSource();
     setState('reconnecting');
-    if (await checkSession()) retry(true);
+    if (await checkSession()) retry();
   };
 
   const parse = (event) => {
@@ -123,11 +135,14 @@ export async function createHttpTransport(deps = {}) {
     const es = new EventSourceCtor(`${API}/events`);
     source = es;
     const current = () => source === es;
-    es.addEventListener('open', () => { if (current()) setState('connected'); });
+    es.addEventListener('open', () => {
+      // On reconnect, the new snapshot establishes a usable base for changes.
+      if (current() && state === 'connecting') setState('connected');
+    });
     es.addEventListener('snapshot', (event) => {
       if (!current()) return;
       const data = parse(event);
-      if (!data?.snapshot) { retry(false); return; }
+      if (!data?.snapshot) { retry(); return; }
       attempts = 0;
       last = data.snapshot;
       setState('connected');
@@ -141,7 +156,7 @@ export async function createHttpTransport(deps = {}) {
         if (!last || !data?.changes) throw new Error('Changes without a snapshot.');
         next = applyChanges(last, data.changes);
       } catch {
-        retry(false); // base mismatch: reconnecting gets a full snapshot
+        retry(); // base mismatch: reconnecting gets a full snapshot
         return;
       }
       last = next;
@@ -194,13 +209,28 @@ export async function createHttpTransport(deps = {}) {
       };
     },
 
+    async previewTorrent(file, signal) {
+      const reply = await request(`${API}/torrents/preview`, {
+        method: 'POST', headers: TORRENT_HEADERS, body: file, signal,
+      });
+      return reply.json();
+    },
+
     /** Uploads one .torrent (a File or Blob) to be added. Resolves to `{id}`. */
-    async uploadTorrent(file, { savePath, paused = false, labels } = {}) {
+    async uploadTorrent(file, { savePath, paused = false, labels, filePriorities } = {}) {
+      if (filePriorities?.length) {
+        const reply = await request(`${API}/torrents`, {
+          method: 'POST',
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ metainfo: await base64Torrent(file), savePath, paused, labels, filePriorities }),
+        });
+        return reply.json();
+      }
       const query = new URLSearchParams({ save_path: savePath, paused: String(!!paused) });
       if (labels?.length) query.set('labels', labels.join(','));
       const reply = await request(`${API}/torrents?${query}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-bittorrent', 'X-NT-Request': '1' },
+        headers: TORRENT_HEADERS,
         body: file,
       });
       return reply.json();

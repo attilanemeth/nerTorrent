@@ -4,6 +4,93 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-04
+
+### Added
+
+- Add, edit, or remove trackers on existing torrents in the desktop app, web UI, and Transmission-compatible remote clients. Changes are saved across restarts.
+
+- On Linux and macOS, configure the engine to use a specific network interface or local IP address. Torrent networking stops if that binding becomes unavailable and resumes when it returns.
+- On Linux and macOS, bind torrent traffic to a network interface or local IP in desktop Connection settings or the daemon configuration. The desktop and web status bars warn when the binding drops and torrent traffic pauses until it returns.
+- View file lists and progress, choose files to download, and change their priorities in Transmission-compatible remote clients.
+- The desktop app and web UI show a piece map in General and live download and upload graphs with 1-, 5-, and 30-minute ranges in the new Speed tab.
+- Choose which files to download and set their priorities before starting a torrent file or magnet link in the desktop app and web UI.
+- Choose which files to download and set their priorities when adding a torrent through the engine API, web API, or Transmission RPC.
+- The desktop app sends a system notification when a download finishes, even while the window is hidden. You can turn these notifications off in Settings.
+
+### Changed
+
+- Public torrents now announce to one working tracker in every tier by default. You can change which trackers they contact in desktop and web Settings. Private torrents continue to use trackers as fallbacks.
+
+### Fixed
+
+- Desktop releases now verify that every updater signature matches the download, release version, and signing key trusted by the app before the release can be published.
+- UDP trackers configured with an IPv4 address now work without DNS when torrent traffic is bound to a network interface or local address.
+- UDP tracker announces now send the path and query from their configured URLs, so trackers that require a passkey can authenticate requests. Distinct URLs on the same server stay separate when you edit the tracker list.
+- On Windows, nerTorrent saves torrent progress before launching the update installer.
+
+- When no allowed folders are configured, web downloads stay within the folder selected in desktop Settings, even after changing the default in the web UI and restarting the app.
+- Queued torrents wait for a download slot after checking files, rechecking or resuming. Magnet downloads also wait for a slot before transferring data over existing peer connections.
+- After a save drive is lost, a torrent that was still checking its files now closes them as soon as the check stops, so the drive can be ejected or replaced on Windows.
+
+- An incoming peer whose handshake finishes after an IP filter reload that blocks its address is now disconnected instead of staying connected.
+
+- Removing a tracker or torrent cancels pending tracker announces before the change finishes. Retrying a failed tracker edit waits for confirmation from the running torrent.
+- A private magnet link no longer keeps being announced on the DHT when the metadata arrives while the DHT command queue is busy.
+- Removing a torrent with its files preserves replacement folders, files and links. Other torrents stay responsive while the engine prepares the deletion. Pending deletions retry at startup once the original drive is available again. If the filesystem cannot confirm that a remaining file is the original, the file is kept and the deletion stays pending. Pending deletions can block conflicting adds until resolved.
+
+- A private magnet torrent no longer announces its info hash to the DHT or the local network after restart when its saved metadata cannot be read. The private flag is now remembered separately.
+
+- When moving a torrent, recheck copied files, files already at the destination, and renamed files that changed during the move. Pieces with missing or different data are marked for download. Moves preserve the sequential download setting and first completion time. If the initial check is deferred, the move reports an error if it cannot invalidate the old resume data.
+- When a selected network interface changes, web seeds and HTTP trackers close their old connections before the client starts using the replacement, even if a torrent is busy. HTTPS trackers and web seeds on the selected interface honor the system's certificate trust settings. Web seeds and HTTP trackers also work with a selected interface on older Linux kernels that only support binding by device name.
+
+- Torrents wait for their save location when an external drive disappears, even if it leaves an empty mount point or the resume data is damaged. This protects paused downloads and magnets before their first checkpoint, including when a magnet is moved to its current folder. Pausing during startup lets the initial file check finish, and file priority changes that fail with a storage error no longer block other torrents.
+- When a save drive returns, torrents verify previously available pieces before serving them. Corruption is detected even if file sizes and modification times match, including after an app restart.
+- Torrents wait for their save drive and recover automatically if it disconnects while allocating files, changing file selection, checking files, or saving progress. Recovery preserves the initial file selection and restores downloaded data shared with skipped files. Moving a torrent waits for completed files to be synced, even if the file selection changes.
+
+- Protect files shared by torrents through aliases, including Windows short names. Conflicting adds and moves are rejected, and removing a torrent from an older library keeps files another torrent still uses. Offline drives and folders without listing permission no longer block unrelated adds or moves.
+- Transmission-compatible clients can remove one occurrence of a tracker listed in multiple tiers. Tracker edits stay responsive when torrents contain very long tracker URLs, and direct session edits are validated before queueing.
+- Tracker edits now update copied magnet links and saved torrent files, support clearing large lists in the web editor, and handle stale tracker IDs and peer replies safely.
+
+- Trackers added to an existing torrent use the selected network binding. Edits made while the interface is down take effect when the torrent reconnects.
+- The engine's embedding example accepts a tracker list alongside a network interface and rejects unusable local IP addresses before starting.
+- Connection settings reject unusable IP addresses and combinations of a proxy and an interface restriction. On Windows, an imported restriction allows unrelated settings to be saved. The web UI marks connection status as unknown when it loses contact with the server.
+- Transmission RPC reports actual daemon settings, names unsupported settings in save errors, and reads back per-torrent speed limits.
+- Transmission-compatible clients can read file selection and per-torrent speed limits in the same request, including in table format.
+- Tracker announces and scrapes follow the selected network binding. Public announce settings survive outages, and private torrents refresh their peers through the tracker when the connection returns.
+- The daemon refuses to start with a broken configuration symlink. On Linux, torrent networking stops when the selected interface goes down, even if it still has its IP address.
+- Magnets that turn out to be private drop earlier peer connections when the first tracker fails and a backup takes over, and use a successful reply from the selected tracker immediately.
+- Private torrents dial only peers supplied by the active tracker and disconnect all existing peers when switching trackers. Magnet links apply the private discovery rules as soon as their metadata identifies them as private.
+
+- Saved download progress is preserved when a save volume becomes unreadable. A newly added torrent with no data on disk can start without waiting behind other torrents' rechecks.
+- Torrents whose save location is gone (such as an unplugged external drive, including at startup) show "Save location unavailable" and recover on their own when it returns.
+- While a torrent waits for an unavailable save location, it closes the files there that it is not using. On Windows, a file in place of a torrent folder is now reported as "not a directory" instead of "already exists".
+- Magnet links use tracker fallbacks until their metadata confirms they are public, and magnets restored with a pending file selection announce when resumed. The daemon reports an invalid or unreadable settings file before restoring torrents.
+- Both swarms of a hybrid magnet share one tracker at a time until its metadata confirms it is public.
+- The Speed graph shows new transfers before history loads and leaves a gap when the web UI loses its connection. Skipped pieces are easier to distinguish, and the Speed tab has clearer charts and larger range buttons on phones.
+- Session speed history shows rates above 4 GiB/s and stays responsive when polling large torrent libraries. The engine API rejects malformed piece maps.
+- Move and remove magnets added paused before their first check. Magnet confirmation keeps the published selection if a save fails and cannot be rolled back, priority batches are bounded, and the Add button appears disabled while the file list is loading.
+- Restarting with a magnet awaiting file selection keeps its download paths available until you confirm the selection.
+- Magnet file selection keeps priority edits across restarts, reports save errors, and rejects conflicting downloads before they can take over another torrent’s files.
+- Torrent adds and library changes report a save error if they cannot be saved, so an acknowledged add survives a restart.
+- Failed library saves preserve existing .torrent and download files when an add or storage move is rolled back.
+- Changing file priorities during a storage move no longer stalls the client, and a failed move save keeps the files at the path recorded in the visible torrent list.
+- Adding a torrent with initial file priorities rolls back if the library cannot be saved, including when the selection pushes the library over 64 MiB.
+- Sonarr and Radarr now see the same seeding time as the daemon's goal timer, preventing premature removal after sleep or a process stall.
+- The daemon can retry an interrupted seeding-time upgrade on restart even after the torrent library was changed or restored after a failed save.
+- The desktop app and `ntd` now report when either already uses the same state directory, protecting the saved torrent list.
+- Magnet links and `.torrent` files opened from the operating system now appear in order, one at a time, even while another dialog is open.
+- Transmission RPC requests from older clients using `id` now target the specified torrents, and malformed selectors are rejected.
+- The daemon’s Transmission RPC reports real disk space for allowed paths, including the default download directory, so remote clients can detect a full disk.
+- Transmission RPC clients now see removed torrents in incremental updates and receive the existing torrent's identity when adding a duplicate.
+- Web seed downloads now respect global and per-torrent download limits, including pausing at 0.
+- Sonarr and Radarr now see downloads as complete when all selected files are ready, and see seeding as finished when a seeding goal stops the torrent.
+- Sonarr and Radarr can now remove finished torrents after their seeding time goal is met, including after a daemon restart. Setting one seeding goal keeps the other linked to the daemon defaults when inherited.
+- Torrents added with a file selection skip unnecessary checks and allocation, report completion for the selected files, and show the latest saved file priorities while paused after restart.
+- Rechecking a torrent with a file selection checks every piece on disk and preserves the seeding time already earned.
+- “Remove with data” now resumes deleting the torrent’s files after an unexpected restart.
+- Paused torrents keep their selected files and verified progress after restart, even if an alias in the download path now points elsewhere.
+
 ## [0.1.0] - 2026-12-01
 
 First stable release.

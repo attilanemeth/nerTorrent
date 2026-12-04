@@ -31,6 +31,7 @@
 //! A sequence number orders the record writes of one torrent: a job whose number is older
 //! than the last record on disk skips its write.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,7 +39,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bytes::Bytes;
 use nt_core::{Id20, PieceIndex};
 use nt_metainfo::Metainfo;
-use nt_storage::bound::{BoundFilePool, BoundFileStorage, SaveDirectory};
+use nt_storage::bound::{
+    BoundFilePool, BoundFileStorage, FileIdentity, RemovalEvidence, SaveDirectory,
+};
 use nt_storage::{FileCheck, IoCallback, OwnedLinks, Storage, StorageLayout, SymlinkPolicy};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
@@ -90,7 +93,7 @@ pub(super) struct LinkState {
     /// A job is on the disk pool (or queued for it).
     pending: bool,
     /// Creation was asked for while a job ran: run it again afterwards.
-    again: bool,
+    pub(super) again: bool,
     /// The torrent is being deleted: no link is created any more.
     removed: bool,
     seq: u64,
@@ -115,6 +118,7 @@ impl LinkState {
 /// The storage a link job runs against: the torrent's bound storage plus where to record
 /// ownership. Reads and writes pass through; only `process_symlinks` does link work.
 struct LinkJob {
+    skipped: Vec<bool>,
     bound: Arc<BoundFileStorage>,
     task: LinkTask,
     /// `<state_dir>/resume`, if the session keeps state.
@@ -175,11 +179,21 @@ pub(crate) fn remove_recorded(
     save_dir: &Path,
     allowed_save_root: Option<&Path>,
 ) -> io::Result<usize> {
+    let wire_id = meta.info_hash.wire_id();
+    remove_recorded_for_wire_id(state_dir, meta, wire_id, save_dir, allowed_save_root)
+}
+
+pub(crate) fn remove_recorded_for_wire_id(
+    state_dir: &Path,
+    meta: Arc<Metainfo>,
+    wire_id: Id20,
+    save_dir: &Path,
+    allowed_save_root: Option<&Path>,
+) -> io::Result<usize> {
     if !wants_links(&meta, SymlinkPolicy::Create) {
         return Ok(0);
     }
     let dir = resume::dir(state_dir);
-    let wire_id = meta.info_hash.wire_id();
     let record = resume::load_links(&dir, wire_id);
     if record.entries().len() == 0 {
         return Ok(0);
@@ -201,6 +215,35 @@ pub(crate) fn remove_recorded(
     // The links a failed removal could not unlink stay in the record.
     write_record(&dir, wire_id, &storage)?;
     error.map_or(Ok(done.removed), Err)
+}
+
+pub(crate) fn capture_removal_links(
+    state_dir: Option<&Path>,
+    meta: &Metainfo,
+    wire_id: Id20,
+    root: &SaveDirectory,
+) -> io::Result<BTreeMap<PathBuf, FileIdentity>> {
+    let Some(state_dir) = state_dir.filter(|_| wants_links(meta, SymlinkPolicy::Create)) else {
+        return Ok(BTreeMap::new());
+    };
+    let record = resume::load_links(&resume::dir(state_dir), wire_id);
+    if record.entries().len() == 0 {
+        return Ok(BTreeMap::new());
+    }
+    layout_for(meta, SymlinkPolicy::Create)
+        .map_err(io::Error::other)?
+        .recorded_removal_links(root, &record)
+}
+
+pub(crate) fn remove_journaled_links(
+    meta: &Metainfo,
+    root: &SaveDirectory,
+    expected: impl Fn(&Path) -> Option<RemovalEvidence>,
+    attempt: nt_storage::bound::RemovalAttempt,
+) -> io::Result<()> {
+    layout_for(meta, SymlinkPolicy::Create)
+        .map_err(io::Error::other)?
+        .remove_journaled_links(root, expected, attempt)
 }
 
 impl LinkJob {
@@ -237,7 +280,7 @@ impl LinkJob {
         let mut removal_storage = None;
         let result = match self.task {
             LinkTask::Create => {
-                let (c, error) = self.bound.create_symlinks_counted();
+                let (c, error) = self.bound.create_symlinks_counted_except(&self.skipped);
                 report.created = c.created;
                 report.already_present = c.already_present;
                 report.skipped = c.skipped_policy + c.skipped_neutralized + c.skipped_unsupported;
@@ -307,7 +350,7 @@ impl Actor {
         if !self.links_enabled() || self.links.removed {
             return;
         }
-        if self.links.pending {
+        if self.links.pending || self.removal.is_some() {
             self.links.again = true;
             return;
         }
@@ -335,6 +378,14 @@ impl Actor {
         self.links.seq += 1;
         let report = Arc::new(Mutex::new(LinkReport::default()));
         let job = Arc::new(LinkJob {
+            skipped: if task == LinkTask::Create {
+                self.file_prio
+                    .iter()
+                    .map(|&priority| priority == nt_picker::Priority::Skip)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             bound: Arc::clone(&bound.storage),
             task,
             dir: self.ckpt.dir.clone(),
@@ -369,7 +420,11 @@ impl Actor {
 
     /// Starts the removal asked for earlier, if nothing blocks it.
     pub(super) fn run_link_removal(&mut self) {
-        if self.links.waiters.is_empty() || self.links.pending || self.mv.is_some() {
+        if self.links.waiters.is_empty()
+            || self.links.pending
+            || self.mv.is_some()
+            || self.removal.is_some()
+        {
             return;
         }
         if self.bound.is_none() {
@@ -557,6 +612,7 @@ mod tests {
         for (seq, task) in [(1, LinkTask::Create), (2, LinkTask::Remove)] {
             let report = Arc::new(Mutex::new(LinkReport::default()));
             let job = Arc::new(LinkJob {
+                skipped: Vec::new(),
                 bound: Arc::clone(&bound),
                 task,
                 dir: Some(dir.clone()),

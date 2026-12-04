@@ -6,11 +6,13 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use nt_metainfo::builder::{BuildOptions as MetainfoOptions, PieceSize, TorrentFormat};
 use nt_metainfo::{Magnet, Metainfo};
 use nt_session::{AddTorrentError, Session, SessionConfig, TorrentHandle, TorrentState};
+use nt_storage::bound::OwnedDirectory;
 use nt_storage::create::{BuildInput, BuildOptions, CancellationToken, build_torrent};
 
 const PIECE: usize = 32 * 1024;
@@ -78,6 +80,82 @@ fn make(root: &Path, files: &[(&str, Vec<u8>)], format: TorrentFormat) -> (Metai
 
 fn is_conflict(r: &Result<TorrentHandle, AddTorrentError>) -> bool {
     matches!(r, Err(AddTorrentError::PathConflict { .. }))
+}
+
+#[tokio::test]
+async fn shutdown_cancels_gated_adds_while_the_start_sender_is_alive() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let (meta, _) = make(source.path(), &[("payload", vec![])], TorrentFormat::V1);
+    let session = Session::new(config(None)).await.unwrap();
+    let (start, gate) = tokio::sync::oneshot::channel();
+    let handle = session
+        .add_shared_torrent_gated(
+            Arc::new(meta.clone()),
+            target.path(),
+            Default::default(),
+            gate,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        .await
+        .expect("shutdown must cancel the pending file reservation");
+    assert!(start.is_closed());
+    assert!(!target.path().join("payload").exists());
+    let replacement = session.add_torrent(meta.clone(), target.path()).unwrap();
+    replacement.shutdown().await;
+
+    let magnet =
+        Magnet::parse(&format!("magnet:?xt=urn:btih:{}", meta.info_hash.wire_id())).unwrap();
+    let (start, gate) = tokio::sync::oneshot::channel();
+    let handle = session
+        .add_magnet_gated(
+            magnet.clone(),
+            target.path(),
+            Default::default(),
+            |_, _| panic!("the gated magnet must stay unresolved"),
+            gate,
+        )
+        .unwrap();
+    let directories = tokio::time::timeout(
+        Duration::from_secs(2),
+        handle.shutdown_with_directory_snapshot(),
+    )
+    .await
+    .expect("shutdown must cancel the pending magnet reservation");
+    assert!(directories.is_empty());
+    assert!(start.is_closed());
+    session.add_magnet(magnet, target.path()).unwrap();
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn directory_snapshot_survives_shutdown_and_does_not_hold_the_output_claim() {
+    let source = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let (meta, _) = make(
+        source.path(),
+        &[("one", vec![]), ("two", vec![])],
+        TorrentFormat::V1,
+    );
+    let session = Session::new(config(None)).await.unwrap();
+    let mut handle = session.add_torrent(meta.clone(), target.path()).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), handle.wait_complete())
+            .await
+            .unwrap()
+            .is_durable_complete()
+    );
+    let live: Vec<OwnedDirectory> = handle.payload_directory_snapshot().await;
+    let stopped: Vec<OwnedDirectory> = handle.shutdown_with_directory_snapshot().await;
+    let replacement = session.add_torrent(meta, target.path()).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].0, Path::new("content"));
+    assert_eq!(stopped, live);
+    assert!(handle.payload_directory_snapshot().await.is_empty());
+    replacement.shutdown().await;
+    session.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

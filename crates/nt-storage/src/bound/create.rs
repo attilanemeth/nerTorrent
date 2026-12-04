@@ -3,7 +3,10 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{Access, CreatedDirectories, FileInfo, SaveDirectory, platform, reservation_changed};
+use super::{
+    Access, CreatedDirectories, CreatedDirectory, FileInfo, SaveDirectory, platform,
+    reservation_changed,
+};
 
 impl SaveDirectory {
     pub(super) fn create_file(
@@ -56,7 +59,7 @@ impl SaveDirectory {
                     result => result?,
                 };
                 if made {
-                    directories.insert(relative.clone(), platform::directory_identity(&child)?);
+                    directories.insert(relative.clone(), CreatedDirectory::of(&child)?);
                 }
                 chain.children.push(child);
             }

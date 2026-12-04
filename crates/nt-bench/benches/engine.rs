@@ -6,6 +6,8 @@
 mod affinity;
 #[path = "engine/detail_files.rs"]
 mod detail_files;
+#[path = "engine/file_priorities.rs"]
+mod file_priorities;
 #[path = "engine/partial_resume.rs"]
 mod partial_resume;
 
@@ -282,6 +284,7 @@ criterion_group!(
     affinity::mixed_speeds,
     partial_resume::bench,
     detail_files::bench,
+    file_priorities::bench,
     wire
 );
 criterion_main!(benches);

@@ -42,6 +42,8 @@ tauri-plugin-deep-link = "2.6"
 tauri-plugin-single-instance = { version = "2.5", features = ["deep-link"] }
 # Reveal a download in Finder / Explorer / the file manager.
 tauri-plugin-opener = "2.7"
+# Native download-completion notifications, including when the window is hidden.
+tauri-plugin-notification = "2.8.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 # Checks release manifests and verifies and installs minisign-signed updates. It enables
@@ -51,6 +53,10 @@ tauri-plugin-updater = "2.14.1"
 tauri-plugin-process = "2.4"
 # Selects the process-wide TLS provider before any HTTPS client exists (see main()).
 rustls.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Parentless error dialog after the updater has torn down Tauri's window resources.
+rfd = { version = "0.17.2", default-features = false }
 
 [lints]
 workspace = true

@@ -10,7 +10,7 @@ use hyper::Request;
 use hyper::body::Bytes;
 use nt_engine::{Engine, EngineConfig, EngineSettings, ProxyKind, ProxySettings};
 use ntdaemon::config::Config;
-use ntdaemon::http::{self, HttpConfig, HttpState};
+use ntdaemon::http::{self, HttpState};
 use ntdaemon::rpc::{Context, Rpc};
 use ntdaemon::state::{self, LiveSettings};
 use serde_json::Value;
@@ -78,7 +78,7 @@ pub struct Daemon {
     pub download_dir: PathBuf,
     transport: Transport,
     engine: Arc<Engine>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 enum Transport {
@@ -103,16 +103,31 @@ fn parse_config(dir: &Path, rpc_extra: &str) -> Config {
 }
 
 pub async fn start(rpc_extra: &str) -> Daemon {
-    start_with(rpc_extra, false).await
+    start_with(tempfile::tempdir().unwrap(), rpc_extra, false).await
 }
 
 /// Exercise the same HTTP handler and real engine where socket binds are unavailable.
 pub async fn start_in_process(rpc_extra: &str) -> Daemon {
-    start_with(rpc_extra, true).await
+    start_in_process_from(tempfile::tempdir().unwrap(), rpc_extra).await
 }
 
-async fn start_with(rpc_extra: &str, in_process: bool) -> Daemon {
-    let dir = tempfile::tempdir().unwrap();
+pub async fn start_in_process_from(dir: tempfile::TempDir, rpc_extra: &str) -> Daemon {
+    start_with(dir, rpc_extra, true).await
+}
+
+async fn start_with(dir: tempfile::TempDir, rpc_extra: &str, in_process: bool) -> Daemon {
+    start_with_engine(dir, rpc_extra, in_process, |config| {
+        Engine::start(config).unwrap()
+    })
+    .await
+}
+
+pub async fn start_with_engine(
+    dir: tempfile::TempDir,
+    rpc_extra: &str,
+    in_process: bool,
+    start_engine: impl FnOnce(EngineConfig) -> Engine,
+) -> Daemon {
     let mut config = parse_config(dir.path(), rpc_extra);
     config.engine = EngineSettings {
         listen_port: 0,
@@ -134,14 +149,13 @@ async fn start_with(rpc_extra: &str, in_process: bool) -> Daemon {
             ..ProxySettings::default()
         };
     }
-    let engine = Arc::new(
-        Engine::start(EngineConfig {
-            state_dir: config.state_dir.clone(),
-            settings: config.engine.clone(),
-        })
-        .unwrap(),
-    );
-    let live = LiveSettings::default();
+    let engine = Arc::new(start_engine(EngineConfig {
+        state_dir: config.state_dir.clone(),
+        settings: config.engine.clone(),
+    }));
+    let live: LiveSettings = state::load(&state::path(&config.state_dir))
+        .unwrap()
+        .unwrap_or_default();
     state::apply(&engine, &live, &config.engine).await.unwrap();
     let ctx = Context::new(
         Arc::clone(&engine),
@@ -153,7 +167,7 @@ async fn start_with(rpc_extra: &str, in_process: bool) -> Daemon {
     );
     let rpc = Rpc::new(ctx);
     rpc.warm_torrent_cache().await;
-    let state = HttpState::new(rpc, HttpConfig::from_config(&config));
+    let state = HttpState::from_config(rpc, &config);
     let transport = if in_process {
         Transport::InProcess(state)
     } else {
@@ -174,7 +188,7 @@ async fn start_with(rpc_extra: &str, in_process: bool) -> Daemon {
         state_dir: config.state_dir,
         download_dir: config.download_dir,
         engine,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -225,6 +239,10 @@ impl Daemon {
     }
 
     pub async fn shutdown(self) {
+        self.stop().await;
+    }
+
+    pub async fn stop(self) -> tempfile::TempDir {
         if let Transport::Loopback { stop, server, .. } = self.transport {
             let _ = stop.send(());
             tokio::time::timeout(Duration::from_secs(10), server)
@@ -233,5 +251,6 @@ impl Daemon {
                 .unwrap();
         }
         self.engine.shutdown().await;
+        self.dir
     }
 }

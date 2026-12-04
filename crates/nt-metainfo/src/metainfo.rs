@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 
 use bytes::Bytes;
-use nt_bencode::{DecodeLimits, Dict, Value, encode_bytes};
+use nt_bencode::{DecodeLimits, Dict, Value, encode_bytes, encode_int};
 use nt_core::{BLOCK_SIZE, Id20, Id32, InfoHash, PieceIndex};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -218,11 +218,8 @@ pub fn torrent_file_bytes(
     if let Some(first) = trackers.iter().flatten().next() {
         out.extend_from_slice(b"8:announce");
         encode_bytes(&mut out, first.as_bytes());
-        out.extend_from_slice(b"13:announce-listl");
-        for tier in trackers {
-            encode_string_list(&mut out, tier);
-        }
-        out.push(b'e');
+        out.extend_from_slice(b"13:announce-list");
+        encode_tracker_tiers(&mut out, trackers);
     }
     if let Some(seeds) = &meta.http_seeds {
         out.extend_from_slice(b"9:httpseeds");
@@ -250,6 +247,58 @@ pub fn torrent_file_bytes(
     }
     out.push(b'e');
     out
+}
+
+/// Rewrites the tracker fields of a saved torrent. The raw `info` dictionary, piece
+/// layers and other metainfo fields are preserved. Empty tiers omit both tracker fields.
+///
+/// # Errors
+/// Returns an error if the source cannot be decoded within the default metainfo limits
+/// or lacks an `info` dictionary.
+pub fn replace_torrent_trackers(
+    data: &[u8],
+    trackers: &[Vec<String>],
+) -> Result<Vec<u8>, MetainfoError> {
+    let value = decode::decode(data, MetainfoLimits::default(), false)?;
+    let root = value.as_dict().ok_or(MetainfoError::Field("root"))?;
+    if root.get_dict(b"info").is_none() {
+        return Err(MetainfoError::Field("info"));
+    }
+    let first = trackers.iter().flatten().next();
+    let mut fields: Vec<_> = root
+        .iter()
+        .filter(|(key, _)| !matches!(*key, b"announce" | b"announce-list"))
+        .map(|(key, value)| (key, Some(value)))
+        .collect();
+    if first.is_some() {
+        fields.extend([
+            (b"announce".as_slice(), None),
+            (b"announce-list".as_slice(), None),
+        ]);
+    }
+    fields.sort_unstable_by_key(|&(key, _)| key);
+    let mut out = vec![b'd'];
+    for (key, value) in fields {
+        encode_bytes(&mut out, key);
+        match value {
+            Some(Value::Dict(value)) => out.extend_from_slice(value.raw()),
+            Some(Value::List(value)) => out.extend_from_slice(value.raw()),
+            Some(Value::Bytes(value)) => encode_bytes(&mut out, value),
+            Some(Value::Int(value)) => encode_int(&mut out, *value),
+            None if key == b"announce-list" => encode_tracker_tiers(&mut out, trackers),
+            None => encode_bytes(&mut out, first.map_or(&[][..], |url| url.as_bytes())),
+        }
+    }
+    out.push(b'e');
+    Ok(out)
+}
+
+fn encode_tracker_tiers(out: &mut Vec<u8>, tiers: &[Vec<String>]) {
+    out.push(b'l');
+    for tier in tiers {
+        encode_string_list(out, tier);
+    }
+    out.push(b'e');
 }
 
 fn encode_string_list(out: &mut Vec<u8>, strings: &[String]) {

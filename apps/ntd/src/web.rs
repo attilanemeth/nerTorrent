@@ -5,6 +5,8 @@ use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use nt_api::TorrentId;
+use nt_engine::Engine;
 use ntweb::{ApiHost, SessionSettings};
 
 use crate::paths::{AuthorizedPath, authorize_path};
@@ -19,6 +21,7 @@ impl ApiHost for Host {
 
     fn get_session_settings(&self) -> SessionSettings {
         let live = self.0.live();
+        let (all_tiers, all_trackers) = live.tracker_announce_policy(&self.0.engine_settings);
         SessionSettings {
             download_dir: Some(
                 live.download_dir
@@ -36,7 +39,12 @@ impl ApiHost for Host {
             seed_ratio_limited: Some(live.seed_ratio_limited),
             idle_seeding_limit: Some(live.idle_seeding_limit),
             idle_seeding_limit_enabled: Some(live.idle_seeding_limit_enabled),
+            announce_to_all_tiers: Some(all_tiers),
+            announce_to_all_trackers: Some(all_trackers),
             allowed_dirs: Some(self.0.allowed_dirs().to_vec()),
+            network_interface: Some(self.0.engine_settings.network_interface.clone()),
+            network_interface_supported: None,
+            network_interface_editable: Some(false),
         }
     }
 
@@ -44,6 +52,27 @@ impl ApiHost for Host {
         &self,
         settings: SessionSettings,
     ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-        Box::pin(session::apply(&self.0, settings))
+        Box::pin(async move {
+            if settings
+                .network_interface
+                .as_ref()
+                .is_some_and(|binding| binding != &self.0.engine_settings.network_interface)
+            {
+                return Err(
+                    "Update [engine].network_interface in the daemon configuration and restart ntd"
+                        .into(),
+                );
+            }
+            session::apply(&self.0, settings).await
+        })
+    }
+
+    fn remove_torrent<'a>(
+        &'a self,
+        _: &'a Engine,
+        id: TorrentId,
+        delete_files: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(self.0.remove_torrent(id, delete_files))
     }
 }

@@ -1,16 +1,18 @@
 //! Engine settings: the subset of `SessionConfig` a GUI exposes.
 //!
-//! [`EngineSettings`] is read once, by [`Engine::start`](crate::Engine::start). To change one
-//! of these settings, [`shutdown`](crate::Engine::shutdown) the engine and start a new one
-//! with the same state directory (the torrents are restored). Rate limits, queue slots and
-//! default seeding goals can instead be changed live with
+//! [`EngineSettings`] provides startup settings to [`Engine::start`](crate::Engine::start).
+//! Rate limits, queue slots, default seeding goals and the public tracker announce policy
+//! can be changed live with
 //! [`Command::SetLimits`](nt_api::command::Command::SetLimits) and
 //! [`Command::SetSessionSettings`](nt_api::command::Command::SetSessionSettings).
+//! Other engine settings take effect the next time the engine starts.
 //!
 //! The struct is serde-friendly with `#[serde(default)]`, so a UI can store it as JSON and
 //! older files keep loading when fields are added.
 
 use serde::{Deserialize, Serialize};
+
+pub use nt_session::NetworkInterface;
 
 /// Message stream encryption policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -118,6 +120,13 @@ impl std::fmt::Debug for ProxySettings {
 pub struct EngineSettings {
     /// TCP and UDP listen port; 0 picks a random one.
     pub listen_port: u16,
+    /// Restrict torrent traffic to a local interface or IP on Linux and macOS.
+    ///
+    /// Use [`NetworkInterface::is_supported`] to check platform support. Startup rejects
+    /// restricted modes on unsupported platforms, including Windows.
+    /// The selection is read at startup. The running engine automatically stops and
+    /// resumes networking as the selected interface or address disappears and returns.
+    pub network_interface: NetworkInterface,
     /// Ask the router (PCP, NAT-PMP, UPnP) to forward the listen port.
     pub enable_portmap: bool,
     /// Maximum peer connections per torrent.
@@ -142,6 +151,12 @@ pub struct EngineSettings {
     pub ip_filter_path: Option<std::path::PathBuf>,
     /// Contact trackers.
     pub enable_trackers: bool,
+    /// Announce to every tracker tier for public torrents. Defaults to true.
+    /// Can be changed live with [`Command::SetSessionSettings`](nt_api::command::Command::SetSessionSettings).
+    pub announce_to_all_tiers: bool,
+    /// Announce to every tracker in each selected tier for public torrents. Defaults to false.
+    /// Can be changed live with [`Command::SetSessionSettings`](nt_api::command::Command::SetSessionSettings).
+    pub announce_to_all_trackers: bool,
     /// Keep resume data and the DHT routing table in the state directory.
     pub keep_resume_data: bool,
     /// Store buffer in MiB; `None` (Auto) uses the machine-scaled default,
@@ -191,6 +206,7 @@ impl Default for EngineSettings {
         let d = nt_session::SessionConfig::default();
         Self {
             listen_port: 6881,
+            network_interface: NetworkInterface::Any,
             enable_portmap: d.enable_portmap,
             max_peers_per_torrent: d.max_peers_per_torrent,
             connects_per_second: d.connects_per_second,
@@ -203,6 +219,8 @@ impl Default for EngineSettings {
             enable_lsd: d.enable_lsd,
             ip_filter_path: None,
             enable_trackers: d.enable_trackers,
+            announce_to_all_tiers: d.announce_to_all_tiers,
+            announce_to_all_trackers: d.announce_to_all_trackers,
             keep_resume_data: true,
             store_buffer_mib: None,
             sync_threshold_mib: d.sync_threshold_bytes / (1024 * 1024),
@@ -310,6 +328,7 @@ impl EngineSettings {
         let d = SessionConfig::default();
         SessionConfig {
             listen_addr: Some(std::net::SocketAddr::from(([0, 0, 0, 0], self.listen_port))),
+            network_interface: self.network_interface.clone(),
             enable_portmap: self.enable_portmap,
             max_peers_per_torrent: self.max_peers_per_torrent.clamp(1, 5000),
             connects_per_second: self.connects_per_second.clamp(1, 1000),
@@ -330,6 +349,8 @@ impl EngineSettings {
             enable_lsd: self.enable_lsd,
             ip_filter_path: self.ip_filter_path.clone(),
             enable_trackers: self.enable_trackers,
+            announce_to_all_tiers: self.announce_to_all_tiers,
+            announce_to_all_trackers: self.announce_to_all_trackers,
             state_dir: if self.keep_resume_data {
                 state_dir
             } else {
@@ -386,6 +407,26 @@ impl EngineSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_tracker_announce_defaults_and_explicit_values_round_trip() {
+        let legacy: EngineSettings = serde_json::from_str(r#"{"listen_port":7000}"#).unwrap();
+        let config = legacy.session_config(None);
+        assert!(config.announce_to_all_tiers);
+        assert!(!config.announce_to_all_trackers);
+
+        let edited = EngineSettings {
+            announce_to_all_tiers: false,
+            announce_to_all_trackers: true,
+            ..legacy
+        };
+        let saved = serde_json::to_string(&edited).unwrap();
+        let loaded: EngineSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded, edited);
+        let config = loaded.session_config(None);
+        assert!(!config.announce_to_all_tiers);
+        assert!(config.announce_to_all_trackers);
+    }
 
     #[test]
     fn tcp_recv_lowat_defaults_on_and_preserves_opt_out() {

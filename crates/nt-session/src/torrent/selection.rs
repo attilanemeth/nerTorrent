@@ -16,25 +16,76 @@
 //! `Downloading`; skipping the rest of what is missing moves `Downloading` to `Finished`.
 
 use std::collections::VecDeque;
-use std::io;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use nt_core::{Bitfield, PieceIndex};
+use nt_metainfo::Metainfo;
 use nt_picker::Priority;
+use nt_storage::StorageLayout;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use super::{Actor, IoEvent};
 use crate::select::{self, Selection};
-use crate::session::FilePriorityError;
+use crate::session::{AddTorrentError, FilePriorityError};
 use crate::stats::TorrentState;
+
+/// A change to one property of a selected group of files.
+#[derive(Debug, Clone, Copy)]
+pub enum FileSelectionAction {
+    /// Set whether the files are wanted. Re-wanting a skipped file starts at normal priority.
+    Wanted(bool),
+    /// Set low priority for wanted files.
+    Low,
+    /// Set normal priority for wanted files.
+    Normal,
+    /// Set high priority for wanted files.
+    High,
+}
+
+/// One selection edit targeting metainfo indices.
+#[derive(Debug, Clone)]
+pub struct FileSelectionEdit {
+    /// Property to update.
+    pub action: FileSelectionAction,
+    /// Target metainfo indices, including explicit padding. An empty list targets every file.
+    pub indices: Vec<u64>,
+}
+
+impl FileSelectionEdit {
+    /// Bytes owned by an edit batch, charged against each actor's selection mailbox.
+    #[must_use]
+    pub fn batch_bytes(edits: &Vec<Self>) -> usize {
+        edits.iter().fold(
+            edits.capacity().saturating_mul(size_of::<Self>()),
+            |sum, edit| {
+                sum.saturating_add(edit.indices.capacity().saturating_mul(size_of::<u64>()))
+            },
+        )
+    }
+}
+
+/// The result of resolving the ordered lists of selection edits.
+#[derive(Debug, Default)]
+pub struct FileSelectionResult {
+    /// The first invalid list still applies its valid targets. Later lists are omitted.
+    pub invalid_index: bool,
+    /// Changed metainfo priorities, if requested by the caller for persistence.
+    pub changed: Vec<(usize, Priority)>,
+}
 
 /// What a caller asks to change, by metainfo file index.
 #[derive(Debug)]
 pub(crate) enum Change {
     All(Vec<Priority>),
     One(usize, Priority),
+    Sparse(Vec<(usize, Priority)>),
+    Edit {
+        edits: Vec<FileSelectionEdit>,
+        report_changes: bool,
+        resolved: oneshot::Sender<FileSelectionResult>,
+    },
 }
 
 pub(crate) type Reply = oneshot::Sender<Result<(), FilePriorityError>>;
@@ -46,6 +97,8 @@ pub(crate) type Reply = oneshot::Sender<Result<(), FilePriorityError>>;
 pub(crate) struct SelectJob {
     pub(crate) prios: Vec<Priority>,
     pub(crate) replies: Vec<Reply>,
+    /// Internal priorities to retain if coalesced caller requests fail.
+    internal: Option<Vec<Priority>>,
 }
 
 /// Callers that may wait on queued changes at once; past it a request is refused as busy
@@ -66,15 +119,15 @@ pub(crate) struct SelectState {
     /// Bumped whenever the selection is about to change or has changed; a result computed
     /// under an older value (`VerifyLengths`) may describe a different wanted set.
     pub(crate) generation: u64,
-    /// `so=` of a magnet link, applied when the metadata arrives.
-    pub(crate) so: Vec<RangeInclusive<u32>>,
+    /// The initial selection already incorporated saved priorities.
+    pub(super) initial_resolved: bool,
 }
 
 /// The priorities BEP 53 `so=` asks for: files in `ranges` stay `Normal`, all others are
 /// skipped. A selection that names no file of the torrent selects everything.
 pub(crate) fn select_only(files: usize, ranges: &[RangeInclusive<u32>]) -> Option<Vec<Priority>> {
     let hit = |i: usize| u32::try_from(i).is_ok_and(|i| ranges.iter().any(|r| r.contains(&i)));
-    if !(0..files).any(hit) {
+    if ranges.is_empty() || !(0..files).any(hit) {
         return None;
     }
     Some(
@@ -88,6 +141,85 @@ pub(crate) fn select_only(files: usize, ranges: &[RangeInclusive<u32>]) -> Optio
             })
             .collect(),
     )
+}
+
+/// Validates sparse indices against the metainfo, before storage binding.
+pub(crate) fn validate_initial(
+    files: usize,
+    overrides: &[(usize, Priority)],
+) -> Result<(), AddTorrentError> {
+    if let Some(&(index, _)) = overrides.iter().find(|&&(index, _)| index >= files) {
+        return Err(AddTorrentError::InvalidFileIndex { index, files });
+    }
+    Ok(())
+}
+
+/// Resolves explicit priorities and BEP 53 against the layout. Saved priorities take precedence.
+pub(crate) fn initial_priorities(
+    meta: &Metainfo,
+    layout: &StorageLayout,
+    ranges: &[RangeInclusive<u32>],
+    overrides: Vec<(usize, Priority)>,
+    saved: Option<&[u8]>,
+) -> Option<Vec<Priority>> {
+    let by_meta = select_only(meta.files.len(), ranges);
+    if let Some(priorities) = saved.and_then(|bytes| select::saved_priorities(layout, bytes)) {
+        return Some(priorities);
+    }
+
+    select::add_priorities(meta, layout, by_meta, &overrides)
+}
+
+fn apply_edits(
+    priorities: &mut [Priority],
+    map: &[usize],
+    edits: Vec<FileSelectionEdit>,
+    report_changes: bool,
+) -> FileSelectionResult {
+    let mut result = FileSelectionResult::default();
+    let mut selection: Vec<_> = priorities
+        .iter()
+        .map(|&priority| {
+            if priority == Priority::Skip {
+                (false, Priority::Normal)
+            } else {
+                (true, priority)
+            }
+        })
+        .collect();
+    for FileSelectionEdit { action, indices } in edits {
+        let apply = |file: &mut (bool, Priority)| match action {
+            FileSelectionAction::Wanted(wanted) => file.0 = wanted,
+            FileSelectionAction::Low => file.1 = Priority::Low,
+            FileSelectionAction::Normal => file.1 = Priority::Normal,
+            FileSelectionAction::High => file.1 = Priority::High,
+        };
+        if indices.is_empty() {
+            for &layout in map {
+                apply(&mut selection[layout]);
+            }
+        } else {
+            for index in indices {
+                if let Some(&layout) = usize::try_from(index).ok().and_then(|i| map.get(i)) {
+                    apply(&mut selection[layout]);
+                } else {
+                    result.invalid_index = true;
+                }
+            }
+        }
+        if result.invalid_index {
+            break;
+        }
+    }
+    for (index, &layout) in map.iter().enumerate() {
+        let (wanted, priority) = selection[layout];
+        let resolved = if wanted { priority } else { Priority::Skip };
+        if report_changes && priorities[layout] != resolved {
+            result.changed.push((index, resolved));
+        }
+        priorities[layout] = resolved;
+    }
+    result
 }
 
 impl SelectState {
@@ -105,12 +237,20 @@ impl SelectState {
     /// target and joins its callers, so the queue never holds more than one vector.
     fn push(&mut self, prios: Vec<Priority>, reply: Option<Reply>) {
         if let Some(back) = self.queue.back_mut() {
-            back.prios = prios;
+            if reply.is_some() && back.replies.is_empty() {
+                back.internal = Some(std::mem::replace(&mut back.prios, prios));
+            } else {
+                if reply.is_none() && !back.replies.is_empty() {
+                    back.internal = Some(prios.clone());
+                }
+                back.prios = prios;
+            }
             back.replies.extend(reply);
         } else {
             self.queue.push_back(SelectJob {
                 prios,
                 replies: reply.into_iter().collect(),
+                internal: None,
             });
         }
     }
@@ -131,40 +271,45 @@ impl Actor {
     pub(super) fn init_file_prio(&mut self) {
         self.file_prio = vec![Priority::Normal; self.ctx.storage.layout().files().len()];
         self.skip_mask = Bitfield::new(self.ctx.num_pieces);
+        self.refresh_wanted_bytes();
     }
 
-    /// Queues the magnet link's `so=` selection (BEP 53) now that the file list is known.
-    pub(super) fn apply_select_only(&mut self) {
-        let ranges = std::mem::take(&mut self.select.so);
-        let Some(meta) = self.meta.as_ref() else {
-            return;
-        };
-        let Some(by_meta) = select_only(meta.files.len(), &ranges) else {
-            return;
-        };
-        let layout = self.ctx.storage.layout();
-        let mut prios = vec![Priority::Normal; layout.files().len()];
-        for (m, l) in select::meta_to_layout(meta, layout).into_iter().enumerate() {
-            prios[l] = by_meta[m];
+    /// Stages the resolved selection before the initial check or any caller's edit.
+    pub(super) fn stage_initial_priorities(&mut self, priorities: Option<Vec<Priority>>) {
+        if let Some(priorities) = priorities {
+            self.select.initial_resolved = true;
+            if priorities != self.file_prio {
+                self.select.push(priorities, None);
+            }
         }
-        info!(
-            wanted = by_meta.iter().filter(|&&p| p != Priority::Skip).count(),
-            files = by_meta.len(),
-            "magnet link selects files (so=)"
-        );
-        self.queue_select(prios, None);
     }
 
     /// A caller's request (metainfo indices).
     pub(super) fn on_select(&mut self, change: Change, reply: Reply) {
-        let Some(meta) = self.meta.as_ref() else {
-            let _ = reply.send(Err(FilePriorityError::NoMetadata));
-            return;
-        };
-        if self.select.selection.is_none() || self.file_prio.is_empty() {
-            let _ = reply.send(Err(FilePriorityError::NoMetadata));
+        if self.storage_lost.is_some() || (self.state == TorrentState::Error && !self.file_error) {
+            let reason = self.error.as_deref().unwrap_or("save location unavailable");
+            let _ = reply.send(Err(FilePriorityError::Storage(reason.to_owned())));
             return;
         }
+        let Some(meta) = self
+            .meta
+            .as_ref()
+            .filter(|_| self.select.selection.is_some() && !self.file_prio.is_empty())
+        else {
+            if let Change::Edit {
+                edits, resolved, ..
+            } = change
+            {
+                let _ = resolved.send(FileSelectionResult {
+                    invalid_index: edits.iter().any(|edit| !edit.indices.is_empty()),
+                    ..FileSelectionResult::default()
+                });
+                let _ = reply.send(Ok(()));
+            } else {
+                let _ = reply.send(Err(FilePriorityError::NoMetadata));
+            }
+            return;
+        };
         let layout = self.ctx.storage.layout();
         let map = select::meta_to_layout(meta, layout);
         if self.select.pending_replies() >= MAX_PENDING_REPLIES {
@@ -193,6 +338,27 @@ impl Actor {
                 };
                 prios[l] = p;
             }
+            Change::Sparse(list) => {
+                for (i, p) in list {
+                    let Some(&l) = map.get(i) else {
+                        let _ = reply.send(Err(FilePriorityError::BadIndex));
+                        return;
+                    };
+                    prios[l] = p;
+                }
+            }
+            Change::Edit {
+                edits,
+                report_changes,
+                resolved,
+            } => {
+                let result = apply_edits(&mut prios, &map, edits, report_changes);
+                let _ = resolved.send(result);
+                if !self.selecting() && prios == self.file_prio {
+                    let _ = reply.send(Ok(()));
+                    return;
+                }
+            }
         }
         self.queue_select(prios, Some(reply));
     }
@@ -207,9 +373,46 @@ impl Actor {
         self.select.busy || !self.select.queue.is_empty()
     }
 
+    /// A failed merge may also come from materializing a file during a payload write.
+    /// Replay its boundary bytes before the recovery check even without a selection request.
+    pub(super) fn stage_merge_replay(&mut self) {
+        if self.select.queue.is_empty()
+            && self
+                .select
+                .selection
+                .as_ref()
+                .is_some_and(|sel| sel.needs_merge_replay())
+        {
+            self.select.push(self.file_prio.clone(), None);
+        }
+    }
+
+    pub(super) fn fail_queued_selection(&mut self, reason: &str) {
+        self.select.queue.retain_mut(|job| {
+            if job.replies.is_empty() {
+                return true;
+            }
+            for reply in job.replies.drain(..) {
+                let _ = reply.send(Err(FilePriorityError::Storage(reason.to_owned())));
+            }
+            if let Some(internal) = job.internal.take() {
+                job.prios = internal;
+                return true;
+            }
+            false
+        });
+    }
+
     pub(super) fn pump_select(&mut self) {
-        // While a storage move uses the files, the selection waits (it is applied after).
-        if self.select.busy || self.move_io_busy() {
+        // Stage changes while storage moves, awaits a volume, or records its first pin.
+        if self.select.busy
+            || self.move_io_busy()
+            || self.removal.is_some()
+            || self.storage_lost.is_some()
+            || (self.state == TorrentState::Error && !self.file_error && self.error.is_some())
+            || self.binding_pending
+            || self.start_binding.is_some()
+        {
             return;
         }
         let Some(job) = self.select.queue.pop_front() else {
@@ -231,26 +434,32 @@ impl Actor {
         tokio::task::spawn_blocking(move || {
             let result = sel.apply(&skipped);
             drop(guard);
-            let _ = io.send(IoEvent::SelectionApplied {
-                prios: job.prios,
-                replies: job.replies,
-                result,
-            });
+            let _ = io.send(IoEvent::SelectionApplied { job, result });
         });
     }
 
     pub(super) fn on_selection_applied(
         &mut self,
-        prios: Vec<Priority>,
-        replies: Vec<Reply>,
-        result: io::Result<()>,
+        job: SelectJob,
+        result: Result<(), select::ApplyError>,
     ) {
+        let SelectJob {
+            prios,
+            replies,
+            internal,
+        } = job;
         self.select.busy = false;
         self.select.inflight = None;
         self.select.generation += 1;
         match result {
             Ok(()) => {
                 let changed = prios != self.file_prio;
+                let newly_wanted = self.symlinks == nt_storage::SymlinkPolicy::Create
+                    && self
+                        .file_prio
+                        .iter()
+                        .zip(&prios)
+                        .any(|(&old, &new)| old == Priority::Skip && new != Priority::Skip);
                 self.file_prio = prios;
                 if changed {
                     if self.state == TorrentState::Checking
@@ -262,6 +471,11 @@ impl Actor {
                     }
                     self.apply_piece_priorities();
                     self.priorities_changed();
+                    if newly_wanted
+                        && matches!(self.state, TorrentState::Finished | TorrentState::Seeding)
+                    {
+                        self.create_links();
+                    }
                 }
                 for r in replies {
                     let _ = r.send(Ok(()));
@@ -269,10 +483,31 @@ impl Actor {
             }
             Err(e) => {
                 warn!(error = %e, "applying the file selection failed");
+                let reason = e.to_string();
+                let internal = if replies.is_empty() {
+                    Some(prios)
+                } else {
+                    internal
+                };
                 for r in replies {
-                    let _ = r.send(Err(FilePriorityError::Storage(e.to_string())));
+                    let _ = r.send(Err(FilePriorityError::Storage(reason.clone())));
                 }
-                self.fail(format!("cannot apply the file selection: {e}"));
+                if self.storage_lost.is_none() {
+                    if let select::ApplyError::Payload(cause) = &e
+                        && crate::fdlimit::storage_unavailable(cause)
+                    {
+                        self.fail_storage_unavailable(&reason);
+                    } else {
+                        self.fail_queued_selection(&reason);
+                        self.fail(format!("cannot apply the file selection: {reason}"));
+                    }
+                }
+                if self.storage_lost.is_some() && self.select.queue.is_empty() {
+                    // Retry internal priorities, or restore the last acknowledged selection
+                    // if only a caller's request failed.
+                    self.select
+                        .push(internal.unwrap_or_else(|| self.file_prio.clone()), None);
+                }
             }
         }
         self.pump_select();
@@ -298,9 +533,47 @@ impl Actor {
         }
         self.picker.set_priorities(PieceIndex(0), &pieces);
         self.skip_mask = skip;
+        self.refresh_wanted_bytes();
         let mut wanted = self.file_prio.iter().filter(|&&p| p != Priority::Skip);
         let first = wanted.next();
         self.prio_mixed = wanted.any(|p| Some(p) != first);
+    }
+
+    /// Rebuild the counters when the selection or picker is replaced. Only shortened
+    /// pieces need individual lengths. The picker already counts full-size pieces.
+    pub(super) fn refresh_wanted_bytes(&mut self) {
+        let piece_len = u64::from(self.ctx.piece_length);
+        self.wanted_bytes = u64::from(self.picker.wanted_count()) * piece_len;
+        self.wanted_left = u64::from(self.picker.remaining_count()) * piece_len;
+        for &(piece, len) in self.ctx.short.iter() {
+            if !self.skip_mask.get(piece) {
+                let deficit = piece_len - u64::from(len);
+                self.wanted_bytes -= deficit;
+                if !self.picker.have(PieceIndex(piece)) {
+                    self.wanted_left -= deficit;
+                }
+            }
+        }
+    }
+
+    pub(super) fn mark_checked_piece(&mut self, piece: u32) {
+        let remaining = self.picker.remaining_count();
+        self.picker.set_have(PieceIndex(piece));
+        self.on_wanted_verified(piece, remaining);
+    }
+
+    pub(super) fn on_wanted_verified(&mut self, piece: u32, previous_remaining: u32) {
+        if self.picker.remaining_count() < previous_remaining {
+            self.wanted_left -= u64::from(self.ctx.piece_len(piece));
+        }
+    }
+
+    pub(super) fn desired_available(&self) -> u64 {
+        if self.paused || self.state != TorrentState::Downloading {
+            0
+        } else {
+            self.picker.available_missing_bytes()
+        }
     }
 
     /// The resume record's priority bytes, one per layout file.
@@ -311,14 +584,12 @@ impl Actor {
             .collect()
     }
 
-    /// Priorities from a resume record replace the current ones (queued behind `so=`).
+    /// Restores the priorities for torrents without an explicit initial selection.
     pub(super) fn restore_priorities(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || bytes.len() != self.file_prio.len() {
+        if self.select.initial_resolved || bytes.is_empty() || bytes.len() != self.file_prio.len() {
             return;
         }
         let prios: Vec<Priority> = bytes.iter().map(|&b| select::byte_priority(b)).collect();
-        // The selection queue's last request (so=) is superseded by the record.
-        self.select.queue.retain(|j| !j.replies.is_empty());
         if prios != self.file_prio {
             self.queue_select(prios, None);
         }
@@ -364,7 +635,6 @@ impl Actor {
                 self.set_state(TorrentState::Downloading);
                 self.lengths_ok = false;
                 self.durable = false;
-                self.ckpt.seeding_since = None;
                 self.connect_peers(super::maintenance::now());
             }
             TorrentState::Finished if self.have_all() => {

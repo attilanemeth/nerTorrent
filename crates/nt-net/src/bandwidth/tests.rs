@@ -148,6 +148,41 @@ fn unlimited_paths_bypass_unrelated_queued_requests() {
 }
 
 #[test]
+fn download_overage_survives_lane_drop_and_pause_at_both_scopes() {
+    let start = Instant::now();
+    let rate = Limits::new(None, Some(10_000));
+    for per_torrent in [false, true] {
+        let mut bw = manager(if per_torrent { Limits::UNLIMITED } else { rate });
+        let torrent = bw.add_torrent(if per_torrent { rate } else { Limits::UNLIMITED });
+        let target = if per_torrent {
+            LimitTarget::Torrent(torrent)
+        } else {
+            LimitTarget::Global
+        };
+        let web = peer(&mut bw, torrent, 1);
+        assert_eq!(
+            bw.request(web, DOWN, BLOCK_GRANT, start),
+            Grant::Granted(1000)
+        );
+        bw.charge_download_overage(web, 1500, start);
+        assert!(bw.remove_peer(web));
+
+        assert!(bw.set_limits(target, Limits::new(None, Some(0))));
+        let reader = peer(&mut bw, torrent, 1);
+        assert_eq!(bw.request(reader, DOWN, BLOCK_GRANT, start), Grant::Queued);
+        let resume = start + REFILL_INTERVAL * 2;
+        bw.refill(resume);
+        assert_eq!(bw.poll_grant(), None);
+        assert!(bw.set_limits(target, rate));
+
+        bw.refill(resume + REFILL_INTERVAL);
+        assert_eq!(bw.poll_grant(), None);
+        bw.refill(resume + 2 * REFILL_INTERVAL);
+        assert_eq!(bw.poll_grant(), Some((reader.into(), DOWN, 500)));
+    }
+}
+
+#[test]
 fn runtime_limit_changes_stop_resume_and_wake_queued_peers() {
     let start = Instant::now();
     let mut bw = manager(upload(5_000));

@@ -24,7 +24,7 @@ pub mod snapshot;
 
 mod id;
 
-pub use id::{FileIndex, PeerId, TorrentId};
+pub use id::{FileIndex, PeerId, TorrentId, TrackerRevision};
 
 /// Version of the public data format, independent of a snapshot's sequence number.
 pub const API_VERSION: u32 = 1;

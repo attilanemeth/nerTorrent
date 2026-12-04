@@ -165,8 +165,12 @@ pub struct Picker {
     we_have: Bitfield,
     skipped: Bitfield,
     remaining: u32,
+    remaining_bytes: u64,
+    /// Missing wanted bytes offered by non-have-all peers.
+    offered_bytes: u64,
     priorities: Option<Box<PriorityIndex>>,
     seeds: u32,
+    web_seeds: u32,
     peers: u32,
     hashing: u32,
     hash_failures: HashMap<u32, u32>,
@@ -234,8 +238,10 @@ impl Picker {
         for (i, &p) in order.iter().enumerate() {
             info[p as usize].pos = i as u32;
         }
+        let mut remaining_bytes = 0;
         for (info, len) in info.iter_mut().zip(layout.piece_lengths()) {
             info.len = len;
+            remaining_bytes += u64::from(len);
         }
         Self {
             layout,
@@ -247,8 +253,11 @@ impl Picker {
             we_have: Bitfield::new(num_pieces),
             skipped: Bitfield::new(num_pieces),
             remaining: num_pieces,
+            remaining_bytes,
+            offered_bytes: 0,
             priorities: None,
             seeds: 0,
+            web_seeds: 0,
             peers: 0,
             hashing: 0,
             hash_failures: HashMap::new(),
@@ -278,8 +287,16 @@ impl Picker {
             && self.hash_failures.is_empty()
             && self.layout.set_short_pieces(short)
         {
+            self.remaining_bytes = 0;
+            self.offered_bytes = 0;
             for (info, len) in self.info.iter_mut().zip(self.layout.piece_lengths()) {
                 info.len = len;
+                if info.priority != Priority::Skip {
+                    self.remaining_bytes += u64::from(len);
+                    if info.raw != 0 {
+                        self.offered_bytes += u64::from(len);
+                    }
+                }
             }
             if let Some(index) = self.picking.as_mut().and_then(|p| p.sequential.as_mut()) {
                 *index = Sequential::from_info(&self.info);
@@ -314,6 +331,43 @@ impl Picker {
         self.we_have.get(piece.0)
     }
 
+    /// Encodes four pieces per byte, lowest index in the least significant bits.
+    /// Codes are 0 missing, 1 verified, 2 requested or received (including hashing),
+    /// and 3 skipped. Verified takes precedence over skipped, then downloading.
+    /// The caller bounds the piece count before requesting this allocation.
+    #[must_use]
+    pub fn packed_piece_states(&self, streaming: Option<&deadline::DeadlineScheduler>) -> Vec<u8> {
+        let mut packed = Vec::with_capacity(self.info.len().div_ceil(4));
+        for pieces in self.info.chunks(4) {
+            let mut byte = 0;
+            for (index, piece) in pieces.iter().enumerate() {
+                let state = match (piece.state, piece.priority) {
+                    (PState::Have, _) => 1,
+                    (_, Priority::Skip) => 3,
+                    (PState::Open, _) => 0,
+                    _ => 2,
+                };
+                byte |= state << (index * 2);
+            }
+            packed.push(byte);
+        }
+        // The streaming scheduler owns its requests separately. Only pieces
+        // with outstanding streaming requests need a second look.
+        if let Some(streaming) = streaming {
+            for piece in streaming.requested_pieces() {
+                let index = piece.0 as usize;
+                let shift = (index % 4) * 2;
+                if index < self.info.len()
+                    && let Some(byte) = packed.get_mut(index / 4)
+                    && *byte & (3 << shift) == 0
+                {
+                    *byte |= 2 << shift;
+                }
+            }
+        }
+        packed
+    }
+
     /// True once every non-Skip piece is verified.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
@@ -330,6 +384,17 @@ impl Picker {
     #[must_use]
     pub const fn remaining_count(&self) -> u32 {
         self.remaining
+    }
+
+    /// Bytes in non-Skip, unverified pieces offered by registered BitTorrent peers.
+    /// Counts each piece once at its actual length, including short pieces. O(1).
+    #[must_use]
+    pub const fn available_missing_bytes(&self) -> u64 {
+        if self.seeds != 0 {
+            self.remaining_bytes
+        } else {
+            self.offered_bytes
+        }
     }
 
     /// True if `peer_bitfield` has a non-Skip piece we lack.
@@ -355,7 +420,9 @@ impl Picker {
     /// Number of peers that have `piece` (including have-all peers).
     #[must_use]
     pub fn availability(&self, piece: PieceIndex) -> u32 {
-        self.info.get(piece.get()).map_or(0, |i| i.raw + self.seeds)
+        self.info
+            .get(piece.get())
+            .map_or(0, |i| i.raw + self.seeds + self.web_seeds)
     }
 
     /// Number of pieces with block state (partially downloaded or saturated).
@@ -427,6 +494,9 @@ impl Picker {
     /// Registers a peer with its bitfield; counts its pieces as available.
     pub fn add_peer_bitfield(&mut self, bf: &Bitfield) {
         self.peers += 1;
+        if bf.none() {
+            return;
+        }
         for i in bf.iter_ones() {
             self.inc(i);
         }
@@ -435,6 +505,9 @@ impl Picker {
     /// Unregisters a peer; `bf` must be its current bitfield (initial plus HAVEs).
     pub fn remove_peer_bitfield(&mut self, bf: &Bitfield) {
         self.peers = self.peers.saturating_sub(1);
+        if bf.none() {
+            return;
+        }
         for i in bf.iter_ones() {
             self.dec(i);
         }
@@ -463,10 +536,25 @@ impl Picker {
         self.seeds = self.seeds.saturating_sub(1);
     }
 
+    /// Registers an HTTP seed with every piece for picking. O(1).
+    pub fn add_web_seed(&mut self) {
+        self.peers += 1;
+        self.web_seeds += 1;
+    }
+
+    /// Unregisters an HTTP seed. O(1).
+    pub fn remove_web_seed(&mut self) {
+        self.peers = self.peers.saturating_sub(1);
+        self.web_seeds = self.web_seeds.saturating_sub(1);
+    }
+
     fn inc(&mut self, piece: u32) {
         let Some(i) = self.info.get_mut(piece as usize) else {
             return;
         };
+        if i.raw == 0 && i.priority != Priority::Skip && i.state != PState::Have {
+            self.offered_bytes += u64::from(i.len);
+        }
         i.raw = i.raw.saturating_add(1);
         self.rebucket(piece);
     }
@@ -479,6 +567,9 @@ impl Picker {
             return;
         }
         i.raw -= 1;
+        if i.raw == 0 && i.priority != Priority::Skip && i.state != PState::Have {
+            self.offered_bytes -= u64::from(i.len);
+        }
         self.rebucket(piece);
     }
 
@@ -496,7 +587,7 @@ impl Picker {
 
     /// First index that can hold a piece some peer has.
     fn avail_start(&self) -> u32 {
-        if self.seeds > 0 {
+        if self.seeds > 0 || self.web_seeds > 0 {
             0
         } else {
             self.start.get(2).copied().unwrap_or(0)
@@ -988,6 +1079,8 @@ impl Picker {
         }
         let live_end = self.list_end();
         let mut remaining = 0;
+        let mut remaining_bytes = 0;
+        let mut offered_bytes = 0;
         let mut hashing = 0;
         let mut partial_pieces = 0;
         let mut duplicates = HashMap::new();
@@ -1032,7 +1125,13 @@ impl Picker {
             {
                 return Err(format!("priority of {p}"));
             }
-            remaining += u32::from(i.priority != Priority::Skip && i.state != PState::Have);
+            if i.priority != Priority::Skip && i.state != PState::Have {
+                remaining += 1;
+                remaining_bytes += u64::from(i.len);
+                if i.raw != 0 {
+                    offered_bytes += u64::from(i.len);
+                }
+            }
             if (i.state == PState::Have) != self.we_have.get(p as u32) {
                 return Err(format!("have bit of {p}"));
             }
@@ -1125,6 +1224,8 @@ impl Picker {
         if partial_pieces != self.partial_count()
             || hashing != self.hashing
             || remaining != self.remaining
+            || remaining_bytes != self.remaining_bytes
+            || offered_bytes != self.offered_bytes
         {
             return Err("global counters".into());
         }

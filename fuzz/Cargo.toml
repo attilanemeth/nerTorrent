@@ -327,6 +327,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "piece_map"
+path = "fuzz_targets/piece_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "ntd_http_input"
 path = "fuzz_targets/ntd_http_input.rs"
 test = false
@@ -343,6 +350,13 @@ bench = false
 [[bin]]
 name = "ntd_release_response"
 path = "fuzz_targets/ntd_release_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bound_dns"
+path = "fuzz_targets/bound_dns.rs"
 test = false
 doc = false
 bench = false

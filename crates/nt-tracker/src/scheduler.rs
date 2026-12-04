@@ -18,9 +18,12 @@
 //! Each tracker/swarm pair has at most one queued or in-flight announce, and each
 //! enrolled endpoint/hash has one scrape deadline. A hybrid can double the number of
 //! announces and per-torrent scheduling entries. Both swarms share the same global and
-//! per-host concurrency limits. Tier selection and promotion run independently per swarm.
+//! per-host concurrency limits. Public torrents select tiers per swarm. Private torrents
+//! and magnets with unknown privacy share one selected tracker across both swarms.
 
+mod private;
 mod queue;
+mod replacement;
 mod scrape;
 mod torrent;
 
@@ -42,7 +45,7 @@ use crate::{AnnounceRequest, AnnounceResponse, Event, TrackerError};
 
 use self::queue::AnnounceQueue;
 use self::scrape::Scrapes;
-use self::torrent::{Activity, AnnounceIdentity, StopWindow, Swarm, Tracker};
+use self::torrent::{Activity, AnnounceIdentity, StopWindow, Swarm, Torrent, Tracker};
 
 pub use self::scrape::{ScrapeCounts, ScrapeError, ScrapeSample, ScrapeView};
 
@@ -52,12 +55,12 @@ const ANNOUNCE_IDENTITY_SEED_SALT: u64 = 0x30e2_34ab_3031_a943;
 /// Tracker policy for one session.
 #[derive(Clone, Debug)]
 pub struct SchedulerConfig {
-    /// Announce to every tier independently, instead of using lower tiers as fallbacks.
+    /// For public torrents, announce to every tier independently (default: true).
     pub announce_to_all_tiers: bool,
-    /// Announce to every tracker in a selected tier, instead of choosing one working tracker.
+    /// For public torrents, announce to every tracker in a selected tier (default: false).
     pub announce_to_all_trackers: bool,
-    /// Maximum distinct supported tracker endpoints admitted per torrent. Defaults to 128.
-    /// Earlier URLs in the supplied tier order take priority. Zero admits no endpoints.
+    /// Maximum distinct supported announce URLs admitted per torrent. Defaults to 128.
+    /// Earlier URLs in the supplied tier order take priority. Zero admits no trackers.
     pub max_trackers_per_torrent: usize,
     /// Minimum time between non-stopped announces to the same tracker for one swarm.
     /// The tracker may raise this floor with `min_interval`; it is never capped by
@@ -94,6 +97,21 @@ impl Default for SchedulerConfig {
             stop_timeout: Duration::from_secs(3),
             scrape_interval: Duration::from_secs(3600),
             num_want: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AnnouncePolicy {
+    all_tiers: bool,
+    all_trackers: bool,
+}
+
+impl AnnouncePolicy {
+    fn public(config: &SchedulerConfig) -> Self {
+        Self {
+            all_tiers: config.announce_to_all_tiers,
+            all_trackers: config.announce_to_all_trackers,
         }
     }
 }
@@ -149,10 +167,16 @@ pub struct AnnounceJob {
     swarm_kind: Option<SwarmKind>,
     identity: Option<AnnounceIdentity>,
     key: TrackerKey,
+    endpoint_index: usize,
     token: u64,
 }
 
 impl AnnounceJob {
+    /// Stable index of this endpoint within the torrent registration, shared by its swarms.
+    pub const fn tracker_index(&self) -> usize {
+        self.endpoint_index
+    }
+
     /// The 20-byte info hash to send to this tracker.
     #[must_use]
     pub const fn swarm_id(&self) -> Id20 {
@@ -239,13 +263,13 @@ enum Transport {
     Udp,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SwarmKey {
     torrent: Id20,
     index: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct TrackerKey {
     swarm: SwarmKey,
     index: usize,
@@ -261,8 +285,10 @@ struct Schedule {
 /// A tracker of one torrent as the scheduler sees it, for status displays.
 #[derive(Clone, Debug)]
 pub struct TrackerView {
-    /// The announce URL (a fragment is dropped; a duplicate endpoint is merged into one).
+    /// The announce URL, with its fragment removed. Repeated announce URLs share one row.
     pub url: Arc<Url>,
+    /// Stable source index while the endpoint remains configured.
+    pub endpoint_index: usize,
     /// Zero-based tier among the tiers that kept at least one usable tracker.
     pub tier: usize,
     /// A `started` announce succeeded in the current tracker session.
@@ -279,10 +305,11 @@ pub struct TrackerView {
 pub struct AnnounceScheduler {
     config: SchedulerConfig,
     metadata_limits: MetadataLimits,
-    torrents: HashMap<Id20, Vec<Swarm>>,
+    torrents: HashMap<Id20, Torrent>,
     announces: AnnounceQueue,
     stop_expirations: BTreeSet<(Instant, SwarmKey)>,
     scrapes: Scrapes,
+    retiring: replacement::Retiring,
     token: u64,
 }
 
@@ -320,6 +347,7 @@ impl AnnounceScheduler {
             torrents: HashMap::new(),
             stop_expirations: BTreeSet::new(),
             scrapes: Scrapes::default(),
+            retiring: replacement::Retiring::default(),
             token: 0,
         }
     }
@@ -328,10 +356,10 @@ impl AnnounceScheduler {
     /// existing key, including a removed torrent whose jobs are still being drained.
     ///
     /// The seed determines the initial shuffle and backoff jitter. UDP URLs are preferred
-    /// within each tier. Unsupported URLs and repeated endpoints are skipped. Excess endpoints
+    /// within each tier. Unsupported and repeated announce URLs are skipped. Excess URLs
     /// beyond [SchedulerConfig::max_trackers_per_torrent] are dropped before shuffling.
     pub fn add_torrent(&mut self, id: Id20, tiers: Vec<Vec<Url>>, seed: u64, now: Instant) -> bool {
-        self.add_registration(id, None, tiers, seed, now)
+        self.add_registration(id, None, tiers, Some(false), seed, now)
     }
 
     /// Register every swarm in `info_hash` under the single handle [InfoHash::wire_id].
@@ -349,7 +377,95 @@ impl AnnounceScheduler {
         seed: u64,
         now: Instant,
     ) -> bool {
-        self.add_registration(info_hash.wire_id(), Some(info_hash), tiers, seed, now)
+        self.add_torrent_with_privacy(info_hash, tiers, Some(false), seed, now)
+    }
+
+    /// Registers the swarms in `info_hash`. Private torrents and magnets whose privacy
+    /// is unknown (`None`) use BEP 12 fallback. See [Self::add_torrent_with_info_hash].
+    pub fn add_torrent_with_privacy(
+        &mut self,
+        info_hash: InfoHash,
+        tiers: Vec<Vec<Url>>,
+        private: Option<bool>,
+        seed: u64,
+        now: Instant,
+    ) -> bool {
+        self.add_registration(
+            info_hash.wire_id(),
+            Some(info_hash),
+            tiers,
+            private,
+            seed,
+            now,
+        )
+    }
+
+    /// Replans scheduled announces for public torrents. Omitted values keep their current
+    /// settings. Existing flights, tracker sessions, minimum intervals and backoff are retained.
+    pub fn set_public_announce_policy(
+        &mut self,
+        all_tiers: Option<bool>,
+        all_trackers: Option<bool>,
+    ) {
+        let all_tiers = all_tiers.unwrap_or(self.config.announce_to_all_tiers);
+        let all_trackers = all_trackers.unwrap_or(self.config.announce_to_all_trackers);
+        if (all_tiers, all_trackers)
+            == (
+                self.config.announce_to_all_tiers,
+                self.config.announce_to_all_trackers,
+            )
+        {
+            return;
+        }
+        self.config.announce_to_all_tiers = all_tiers;
+        self.config.announce_to_all_trackers = all_trackers;
+        let mut keys = Vec::new();
+        for (&id, torrent) in &mut self.torrents {
+            if torrent.is_public() {
+                for (index, swarm) in torrent.swarms.iter_mut().enumerate() {
+                    if swarm.activity == Activity::Active {
+                        swarm.invalidate_selection();
+                        keys.push(SwarmKey { torrent: id, index });
+                    }
+                }
+            }
+        }
+        for key in keys {
+            self.refresh(key);
+        }
+    }
+
+    /// Applies the privacy confirmed by a magnet's metadata. Pass the tracker that supplied
+    /// the retained peers, when known, to keep using it in private mode. In-flight requests
+    /// drain before a new fallback announce. A public torrent uses the current session policy.
+    pub fn set_privacy(&mut self, id: Id20, private: bool, preferred: Option<usize>) {
+        let Some(torrent) = self.torrents.get_mut(&id) else {
+            return;
+        };
+        if torrent.private == Some(private) {
+            return;
+        }
+        torrent.private = Some(private);
+        if private {
+            torrent.active_tracker = preferred
+                .and_then(|index| {
+                    torrent.swarms[0]
+                        .trackers
+                        .iter()
+                        .position(|t| t.source_index == index)
+                })
+                .or(torrent.active_tracker);
+            let active = torrent.active_tracker;
+            self.retire_inactive_trackers(id, active);
+        } else {
+            torrent.active_tracker = None;
+            for swarm in &mut torrent.swarms {
+                swarm.invalidate_selection();
+            }
+        }
+        for key in self.swarm_keys(id) {
+            self.refresh(key);
+        }
     }
 
     /// Adds the second swarm after a single-topic magnet resolves to a hybrid. The existing
@@ -362,9 +478,10 @@ impl AnnounceScheduler {
         seed: u64,
         now: Instant,
     ) -> bool {
-        let Some(swarms) = self.torrents.get_mut(&id) else {
+        let Some(torrent) = self.torrents.get_mut(&id) else {
             return false;
         };
+        let swarms = &mut torrent.swarms;
         let [primary] = swarms.as_slice() else {
             return false;
         };
@@ -389,6 +506,9 @@ impl AnnounceScheduler {
         let mut sibling = Swarm::new(hash, tiers, seed, now, &self.config, self.metadata_limits);
         let mut rng = SmallRng::seed_from_u64(seed ^ ANNOUNCE_IDENTITY_SEED_SALT);
         sibling.set_identity(kind, hash, &mut rng);
+        for (tracker, original) in sibling.trackers.iter_mut().zip(&primary.trackers) {
+            tracker.source_index = original.source_index;
+        }
         sibling.activity = primary.activity;
         sibling.completed = primary.completed;
         swarms.push(sibling);
@@ -404,6 +524,7 @@ impl AnnounceScheduler {
         id: Id20,
         info_hash: Option<InfoHash>,
         tiers: Vec<Vec<Url>>,
+        private: Option<bool>,
         seed: u64,
         now: Instant,
     ) -> bool {
@@ -425,7 +546,11 @@ impl AnnounceScheduler {
                 swarms.push(secondary);
             }
         }
-        entry.insert(swarms);
+        entry.insert(Torrent {
+            swarms,
+            private,
+            active_tracker: None,
+        });
         for key in self.swarm_keys(id) {
             self.refresh(key);
         }
@@ -433,12 +558,18 @@ impl AnnounceScheduler {
     }
 
     fn swarm_keys(&self, id: Id20) -> impl Iterator<Item = SwarmKey> + use<> {
-        let count = self.torrents.get(&id).map_or(0, Vec::len);
+        let count = self
+            .torrents
+            .get(&id)
+            .map_or(0, |torrent| torrent.swarms.len());
         (0..count).map(move |index| SwarmKey { torrent: id, index })
     }
 
     fn swarm_mut(&mut self, key: SwarmKey) -> Option<&mut Swarm> {
-        self.torrents.get_mut(&key.torrent)?.get_mut(key.index)
+        self.torrents
+            .get_mut(&key.torrent)?
+            .swarms
+            .get_mut(key.index)
     }
 
     /// Remove a torrent after its best-effort stopped jobs for successfully registered
@@ -508,9 +639,24 @@ impl AnnounceScheduler {
     /// `started` for that pair, which may still arrive while the stop window is open.
     pub fn poll(&mut self, now: Instant) -> Option<AnnounceJob> {
         self.expire_stops(now);
+        self.expire_replaced_trackers(now);
         let queued = self.announces.next(now)?;
+        if !queued.schedule.regular
+            && let Some(job) = self.dispatch_replaced_stop(queued, now)
+        {
+            return Some(job);
+        }
         let TrackerKey { swarm: key, index } = queued.key;
-        let swarm = &mut self.torrents.get_mut(&key.torrent)?[key.index];
+        if queued.schedule.regular {
+            let torrent = self.torrents.get_mut(&key.torrent)?;
+            if !torrent.is_public() && torrent.active_tracker != Some(index) {
+                torrent.active_tracker = Some(index);
+                if torrent.private == Some(true) {
+                    self.retire_inactive_trackers(key.torrent, Some(index));
+                }
+            }
+        }
+        let swarm = &mut self.torrents.get_mut(&key.torrent)?.swarms[key.index];
         let tracker = &mut swarm.trackers[index];
         let stop_deadline = swarm.stopping.as_ref().map(|stop| stop.deadline);
         self.token = self.token.wrapping_add(1);
@@ -537,6 +683,7 @@ impl AnnounceScheduler {
             swarm_kind: swarm.kind,
             identity: tracker.identity.clone(),
             key: queued.key,
+            endpoint_index: tracker.source_index,
             token: flight.token,
         };
         if let Some(stop) = &mut swarm.stopping {
@@ -547,6 +694,35 @@ impl AnnounceScheduler {
             }
         }
         Some(job)
+    }
+
+    /// Return a regular job that the caller did not send. Keep its previous announce
+    /// status and release its concurrency slot without a failure or interval penalty.
+    pub fn cancel_unstarted_announce(&mut self, job: AnnounceJob, now: Instant) {
+        if job.event == Some(Event::Stopped) || self.finish_replaced_flight(&job, None, now) {
+            return;
+        }
+        let Some(index) = self.current_announce_index(&job) else {
+            return;
+        };
+        let key = job.key.swarm;
+        let tracker = &mut self
+            .torrents
+            .get_mut(&key.torrent)
+            .expect("current announce")
+            .swarms[key.index]
+            .trackers[index];
+        let Some(flight) = tracker
+            .flight
+            .filter(|f| f.token == job.token && f.event != Some(Event::Stopped))
+        else {
+            return;
+        };
+        tracker.cancel_unstarted(flight, now);
+        let host = Arc::clone(&tracker.host);
+        let transport = tracker.transport;
+        self.announces.release(&host, transport);
+        self.refresh(key);
     }
 
     /// Release the job's slot and apply its result. Duplicate or stale results are ignored.
@@ -570,8 +746,16 @@ impl AnnounceScheduler {
         result: Result<&'a AnnounceResponse, &TrackerError>,
         now: Instant,
     ) -> Option<SwarmPeers<'a>> {
-        let TrackerKey { swarm: key, index } = job.key;
-        let swarm = self.torrents.get_mut(&key.torrent)?.get_mut(key.index)?;
+        if self.finish_replaced_flight(&job, result.ok(), now) {
+            return None;
+        }
+        let index = self.current_announce_index(&job)?;
+        let key = job.key.swarm;
+        let tracker_key = TrackerKey { swarm: key, index };
+        let torrent = self.torrents.get_mut(&key.torrent)?;
+        let public = torrent.is_public();
+        let selected = torrent.private != Some(true) || torrent.active_tracker == Some(index);
+        let swarm = torrent.swarms.get_mut(key.index)?;
         let tracker = swarm.trackers.get_mut(index)?;
         let flight = tracker.flight.filter(|flight| flight.token == job.token)?;
         tracker.flight = None;
@@ -584,17 +768,20 @@ impl AnnounceScheduler {
         {
             identity.tracker_id = Some(Arc::from(tracker_id.as_str()));
         }
+        // A stop window opened before the privacy update owns its existing cleanup.
+        let can_register = selected || swarm.stopping.is_some();
         if stopped {
             if let Ok(response) = result {
                 tracker.stopped_response(response, now, &self.config);
             }
         } else {
-            if flight.register_on_success && success {
+            if flight.register_on_success && success && can_register {
                 tracker.registered = true;
             }
             tracker.response(result, now, &self.config, &mut swarm.rng);
             if swarm.activity == Activity::Active
                 && swarm.stopping.is_none()
+                && selected
                 && tracker.registered
                 && let Ok(response) = result
             {
@@ -606,7 +793,7 @@ impl AnnounceScheduler {
                     self.scrapes.enroll(
                         url,
                         swarm.id,
-                        job.key,
+                        tracker_key,
                         now,
                         scrape::effective_scrape_interval(self.config.scrape_interval),
                     );
@@ -614,12 +801,12 @@ impl AnnounceScheduler {
                 }
             }
             if tracker.disabled(&self.config) {
-                suspend_scrape(&mut self.scrapes, swarm.id, job.key, tracker);
+                suspend_scrape(&mut self.scrapes, swarm.id, tracker_key, tracker);
             }
         }
 
         if flight.register_on_success
-            && !success
+            && !(success && can_register)
             && let Some(stop) = &mut swarm.stopping
         {
             stop.remaining -= 1;
@@ -636,7 +823,7 @@ impl AnnounceScheduler {
         // mode a working primary tier also keeps precedence over every lower tier.
         let keeps_selection = success && tracker.registered && deadline.is_some();
         let active = swarm.activity == Activity::Active && swarm.stopping.is_none();
-        let peers = if active && !stopped && tracker.registered {
+        let peers = if active && selected && !stopped && tracker.registered {
             result.ok().map(|response| SwarmPeers {
                 torrent: key.torrent,
                 swarm_id: swarm.id,
@@ -646,16 +833,19 @@ impl AnnounceScheduler {
         } else {
             None
         };
-        let independent_tier = self.config.announce_to_all_tiers || swarm.tier_count() == 1;
+        let policy = AnnouncePolicy::public(&self.config);
+        let independent_tier = policy.all_tiers || swarm.tier_count() == 1;
         let local_update = active
-            && ((independent_tier && self.config.announce_to_all_trackers)
+            && public
+            && !flight.selection_invalidated
+            && ((independent_tier && policy.all_trackers)
                 || (keeps_selection && (independent_tier || tier == 0)));
-        if success {
+        if success && selected {
             swarm.promote(index);
         }
         if local_update {
             self.announces.schedule(
-                job.key,
+                tracker_key,
                 &mut swarm.trackers[index],
                 deadline.map(|when| Schedule {
                     regular: true,
@@ -674,7 +864,8 @@ impl AnnounceScheduler {
     pub fn stops_pending(&self, id: Id20) -> bool {
         self.torrents
             .get(&id)
-            .is_some_and(|swarms| swarms.iter().any(|swarm| swarm.stopping.is_some()))
+            .is_some_and(|torrent| torrent.swarms.iter().any(|swarm| swarm.stopping.is_some()))
+            || self.retiring.has_pending(id)
     }
 
     /// The primary swarm's trackers in tier order, or nothing for an unknown torrent.
@@ -682,8 +873,8 @@ impl AnnounceScheduler {
     pub fn tracker_views(&self, id: Id20) -> Vec<TrackerView> {
         self.torrents
             .get(&id)
-            .and_then(|swarms| swarms.first())
-            .map(|swarm| swarm.views(&self.config))
+            .and_then(|torrent| torrent.swarms.first())
+            .map(Swarm::views)
             .unwrap_or_default()
     }
 
@@ -692,8 +883,8 @@ impl AnnounceScheduler {
     pub fn tracker_views_for_swarm(&self, id: Id20, kind: SwarmKind) -> Vec<TrackerView> {
         self.torrents
             .get(&id)
-            .and_then(|swarms| swarms.iter().find(|swarm| swarm.kind == Some(kind)))
-            .map(|swarm| swarm.views(&self.config))
+            .and_then(|torrent| torrent.swarms.iter().find(|swarm| swarm.kind == Some(kind)))
+            .map(Swarm::views)
             .unwrap_or_default()
     }
 
@@ -736,6 +927,7 @@ impl AnnounceScheduler {
             self.announces.next_deadline(),
             eligible.and_then(|filter| self.scrapes.next_deadline(filter)),
             self.stop_expirations.first().map(|&(deadline, _)| deadline),
+            self.retiring.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -743,10 +935,10 @@ impl AnnounceScheduler {
     }
 
     fn begin_stop(&mut self, key: SwarmKey, now: Instant) {
-        let Some(swarms) = self.torrents.get_mut(&key.torrent) else {
+        let Some(torrent) = self.torrents.get_mut(&key.torrent) else {
             return;
         };
-        let swarm = &mut swarms[key.index];
+        let swarm = &mut torrent.swarms[key.index];
         if swarm.stopping.is_none() {
             let mut remaining = 0;
             for (index, tracker) in swarm.trackers.iter_mut().enumerate() {
@@ -775,8 +967,10 @@ impl AnnounceScheduler {
     }
 
     fn finish_stop(&mut self, key: SwarmKey, now: Instant) {
-        if let Some(swarms) = self.torrents.get_mut(&key.torrent)
-            && let Some(swarm) = swarms.get_mut(key.index)
+        if let Some(swarm) = self
+            .torrents
+            .get_mut(&key.torrent)
+            .and_then(|torrent| torrent.swarms.get_mut(key.index))
             && let Some(stop) = swarm.stopping.take()
         {
             self.stop_expirations.remove(&(stop.deadline, key));
@@ -803,9 +997,14 @@ impl AnnounceScheduler {
     }
 
     fn refresh(&mut self, key: SwarmKey) {
-        let Some(swarms) = self.torrents.get_mut(&key.torrent) else {
+        let Some(torrent) = self.torrents.get_mut(&key.torrent) else {
             return;
         };
+        let public = torrent.is_public();
+        if !public {
+            private::schedule_fallback(&mut self.announces, key.torrent, torrent, &self.config);
+        }
+        let swarms = &mut torrent.swarms;
         let swarm = &mut swarms[key.index];
         let announces = &mut self.announces;
         let mut schedule = |index, tracker: &mut Tracker, schedule| {
@@ -823,7 +1022,7 @@ impl AnnounceScheduler {
                     }),
                 );
             }
-        } else {
+        } else if public {
             swarm.schedule(&self.config, |index, tracker, deadline| {
                 schedule(
                     index,

@@ -1547,6 +1547,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
+dependencies = [
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "fs_at"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2728,6 +2738,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "mac-notification-sys"
+version = "0.6.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd604973958ddcc11b561193c0fb96ba146506ef2f231ef2e7c35fd2cbc9beca"
+dependencies = [
+ "cc",
+ "log",
+ "objc2",
+ "objc2-foundation",
+ "time",
+ "uuid",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2885,12 +2909,13 @@ dependencies = [
 
 [[package]]
 name = "nertorrent-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nt-api",
  "nt-engine",
  "nt-ops",
  "nt-web",
+ "rfd",
  "rustls",
  "serde",
  "serde_json",
@@ -2899,6 +2924,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-deep-link",
  "tauri-plugin-dialog",
+ "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
@@ -2952,9 +2978,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "nt-api"
-version = "0.1.0"
+name = "notify-rust"
+version = "4.18.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4587364a9a0074333429b3df75a30a205340c56a536ca3eb6ca0e59b87bbf8af"
 dependencies = [
+ "futures-lite",
+ "log",
+ "mac-notification-sys",
+ "serde",
+ "tauri-winrt-notification",
+ "zbus",
+]
+
+[[package]]
+name = "nt-api"
+version = "0.2.0"
+dependencies = [
+ "base64 0.23.1",
  "proptest",
  "serde",
  "serde_json",
@@ -2963,7 +3004,7 @@ dependencies = [
 
 [[package]]
 name = "nt-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2973,6 +3014,7 @@ dependencies = [
  "nt-bencode",
  "nt-core",
  "nt-dht",
+ "nt-engine",
  "nt-hash",
  "nt-metainfo",
  "nt-net",
@@ -2992,7 +3034,7 @@ dependencies = [
 
 [[package]]
 name = "nt-bencode"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3000,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "nt-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "nt-bench",
@@ -3017,7 +3059,7 @@ dependencies = [
 
 [[package]]
 name = "nt-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3025,7 +3067,7 @@ dependencies = [
 
 [[package]]
 name = "nt-dht"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nt-bencode",
  "nt-core",
@@ -3039,13 +3081,15 @@ dependencies = [
 
 [[package]]
 name = "nt-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "libc",
  "nt-api",
  "nt-bench",
  "nt-core",
  "nt-hash",
  "nt-metainfo",
+ "nt-resume",
  "nt-session",
  "nt-storage",
  "rustix",
@@ -3054,11 +3098,12 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "winapi-util",
 ]
 
 [[package]]
 name = "nt-hash"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "nt-core",
@@ -3072,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "nt-metainfo"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "caseless",
@@ -3087,35 +3132,55 @@ dependencies = [
 
 [[package]]
 name = "nt-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
+ "core-foundation 0.10.1",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "nix 0.30.1",
+ "percent-encoding",
+ "plist",
  "proptest",
  "quinn-udp 0.6.3",
+ "rand",
  "reqwest",
  "rustix",
  "rustls",
+ "rustls-platform-verifier",
+ "security-framework",
+ "serde",
  "socket2",
+ "system-configuration",
+ "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tracing",
+ "url",
  "webpki-roots",
 ]
 
 [[package]]
 name = "nt-ops"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "fs4",
  "nt-api",
  "nt-engine",
+ "nt-metainfo",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "nt-picker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nt-core",
  "proptest",
@@ -3123,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "nt-portmap"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "roxmltree",
@@ -3133,12 +3198,13 @@ dependencies = [
 
 [[package]]
 name = "nt-resume"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nt-bencode",
  "nt-core",
  "nt-hash",
  "proptest",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "url",
@@ -3146,7 +3212,7 @@ dependencies = [
 
 [[package]]
 name = "nt-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "nix 0.30.1",
@@ -3173,6 +3239,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -3180,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "nt-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "nt-core",
@@ -3191,7 +3258,7 @@ dependencies = [
 
 [[package]]
 name = "nt-sockopt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "rustix",
@@ -3200,16 +3267,18 @@ dependencies = [
 
 [[package]]
 name = "nt-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "criterion",
  "fs_at",
+ "libc",
  "nt-core",
  "nt-hash",
  "nt-metainfo",
  "proptest",
  "rustix",
+ "serde",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
@@ -3220,7 +3289,7 @@ dependencies = [
 
 [[package]]
 name = "nt-tracker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nt-bencode",
  "nt-core",
@@ -3232,12 +3301,26 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "url",
 ]
 
 [[package]]
+name = "nt-updater-sigcheck"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "clap",
+ "minisign-verify",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nt-utp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -3247,7 +3330,7 @@ dependencies = [
 
 [[package]]
 name = "nt-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "http-body-util",
@@ -3268,7 +3351,7 @@ dependencies = [
 
 [[package]]
 name = "nt-webseed"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "nt-bencode",
@@ -3279,12 +3362,13 @@ dependencies = [
  "reqwest",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "url",
 ]
 
 [[package]]
 name = "nt-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "nt-bencode",
@@ -3299,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "ntd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -3307,6 +3391,7 @@ dependencies = [
  "hyper",
  "nt-api",
  "nt-engine",
+ "nt-ops",
  "nt-web",
  "reqwest",
  "serde",
@@ -5489,6 +5574,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-notification"
+version = "2.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14a226bfb8189ec4ab2c1936e66330ad06c44d9f6c54a674338208491dee177f"
+dependencies = [
+ "log",
+ "notify-rust",
+ "rand",
+ "serde",
+ "serde_json",
+ "serde_repr",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.21",
+ "time",
+ "url",
+ "zbus",
+]
+
+[[package]]
 name = "tauri-plugin-opener"
 version = "2.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5668,6 +5773,17 @@ dependencies = [
  "dunce",
  "embed-resource",
  "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "tauri-winrt-notification"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f37a6c354fd28fc9e322ed9bd47e3959576dad28c9d58ea1cf888cce1c7ccb36"
+dependencies = [
+ "thiserror 2.0.21",
+ "windows",
+ "windows-version",
 ]
 
 [[package]]
@@ -5852,6 +5968,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "pin-project-lite",
  "tokio",
 ]

@@ -202,7 +202,185 @@ fn tiers_and_trackers_can_be_selected_independently() {
 }
 
 #[test]
-fn tracker_limit_keeps_the_first_distinct_supported_endpoints() {
+fn five_tiers_are_used_for_public_torrents_and_are_fallbacks_for_private_torrents() {
+    let now = Instant::now();
+    let tiers: Vec<_> = (0..5)
+        .map(|n| vec![url(&format!("https://tracker{n}.example/announce"))])
+        .collect();
+    let mut scheduler = AnnounceScheduler::new(config());
+    for (id, private) in [(hash(1), false), (hash(2), true)] {
+        assert!(scheduler.add_torrent_with_privacy(
+            InfoHash::V1(id),
+            tiers.clone(),
+            Some(private),
+            0,
+            now
+        ));
+    }
+
+    let mut announced = HashMap::<_, Vec<_>>::new();
+    while let Some(job) = scheduler.poll(now) {
+        announced
+            .entry(job.torrent)
+            .or_default()
+            .push(job.url.clone());
+        scheduler.on_response(job, Ok(&response(600, None)), now);
+    }
+    let expected: HashSet<_> = tiers.iter().flatten().collect();
+    assert_eq!(
+        announced[&hash(1)]
+            .iter()
+            .map(Arc::as_ref)
+            .collect::<HashSet<_>>(),
+        expected
+    );
+    assert_eq!(
+        announced[&hash(2)].as_slice(),
+        [Arc::new(tiers[0][0].clone())]
+    );
+}
+
+#[test]
+fn live_policy_replans_queued_announces_and_preserves_tracker_sessions() {
+    let now = Instant::now();
+    let id = hash(0);
+    let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+        announce_to_all_tiers: false,
+        ..config()
+    });
+    assert!(scheduler.add_torrent(
+        id,
+        vec![
+            vec![
+                url("https://a.example/announce"),
+                url("https://b.example/announce")
+            ],
+            vec![url("https://c.example/announce")],
+        ],
+        0,
+        now,
+    ));
+    let first = due(&mut scheduler, now);
+    assert!(scheduler.poll(now).is_none());
+    scheduler.set_public_announce_policy(Some(true), Some(true));
+    let same_tier = due(&mut scheduler, now);
+    assert_ne!(same_tier.url, first.url);
+    assert_ne!(same_tier.url.host_str(), Some("c.example"));
+    let other_tier = due(&mut scheduler, now);
+    assert_eq!(other_tier.url.host_str(), Some("c.example"));
+    assert!(scheduler.poll(now).is_none());
+
+    scheduler.set_public_announce_policy(Some(false), Some(false));
+    let selected = same_tier.url.clone();
+    for job in [other_tier, first, same_tier] {
+        scheduler.on_response(job, Ok(&response(60, Some(360))), now);
+    }
+    assert_eq!(
+        scheduler
+            .tracker_views(id)
+            .iter()
+            .filter(|t| t.next.is_some())
+            .count(),
+        1
+    );
+    assert!(scheduler.poll(now + seconds(359)).is_none());
+    let next = due(&mut scheduler, now + seconds(360));
+    assert_eq!(next.url, selected);
+    assert_eq!(next.event, None);
+    assert!(scheduler.poll(now + seconds(360)).is_none());
+}
+
+#[test]
+fn unknown_and_private_magnets_use_fallback_even_when_both_public_options_are_on() {
+    let now = Instant::now();
+    let id = hash(0);
+    let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+        announce_to_all_trackers: true,
+        ..config()
+    });
+    assert!(scheduler.add_torrent_with_privacy(
+        InfoHash::V1(id),
+        vec![
+            vec![
+                url("https://a.example/announce"),
+                url("https://b.example/announce")
+            ],
+            vec![url("https://c.example/announce")],
+        ],
+        None,
+        0,
+        now,
+    ));
+    let first = due(&mut scheduler, now);
+    assert!(scheduler.poll(now).is_none());
+    scheduler.set_public_announce_policy(Some(false), Some(false));
+    scheduler.set_public_announce_policy(Some(true), Some(true));
+    assert!(scheduler.poll(now).is_none());
+    scheduler.set_privacy(id, true, None);
+    assert!(scheduler.join_hybrid_swarm(
+        id,
+        InfoHash::Hybrid {
+            v1: id,
+            v2: nt_core::Id32([1; 32])
+        },
+        2,
+        now
+    ));
+    // Let the original announce settle before either swarm can select a fallback.
+    assert!(scheduler.poll(now).is_none());
+
+    let first_url = first.url.clone();
+    scheduler.on_response(first, Err(&TIMEOUT), now);
+    let fallback = due(&mut scheduler, now);
+    assert_eq!(fallback.swarm_kind(), Some(SwarmKind::V1));
+    assert_ne!(fallback.url.host_str(), Some("c.example"));
+    assert_ne!(fallback.url, first_url);
+    assert!(scheduler.poll(now).is_none());
+    let fallback_url = fallback.url.clone();
+    scheduler.on_response(fallback, Ok(&response(600, None)), now);
+    let sibling = due(&mut scheduler, now);
+    assert_eq!(sibling.swarm_kind(), Some(SwarmKind::V2));
+    assert_eq!(sibling.url, fallback_url);
+    assert!(scheduler.poll(now).is_none());
+}
+
+#[test]
+fn confirmed_public_magnet_uses_the_current_policy_and_keeps_its_tracker_session() {
+    let now = Instant::now();
+    let id = hash(0);
+    let primary = url("https://a.example/announce");
+    let lower = url("https://b.example/announce");
+    let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+        announce_to_all_tiers: false,
+        ..config()
+    });
+    assert!(scheduler.add_torrent_with_privacy(
+        InfoHash::V1(id),
+        vec![vec![primary.clone()], vec![lower.clone()]],
+        None,
+        0,
+        now,
+    ));
+    let first = due(&mut scheduler, now);
+    assert_eq!(*first.url, primary);
+    assert_eq!(first.event, Some(Event::Started));
+    scheduler.on_response(first, Ok(&response(600, None)), now);
+
+    scheduler.set_public_announce_policy(Some(true), None);
+    assert!(scheduler.poll(now).is_none());
+    scheduler.set_privacy(id, false, None);
+    let second = due(&mut scheduler, now);
+    assert_eq!(*second.url, lower);
+    assert_eq!(second.event, Some(Event::Started));
+    scheduler.on_response(second, Ok(&response(900, None)), now);
+    assert!(scheduler.poll(now + seconds(599)).is_none());
+    let next = due(&mut scheduler, now + seconds(600));
+    assert_eq!(*next.url, primary);
+    assert_eq!(next.event, None);
+}
+
+#[test]
+fn tracker_limit_keeps_the_first_distinct_supported_announce_urls() {
     let now = Instant::now();
     let tiers = vec![
         vec![
@@ -210,7 +388,8 @@ fn tracker_limit_keeps_the_first_distinct_supported_endpoints() {
             url("udp://a.example:6969/announce"),
         ],
         vec![
-            url("udp://a.example:6969/duplicate"),
+            url("udp://a.example:6969/announce"),
+            url("udp://a.example:6969/announce?key=fixture"),
             url("https://b.example/announce"),
             url("https://c.example/announce"),
         ],
@@ -726,7 +905,7 @@ fn scrape_batches_align_staggered_enrollment_and_keep_credentials_separate() {
 }
 
 #[test]
-fn duplicate_udp_endpoints_are_deduplicated_and_scraped_together() {
+fn udp_announce_urls_at_the_same_endpoint_share_scrape_batches() {
     let now = Instant::now();
     let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
         announce_to_all_trackers: true,
@@ -741,7 +920,7 @@ fn duplicate_udp_endpoints_are_deduplicated_and_scraped_together() {
         now
     ));
     assert!(scheduler.add_torrent(hash(1), vec![vec![second]], 0, now));
-    for _ in 0..2 {
+    for _ in 0..3 {
         let job = due(&mut scheduler, now);
         scheduler.on_response(job, Ok(&response(3600, None)), now);
     }
@@ -773,20 +952,103 @@ fn duplicate_udp_endpoints_are_deduplicated_and_scraped_together() {
         observed_at,
     );
     for (id, entry) in [(hash(0), first), (hash(1), second)] {
+        let rows: Vec<_> = scheduler.scrape_state(id).collect();
+        assert_eq!(rows.len(), if id == hash(0) { 2 } else { 1 });
+        for row in rows {
+            assert_eq!(
+                row.sample,
+                Some(ScrapeSample {
+                    counts: ScrapeCounts::Scrape(entry),
+                    observed_at,
+                })
+            );
+        }
+    }
+}
+
+#[test]
+fn reordering_udp_announce_urls_preserves_both_pending_scrape_subscribers() {
+    let now = Instant::now();
+    let id = hash(0);
+    let interval = seconds(60);
+    let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+        scrape_interval: interval,
+        ..Default::default()
+    });
+    let a = url("udp://tracker.example:6969/announce?key=a");
+    let b = url("udp://tracker.example:6969/announce?key=b");
+    let tiers = vec![vec![a.clone()], vec![b.clone()]];
+    assert!(scheduler.add_torrent(id, tiers.clone(), 0, now));
+    let mut source_indices = HashMap::new();
+    for _ in 0..2 {
+        let job = due(&mut scheduler, now);
+        assert_eq!(job.event, Some(Event::Started));
+        source_indices.insert(Arc::clone(&job.url), job.tracker_index());
+        scheduler.on_response(job, Ok(&response(3600, None)), now);
+    }
+    assert_eq!(source_indices.len(), 2);
+
+    let sent_at = now + interval;
+    let job = scheduler.poll_scrape(sent_at).expect("shared UDP scrape");
+    assert_eq!(job.url.as_str(), "udp://tracker.example:6969/");
+    assert_eq!(job.info_hashes, [id]);
+    assert!(scheduler.poll_scrape(sent_at).is_none());
+
+    let swapped = vec![tiers[1].clone(), tiers[0].clone()];
+    assert!(scheduler.replace_trackers(id, &swapped, 0, sent_at));
+    let trackers = scheduler.tracker_views(id);
+    assert_eq!(trackers.len(), 2);
+    for (tier, (tracker, expected)) in trackers.into_iter().zip([&b, &a]).enumerate() {
+        assert_eq!(tracker.tier, tier);
+        assert_eq!(tracker.url.as_ref(), expected);
+        assert!(tracker.registered);
+        assert_eq!(tracker.endpoint_index, source_indices[&tracker.url]);
+    }
+    assert!(
+        scheduler
+            .scrape_state(id)
+            .all(|row| row.next_scrape == Some(sent_at + interval))
+    );
+    let subscribers: HashSet<_> = scheduler
+        .scrape_subscribers(&job, sent_at)
+        .map(|(torrent, hash, url)| {
+            assert_eq!((torrent, hash), (id, id));
+            url.as_ref()
+        })
+        .collect();
+    assert_eq!(subscribers, HashSet::from([&a, &b]));
+
+    let entry = crate::ScrapeEntry {
+        complete: 3,
+        incomplete: 7,
+        downloaded: 11,
+    };
+    let observed_at = sent_at + seconds(1);
+    scheduler.on_scrape_response(
+        job,
+        sent_at,
+        Ok(&crate::ScrapeResponse {
+            entries: vec![(id, entry)],
+            min_request_interval: None,
+        }),
+        observed_at,
+    );
+    for row in scheduler.scrape_state(id) {
         assert_eq!(
-            scheduler.scrape_state(id).next().expect("tracker").sample,
+            row.sample,
             Some(ScrapeSample {
                 counts: ScrapeCounts::Scrape(entry),
                 observed_at,
             })
         );
+        assert_eq!(row.next_scrape, Some(observed_at + interval));
     }
 }
 
 proptest! {
     #[test]
     fn announce_limits_and_minimum_hold_across_interleaved_events(
-        actions in prop::collection::vec((0u8..8, 0u8..20, 0u32..160, 0u64..100), 30..140),
+        actions in prop::collection::vec((0u8..10, 0u8..20, 0u32..160, 0u64..100), 30..140),
         http_limit in 1usize..6,
         udp_limit in 1usize..5,
         per_host_limit in 1usize..4,
@@ -829,6 +1091,8 @@ proptest! {
                 3 => scheduler.set_state(id, TorrentState::Paused, now),
                 4 => scheduler.set_state(id, TorrentState::Completed, now),
                 5 => scheduler.set_state(id, TorrentState::Downloading, now),
+                8 => scheduler.set_public_announce_policy(Some(tracker_min & 1 != 0), Some(tracker_min & 2 != 0)),
+                9 => scheduler.set_privacy(id, tracker_min & 1 != 0, None),
                 _ if !pending.is_empty() => {
                     let index = usize::try_from(tracker_min).expect("small test input") % pending.len();
                     let job = pending.swap_remove(index);
@@ -951,4 +1215,95 @@ fn tracker_views_follow_tiers_and_schedule_only_the_selected_tracker() {
     assert!(views[0].registered && !views[0].in_flight && views[0].failures == 0);
     assert_eq!(views[0].next, Some(now + seconds(1800)));
     assert_eq!(views[1].next, None);
+}
+
+#[test]
+fn replacing_tiers_drains_removed_flights_and_preserves_surviving_sessions() {
+    let now = Instant::now();
+    let id = InfoHash::V1(hash(17));
+    let removed = url("https://old.example/announce");
+    let kept = url("https://kept.example/announce");
+    let fresh = url("https://new.example/announce");
+    let mut scheduler = AnnounceScheduler::new(SchedulerConfig {
+        min_interval: Duration::ZERO,
+        ..config()
+    });
+    assert!(scheduler.add_torrent_with_info_hash(
+        id,
+        vec![vec![removed.clone()], vec![kept.clone()]],
+        0,
+        now,
+    ));
+    let old_started = due(&mut scheduler, now);
+    let kept_started = due(&mut scheduler, now);
+    assert_eq!((*old_started.url).clone(), removed);
+    assert_eq!((*kept_started.url).clone(), kept);
+    let kept_index = kept_started.tracker_index();
+    let peer = hash(23);
+    let key = kept_started.request(peer, 6881).key;
+
+    assert!(scheduler.replace_trackers(
+        id.wire_id(),
+        &[vec![kept.clone()], vec![fresh.clone()]],
+        1,
+        now,
+    ));
+    assert_eq!(
+        scheduler.current_announce_source(&kept_started),
+        Some(kept_index)
+    );
+    assert_eq!(scheduler.current_announce_source(&old_started), None);
+    let answer = AnnounceResponse {
+        tracker_id: Some("registered".into()),
+        ..response(300, Some(90))
+    };
+    scheduler.on_response(kept_started, Ok(&answer), now);
+    assert!(
+        scheduler
+            .on_response_with_peers(old_started, Ok(&answer), now)
+            .is_none()
+    );
+    let stop = due(&mut scheduler, now);
+    assert_eq!(stop.url.as_ref(), &removed);
+    assert_eq!(stop.event, Some(Event::Stopped));
+    assert_eq!(
+        stop.request(peer, 6881).tracker_id.as_deref(),
+        Some("registered")
+    );
+    scheduler.on_response(stop, Ok(&answer), now);
+    let start = due(&mut scheduler, now);
+    assert_eq!(start.url.as_ref(), &fresh);
+    assert_eq!(start.event, Some(Event::Started));
+    scheduler.on_response(start, Ok(&response(600, None)), now);
+    assert!(scheduler.poll(now + seconds(299)).is_none());
+    let regular = due(&mut scheduler, now + seconds(300));
+    assert_eq!(regular.tracker_index(), kept_index);
+    assert_eq!(regular.url.as_ref(), &kept);
+    assert_eq!(regular.event, None);
+    let request = regular.request(peer, 6881);
+    assert_eq!(request.key, key);
+    assert_eq!(request.tracker_id.as_deref(), Some("registered"));
+}
+
+#[test]
+fn clear_then_readd_waits_for_an_inflight_stop() {
+    let now = Instant::now();
+    let id = hash(18);
+    let tiers = single("https://tracker.example/announce");
+    let mut scheduler = AnnounceScheduler::new(config());
+    assert!(scheduler.add_torrent(id, tiers.clone(), 0, now));
+    let start = due(&mut scheduler, now);
+    scheduler.on_response(start, Ok(&response(600, None)), now);
+    assert!(scheduler.replace_trackers(id, &[], 0, now));
+    assert!(scheduler.tracker_views(id).is_empty());
+    let stop = due(&mut scheduler, now);
+    assert_eq!(stop.event, Some(Event::Stopped));
+
+    assert!(scheduler.replace_trackers(id, &tiers, 0, now));
+    assert!(scheduler.poll(now).is_none());
+    scheduler.on_response(stop, Ok(&response(600, None)), now);
+    assert_eq!(
+        due(&mut scheduler, now + config().min_interval).event,
+        Some(Event::Started)
+    );
 }

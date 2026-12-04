@@ -162,6 +162,22 @@ impl OutputTable {
         }
     }
 
+    /// Replaces `owner`'s reservation by `fresh` (the same torrent's files, rebound after the
+    /// save location was replaced), or returns the torrent whose keys conflict. On a
+    /// conflict the old reservation stays as it was. The owner's own old keys never conflict
+    /// with the new ones.
+    pub(crate) fn replace(&mut self, owner: Id20, fresh: &[OutputPathKey]) -> Result<(), Id20> {
+        let old = self.held.get(&owner).cloned().unwrap_or_default();
+        self.release(&owner);
+        match self.reserve(owner, fresh) {
+            Ok(()) => Ok(()),
+            Err(other) => {
+                let _ = self.reserve(owner, &old);
+                Err(other)
+            }
+        }
+    }
+
     /// Drops everything `owner` reserved.
     pub(crate) fn release(&mut self, owner: &Id20) {
         let Some(keys) = self.held.remove(owner) else {
@@ -222,6 +238,29 @@ mod tests {
         assert!(!t.held.contains_key(&Id20([4; 20])));
         t.release(&a);
         assert!(t.reserve(Id20([4; 20]), &k(&["a/x"])).is_ok());
+    }
+
+    #[test]
+    fn replace_swaps_the_owners_keys_and_keeps_the_old_ones_on_a_clash() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let mut t = OutputTable::default();
+        t.reserve(a, &keys(root.path(), &["old/f"])).unwrap();
+        t.reserve(b, &keys(root.path(), &["taken/f"])).unwrap();
+        // The same files again (a rebound location): no clash with the owner's own keys.
+        assert_eq!(t.replace(a, &keys(root.path(), &["old/f"])), Ok(()));
+        assert_eq!(t.replace(a, &keys(root.path(), &["new/f"])), Ok(()));
+        assert!(
+            t.reserve(Id20([4; 20]), &keys(root.path(), &["old/f"]))
+                .is_ok()
+        );
+        t.release(&Id20([4; 20]));
+        // Another torrent's paths: refused, and the old reservation still stands.
+        assert_eq!(t.replace(a, &keys(root.path(), &["taken/f"])), Err(b));
+        assert_eq!(
+            t.reserve(Id20([4; 20]), &keys(root.path(), &["new/f"])),
+            Err(a)
+        );
     }
 
     #[test]

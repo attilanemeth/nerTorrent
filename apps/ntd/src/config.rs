@@ -44,8 +44,11 @@ interval_hours = 24               # 1 to 168 hours between checks
 
 # nt_engine::EngineSettings; every field is optional.
 [engine]
+# network_interface = "any"      # or { interface = "wg0" } or { address = "10.8.0.2" }
 listen_port = 6881
 tcp_recv_lowat = true             # reduce TCP Piece read wakeups on Linux and Android
+announce_to_all_tiers = true      # public torrents announce to every tracker tier
+announce_to_all_trackers = false  # one working tracker per selected tier for public torrents
 "#;
 
 /// A configuration problem. The message says what to change.
@@ -278,20 +281,17 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Loads the file at `path`. A missing file gives the defaults unless `required` (the
-    /// path came from `--config`, so a typo should not silently run with defaults).
+    /// Loads the file at `path`. Defaults apply only when the optional path is absent.
     ///
     /// # Errors
-    /// The file cannot be read or parsed.
+    /// The file cannot be read or parsed, including a dangling config symlink.
     pub fn load(path: &Path, required: bool, home: Option<&Path>) -> Result<Self, ConfigError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text, home)
-                .map_err(|e| ConfigError(format!("{}: {e}", path.display()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
-                Self::parse("", home)
-            }
-            Err(e) => err(format!("cannot read {}: {e}", path.display())),
+        let read_error = |e| ConfigError(format!("cannot read {}: {e}", path.display()));
+        if !required && optional_config_missing(path).map_err(read_error)? {
+            return Self::parse("", home);
         }
+        let text = std::fs::read_to_string(path).map_err(read_error)?;
+        Self::parse(&text, home).map_err(|e| ConfigError(format!("{}: {e}", path.display())))
     }
 
     /// Whether Basic authentication is on (a password is set).
@@ -370,6 +370,30 @@ impl Config {
     }
 }
 
+fn optional_config_missing(path: &Path) -> std::io::Result<bool> {
+    // Check entries without following the last component. A dangling link in a parent
+    // directory can also make an existing configuration path look absent.
+    for (depth, entry) in path.ancestors().enumerate() {
+        match entry.symlink_metadata() {
+            Ok(_) if depth == 0 => return Ok(false),
+            Ok(metadata) => {
+                let metadata = if metadata.is_symlink() {
+                    entry.metadata()?
+                } else {
+                    metadata
+                };
+                if !metadata.is_dir() {
+                    return Err(std::io::ErrorKind::NotADirectory.into());
+                }
+                return Ok(true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
     a == b
         || matches!(
@@ -410,6 +434,8 @@ mod tests {
         assert_eq!(cfg.state_dir, test_home().join(".local/share/ntd"));
         assert_eq!(cfg.engine.listen_port, 6881);
         assert!(cfg.engine.tcp_recv_lowat);
+        assert!(cfg.engine.announce_to_all_tiers);
+        assert!(!cfg.engine.announce_to_all_trackers);
         assert!(!cfg.auth_enabled());
         cfg.validate(None).expect("loopback defaults are valid");
     }
@@ -498,6 +524,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_torrent_network_binding() {
+        use nt_engine::NetworkInterface;
+        for (value, expected) in [
+            (r#""any""#, NetworkInterface::Any),
+            (
+                r#"{ interface = "wg0" }"#,
+                NetworkInterface::Interface("wg0".into()),
+            ),
+            (
+                r#"{ address = "10.8.0.2" }"#,
+                NetworkInterface::Address("10.8.0.2".parse().unwrap()),
+            ),
+        ] {
+            let config = parse(&format!("[engine]\nnetwork_interface = {value}"));
+            assert_eq!(config.engine.network_interface, expected);
+        }
+    }
+
+    #[test]
     fn tilde_expansion() {
         let home = Some(Path::new("/home/u"));
         assert_eq!(
@@ -553,9 +598,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real");
         std::fs::create_dir(&real).unwrap();
-        let link = dir.path().join("link");
         #[cfg(unix)]
         {
+            let link = dir.path().join("link");
             std::os::unix::fs::symlink(&real, &link).unwrap();
             assert!(same_dir(&real, &link));
         }
@@ -599,6 +644,51 @@ mod tests {
         let path = dir.path().join("none.toml");
         assert!(Config::load(&path, false, None).is_ok());
         assert!(Config::load(&path, true, None).is_err());
+        assert!(Config::load(&dir.path().join("missing/ntd.toml"), false, None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_config_symlink_must_be_readable() {
+        use std::{fs, os::unix::fs::symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ntd.toml");
+        let target = dir.path().join("target.toml");
+        symlink("target.toml", &path).unwrap();
+        let error = Config::load(&path, false, None).expect_err("dangling link");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("cannot read {}", path.display()))
+        );
+
+        // A readable target works. A directory cannot be read as a config file.
+        fs::write(
+            &target,
+            "[engine]\nnetwork_interface = { interface = \"wg0\" }",
+        )
+        .unwrap();
+        let config = Config::load(&path, false, None).unwrap();
+        assert_eq!(
+            config.engine.network_interface,
+            nt_engine::NetworkInterface::Interface("wg0".into())
+        );
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(Config::load(&path, false, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn optional_config_path_rejects_a_dangling_parent_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let alias = dir.path().join("config");
+        std::os::unix::fs::symlink("missing", &alias).unwrap();
+        assert!(Config::load(&alias.join("ntd/ntd.toml"), false, None).is_err());
+
+        std::fs::create_dir(dir.path().join("missing")).unwrap();
+        assert!(Config::load(&alias.join("ntd/ntd.toml"), false, None).is_ok());
     }
 
     #[test]
@@ -613,10 +703,14 @@ mod tests {
 
     #[test]
     fn engine_table_overrides_settings() {
-        let cfg =
-            parse("[engine]\nlisten_port = 51413\nenable_dht = false\ntcp_recv_lowat = false");
+        let cfg = parse(
+            "[engine]\nlisten_port = 51413\nenable_dht = false\ntcp_recv_lowat = false\n\
+             announce_to_all_tiers = false\nannounce_to_all_trackers = true",
+        );
         assert_eq!(cfg.engine.listen_port, 51413);
         assert!(!cfg.engine.enable_dht);
         assert!(!cfg.engine.tcp_recv_lowat);
+        assert!(!cfg.engine.announce_to_all_tiers);
+        assert!(cfg.engine.announce_to_all_trackers);
     }
 }

@@ -14,6 +14,10 @@ use nt_session::{Session, SessionConfig, TorrentState};
 
 const PIECE: usize = 32 * 1024;
 
+/// The descriptor table is process-global: every test in this binary holds this lock for its
+/// whole body, so the fd-count test never measures while a sibling holds sockets.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn torrent(content: &[u8]) -> Vec<u8> {
     let pieces: Vec<u8> = content
         .chunks(PIECE)
@@ -70,6 +74,7 @@ async fn cycle(torrent: &[u8], dir: &std::path::Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shut_down_session_with_every_service_on_returns_its_descriptors() {
+    let _serial = SERIAL.lock().await;
     let content = vec![7u8; PIECE * 4];
     let torrent = torrent(&content);
     let dir = tempfile::tempdir().unwrap();
@@ -81,6 +86,13 @@ async fn a_shut_down_session_with_every_service_on_returns_its_descriptors() {
     let mut counts = Vec::new();
     for _ in 0..5 {
         cycle(&torrent, dir.path()).await;
+        // Detached peer/service tasks close their sockets a few scheduler turns after
+        // shutdown; under load that can take a while, so wait (bounded) for the count to
+        // come back instead of sampling once.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while open_fds() != baseline && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         counts.push(open_fds());
     }
     assert!(
@@ -91,6 +103,7 @@ async fn a_shut_down_session_with_every_service_on_returns_its_descriptors() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_can_be_added_after_shutdown() {
+    let _serial = SERIAL.lock().await;
     let content = vec![7u8; PIECE * 4];
     let torrent = torrent(&content);
     let dir = tempfile::tempdir().unwrap();

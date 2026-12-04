@@ -2,6 +2,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use nt_core::{Id20, Id32, InfoHash};
@@ -894,6 +895,62 @@ async fn bounded_in_flight_limit_releases_slot_on_cancellation() {
     };
     let (result, ()) = tokio::join!(client, server);
     assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn cancelled_announce_drains_before_shared_connect_completes() {
+    let harness = Harness::v4(UdpTrackerConfig {
+        max_in_flight: 2,
+        retransmit: RetransmitSchedule::new(Duration::from_secs(60), 2),
+        ..config()
+    })
+    .await;
+    let addr = harness.tracker_addr;
+    let url = Url::parse(&format!("udp://{addr}/announce?key=fixture")).unwrap();
+    let mut receipt = None;
+    let mut cancelled = Box::pin(harness.client.announce_with_url_and_receipt(
+        addr,
+        &url,
+        announce(1),
+        &mut receipt,
+    ));
+    let mut surviving = std::pin::pin!(harness.client.announce(addr, announce(2)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    assert!(surviving.as_mut().poll(&mut cx).is_pending());
+    let connect = harness.connect_request().await;
+    assert_eq!(
+        harness.client.announce(addr, announce(3)).await,
+        Err(UdpTrackerError::Busy)
+    );
+
+    drop(cancelled);
+    timeout(
+        TEST_TIMEOUT,
+        receipt.expect("cancellable command was admitted"),
+    )
+    .await
+    .expect("actor released the cancelled command")
+    .expect_err("receipt closes when the command is dropped");
+    // Admission returns Pending only after acquiring a permit. Cancel this probe in
+    // the same turn so the only remaining operation on the wire is the survivor.
+    {
+        let mut probe = std::pin::pin!(harness.client.announce(addr, announce(3)));
+        assert_eq!(probe.as_mut().poll(&mut cx), Poll::Pending);
+    }
+
+    harness
+        .reply(&encode_connect_response(connect, CONN_ID))
+        .await;
+    let (transaction, _) = harness.announce_request(CONN_ID, Id20([2; 20])).await;
+    harness.reply_v4(transaction).await;
+    assert!(
+        timeout(TEST_TIMEOUT, surviving)
+            .await
+            .expect("survivor finished")
+            .is_ok()
+    );
+    assert_eq!(harness.stats.snapshot().class(Class::Tracker).sent, 2);
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use nt_api::command::{
 use nt_api::snapshot::{TorrentRow, TorrentState};
 use nt_api::{FileIndex, TorrentId};
 use nt_bench::data::{self, Layout};
-use nt_engine::{Engine, EngineConfig, EngineSettings};
+use nt_engine::{Engine, EngineConfig, EngineSettings, StartError};
 
 fn config(state: &Path) -> EngineConfig {
     EngineConfig {
@@ -33,6 +33,196 @@ fn rt() -> tokio::runtime::Runtime {
         .enable_all()
         .build()
         .unwrap()
+}
+
+#[test]
+fn state_directory_is_exclusive_until_shutdown() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let rt = rt();
+    let first = Engine::start(config(&state)).unwrap();
+
+    let error = Engine::start(config(&state)).unwrap_err();
+    let StartError::StateDirInUse { path, pid } = error else {
+        panic!("expected state directory contention, got {error}");
+    };
+    assert_eq!(path, state.canonicalize().unwrap());
+    if let Some(pid) = pid {
+        assert_eq!(pid, std::process::id());
+    }
+
+    // The first handle stays alive, as it can during a desktop restart.
+    rt.block_on(first.shutdown());
+    let next = Engine::start(config(&state)).unwrap();
+    rt.block_on(first.shutdown());
+    assert!(matches!(
+        Engine::start(config(&state)),
+        Err(StartError::StateDirInUse { .. })
+    ));
+    rt.block_on(next.shutdown());
+}
+
+#[test]
+fn stale_state_lock_file_does_not_prevent_startup() {
+    let state = tempfile::tempdir().unwrap();
+    let path = state.path().join(".lock");
+    std::fs::write(&path, "4294967295\n").unwrap();
+
+    let engine = Engine::start(config(state.path())).unwrap();
+    rt().block_on(engine.shutdown());
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+}
+
+#[test]
+fn state_directory_lock_precedes_saved_list_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("torrents.json");
+    std::fs::write(&list, b"broken json").unwrap();
+    let lock = std::fs::File::create(dir.path().join(".lock")).unwrap();
+    lock.try_lock().unwrap();
+
+    let result = Engine::start(config(dir.path()));
+    let expected = dir.path().canonicalize().unwrap();
+    assert!(
+        matches!(&result, Err(StartError::StateDirInUse { path, .. }) if *path == expected),
+        "expected the lock to prevent loading the torrent list, got {result:?}"
+    );
+    assert_eq!(std::fs::read(list).unwrap(), b"broken json");
+}
+
+#[test]
+fn state_directory_stays_fixed_when_working_directory_changes() {
+    const OTHER: &str = "NT_ENGINE_TEST_OTHER_WORKING_DIRECTORY";
+    if let Some(other) = std::env::var_os(OTHER) {
+        let original = std::env::current_dir().unwrap();
+        let state = Path::new("state");
+        let save = original.join("downloads");
+        let built = data::build(&save, "legacy", &Layout::uniform(1, 100), 16 * 1024, 7).unwrap();
+        let ih = nt_metainfo::Metainfo::from_bytes(&built.torrent)
+            .unwrap()
+            .info_hash
+            .wire_id();
+        let metadata = state.join("torrents").join(format!("{ih}.torrent"));
+        std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
+        std::fs::write(&metadata, &built.torrent).unwrap();
+        let other_metadata = Path::new(&other).join(&metadata);
+        std::fs::create_dir_all(other_metadata.parent().unwrap()).unwrap();
+        std::fs::write(&other_metadata, b"other library's metainfo").unwrap();
+        let id = TorrentId(1);
+        let list = serde_json::json!({
+            "version": 1,
+            "next_id": 2,
+            "torrents": [{
+                "id": id,
+                "source": {"type": "file", "path": metadata},
+                "save_path": save,
+                "paused": true,
+            }],
+        });
+        std::fs::write(state.join("torrents.json"), list.to_string()).unwrap();
+
+        let engine = Engine::start(config(state)).unwrap();
+        std::env::set_current_dir(&other).unwrap();
+        let rt = rt();
+        let export = original.join("export.torrent");
+        rt.block_on(engine.save_torrent(id, export.clone()))
+            .unwrap();
+        assert_eq!(std::fs::read(export).unwrap(), built.torrent);
+        rt.block_on(engine.command(Command::Remove {
+            id,
+            delete_files: false,
+        }))
+        .unwrap();
+        rt.block_on(engine.command(Command::AddMagnet {
+            uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            save_path: original.join("downloads"),
+            paused: true,
+            preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        }))
+        .unwrap();
+        rt.block_on(engine.shutdown());
+        assert!(!original.join(&metadata).exists());
+        assert_eq!(
+            std::fs::read(&metadata).unwrap(),
+            b"other library's metainfo"
+        );
+        let list: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(original.join(state).join("torrents.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list["torrents"][0]["source"]["type"], "magnet");
+        assert!(!state.join("torrents.json").exists());
+        return;
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let original = work.path().join("original");
+    let other = work.path().join("other");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::create_dir_all(other.join("state")).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "state_directory_stays_fixed_when_working_directory_changes",
+            "--nocapture",
+        ])
+        .env(OTHER, other)
+        .current_dir(original)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn save_torrent_rejects_the_active_lock_and_its_aliases() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let src = work.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    let built = data::build(&src, "payload", &Layout::uniform(1, 100), 16 * 1024, 7).unwrap();
+    let engine = Engine::start(config(&state)).unwrap();
+    let rt = rt();
+    let CommandOutcome::Added { id } = rt
+        .block_on(engine.command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(built.torrent),
+            save_path: src,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        }))
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    for path in [
+        state.join(".lock"),
+        state.join("../state/.lock"),
+        state.join("missing/../.lock"),
+    ] {
+        let error = rt.block_on(engine.save_torrent(id, path)).unwrap_err();
+        assert_eq!(error.code, CommandErrorCode::InvalidInput);
+        assert!(matches!(
+            Engine::start(config(&state)),
+            Err(StartError::StateDirInUse { .. })
+        ));
+    }
+    let export = state.join("new/payload.torrent");
+    rt.block_on(engine.save_torrent(id, export.clone()))
+        .unwrap();
+    assert!(export.is_file());
+    rt.block_on(engine.shutdown());
 }
 
 fn row(e: &Engine, id: TorrentId) -> Option<TorrentRow> {
@@ -92,6 +282,8 @@ async fn tracker_rejection_is_published_in_the_torrent_row() {
         save_path: dir.path().join("downloads"),
         paused: false,
         preallocation: None,
+        select_files_before_download: false,
+        file_priorities: Vec::new(),
         labels: Vec::new(),
     };
     let CommandOutcome::Added { id } = engine.command(add).await.unwrap() else {
@@ -134,6 +326,7 @@ fn lifecycle() {
         save_path: src.clone(),
         paused: false,
         preallocation: None,
+        file_priorities: Vec::new(),
         labels: Vec::new(),
     };
     let CommandOutcome::Added { id } = rt.block_on(engine.command(add.clone())).unwrap() else {
@@ -146,6 +339,7 @@ fn lifecycle() {
 
     let dup = rt.block_on(engine.command(add)).unwrap_err();
     assert_eq!(dup.code, CommandErrorCode::Duplicate);
+    assert_eq!(dup.existing_id, Some(id));
     // Limits are accepted at the global and torrent scope; per-peer limits are not supported.
     let limits = Limits {
         upload: Some(1 << 20),
@@ -256,6 +450,7 @@ fn row_carries_the_info_hash_and_times_that_survive_a_restart_while_paused() {
             save_path: src.clone(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap()
@@ -268,8 +463,7 @@ fn row_carries_the_info_hash_and_times_that_survive_a_restart_while_paused() {
     });
     assert_eq!(live.info_hash, hash);
     assert_eq!(live.info_hash.len(), 40);
-    assert_eq!(live.active_secs % 60, 0);
-    assert_eq!(live.seeding_secs % 60, 0);
+    assert!(live.active_secs >= live.seeding_secs);
 
     rt.block_on(engine.command(Command::Pause { id })).unwrap();
     rt.block_on(engine.shutdown());
@@ -283,6 +477,7 @@ fn row_carries_the_info_hash_and_times_that_survive_a_restart_while_paused() {
     assert_eq!(r.completed_at, live.completed_at);
     assert_eq!(r.total_uploaded, live.total_uploaded);
     assert_eq!(r.total_downloaded, live.total_downloaded);
+    assert!(r.seeding_secs >= live.seeding_secs);
     rt.block_on(engine.shutdown());
 }
 
@@ -297,6 +492,8 @@ fn magnet_add_validates_and_pauses() {
             save_path: work.path().into(),
             paused: false,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap_err();
@@ -308,6 +505,8 @@ fn magnet_add_validates_and_pauses() {
             save_path: work.path().into(),
             paused: true,
             preallocation: None,
+            select_files_before_download: false,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap()
@@ -335,6 +534,8 @@ fn labels_are_validated_set_replaced_and_kept_across_restarts() {
         save_path: work.path().into(),
         paused: true,
         preallocation: None,
+        select_files_before_download: false,
+        file_priorities: Vec::new(),
         labels,
     };
     // An invalid label rejects the add and leaves nothing behind.
@@ -393,6 +594,7 @@ fn pause_keeps_the_torrent_in_the_session_and_recheck_and_reannounce_are_mapped(
             save_path: src.clone(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap()
@@ -460,6 +662,7 @@ fn file_priorities_single_and_batch_are_mapped() {
             save_path: src.clone(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap()
@@ -517,6 +720,7 @@ fn sequential_and_streaming_commands_are_mapped() {
             save_path: src.clone(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap()
@@ -595,6 +799,7 @@ fn move_storage_moves_the_files_and_the_new_path_survives_a_restart() {
             save_path: src.clone(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap()
@@ -663,6 +868,7 @@ fn a_move_runs_detached_and_the_row_says_moving() {
             save_path: src.clone(),
             paused: false,
             preallocation: None,
+            file_priorities: Vec::new(),
             labels: Vec::new(),
         }))
         .unwrap()
@@ -729,6 +935,7 @@ fn removing_a_torrent_deletes_the_selection_sidecars() {
                 save_path: src.clone(),
                 paused: false,
                 preallocation: None,
+                file_priorities: Vec::new(),
                 labels: Vec::new(),
             }))
             .unwrap()

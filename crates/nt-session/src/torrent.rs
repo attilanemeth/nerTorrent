@@ -6,7 +6,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,7 +18,7 @@ use nt_metainfo::{Magnet, Metainfo};
 use nt_picker::{
     BlockArrival, BlockOutcome, EndgameLimits, HashOutcome, PeerKey, Picker, Priority,
 };
-use nt_storage::bound::{BoundFileStorage, OutputPathKey, PreparedLayout};
+use nt_storage::bound::{BoundFileStorage, OwnedDirectory};
 use nt_storage::v2::V2Layout;
 use nt_storage::{
     DiskJob, FileCheck, FileCheckJob, IoCallback, Permit, Preallocation, Storage, SymlinkPolicy,
@@ -39,9 +39,9 @@ use crate::peer_cmd::{self, PeerTx};
 use crate::piece_buf::PieceBuf;
 use crate::resume::{self, Snapshot};
 use crate::select::Selection;
-use crate::session::Shared;
+use crate::session::{AddTorrentError, BoundAdd, SaveBinding, Shared, network::Network};
 use crate::smart_ban::{PieceSenders, SmartBan};
-use crate::stats::{TorrentState, TorrentStats};
+use crate::stats::{TorrentState, TorrentStats, TransferClock};
 use crate::transport::TransportKind;
 use crate::util::random_u64;
 use crate::webseed::WebEvent;
@@ -65,7 +65,10 @@ mod metadata;
 pub(crate) use metadata::info_hash_variant;
 mod pex;
 mod rates;
+mod rebind;
 mod relocate;
+mod removal;
+pub use removal::{CommittedPayloadRemoval, PreparedPayloadRemoval};
 mod selection;
 mod streaming;
 #[cfg(test)]
@@ -73,17 +76,19 @@ mod tests;
 mod verify_write;
 mod web;
 
+use crate::trackers::{ActiveTracker, MAX_TRACKERS, TrackerId};
 use addrbook::{AddrBook, Source};
 use check::{CheckProgress, CheckRead, RangePermit, ReadKey, Reads};
 
 use layers::{LayerFetch, ServerBuild};
 use metadata::{MetaFetch, PeerMeta};
 use rates::TransferRates;
-pub use relocate::MoveError;
-use relocate::MoveJob;
 pub(crate) use relocate::{Bound, MoveOutcome};
-pub(crate) use selection::Change;
-use selection::{Reply, SelectState};
+pub use relocate::{MoveError, PendingStorageMove};
+use relocate::{MoveJob, MoveReady};
+pub(crate) use selection::{Change, initial_priorities, select_only, validate_initial};
+pub use selection::{FileSelectionAction, FileSelectionEdit, FileSelectionResult};
+use selection::{Reply, SelectJob, SelectState};
 pub use streaming::{MAX_READ_RANGE, StreamError};
 use streaming::{PeerPieces, Reader, Streaming, Window};
 pub(crate) use streaming::{StreamCmd, StreamReply};
@@ -124,6 +129,10 @@ pub(crate) enum TorrentMsg {
     AddPeers(Vec<SocketAddr>),
     /// Peers a tracker returned; `local` if the tracker is on the local network.
     TrackerPeers {
+        network_cancel: tokio_util::sync::CancellationToken,
+        tracker: TrackerId,
+        generation: Option<u64>,
+        tracker_epoch: u64,
         swarm_id: Id20,
         peers: Vec<SocketAddr>,
         local: bool,
@@ -140,39 +149,79 @@ pub(crate) enum TorrentMsg {
     Web(u32, WebEvent),
     /// A control command from the torrent's handle; the sender is answered once applied.
     Control(Ctl, oneshot::Sender<()>),
+    ReplaceTrackers(
+        Vec<Vec<String>>,
+        tokio::sync::OwnedSemaphorePermit,
+        oneshot::Sender<()>,
+    ),
     /// Change file priorities (metainfo indices); answered once in effect.
-    Select(Change, Reply),
+    Select(Change, tokio::sync::OwnedSemaphorePermit, Reply),
+    /// Install the initial selection and release a magnet's metadata-only hold.
+    ConfirmSelection {
+        priorities: Vec<(usize, Priority)>,
+        paused: bool,
+        budget: tokio::sync::OwnedSemaphorePermit,
+        reply: Reply,
+    },
     /// Sequential mode, a streaming window or a ranged read (see `streaming.rs`).
     Stream(StreamCmd, StreamReply),
     /// Move the torrent's files to another save directory (see `relocate.rs`).
     MoveStorage {
         dir: PathBuf,
         allowed_save_root: Option<PathBuf>,
+        destination: Option<io::Result<relocate::DestinationBinding>>,
         before_metadata: bool,
+        ready: Option<MoveReady>,
         reply: oneshot::Sender<Result<(), MoveError>>,
     },
     /// Remove the symlinks this torrent created (see `links.rs`).
     RemoveSymlinks(links::RemoveReply),
+    PayloadRemovalStorage(oneshot::Sender<Option<Arc<BoundFileStorage>>>),
+    PreparePayloadRemoval(removal::PrepareReply),
     /// Sample the requested detail tables (see [`crate::TorrentHandle::detail`]).
     Detail(
         DetailInclude,
         usize,
         oneshot::Sender<(TorrentDetailData, usize)>,
     ),
+    FileTable(crate::FileTableRequest, oneshot::Sender<crate::FileTable>),
     #[cfg(test)]
     MetadataIdentity(Arc<Metainfo>, oneshot::Sender<(bool, bool)>),
-    Shutdown(oneshot::Sender<()>),
+    Shutdown(ShutdownRequest),
+}
+
+#[derive(Debug)]
+pub(crate) enum ShutdownRequest {
+    Plain(oneshot::Sender<io::Result<()>>),
+    WithSnapshot(oneshot::Sender<(io::Result<()>, Vec<OwnedDirectory>)>),
+}
+
+impl ShutdownRequest {
+    fn complete(self, result: io::Result<()>, directories: Vec<OwnedDirectory>) {
+        match self {
+            Self::Plain(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::WithSnapshot(reply) => {
+                let _ = reply.send((result, directories));
+            }
+        }
+    }
 }
 
 /// What [`TorrentHandle`](crate::TorrentHandle) can ask the actor to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Ctl {
     Pause,
+    PauseForSeedingGoal,
     Resume,
     Recheck,
     Reannounce,
-    /// From the queue manager: hold the torrent back (`true`) or let it run (`false`).
-    Queue(bool),
+    /// Apply a hold or grant from the queue manager if its sampled generation still matches.
+    Queue {
+        held: bool,
+        generation: u64,
+    },
 }
 
 /// Events from a peer task.
@@ -243,6 +292,9 @@ pub(crate) enum PeerEvent {
     DontHave(u32),
     /// An upload read found the piece's data gone from disk (file deleted or truncated).
     StorageLost(u32),
+    /// An upload read failed because the save location is gone (volume unmounted or
+    /// unplugged); the error text.
+    StorageUnavailable(String),
     /// A piece of the `info` dictionary we requested (BEP 9).
     MetaData {
         piece: u32,
@@ -263,6 +315,8 @@ pub(crate) enum PeerEvent {
     /// A BEP 55 message from the peer.
     Holepunch(nt_wire::holepunch::HolepunchMessage),
     Disconnected,
+    /// Local network generation retired. Retry without recording a remote failure.
+    NetworkLost,
 }
 
 /// The peer task's current request pipeline and whether this pull is streaming-only.
@@ -347,46 +401,76 @@ pub(crate) enum IoEvent {
     },
     /// The resume record was loaded and validated (`restored` `None`: full check).
     ResumeLoaded(Box<resume::Loaded>),
+    /// The first volume pin was written, or failed before any payload work started.
+    BindingRecorded(rebind::BindingStart, io::Result<()>),
+    /// A torrent waiting for its checking slot has no payload and no recorded progress.
+    /// Its check may run now, without the slot ([`Actor::probe_empty_storage`]).
+    NothingOnDisk(u64),
     /// The storage side of a file priority change is done (see `selection.rs`).
     SelectionApplied {
-        prios: Vec<Priority>,
-        replies: Vec<Reply>,
-        result: io::Result<()>,
+        job: SelectJob,
+        result: Result<(), crate::select::ApplyError>,
     },
     /// The `info` dictionary saved by an earlier run of a magnet torrent, with its digests.
     SavedMetadata(Option<(Bytes, Id20, Id32)>),
-    /// The record was replaced by one that trusts nothing (a recheck is about to start).
-    RecordInvalidated {
-        ok: bool,
+    /// What the saved-metadata check learned about privacy, sent before `SavedMetadata`:
+    /// `private` (an earlier run confirmed it) or `unknown` (the cache or marker cannot be
+    /// trusted or is lost, so privacy is unknown).
+    SavedPrivacy {
+        private: bool,
+        unknown: bool,
     },
-    /// A checkpoint finished (`ok`: the record is on disk).
-    Checkpointed {
-        ok: bool,
+    /// A recheck's attempt to replace the resume record finished.
+    RecordInvalidated,
+    /// A deferred move's attempt to replace the resume record finished.
+    MoveResumeInvalidated {
+        result: io::Result<()>,
+        sequential: Option<bool>,
     },
+    /// A checkpoint finished syncing the payload and writing the record, or failed.
+    Checkpointed(Result<(), resume::CheckpointError>),
     /// One disk read of a `read_range` call finished (whatever its result).
     RangeReadDone,
-    /// The flush started at completion finished (`ok`: the data is on disk).
+    /// The flush started at completion finished for this storage binding.
     CompleteSynced {
+        storage_generation: u64,
         error: Option<DiskErr>,
     },
     /// The save root of an adopted magnet torrent was resolved (audit M5).
     OutputKeys {
         pending: Adoption,
-        prepared: io::Result<(Vec<OutputPathKey>, Arc<BoundFileStorage>)>,
+        prepared: Result<BoundAdd, AddTorrentError>,
     },
     /// A symlink job (create, persist or remove) finished on the disk pool.
     LinksDone(Box<links::LinkDone>),
     /// The ownership record read for a removal without the `Create` policy.
     LinksRecord(nt_storage::OwnedLinks),
-    /// Wanted payload files were prepared on a disk worker for this selection generation.
-    FilesPrepared(u64, io::Result<()>),
-    /// Every wanted payload file exists with exactly its declared length (or not), as of the
-    /// selection generation the check was started under.
-    LengthsVerified(u64, io::Result<()>),
+    /// Wanted payload file preparation finished for this binding and selection.
+    FilesPrepared {
+        storage_generation: u64,
+        selection_generation: u64,
+        result: io::Result<()>,
+    },
+    /// The exact payload length check finished for this binding and selection.
+    LengthsVerified {
+        storage_generation: u64,
+        selection_generation: u64,
+        result: io::Result<()>,
+    },
     /// The target of a storage move was opened and its layout prepared.
-    MovePrepared(Box<io::Result<(nt_storage::bound::SaveDirectory, PreparedLayout)>>),
+    MovePrepared(Box<relocate::Prepared>),
     /// The blocking part of a storage move finished; the shadow reservation travels along.
     MoveDone(Box<MoveOutcome>, Arc<relocate::Shadow>),
+    /// A probe of the lost save location ended (`rebind.rs`).
+    StorageProbed(Box<io::Result<rebind::Probed>>),
+    /// The last checkpoint was marked for revalidation after the binding was lost.
+    StorageLossRecorded {
+        seq: u64,
+        result: io::Result<()>,
+    },
+    /// A read that does not go through a peer or a check (a `read_range` call) found the
+    /// save location gone.
+    StorageUnavailable(String),
 }
 
 #[derive(Debug)]
@@ -434,8 +518,8 @@ pub(crate) struct TorrentCtx {
     /// The bencoded `info` dictionary, served to peers (BEP 9). `None` until a magnet
     /// torrent has fetched it; peer tasks use that to tell "metadata unknown" apart.
     pub(crate) info: Option<Bytes>,
-    /// BEP 27 private torrent: no PEX.
-    pub(crate) private: bool,
+    /// Updated when a magnet authenticates its info dictionary.
+    private: AtomicBool,
     pub(crate) shared: Arc<Shared>,
     pub(crate) events: mpsc::Sender<TorrentMsg>,
     pub(crate) io: mpsc::UnboundedSender<IoEvent>,
@@ -451,6 +535,10 @@ pub(crate) struct TorrentCtx {
 }
 
 impl TorrentCtx {
+    pub(crate) fn is_private(&self) -> bool {
+        self.private.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn piece_len(&self, piece: u32) -> u32 {
         if piece >= self.num_pieces {
             return 0;
@@ -739,6 +827,8 @@ struct PeerEntry {
     /// We asked the peer task to close; the entry stays until it reports `Disconnected`, but
     /// it no longer counts toward the peer cap, the per-IP rule or duplicate detection.
     closing: bool,
+    /// This dial no longer owns its address after a private discovery reset.
+    retired: bool,
     /// Redial at once when it drops: a PMTU reset, not a failure.
     pmtu_reset: bool,
     connected_at: Option<Instant>,
@@ -748,7 +838,10 @@ struct PeerEntry {
     _permit: Option<ConnPermit>,
     encrypted: bool,
     transport: TransportKind,
+    /// Picker registration was established.
     registered: bool,
+    /// Availability was already withdrawn when closing this peer individually.
+    availability_withdrawn: bool,
     bitfield: Bitfield,
     seed: bool,
     /// The peer only uploads (BEP 21 `upload_only`): a partial seed that downloads nothing.
@@ -785,11 +878,24 @@ struct PeerEntry {
 }
 
 impl PeerEntry {
+    fn remove_availability(&self, picker: &mut Picker) {
+        if self.seed {
+            picker.peer_lost_all();
+        } else {
+            picker.remove_peer_bitfield(&self.bitfield);
+        }
+    }
+
     /// `seed` is the picker's compact HaveAll accounting. A full bitfield or a
     /// series of HAVEs can also prove the peer has every piece.
     fn has_every_piece(&self) -> bool {
         self.seed || (!self.bitfield.is_empty() && self.bitfield.is_full())
     }
+}
+
+enum AvailabilityWithdrawal {
+    Immediate,
+    OnDisconnect,
 }
 
 #[derive(PartialEq, Eq)]
@@ -800,10 +906,15 @@ enum FilePreparation {
 }
 
 struct Actor {
+    network: Option<Arc<Network>>,
     /// The registered swarms, expanded after adopting hybrid metadata for a single-topic magnet.
     swarm_hash: InfoHash,
+    /// Registration identity stays fixed when a single-topic magnet joins the other swarm.
+    tracker_hash: InfoHash,
     shared: Arc<Shared>,
     ctx: Arc<TorrentCtx>,
+    /// Fences file jobs and empty-storage probes across a storage swap.
+    storage_generation: u64,
     /// `None` while a magnet torrent is fetching its metadata.
     meta: Option<Arc<Metainfo>>,
     /// The metadata is v2-only: use its per-file piece geometry and incremental hashing.
@@ -812,9 +923,27 @@ struct Actor {
     hybrid_verified: bool,
     save_dir: PathBuf,
     allowed_save_root: Option<PathBuf>,
+    magnet_save_location: crate::SaveLocation,
     magnet_output_check: Option<MagnetOutputCheck>,
+    magnet_select_only: Vec<std::ops::RangeInclusive<u32>>,
+    magnet_file_priorities: Vec<(usize, Priority)>,
+    awaiting_file_selection: bool,
+    confirmed_file_selection: bool,
+    held_metadata: Option<Arc<Metainfo>>,
+    invalid_file_index: Option<usize>,
     trackers: Vec<Vec<String>>,
+    tracker_config: Option<watch::Sender<(u64, Vec<Vec<String>>)>>,
+    tracker_epoch: u64,
+    /// The current tiers were published but the edit has yet to be confirmed.
+    tracker_edit_pending: bool,
+    tracker_source_epochs: [u64; MAX_TRACKERS],
     private: bool,
+    /// The latest tracker peer list before metadata, or the private dial authority.
+    last_tracker: Option<TrackerId>,
+    active_tracker: Option<ActiveTracker>,
+    /// A magnet resolved as private before any tracker supplied its peers.
+    awaiting_first_private_tracker: bool,
+    tracker_selection: Option<watch::Receiver<Option<ActiveTracker>>>,
     /// Metadata download; `Some` exactly while `meta` is `None`.
     fetch: Option<MetaFetch>,
     /// v2-only magnet whose metadata has no piece layers: fetching them over BEP 52.
@@ -822,8 +951,13 @@ struct Actor {
     /// Caches for the hash server being built on the hasher pool.
     server_build: Option<ServerBuild>,
     meta_tx: watch::Sender<Option<Arc<Metainfo>>>,
-    /// Open discovery waits for a magnet's saved info dictionary to be checked.
+    /// Discovery waits for a magnet's saved info dictionary to be checked.
     saved_metadata_pending: bool,
+    /// An adopted magnet is still binding its output on a blocking worker.
+    metadata_binding: bool,
+    /// The saved metadata cache is unreadable, corrupt or lost and no marker says the torrent
+    /// is private: DHT and LSD stay closed until the metadata is verified from peers.
+    privacy_unknown: bool,
     /// Peers connected before the metadata arrived must be sent the full context once the
     /// initial check is done.
     upgrade_peers: bool,
@@ -859,6 +993,7 @@ struct Actor {
     /// Whether BEP 47 links become real symlinks (see `links.rs`).
     symlinks: SymlinkPolicy,
     links: links::LinkState,
+    removal: Option<removal::PrepareReply>,
     preallocation_fallback_logged: bool,
     /// A `VerifyLengths` job is running: the torrent is complete but not yet seeding.
     lengths_pending: bool,
@@ -880,6 +1015,10 @@ struct Actor {
     /// waits for them (see `relocate.rs`), and no new one starts while it runs.
     range_reads: usize,
     reads: Reads,
+    /// Advances for each completion, even if an earlier flush is still running.
+    completion_generation: u64,
+    /// Completion covered by the queued or running flush. Keep one flush per binding.
+    flush_pending: Option<u64>,
     /// The completion flush hit `EMFILE`; redo it after the backoff.
     flush_retry: bool,
     #[cfg(test)]
@@ -907,9 +1046,14 @@ struct Actor {
     /// The user's own pause (`TorrentHandle::pause`), the only part of `paused` the resume
     /// record keeps. `paused` is this or `queued`.
     user_paused: bool,
+    seeding_goal_reached: bool,
     /// The queue manager holds the torrent back (no free slot); transient, not persisted. A
     /// torrent starts held back and runs once the queue grants its slot.
     queued: bool,
+    /// Invalidates queue controls sent before the actor started waiting for a fresh grant.
+    queue_generation: u64,
+    /// Keep existing metadata connections until the queue decides their download slot.
+    metadata_handoff: bool,
     /// Routed connections waiting briefly for a queue grant.
     pending_incoming: VecDeque<PendingIncoming>,
     /// The initial check waits for its slot (`queued` at the start).
@@ -932,14 +1076,18 @@ struct Actor {
     recheck_invalidating: bool,
     /// When a waiting recheck last warned that in-flight work has not drained.
     recheck_warned: Instant,
-    /// The next `start_check` ignores the resume record (a recheck must read the disk).
-    skip_resume: bool,
+    /// An explicit recheck reads every piece from disk, even outside the selection.
+    full_recheck: bool,
     /// A resume record load is running (its result must not land on a restarted check).
     resume_pending: bool,
+    /// An interrupted check is recovering from storage loss, even without an on-disk marker.
+    revalidate_resume: bool,
     /// Partial-piece block maps from the resume record, applied when the check finishes.
     restored_partial: BTreeMap<PieceIndex, Bitfield>,
-    /// Pieces the initial check reads; `None` reads all of them.
+    /// Pieces the resume record did not verify; `None` leaves every piece eligible.
     check_mask: Option<Bitfield>,
+    /// Saved pieces from a marked record, checked even if they are now skipped.
+    check_candidates: Option<Bitfield>,
     pieces_resumed: u32,
     pieces_rechecked: u32,
     /// Registered with the DHT task.
@@ -952,6 +1100,8 @@ struct Actor {
     ctl_tx: watch::Sender<Control>,
     /// Registered with the tracker driver.
     trackers_started: bool,
+    /// The current driver's Add may still be waiting for command queue capacity.
+    tracker_add_pending: Option<tokio::task::JoinHandle<()>>,
     tracker_issues: Option<watch::Sender<crate::trackers::Issues>>,
     /// The driver knows the torrent is complete (it was at registration, or was told).
     tracker_completed: bool,
@@ -964,6 +1114,16 @@ struct Actor {
     /// `stop` waits for them, so a removal that follows the shutdown cannot be undone by one.
     state_writes: Vec<tokio::task::JoinHandle<()>>,
     error: Option<String>,
+    /// The save location is gone and the torrent waits for it (`rebind.rs`); `error` says so.
+    storage_lost: Option<rebind::StorageLost>,
+    /// While a re-bound torrent revalidates its have-set (`rebind.rs`): what it had before the
+    /// location was lost. Kept until that check ends, so a second loss does not shrink it.
+    rebind_known: Option<Bitfield>,
+    /// Expected volume at `save_dir`. A placeholder never supplies this identity.
+    save_volume: Option<nt_resume::SaveVolume>,
+    start_binding: Option<SaveBinding>,
+    /// Payload work waits until the initial volume record succeeds.
+    binding_pending: bool,
     /// The error is a missing or truncated local file (`on_storage_lost`): the user may
     /// recheck, which clears it. Every other error stays terminal.
     file_error: bool,
@@ -973,15 +1133,19 @@ struct Actor {
     file_prio: Vec<Priority>,
     /// Pieces the file selection skips (the picker's `Skip` set), for the interest counts.
     skip_mask: Bitfield,
+    /// Byte counters for the current picker selection, in piece space.
+    wanted_bytes: u64,
+    wanted_left: u64,
     /// The wanted (not skipped) files do not all share one priority: Allowed Fast picks
     /// while choked would ignore the order, so they are off (`PeerEvent::WantAllowed`).
     prio_mixed: bool,
     /// Pieces are requested in ascending order (part of the resume record).
     sequential: bool,
+    sequential_decided: bool,
     /// The streaming window, if one is set (transient).
     stream: Option<Streaming>,
-    /// A streaming window asked for while the torrent is paused or queued: applied (with
-    /// fresh deadlines) once it runs again, so the deadlines never age while it cannot download.
+    /// A streaming window requested during a check or pause, including a queue hold.
+    /// Its deadlines start when the torrent can transfer data.
     deferred_window: Option<Window>,
     /// `read_range` calls waiting for their pieces.
     readers: Vec<Reader>,
@@ -1008,44 +1172,61 @@ struct Checkpoint {
     /// on disk, so a slow old one can never replace a newer record.
     seq: u64,
     written: Arc<Mutex<u64>>,
+    /// A refused checkpoint (unreadable save location) was already logged; reset by the next
+    /// successful write.
+    unreadable_warned: Arc<AtomicBool>,
     /// Totals of earlier runs, from the record.
     base: nt_resume::Stats,
-    started: Instant,
-    seeding_since: Option<Instant>,
-    /// When the torrent last became effectively paused (by the user, a seeding goal or the
-    /// queue); `None` while it runs. The active and seeding clocks stand still meanwhile:
-    /// [`Checkpoint::clock_now`] returns this instant, and resuming shifts `started` and
-    /// `seeding_since` by the paused span.
-    paused_at: Option<Instant>,
+    /// Active and seeding seconds captured by the most recent checkpoint job.
+    checkpointed_secs: (u64, u64),
+    /// Downloading clock for the current run. Seeding uses the queue's capped clock.
+    downloading: TransferClock,
 }
 
 impl Checkpoint {
-    /// The instant the active and seeding clocks read: now, or the start of the pause.
-    fn clock_now(&self, now: Instant) -> Instant {
-        self.paused_at.unwrap_or(now)
+    fn next_write(&mut self) -> CheckpointWrite {
+        self.seq += 1;
+        self.write_at(self.seq)
     }
 
-    /// Stops both clocks (the torrent became paused).
-    fn stop_clocks(&mut self, now: Instant) {
-        self.paused_at.get_or_insert(now);
-    }
-
-    /// Restarts both clocks, excluding the time spent paused.
-    fn start_clocks(&mut self, now: Instant) {
-        if let Some(at) = self.paused_at.take() {
-            let span = now.duration_since(at);
-            self.started += span;
-            if let Some(t) = &mut self.seeding_since {
-                *t += span;
-            }
+    fn write_at(&self, seq: u64) -> CheckpointWrite {
+        CheckpointWrite {
+            seq,
+            written: Arc::clone(&self.written),
         }
+    }
+
+    fn downloading_clock(&self) -> TransferClock {
+        self.downloading
+            .with_base(self.base.active_secs.saturating_sub(self.base.seeding_secs))
     }
 }
 
-/// Swarm identity and transfer counters shared with the tracker driver.
+/// Serializes resume writes off the actor. A later successful write supersedes jobs
+/// that are still queued or waiting on payload I/O.
+struct CheckpointWrite {
+    seq: u64,
+    written: Arc<Mutex<u64>>,
+}
+
+impl CheckpointWrite {
+    fn commit(self, write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut last = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.seq > *last {
+            write()?;
+            *last = self.seq;
+        }
+        Ok(())
+    }
+}
+
+/// Swarm identity, privacy and transfer counters shared with the tracker driver.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Control {
+    pub(crate) preferred_tracker: Option<TrackerId>,
     pub(crate) swarm_hash: InfoHash,
+    /// Unknown until a magnet's info dictionary has been verified.
+    pub(crate) private: Option<bool>,
     pub(crate) left: u64,
     pub(crate) downloaded: u64,
     pub(crate) uploaded: u64,
@@ -1066,6 +1247,11 @@ pub(crate) enum Origin {
         bound: Bound,
         preallocation: Preallocation,
         symlinks: SymlinkPolicy,
+        initial_priorities: Option<Vec<Priority>>,
+        tracker_override: Option<Vec<Vec<String>>>,
+        /// Confinement of the save path, kept for re-binding it (`rebind.rs`).
+        allowed_save_root: Option<PathBuf>,
+        binding: SaveBinding,
     },
     /// A magnet link: fetch the metadata first. `placeholder` is storage over an empty
     /// layout that stands in until the real one is known.
@@ -1076,10 +1262,15 @@ pub(crate) enum Origin {
         symlinks: SymlinkPolicy,
         output_check: Option<MagnetOutputCheck>,
         allowed_save_root: Option<PathBuf>,
+        save_location: crate::SaveLocation,
+        file_priorities: Vec<(usize, Priority)>,
+        select_files_before_download: bool,
+        confirmed_magnet_start_paused: Option<bool>,
+        tracker_override: Option<Vec<Vec<String>>>,
     },
 }
 
-pub(crate) type MagnetOutputCheck = Box<dyn FnOnce(&Metainfo, &Path) -> io::Result<()> + Send>;
+pub(crate) type MagnetOutputCheck = Box<dyn FnOnce(&Arc<Metainfo>, &Path) -> io::Result<()> + Send>;
 
 pub(super) fn make_ctx(
     shared: &Arc<Shared>,
@@ -1099,7 +1290,7 @@ pub(super) fn make_ctx(
         storage,
         stat,
         info: meta.map(Metainfo::raw_info_bytes),
-        private: meta.is_some_and(|m| m.private),
+        private: AtomicBool::new(meta.is_some_and(|m| m.private)),
         shared: Arc::clone(shared),
         events,
         io,
@@ -1141,19 +1332,67 @@ pub(crate) fn spawn(
     shared: Arc<Shared>,
     origin: Origin,
     save_dir: PathBuf,
-    tx: mpsc::Sender<TorrentMsg>,
-    rx: mpsc::Receiver<TorrentMsg>,
+    (tx, rx): (mpsc::Sender<TorrentMsg>, mpsc::Receiver<TorrentMsg>),
     stats_tx: watch::Sender<TorrentStats>,
     meta_tx: watch::Sender<Option<Arc<Metainfo>>>,
-) -> Option<watch::Receiver<crate::trackers::Issues>> {
+    start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
+) -> (
+    Option<watch::Receiver<crate::trackers::Issues>>,
+    watch::Receiver<crate::queue_task::Snap>,
+) {
     let (actor, io_rx, issues_rx) =
         make_actor(shared, origin, save_dir, tx.clone(), stats_tx, meta_tx);
-    actor
-        .shared
-        .queue
-        .register(actor.ctx.info_hash, tx, actor.queue_stats.subscribe());
-    tokio::spawn(actor.run(rx, io_rx));
-    issues_rx
+    let queue_stats = actor.queue_stats.subscribe();
+    let queue_registration = queue_stats.clone();
+    let register = move |actor: &Actor| {
+        actor
+            .shared
+            .queue
+            .register(actor.ctx.info_hash, tx, queue_registration);
+    };
+    if let Some(mut start) = start {
+        tokio::spawn(async move {
+            let mut rx = rx;
+            let shutdown = loop {
+                tokio::select! {
+                    ready = &mut start => {
+                        if let Ok(ready) = ready {
+                            register(&actor);
+                            let _ = ready.send(());
+                            actor.run(rx, io_rx).await;
+                            return;
+                        }
+                        break None;
+                    }
+                    msg = rx.recv() => match msg {
+                        Some(TorrentMsg::Shutdown(reply)) => break Some(reply),
+                        // Pending reservations must never run commands that can start I/O.
+                        Some(_) => {},
+                        None => break None,
+                    },
+                }
+            };
+            drop(start);
+            // A file torrent unregisters when its bound storage drops. An
+            // unresolved magnet has no output guard yet.
+            if actor.released.is_none() {
+                actor.shared.unregister(&actor.ctx.info_hash);
+            }
+            let released = actor.released;
+            drop(actor.ctx);
+            drop(actor.bound);
+            if let Some(released) = released {
+                let _ = released.await;
+            }
+            if let Some(reply) = shutdown {
+                reply.complete(Ok(()), Vec::new());
+            }
+        });
+    } else {
+        register(&actor);
+        tokio::spawn(actor.run(rx, io_rx));
+    }
+    (issues_rx, queue_stats)
 }
 
 fn make_actor(
@@ -1171,6 +1410,21 @@ fn make_actor(
     // A torrent from a file starts held back and runs once the queue grants its slot; a
     // magnet runs at once to fetch its metadata (the queue may hold it back afterwards).
     let queued = matches!(origin, Origin::Torrent { .. });
+    let awaiting_file_selection = matches!(
+        origin,
+        Origin::Magnet {
+            select_files_before_download: true,
+            ..
+        }
+    );
+    let confirmed_start = match &origin {
+        Origin::Magnet {
+            confirmed_magnet_start_paused,
+            ..
+        } if !awaiting_file_selection => *confirmed_magnet_start_paused,
+        _ => None,
+    };
+    let start_paused = confirmed_start.unwrap_or(false);
     let (preallocation, symlinks) = match &origin {
         Origin::Torrent {
             preallocation,
@@ -1188,20 +1442,37 @@ fn make_actor(
         Origin::Torrent { selection, .. } => Some(Arc::clone(selection)),
         Origin::Magnet { .. } => None,
     };
-    let select_only = match &origin {
-        Origin::Magnet { magnet, .. } => magnet.select_only.clone(),
-        Origin::Torrent { .. } => Vec::new(),
+    let (select_only, magnet_file_priorities, initial_priorities) = match &mut origin {
+        Origin::Magnet {
+            magnet,
+            file_priorities,
+            ..
+        } => (
+            std::mem::take(&mut magnet.select_only),
+            std::mem::take(file_priorities),
+            None,
+        ),
+        Origin::Torrent {
+            initial_priorities, ..
+        } => (Vec::new(), Vec::new(), initial_priorities.take()),
     };
     let allowed_save_root = match &mut origin {
         Origin::Magnet {
             allowed_save_root, ..
         } => allowed_save_root.take(),
-        Origin::Torrent { .. } => None,
+        Origin::Torrent {
+            allowed_save_root, ..
+        } => allowed_save_root.take(),
     };
     let magnet_output_check = match &mut origin {
         Origin::Magnet { output_check, .. } => output_check.take(),
         Origin::Torrent { .. } => None,
     };
+    let magnet_save_location = match &mut origin {
+        Origin::Magnet { save_location, .. } => std::mem::take(save_location),
+        Origin::Torrent { .. } => crate::SaveLocation::Unspecified,
+    };
+    let start_binding;
     let (meta, swarm_hash, storage, stat, fetch, trackers, magnet_peers, web_urls, released, bound) =
         match origin {
             Origin::Torrent {
@@ -1210,10 +1481,13 @@ fn make_actor(
                 released,
                 stat,
                 bound,
+                tracker_override,
+                binding,
                 ..
             } => {
+                start_binding = Some(binding);
                 let swarm_hash = meta.info_hash;
-                let trackers = meta.trackers.clone();
+                let trackers = tracker_override.unwrap_or_else(|| meta.trackers.clone());
                 let web_urls = meta.url_list.clone();
                 (
                     Some(meta),
@@ -1231,11 +1505,14 @@ fn make_actor(
             Origin::Magnet {
                 magnet,
                 placeholder,
+                tracker_override,
                 ..
             } => {
+                start_binding = None;
                 let swarm_hash = magnet.info_hash;
                 let fetch = MetaFetch::new(magnet.info_hash, &shared.cfg);
-                let trackers = magnet.trackers.iter().map(|t| vec![t.clone()]).collect();
+                let trackers = tracker_override
+                    .unwrap_or_else(|| magnet.trackers.iter().map(|t| vec![t.clone()]).collect());
                 // The `info` dictionary has no `url-list` yet: only the link's `ws` seeds are known.
                 (
                     None,
@@ -1255,8 +1532,11 @@ fn make_actor(
     let ih = swarm_hash.wire_id();
     let ctx = make_ctx(&shared, ih, meta.as_deref(), storage, stat, tx, io_tx);
     let picker = make_picker(&ctx);
+    let private = ctx.is_private();
     let (ctl_tx, _) = watch::channel(Control {
+        preferred_tracker: None,
         swarm_hash,
+        private: meta.as_ref().map(|m| m.private),
         left: if meta.is_some() {
             ctx.total_length
         } else {
@@ -1265,7 +1545,6 @@ fn make_actor(
         downloaded: 0,
         uploaded: 0,
     });
-    let private = meta.as_ref().is_some_and(|m| m.private);
     let state = if meta.is_some() {
         TorrentState::Checking
     } else {
@@ -1281,29 +1560,51 @@ fn make_actor(
     };
     let saved_metadata_pending = fetch.is_some() && ckpt_dir.is_some();
     let choker = choking::new(shared.cfg.upload_slots);
-    let (tracker_issues, issues_rx) = shared
-        .trackers
-        .as_ref()
-        .map(|_| watch::channel(crate::trackers::Issues::default()))
-        .unzip();
+    let network = shared.network();
+    let (tracker_issues, issues_rx) = (shared.cfg.enable_trackers
+        || network
+            .as_ref()
+            .is_some_and(|network| network.trackers.is_some()))
+    .then(|| watch::channel(crate::trackers::Issues::default()))
+    .unzip();
     let queue_stats = shared.queue.actor_stats(&stats_tx.borrow());
     let mut actor = Actor {
+        network,
         swarm_hash,
+        tracker_hash: swarm_hash,
         shared,
         ctx,
+        storage_generation: 0,
         v2: meta.as_deref().is_some_and(crate::v2::is_v2_only),
         hybrid_verified: false,
         meta,
         save_dir,
         allowed_save_root,
+        magnet_save_location,
         magnet_output_check,
+        magnet_select_only: select_only,
+        magnet_file_priorities,
+        awaiting_file_selection,
+        confirmed_file_selection: confirmed_start.is_some(),
+        held_metadata: None,
+        invalid_file_index: None,
         trackers,
+        tracker_config: None,
+        tracker_epoch: 0,
+        tracker_edit_pending: false,
+        tracker_source_epochs: [0; MAX_TRACKERS],
         private,
+        last_tracker: None,
+        active_tracker: None,
+        awaiting_first_private_tracker: false,
+        tracker_selection: None,
         fetch,
         layer_fetch: None,
         server_build: None,
         meta_tx,
         saved_metadata_pending,
+        metadata_binding: false,
+        privacy_unknown: false,
         upgrade_peers: false,
         picker,
         choker,
@@ -1331,6 +1632,7 @@ fn make_actor(
         preallocation,
         symlinks,
         links: links::LinkState::default(),
+        removal: None,
         preallocation_fallback_logged: false,
         lengths_pending: false,
         lengths_ok: false,
@@ -1343,6 +1645,8 @@ fn make_actor(
         fd_backoff_until: None,
         range_reads: 0,
         reads: Reads::default(),
+        completion_generation: 0,
+        flush_pending: None,
         flush_retry: false,
         #[cfg(test)]
         piece_verified_calls: 0,
@@ -1354,20 +1658,24 @@ fn make_actor(
         smart: SmartBan::default(),
         banned: bans::BanList::default(),
         restored_partial: BTreeMap::new(),
-        paused: queued,
-        user_paused: false,
+        paused: queued || start_paused,
+        user_paused: start_paused,
+        seeding_goal_reached: false,
         queued,
+        queue_generation: 0,
+        metadata_handoff: false,
         pending_incoming: VecDeque::new(),
         check_deferred: false,
         slot_pending: queued,
-        pause_decided: false,
+        pause_decided: confirmed_start.is_some(),
         recheck_drain: false,
         upload_only_sent: false,
         counted_downloading: true,
         recheck_invalidating: false,
         recheck_warned: now,
-        skip_resume: false,
+        full_recheck: false,
         resume_pending: false,
+        revalidate_resume: false,
         ckpt: Checkpoint {
             dir: ckpt_dir,
             interval: ckpt_interval,
@@ -1377,12 +1685,13 @@ fn make_actor(
             last: now,
             seq: 0,
             written: Arc::new(Mutex::new(0)),
+            unreadable_warned: Arc::new(AtomicBool::new(false)),
             base: nt_resume::Stats::default(),
-            started: now,
-            seeding_since: None,
-            paused_at: queued.then_some(now),
+            checkpointed_secs: (0, 0),
+            downloading: TransferClock::default(),
         },
         check_mask: None,
+        check_candidates: None,
         pieces_resumed: 0,
         pieces_rechecked: 0,
         dht_tracked: false,
@@ -1393,11 +1702,17 @@ fn make_actor(
         queue_stats,
         ctl_tx,
         trackers_started: false,
+        tracker_add_pending: None,
         tracker_issues,
         tracker_completed: false,
         rates: TransferRates::new(now),
         maintenance: maintenance::PassCounts::default(),
         error: None,
+        storage_lost: None,
+        rebind_known: None,
+        save_volume: None,
+        start_binding,
+        binding_pending: false,
         file_error: false,
         released,
         state_writes: Vec::new(),
@@ -1407,8 +1722,11 @@ fn make_actor(
         },
         file_prio: Vec::new(),
         skip_mask: Bitfield::new(0),
+        wanted_bytes: 0,
+        wanted_left: 0,
         prio_mixed: false,
         sequential: false,
+        sequential_decided: false,
         stream: None,
         deferred_window: None,
         readers: Vec::new(),
@@ -1416,11 +1734,11 @@ fn make_actor(
         mv: None,
         stuck_shadow: None,
     };
-    actor.select.so = select_only;
     if actor.meta.is_some() {
         actor.init_file_prio();
+        actor.stage_initial_priorities(initial_priorities);
     }
-    actor.add_candidates_from(magnet_peers, Source::Manual, true, ih);
+    actor.add_candidates_from(magnet_peers, Source::Magnet, true, ih);
     (actor, io_rx, issues_rx)
 }
 
@@ -1430,26 +1748,35 @@ impl Actor {
         mut rx: mpsc::Receiver<TorrentMsg>,
         mut io_rx: mpsc::UnboundedReceiver<IoEvent>,
     ) {
+        // A gated add can be cancelled before run. Volume recording and selection
+        // changes start only after registration and the gate opens.
         self.sync_downloading();
-        if self.meta.is_some() {
-            if self.queued {
-                info!(name = %self.name(), info_hash = %self.ctx.info_hash, pieces = self.ctx.num_pieces, "torrent added; waiting for a queue slot");
-                self.check_deferred = true;
-                self.publish();
-            } else {
-                info!(name = %self.name(), info_hash = %self.ctx.info_hash, pieces = self.ctx.num_pieces, "torrent added; checking existing data");
-                self.start_check();
-            }
+        if let Some(binding) = self.start_binding.take() {
+            self.start_save_binding(binding, rebind::BindingStart::File);
         } else {
             info!(info_hash = %self.ctx.info_hash, "magnet added; fetching metadata");
             self.start_saved_metadata();
-            self.start_trackers();
+            if !self.paused {
+                self.start_trackers();
+            }
             self.start_discovery();
             self.connect_peers(maintenance::now());
             self.publish();
         }
         let shutdown_reply = self.run_maintenance_loop(&mut rx, &mut io_rx).await;
-        self.stop().await;
+        let result = self.stop(&mut io_rx).await;
+        if let Err(error) = &result {
+            warn!(info_hash = %self.ctx.info_hash, %error, "could not record storage loss during shutdown");
+        }
+        let directories = if matches!(&shutdown_reply, Some(ShutdownRequest::WithSnapshot(_)))
+            && let Some(bound) = self.bound.clone()
+        {
+            tokio::task::spawn_blocking(move || bound.storage.owned_directories())
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         // The reservation is held by the storage; wait (bounded) until the actor, the peers
         // and every disk job have let go of it, so that a caller who saw the shutdown
         // finish can add a torrent over the same files.
@@ -1464,8 +1791,8 @@ impl Actor {
         {
             warn!("disk jobs still pending after shutdown; the output paths stay reserved");
         }
-        if let Some(r) = shutdown_reply {
-            let _ = r.send(());
+        if let Some(reply) = shutdown_reply {
+            reply.complete(result, directories);
         }
     }
 
@@ -1473,27 +1800,35 @@ impl Actor {
         self.meta.as_ref().map_or("", |m| m.name.as_str())
     }
 
-    async fn stop(&mut self) {
+    fn install_storage_context(&mut self, ctx: Arc<TorrentCtx>) {
+        self.ctx = ctx;
+        self.storage_generation += 1;
+        self.flush_pending = None;
+        self.flush_retry = false;
+    }
+
+    async fn stop(&mut self, io_rx: &mut mpsc::UnboundedReceiver<IoEvent>) -> io::Result<()> {
         // Settle at the start of shutdown, before waiting for disk or trackers.
         self.queue_stats.set_seeding(false);
         self.pending_incoming.clear();
-        let stats = self.stats_snapshot(maintenance::now());
-        self.queue_stats
-            .publish(self.queue_stats.snapshot(&stats, false));
+        let stopped_at = maintenance::now();
+        self.ckpt.downloading.set_running(false, stopped_at);
+        let stats = self.stats_snapshot(stopped_at);
+        let clocks_changed = (stats.active_secs, stats.seeding_secs) != self.ckpt.checkpointed_secs;
+        self.publish_snapshot(stats);
         for p in self.peers.values() {
             let _ = p.tx.send(PeerCmd::Close);
         }
         self.web_close_all();
         self.cancel_checks();
-        let (tx, rx) = oneshot::channel();
-        let notify = Arc::new(Mutex::new(Some(tx)));
-        let signal = |n: &Mutex<Option<oneshot::Sender<()>>>| {
-            if let Some(tx) = n.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                let _ = tx.send(());
-            }
-        };
-        // Detached writes of state files (metadata, layers, the recheck's invalidated record)
-        // finish before the shutdown is reported, so a removal that follows cannot be undone.
+        if !self.await_relocation(io_rx).await {
+            self.stop_checkpoint(stopped_at, clocks_changed, io_rx)
+                .await;
+        }
+        // The last flush or checkpoint can be the first report of storage loss.
+        let storage_loss = self.finish_storage_loss_marker().await;
+        // Detached writes of state files (metadata, layers, binding and invalidation records)
+        // and any loss marker from the final checkpoint finish before shutdown is reported.
         let writes = std::mem::take(&mut self.state_writes);
         if tokio::time::timeout(Duration::from_secs(30), async {
             for write in writes {
@@ -1505,79 +1840,51 @@ impl Actor {
         {
             warn!("state file writes did not finish in time; stopping without waiting");
         }
-        // The last checkpoint of the run: have-set captured now, data synced, then the record
-        // is written (stats, bans and file mtimes included). Without a state dir, only a flush.
-        let relocating = self.await_relocation().await;
-        let final_record = !relocating
-            && self.ckpt.dir.is_some()
-            && matches!(
-                self.state,
-                TorrentState::Downloading | TorrentState::Seeding | TorrentState::Finished
-            )
-            && (self.ckpt.dirty || self.ckpt.in_flight || self.traffic() > 0);
-        let record_job = if final_record {
-            let n = Arc::clone(&notify);
-            self.checkpoint_job(maintenance::now(), move |_| signal(&n))
-        } else {
-            None
-        };
-        let mut job = record_job.unwrap_or_else(|| DiskJob::Flush {
-            storage: Arc::clone(&self.ctx.storage),
-            on_done: Box::new(move |_| signal(&notify)),
-        });
-        // The disk queue may be full of block writes: wait for room (the record must not be
-        // skipped on a busy disk), but not forever.
-        let mut submitted = false;
-        for _ in 0..250 {
-            if relocating {
-                break;
-            }
-            match self.shared.disk.try_submit(job) {
-                Ok(()) => {
-                    submitted = true;
-                    break;
-                }
-                Err(nt_storage::DiskQueueFull(j)) => {
-                    job = j;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-        }
-        if submitted {
-            // A hung disk must not hang the shutdown: give up on the record after a while.
-            if tokio::time::timeout(Duration::from_secs(30), rx)
-                .await
-                .is_err()
-            {
-                warn!("the final checkpoint did not finish in time; stopping without waiting");
-            }
-        }
-        // `stopped` to the trackers, with a short timeout.
+        // Drain regular tracker announces and give known registrations a bounded goodbye.
         if self.trackers_started
-            && let Some(trackers) = &self.shared.trackers
+            && let Some(trackers) = self.network.as_ref().and_then(|n| n.trackers.as_ref())
         {
-            trackers.remove(self.ctx.info_hash).await;
+            trackers
+                .remove(self.ctx.info_hash, self.tracker_add_pending.take())
+                .await;
         }
         self.stop_discovery();
         if self.released.is_none() {
             // No reservation (magnet without metadata): nothing to wait for.
             self.shared.unregister(&self.ctx.info_hash);
         }
+        storage_loss
     }
 
     // ---- messages -----------------------------------------------------------------------
 
-    fn on_msg(&mut self, msg: TorrentMsg) {
+    async fn on_msg(&mut self, msg: TorrentMsg) {
         match msg {
             TorrentMsg::AddPeers(addrs) => {
                 self.add_candidates_from(addrs, Source::Manual, true, self.ctx.info_hash);
             }
             TorrentMsg::TrackerPeers {
+                network_cancel,
+                tracker,
+                generation,
+                tracker_epoch,
                 swarm_id,
                 peers,
                 local,
             } => {
-                self.add_candidates_from(peers, Source::Tracker, local, swarm_id);
+                if !network_cancel.is_cancelled()
+                    && (self.tracker_source_epochs[tracker.index()]..=self.tracker_epoch)
+                        .contains(&tracker_epoch)
+                {
+                    self.on_tracker_peers(tracker, generation, swarm_id, peers, local);
+                }
+            }
+            TorrentMsg::ReplaceTrackers(tiers, budget, reply) => {
+                let applied = self.replace_trackers(tiers).await;
+                drop(budget);
+                if applied.is_ok() {
+                    let _ = reply.send(());
+                }
             }
             // A batch queued before the metadata turned out private is dropped.
             TorrentMsg::DhtPeers(..) if self.private => {}
@@ -1598,6 +1905,11 @@ impl Actor {
             TorrentMsg::Detail(include, max_files, reply) => {
                 self.on_detail(include, max_files, reply);
             }
+            TorrentMsg::FileTable(request, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.file_table(request));
+                }
+            }
             #[cfg(test)]
             TorrentMsg::MetadataIdentity(expected, reply) => {
                 let same_meta = self
@@ -1615,23 +1927,52 @@ impl Actor {
             TorrentMsg::Control(cmd, reply) => {
                 match cmd {
                     Ctl::Pause => self.pause(),
-                    Ctl::Resume => self.resume(),
+                    Ctl::PauseForSeedingGoal => self.pause_for_seeding_goal(),
+                    Ctl::Resume => {
+                        self.resume();
+                        self.queue_stats.note_explicit_resume();
+                    }
                     Ctl::Recheck => self.recheck(),
                     Ctl::Reannounce => self.reannounce(),
-                    Ctl::Queue(queued) => self.set_queued(queued),
+                    Ctl::Queue { held, generation } => {
+                        if generation == self.queue_generation {
+                            self.set_queued(held);
+                        }
+                    }
                 }
                 let _ = reply.send(());
             }
-            TorrentMsg::Select(change, reply) => self.on_select(change, reply),
+            TorrentMsg::Select(change, _budget, reply) => self.on_select(change, reply),
+            TorrentMsg::ConfirmSelection {
+                priorities,
+                paused,
+                budget: _budget,
+                reply,
+            } => {
+                let _ = reply.send(self.confirm_file_selection(priorities, paused));
+            }
             TorrentMsg::MoveStorage {
                 dir,
                 allowed_save_root,
+                destination,
                 before_metadata,
+                ready,
                 reply,
             } => {
-                self.start_move(dir, allowed_save_root, before_metadata, reply);
+                self.start_move(
+                    dir,
+                    allowed_save_root,
+                    destination,
+                    before_metadata,
+                    ready,
+                    reply,
+                );
             }
             TorrentMsg::RemoveSymlinks(reply) => self.on_remove_links(reply),
+            TorrentMsg::PreparePayloadRemoval(reply) => self.prepare_payload_removal(reply),
+            TorrentMsg::PayloadRemovalStorage(reply) => {
+                let _ = reply.send(self.bound.as_ref().map(|bound| Arc::clone(&bound.storage)));
+            }
             TorrentMsg::Stream(cmd, reply) => self.on_stream(cmd, reply),
             TorrentMsg::Shutdown(_) => {}
         }
@@ -1667,7 +2008,21 @@ impl Actor {
     }
 
     fn mark_closing(&mut self, key: u32) {
-        if let Some(p) = self.peers.get_mut(&key) {
+        self.mark_closing_with(key, AvailabilityWithdrawal::Immediate);
+    }
+
+    fn mark_closing_with(&mut self, key: u32, withdrawal: AvailabilityWithdrawal) {
+        if let Some(p) = self.peers.get_mut(&key)
+            && !p.closing
+        {
+            // Bulk closes leave each bitfield for its disconnect event to withdraw.
+            if p.registered
+                && !self.paused
+                && matches!(withdrawal, AvailabilityWithdrawal::Immediate)
+            {
+                p.remove_availability(&mut self.picker);
+                p.availability_withdrawn = true;
+            }
             p.closing = true;
             if let Some(st) = &mut self.stream {
                 st.update_peer(key, p);
@@ -1776,7 +2131,10 @@ impl Actor {
         let outstanding = Arc::new(AtomicUsize::new(0));
         let counters = Arc::new(PeerCounters::default());
         let source = if outgoing {
-            self.known.get(&addr).map_or(Source::Manual, |i| i.source)
+            self.last_tracker.filter(|_| self.private).map_or_else(
+                || self.known.get(&addr).map_or(Source::Manual, |i| i.source),
+                Source::Tracker,
+            )
         } else {
             Source::Incoming
         };
@@ -1798,6 +2156,7 @@ impl Actor {
                 connected: false,
                 peer_id,
                 closing: false,
+                retired: false,
                 pmtu_reset: false,
                 connected_at: None,
                 was_useful: false,
@@ -1805,6 +2164,7 @@ impl Actor {
                 encrypted: false,
                 transport: TransportKind::Tcp,
                 registered: false,
+                availability_withdrawn: false,
                 bitfield: Bitfield::new(self.ctx.num_pieces),
                 seed: false,
                 upload_only: false,
@@ -1827,6 +2187,7 @@ impl Actor {
             },
         );
         tokio::spawn(peer::run(
+            self.network.clone(),
             Arc::clone(&self.ctx),
             self.swarm_hash,
             key,
@@ -1842,8 +2203,8 @@ impl Actor {
     }
 
     fn on_peer(&mut self, key: u32, ev: PeerEvent) {
-        if matches!(ev, PeerEvent::Disconnected) {
-            self.drop_peer(key);
+        if matches!(ev, PeerEvent::Disconnected | PeerEvent::NetworkLost) {
+            self.drop_peer(key, matches!(ev, PeerEvent::NetworkLost));
             return;
         }
         if matches!(ev, PeerEvent::PmtuReset) {
@@ -1879,6 +2240,7 @@ impl Actor {
             } => self.on_meta_data(key, piece, total_size, bytes),
             PeerEvent::MetaReject { piece } => self.on_meta_reject(key, piece),
             PeerEvent::StorageLost(i) => self.on_storage_lost(i),
+            PeerEvent::StorageUnavailable(error) => self.on_storage_unavailable(&error),
             PeerEvent::UploadOnly(on) => self.peer_upload_only(key, on),
             PeerEvent::Pex(addrs, queued) => {
                 drop(queued);
@@ -1958,6 +2320,12 @@ impl Actor {
                 debug!(addr = %p.addr, "peer connected");
                 self.stream_peer_pieces(key, PeerPieces::Connected);
             }
+            PeerEvent::Bitfield(_)
+            | PeerEvent::HaveNone
+            | PeerEvent::HaveAll
+            | PeerEvent::Have(_)
+            | PeerEvent::DontHave(_)
+                if !p.registered || p.closing => {}
             PeerEvent::Bitfield(_) | PeerEvent::HaveNone => {
                 // BEP 3/6: the initial availability is sent once. A repeat is
                 // ignored (not a disconnect: some clients are sloppy), which also keeps it
@@ -1980,11 +2348,7 @@ impl Actor {
                     }
                 };
                 p.base_seen = true;
-                if p.seed {
-                    self.picker.peer_lost_all();
-                } else {
-                    self.picker.remove_peer_bitfield(&p.bitfield);
-                }
+                p.remove_availability(&mut self.picker);
                 p.seed = false;
                 self.picker.add_peer_bitfield(&bf);
                 p.need = Need::scan_wanted(self.picker.we_have(), &self.skip_mask, &bf);
@@ -2171,6 +2535,7 @@ impl Actor {
             PeerEvent::Ext { .. }
             | PeerEvent::UploadOnly(_)
             | PeerEvent::StorageLost(_)
+            | PeerEvent::StorageUnavailable(_)
             | PeerEvent::MetaData { .. }
             | PeerEvent::MetaReject { .. }
             | PeerEvent::Hashes(_)
@@ -2178,7 +2543,8 @@ impl Actor {
             | PeerEvent::Pex(..)
             | PeerEvent::Holepunch(_)
             | PeerEvent::PmtuReset
-            | PeerEvent::Disconnected => {}
+            | PeerEvent::Disconnected
+            | PeerEvent::NetworkLost => {}
         }
     }
 
@@ -2243,7 +2609,7 @@ impl Actor {
         self.leaves.remove(&piece);
     }
 
-    fn drop_peer(&mut self, key: u32) {
+    fn drop_peer(&mut self, key: u32, network_lost: bool) {
         let Some(p) = self.peers.remove(&key) else {
             return;
         };
@@ -2251,10 +2617,8 @@ impl Actor {
         self.choker.remove_peer(choker::PeerId(key));
         if p.registered {
             self.abort_key(key);
-            if p.seed {
-                self.picker.peer_lost_all();
-            } else {
-                self.picker.remove_peer_bitfield(&p.bitfield);
+            if !p.availability_withdrawn {
+                p.remove_availability(&mut self.picker);
             }
             // Its reservations went back to the picker: let idle peers pick them up now.
             self.wake_idle_where(|q| q.need.any());
@@ -2271,7 +2635,13 @@ impl Actor {
         } else {
             None
         };
-        let dialable = if p.outgoing { Some(p.addr) } else { p.listen };
+        let dialable = if p.retired || (self.private && !p.outgoing) {
+            None
+        } else if p.outgoing {
+            Some(p.addr)
+        } else {
+            p.listen
+        };
         if let Some(seed) = proven
             && let Some(a) = dialable.and_then(|a| self.known.get_mut(&a))
         {
@@ -2280,13 +2650,9 @@ impl Actor {
         // The address to dial the peer at again: the one we dialled, or the listen address
         // an incoming peer told us (never its ephemeral source port). Peers we closed
         // ourselves (rotation) are not called back at once.
-        let redial = if p.outgoing {
-            Some(p.addr)
-        } else {
-            p.listen.filter(|_| p.connected && !p.closing)
-        };
+        let redial = dialable.filter(|_| p.outgoing || (p.connected && !p.closing));
         if let Some(addr) = redial {
-            let failed_dial = p.outgoing && !p.connected && !p.closing;
+            let failed_dial = !network_lost && p.outgoing && !p.connected && !p.closing;
             if failed_dial {
                 self.known.fail(&addr);
             }
@@ -2298,7 +2664,7 @@ impl Actor {
                     let base = self.shared.cfg.reconnect_backoff;
                     let backoff = if failed_dial {
                         a.retry_delay(base)
-                    } else if p.outgoing && (p.pmtu_reset || !p.connected) {
+                    } else if network_lost || (p.outgoing && (p.pmtu_reset || !p.connected)) {
                         Duration::ZERO
                     } else {
                         base
@@ -2312,7 +2678,7 @@ impl Actor {
         }
         // A direct dial failed: if a peer told us the address supports BEP 55, ask it to
         // introduce us (never for a connection that was itself a hole punch).
-        if p.outgoing && !p.connected && !p.closing && !p.holepunched {
+        if !network_lost && p.outgoing && !p.connected && !p.closing && !p.holepunched {
             self.try_rendezvous(p.addr);
         }
         if p.unchoked {
@@ -2539,6 +2905,11 @@ impl Actor {
     // ---- disk / hash completions --------------------------------------------------------
 
     fn on_io(&mut self, ev: IoEvent) {
+        self.on_io_event(ev);
+        self.release_quiet_lost_storage();
+    }
+
+    fn on_io_event(&mut self, ev: IoEvent) {
         match ev {
             IoEvent::BlocksWritten { blocks, result } => {
                 let ok = result.is_ok();
@@ -2632,27 +3003,58 @@ impl Actor {
             IoEvent::LayersLoaded(meta) => self.on_layers_loaded(meta),
             IoEvent::LayersReady(meta) => self.on_layers_ready(meta),
             IoEvent::ResumeLoaded(loaded) => self.on_resume_loaded(*loaded),
-            IoEvent::SelectionApplied {
-                prios,
-                replies,
-                result,
-            } => self.on_selection_applied(prios, replies, result),
+            IoEvent::BindingRecorded(start, result) => self.on_binding_recorded(start, result),
+            IoEvent::NothingOnDisk(generation) => self.on_nothing_on_disk(generation),
+            IoEvent::StorageProbed(result) => self.on_storage_probed(*result),
+            IoEvent::StorageLossRecorded { seq, result } => {
+                self.on_storage_loss_recorded(seq, result);
+            }
+            IoEvent::StorageUnavailable(error) => self.on_storage_unavailable(&error),
+            IoEvent::SelectionApplied { job, result } => self.on_selection_applied(job, result),
+            IoEvent::SavedPrivacy { private, unknown } => {
+                if self.fetch.is_some() {
+                    if private {
+                        self.enable_private_discovery();
+                    } else if unknown {
+                        self.privacy_unknown = true;
+                    }
+                }
+            }
             IoEvent::SavedMetadata(saved) => {
                 if let Some((info, sha1, sha256)) = saved {
                     self.adopt_saved_metadata(info, sha1, sha256);
                 }
                 self.saved_metadata_pending = false;
+                if !self.paused && self.state != TorrentState::Error {
+                    self.start_trackers();
+                }
                 self.start_discovery();
             }
             IoEvent::OutputKeys { pending, prepared } => self.on_output_keys(pending, prepared),
             IoEvent::LinksDone(done) => self.on_links_done(*done),
             IoEvent::LinksRecord(record) => self.on_links_record(record),
-            IoEvent::FilesPrepared(generation, result) => {
+            IoEvent::FilesPrepared {
+                storage_generation,
+                selection_generation,
+                result,
+            } => {
+                if storage_generation != self.storage_generation {
+                    return;
+                }
                 self.file_preparation = FilePreparation::Ready;
+                if self.storage_lost.is_some() {
+                    return;
+                }
+                if let Err(e) = &result
+                    && crate::fdlimit::storage_unavailable(e)
+                {
+                    self.fail_storage_unavailable(&e.to_string());
+                    return;
+                }
                 if self.recheck_drain || self.state != TorrentState::Checking {
                     return;
                 }
-                if generation != self.select.generation {
+                if selection_generation != self.select.generation {
                     self.file_preparation = FilePreparation::Needed;
                     self.pump_check();
                     return;
@@ -2667,36 +3069,55 @@ impl Actor {
                     Err(e) => self.fail(format!("cannot create the empty files: {e}")),
                 }
             }
-            IoEvent::LengthsVerified(generation, result) => {
-                self.on_lengths_verified(generation, result);
+            IoEvent::LengthsVerified {
+                storage_generation,
+                selection_generation,
+                result,
+            } => {
+                if storage_generation == self.storage_generation {
+                    self.on_lengths_verified(selection_generation, result);
+                }
             }
             IoEvent::MovePrepared(prepared) => self.on_move_prepared(*prepared),
             IoEvent::MoveDone(outcome, shadow) => self.on_move_done(*outcome, shadow),
-            IoEvent::CompleteSynced { error } => match error {
-                None if self.is_finished() => {
-                    self.durable = true;
-                    self.publish();
+            IoEvent::CompleteSynced {
+                storage_generation,
+                error,
+            } => {
+                if storage_generation != self.storage_generation {
+                    return;
                 }
-                None => {}
-                Some(e) if e.transient => {
-                    self.fd_backoff();
-                    self.flush_retry = true;
+                let Some(completion) = self.flush_pending.take() else {
+                    return;
+                };
+                if self.storage_lost.is_some() {
+                    return;
                 }
-                // Data that may not be on disk must not be reported as complete.
-                Some(e) => self.fail(format!("syncing the completed download failed: {e}")),
-            },
-            IoEvent::RecordInvalidated { ok } => self.on_record_invalidated(ok),
+                match error {
+                    None if self.is_finished() && completion == self.completion_generation => {
+                        self.durable = true;
+                        self.publish();
+                    }
+                    None if self.is_finished() && !self.durable => self.submit_complete_flush(),
+                    None => {}
+                    Some(e) if e.transient => {
+                        self.fd_backoff();
+                        self.flush_retry = self.is_finished();
+                    }
+                    Some(e) if e.unavailable => self.fail_storage_unavailable(&e.msg),
+                    // Data that may not be on disk must not be reported as complete.
+                    Some(e) => self.fail(format!("syncing the completed download failed: {e}")),
+                }
+            }
+            IoEvent::RecordInvalidated => self.on_record_invalidated(),
+            IoEvent::MoveResumeInvalidated { result, sequential } => {
+                self.on_move_resume_invalidated(result, sequential);
+            }
             IoEvent::RangeReadDone => {
                 self.range_reads = self.range_reads.saturating_sub(1);
                 self.advance_move();
             }
-            IoEvent::Checkpointed { ok } => {
-                self.ckpt.in_flight = false;
-                if !ok {
-                    self.ckpt.dirty = true; // retried at the next interval
-                    self.move_record_failed();
-                }
-            }
+            IoEvent::Checkpointed(result) => self.on_checkpointed(result),
         }
     }
 
@@ -2896,12 +3317,7 @@ impl Actor {
             self.submit_complete_flush();
         }
         self.retry_check_reads(now);
-        while let Some(job) = self.pending_disk.pop_front() {
-            if let Err(nt_storage::DiskQueueFull(job)) = self.try_submit_disk(job) {
-                self.pending_disk.push_front(job);
-                break;
-            }
-        }
+        self.retry_disk_jobs();
         while let Some(job) = self.pending_checks.pop_front() {
             if let Err(job) = self.shared.disk.try_submit_file_check(job) {
                 self.pending_checks.push_front(job);
@@ -2917,6 +3333,15 @@ impl Actor {
         while let Some(job) = self.pending_v2.pop_front() {
             if let Err(V2QueueFull(job)) = self.shared.hasher.try_submit_v2(job) {
                 self.pending_v2.push_front(job);
+                break;
+            }
+        }
+    }
+
+    fn retry_disk_jobs(&mut self) {
+        while let Some(job) = self.pending_disk.pop_front() {
+            if let Err(nt_storage::DiskQueueFull(job)) = self.try_submit_disk(job) {
+                self.pending_disk.push_front(job);
                 break;
             }
         }
@@ -3185,6 +3610,10 @@ impl Actor {
             self.fd_backoff();
             return;
         }
+        if e.unavailable {
+            self.fail_storage_unavailable(&e.msg);
+            return;
+        }
         self.disk_errors += 1;
         if self.disk_errors >= MAX_DISK_ERRORS {
             self.fail(format!("disk write failed: {e}"));
@@ -3213,9 +3642,11 @@ impl Actor {
         // A piece that failed with several sources and passed from one peer alone is only
         // circumstantial evidence against the others (an honest co-source looks the same), so
         // nobody is scored; a peer that corrupts its own solo retry is `Guilty` and banned.
+        let remaining = self.picker.remaining_count();
         let _ = self
             .picker
             .on_hash_result_with_attribution(PieceIndex(piece), true);
+        self.on_wanted_verified(piece, remaining);
         self.stream_piece_result(piece, true);
         self.pump_readers();
         // Every live registration gets it, handshaking ones included: their task took its
@@ -3267,13 +3698,20 @@ impl Actor {
 
     fn set_state(&mut self, state: TorrentState) {
         self.state = state;
-        self.sync_queue_seed();
+        if !self.is_finished() {
+            self.flush_retry = false;
+        }
+        self.sync_transfer_clocks();
         self.sync_downloading();
     }
 
-    fn sync_queue_seed(&mut self) {
-        self.queue_stats
-            .set_seeding(self.is_finished() && !self.queued && !self.user_paused);
+    fn sync_transfer_clocks(&mut self) {
+        let now = maintenance::now();
+        let running = !self.paused && !self.queued && !self.user_paused;
+        let downloading = running && self.state == TorrentState::Downloading;
+        let seeding = running && self.is_finished();
+        self.ckpt.downloading.set_running(downloading, now);
+        self.queue_stats.set_seeding(seeding);
     }
 
     /// Keeps the session's fair-share divisor current across state and pause transitions.
@@ -3309,7 +3747,6 @@ impl Actor {
         // Attribution state is only useful while pieces can still fail.
         self.key_addrs = HashMap::new();
         self.set_state(self.finished_state());
-        self.ckpt.seeding_since = Some(self.ckpt.clock_now(now));
         self.sync_upload_only();
         self.ckpt
             .base
@@ -3324,6 +3761,8 @@ impl Actor {
         // "Complete" is only honest once the data is on disk. Incremental syncs left just the
         // tail dirty (on filesystems without sparse files, everything since the last
         // checkpoint); this flush covers it (a no-op for what a checkpoint already synced).
+        self.completion_generation += 1;
+        self.durable = false;
         self.submit_complete_flush();
         self.create_links();
         self.publish();
@@ -3356,7 +3795,8 @@ impl Actor {
             return;
         }
         self.lengths_pending = true;
-        let generation = self.select.generation;
+        let selection_generation = self.select.generation;
+        let storage_generation = self.storage_generation;
         let io = self.ctx.io.clone();
         #[cfg(test)]
         let ih = self.ctx.info_hash;
@@ -3365,13 +3805,27 @@ impl Actor {
             Box::new(move |r| {
                 #[cfg(test)]
                 lengths_gate::pass(ih);
-                let _ = io.send(IoEvent::LengthsVerified(generation, r));
+                let _ = io.send(IoEvent::LengthsVerified {
+                    storage_generation,
+                    selection_generation,
+                    result: r,
+                });
             }),
         );
     }
 
-    fn on_lengths_verified(&mut self, generation: u64, result: io::Result<()>) {
+    fn on_lengths_verified(&mut self, selection_generation: u64, result: io::Result<()>) {
         self.lengths_pending = false;
+        if self.storage_lost.is_some() {
+            return;
+        }
+        // A missing binding still matters if the wanted set changed while the job ran.
+        if let Err(e) = &result
+            && crate::fdlimit::storage_unavailable(e)
+        {
+            self.fail_storage_unavailable(&e.to_string());
+            return;
+        }
         if self.recheck_drain {
             // A recheck arrived while this check ran: the result only retires its job. The
             // restarted check reaches its own length verdict (finishing the old check here
@@ -3381,7 +3835,7 @@ impl Actor {
         if matches!(self.state, TorrentState::Error) {
             return;
         }
-        if generation != self.select.generation {
+        if selection_generation != self.select.generation {
             // The wanted set changed while the lengths were checked: the verdict (success or
             // not) is about another selection. Decide again from the current one.
             match self.state {
@@ -3405,11 +3859,17 @@ impl Actor {
     }
 
     fn submit_complete_flush(&mut self) {
+        if self.flush_pending.is_some() {
+            return;
+        }
+        self.flush_pending = Some(self.completion_generation);
+        let storage_generation = self.storage_generation;
         let io = self.ctx.io.clone();
         let job = DiskJob::Flush {
             storage: Arc::clone(&self.ctx.storage),
             on_done: Box::new(move |r| {
                 let _ = io.send(IoEvent::CompleteSynced {
+                    storage_generation,
                     error: r.err().map(DiskErr::from),
                 });
             }),
@@ -3419,7 +3879,12 @@ impl Actor {
 
     fn fail(&mut self, msg: String) {
         warn!(error = %msg, "torrent stopped");
+        // Any other failure ends the wait for the save location (it re-arms it afterwards).
+        self.storage_lost = None;
+        self.rebind_known = None;
+        self.revalidate_resume = false;
         self.pending_incoming.clear();
+        self.cancel_metadata_handoff();
         self.set_state(TorrentState::Error);
         self.cancel_checks();
         self.error = Some(msg);
@@ -3433,8 +3898,43 @@ impl Actor {
     // ---- initial check ------------------------------------------------------------------
 
     /// Starts the initial check: with a state dir, first load and validate the resume record
-    /// on a blocking thread (`on_resume_loaded` continues); otherwise check everything.
+    /// on a blocking thread (`on_resume_loaded` continues); otherwise check the wanted pieces.
     fn start_check(&mut self) {
+        self.prepare_check();
+        if self.full_recheck || self.rebind_known.is_some() || self.check_mask.is_some() {
+            // An explicit check or an existing mask determines what must be read.
+            self.pump_check();
+        } else {
+            self.load_resume_for_check();
+        }
+    }
+
+    fn load_resume_for_check(&mut self) {
+        let (Some(dir), Some(meta)) = (self.ckpt.dir.clone(), self.meta.as_ref()) else {
+            self.pump_check();
+            return;
+        };
+        let meta = Arc::clone(meta);
+        let ctx = Arc::clone(&self.ctx);
+        let root = self.save_dir.clone();
+        let revalidate = self.revalidate_resume;
+        self.resume_pending = true;
+        tokio::task::spawn_blocking(move || {
+            let loaded = resume::load(
+                &dir,
+                &meta,
+                ctx.storage.layout(),
+                &root,
+                &ctx.stat,
+                revalidate,
+            );
+            let _ = ctx.io.send(IoEvent::ResumeLoaded(Box::new(loaded)));
+        });
+    }
+
+    /// What every check starts with: a new generation, the hash server, the file preparation
+    /// the layout needs.
+    fn prepare_check(&mut self) {
         self.next_check_generation();
         self.start_hash_server();
         self.hybrid_verified = self.meta.as_ref().is_some_and(|meta| {
@@ -3455,23 +3955,39 @@ impl Actor {
         } else {
             FilePreparation::Ready
         };
-        let (Some(dir), Some(meta)) = (self.ckpt.dir.clone(), self.meta.as_ref()) else {
-            self.pump_check();
+    }
+
+    /// A new torrent waits for a checking slot, but one without any data on disk has nothing
+    /// to read: find out on a blocking thread and, if so, let its (empty) check finish at once
+    /// instead of queueing behind full rechecks of other torrents.
+    fn probe_empty_storage(&mut self) {
+        let Some(meta) = &self.meta else {
             return;
         };
-        if std::mem::take(&mut self.skip_resume) {
-            // A recheck reads every piece; the record is rewritten when it finishes.
-            self.pump_check();
+        let info_hash = meta.info_hash;
+        let dir = self.ckpt.dir.clone();
+        let ctx = Arc::clone(&self.ctx);
+        let generation = self.storage_generation;
+        tokio::task::spawn_blocking(move || {
+            if resume::nothing_on_disk(dir.as_deref(), info_hash, ctx.storage.layout(), &ctx.stat) {
+                let _ = ctx.io.send(IoEvent::NothingOnDisk(generation));
+            }
+        });
+    }
+
+    fn on_nothing_on_disk(&mut self, generation: u64) {
+        if generation != self.storage_generation
+            || !self.check_deferred
+            || self.state != TorrentState::Checking
+            || self.full_recheck
+            || self.mv.is_some()
+        {
             return;
         }
-        let meta = Arc::clone(meta);
-        let ctx = Arc::clone(&self.ctx);
-        let root = self.save_dir.clone();
-        self.resume_pending = true;
-        tokio::task::spawn_blocking(move || {
-            let loaded = resume::load(&dir, &meta, ctx.storage.layout(), &root, &ctx.stat);
-            let _ = ctx.io.send(IoEvent::ResumeLoaded(Box::new(loaded)));
-        });
+        // No piece to read: every piece stays absent. The check still runs its usual end
+        // (file preparation, the new transfer state) but needs no slot.
+        self.check_mask = Some(Bitfield::new(self.ctx.num_pieces));
+        self.start_deferred_check();
     }
 
     fn on_resume_loaded(&mut self, loaded: resume::Loaded) {
@@ -3486,10 +4002,7 @@ impl Actor {
             return;
         }
         self.restore_priorities(&file_priorities);
-        if sequential != self.sequential {
-            self.sequential = sequential;
-            self.picker.set_sequential(sequential);
-        }
+        self.restore_sequential(sequential);
         if paused && !self.user_paused && !self.pause_decided {
             info!("resume record says the torrent was paused; staying paused");
             self.user_paused = true;
@@ -3498,36 +4011,60 @@ impl Actor {
         }
         if let Some(r) = restored {
             for piece in r.trusted.iter_ones() {
-                self.picker.set_have(PieceIndex(piece));
+                self.mark_checked_piece(piece);
             }
             self.pieces_resumed = r.trusted.count_ones();
             self.banned.restore(r.bans);
+            self.ckpt.checkpointed_secs = (r.stats.active_secs, r.stats.seeding_secs);
             self.ckpt.base = r.stats;
             info!(
                 resumed = self.pieces_resumed,
                 total = self.ctx.num_pieces,
                 changed_files = r.files_changed,
                 to_check = r.recheck.count_ones(),
+                saved_candidates = r.revalidation_candidates.as_ref().map(Bitfield::count_ones),
                 bans = self.banned.len(),
                 "resume record accepted"
             );
-            self.check_mask = Some(r.recheck);
+            self.check_candidates = r.revalidation_candidates;
+            if self.check_candidates.is_some() {
+                self.ckpt.urgent = true;
+            } else {
+                self.check_mask = Some(r.recheck);
+            }
             self.restored_partial = r.partial;
         }
         self.pump_check();
     }
 
-    /// True if the initial check has to read `piece`.
+    fn restore_sequential(&mut self, sequential: bool) {
+        if !self.sequential_decided && sequential != self.sequential {
+            self.sequential = sequential;
+            self.picker.set_sequential(sequential);
+        }
+    }
+
+    /// True if this check has to read `piece`.
     fn check_wanted(&self, piece: u32) -> bool {
-        self.check_mask.as_ref().is_none_or(|m| m.get(piece))
+        if self.full_recheck {
+            return true;
+        }
+        if let Some(known) = &self.rebind_known {
+            return known.get(piece);
+        }
+        self.check_candidates.as_ref().is_some_and(|m| m.get(piece))
+            || ((self.move_verifying() || !self.skip_mask.get(piece))
+                && self.check_mask.as_ref().is_none_or(|m| m.get(piece)))
     }
 
     fn pump_check(&mut self) {
         // Resolve the current selection, including saved priorities, before creating files.
         if self.state != TorrentState::Checking
             || self.check_deferred
+            || self.removal.is_some()
             || self.recheck_drain
             || self.resume_pending
+            || self.binding_pending
             || self.selecting()
         {
             return;
@@ -3569,11 +4106,16 @@ impl Actor {
             FilePreparation::Needed => {
                 self.file_preparation = FilePreparation::Pending;
                 let io = self.ctx.io.clone();
-                let generation = self.select.generation;
+                let selection_generation = self.select.generation;
+                let storage_generation = self.storage_generation;
                 self.submit_file_check(
                     FileCheck::PrepareFiles,
                     Box::new(move |result| {
-                        let _ = io.send(IoEvent::FilesPrepared(generation, result));
+                        let _ = io.send(IoEvent::FilesPrepared {
+                            storage_generation,
+                            selection_generation,
+                            result,
+                        });
                     }),
                 );
                 false
@@ -3596,7 +4138,7 @@ impl Actor {
 
     fn on_checked(&mut self, piece: u32, ok: bool) {
         if ok && self.state == TorrentState::Checking {
-            self.picker.set_have(PieceIndex(piece));
+            self.mark_checked_piece(piece);
         }
         self.check_in_flight = self.check_in_flight.saturating_sub(1);
         self.pump_check();
@@ -3617,24 +4159,39 @@ impl Actor {
             "check finished"
         );
         self.check_mask = None;
+        self.check_candidates = None;
+        self.full_recheck = false;
+        self.rebind_known = None;
+        self.revalidate_resume = false;
         self.restore_partials();
         self.stream_resync();
         self.pump_readers();
         self.ckpt.dirty = true;
-        self.ckpt.started = self.ckpt.clock_now(now);
         self.ckpt.last = now;
         self.ckpt.base.added_at.get_or_insert_with(resume::unix_now);
-        // The new transfer state starts held when the initial check hands its slot back.
-        let hand_back = self.slot_pending && !self.upgrade_peers;
+        let complete = self.picker.is_complete();
+        // A checking grant must never authorize a managed download, even if the actor
+        // already used its initial slot or still has the magnet's metadata connections.
+        let download_handoff = !complete
+            && self
+                .shared
+                .queue
+                .view_with_saved(&self.ctx.info_hash)
+                .is_none_or(|view| view.auto_managed);
+        let hand_back = (self.slot_pending && !self.upgrade_peers) || download_handoff;
         if hand_back {
             self.slot_pending = false;
-            self.queued = true;
+            self.metadata_handoff = download_handoff
+                && self.upgrade_peers
+                && !self.paused
+                && self.peers.values().any(|peer| !peer.closing);
+            self.upgrade_peers &= self.metadata_handoff;
+            self.await_queue_grant();
         }
-        if self.picker.is_complete() {
+        if complete {
             self.set_state(self.finished_state());
             // Found complete on disk: nothing of it was written in this run.
             self.durable = true;
-            self.ckpt.seeding_since = Some(self.ckpt.clock_now(now));
             self.ckpt
                 .base
                 .completed_at
@@ -3648,6 +4205,7 @@ impl Actor {
         if hand_back {
             self.apply_pause();
         }
+        self.activate_deferred_window();
         // The check changed what we have: recount what each peer can give us.
         let keys: Vec<u32> = self.peers.keys().copied().collect();
         for k in keys {
@@ -3661,22 +4219,28 @@ impl Actor {
             self.update_interest(k);
         }
         self.update_control();
+        if !self.paused {
+            self.start_trackers();
+        }
         self.publish();
-        if self.upgrade_peers {
+        if !self.metadata_handoff {
+            self.upgrade_metadata_peers();
+        }
+        self.start_discovery();
+        self.connect_peers(maintenance::now());
+    }
+
+    fn upgrade_metadata_peers(&mut self) {
+        if std::mem::take(&mut self.upgrade_peers) {
             // Peers that connected while we were fetching the metadata: give them the full
             // context now that we know which pieces we have.
-            self.upgrade_peers = false;
-            for p in self.peers.values() {
+            for p in self.peers.values().filter(|peer| !peer.closing) {
                 let _ = p.tx.send(PeerCmd::MetadataReady {
                     ctx: Arc::clone(&self.ctx),
                     have: self.picker.we_have().clone(),
                 });
             }
-        } else if !self.paused {
-            self.start_trackers();
         }
-        self.start_discovery();
-        self.connect_peers(maintenance::now());
     }
 
     /// A peer's upload read found a verified piece gone from disk (file deleted or truncated
@@ -3704,6 +4268,8 @@ impl Actor {
     // ---- periodic work ------------------------------------------------------------------
 
     fn on_tick(&mut self, now: Instant) {
+        self.sync_private_tracker();
+        self.storage_tick(now);
         if self.state != TorrentState::Checking && self.file_preparation != FilePreparation::Pending
         {
             self.log_preallocation_fallback();
@@ -3715,7 +4281,7 @@ impl Actor {
         self.drop_stalled_peers();
         self.sync_upload_only();
         if self.state == TorrentState::Checking {
-            if self.recheck_drain {
+            if self.recheck_drain && self.removal.is_none() {
                 self.restart_check();
             }
             self.publish_tick(now);
@@ -3793,8 +4359,8 @@ impl Actor {
     fn close_redundant(&mut self, now: Instant) {
         if !self.is_finished()
             || self
-                .ckpt
-                .seeding_since
+                .queue_stats
+                .seeding_since()
                 .is_none_or(|t| now.duration_since(t) < REDUNDANT_GRACE)
         {
             return;
@@ -3808,7 +4374,7 @@ impl Actor {
             .map(|(&k, _)| k)
             .collect();
         for key in seeds {
-            self.mark_closing(key);
+            self.mark_closing_with(key, AvailabilityWithdrawal::OnDisconnect);
         }
     }
 
@@ -3822,7 +4388,16 @@ impl Actor {
     /// rarely find a given seed, so it has to find them. They skip addresses known to be
     /// seeds and never ask for budget from the downloads.
     fn connect_peers(&mut self, now: Instant) {
+        let Some(network) = self
+            .network
+            .as_ref()
+            .filter(|n| !n.cancel.is_cancelled())
+            .cloned()
+        else {
+            return;
+        };
         if self.paused
+            || self.saved_metadata_pending
             || !matches!(
                 self.state,
                 TorrentState::Downloading
@@ -3834,6 +4409,8 @@ impl Actor {
         {
             return;
         }
+        self.sync_private_tracker();
+        let tracker = self.last_tracker;
         let cap = self.shared.cfg.max_peers_per_torrent;
         let strict = self.shared.cfg.strict_loopback_per_ip;
         let finished = self.is_finished();
@@ -3857,6 +4434,14 @@ impl Actor {
             let Some(addr) = self.candidates.pop_front() else {
                 break;
             };
+            if network
+                .binding
+                .as_ref()
+                .is_some_and(|binding| binding.local_addr(addr.is_ipv6(), 0).is_none())
+            {
+                // Keep candidates of a temporarily unavailable family for the next binding.
+                continue;
+            }
             // The filter may have been reloaded since the address was queued.
             if filter.is_blocked(addr.ip()) {
                 self.shared.ip_filter.note_blocked(1);
@@ -3869,6 +4454,9 @@ impl Actor {
                 continue;
             };
             if info.active || info.is_dead() || info.retry_at.is_some() {
+                continue;
+            }
+            if self.private && !tracker.is_some_and(|id| info.supplied_by(id, info.swarm_id)) {
                 continue;
             }
             // Nothing to upload to a seed; look again later (the torrent may want data again).
@@ -3900,7 +4488,7 @@ impl Actor {
             let order = plan_transports(
                 self.shared.cfg.utp,
                 // Outgoing uTP would bypass a peer proxy.
-                self.shared.utp_for(addr).is_some() && self.shared.peer_proxy().is_none(),
+                network.utp_for(addr).is_some() && self.shared.peer_proxy().is_none(),
                 info.transport,
                 info.utp_hint,
             );
@@ -3958,7 +4546,7 @@ impl Actor {
             && self.meta.is_some()
             && self.trackers_started
             && !self.tracker_completed
-            && let Some(trackers) = &self.shared.trackers
+            && let Some(trackers) = self.network.as_ref().and_then(|n| n.trackers.as_ref())
         {
             self.tracker_completed = true;
             trackers.completed(self.ctx.info_hash);
@@ -3983,17 +4571,24 @@ impl Actor {
     }
 
     fn publish_snapshot(&self, stats: TorrentStats) {
-        let queue = self
-            .queue_stats
-            .snapshot(&stats, !self.pending_incoming.is_empty());
+        let queue = self.queue_snapshot(&stats);
         self.stats_tx.send_replace(stats);
         self.queue_stats.publish(queue);
+    }
+
+    fn queue_snapshot(&self, stats: &TorrentStats) -> crate::queue_task::Snap {
+        self.queue_stats
+            .snapshot(stats, !self.pending_incoming.is_empty())
+            .with_generation(self.queue_generation)
+            .with_metadata_handoff(self.metadata_handoff)
+            .with_seed_base(self.ckpt.base.seeding_secs)
     }
 
     fn stats_snapshot(&self, now: Instant) -> TorrentStats {
         let down = self.ctx.downloaded.load(Ordering::Relaxed);
         let up = self.ctx.uploaded.load(Ordering::Relaxed);
-        let record = self.record_stats_at(now);
+        let seeding_clock = self.queue_stats.seeding_clock_at(now);
+        let record = self.record_stats_at(now, seeding_clock);
         let mut partials_memory = 0;
         let mut partials_spill = 0;
         for piece in self.pieces.values() {
@@ -4008,11 +4603,13 @@ impl Actor {
             .as_ref()
             .map_or((0, 0), |bound| bound.storage.write_counts());
         let (mut peers, mut seeds, mut sending, mut getting) = (0, 0, 0, 0);
+        let mut withdrawn_on_disconnect = false;
         for p in self.peers.values().filter(|p| p.connected) {
             peers += 1;
             seeds += usize::from(!p.closing && p.has_every_piece());
             sending += usize::from(p.rate.down > 0);
             getting += usize::from(p.rate.up > 0);
+            withdrawn_on_disconnect |= p.closing && p.registered && !p.availability_withdrawn;
         }
         TorrentStats {
             state: if self.user_paused && self.state != TorrentState::Error {
@@ -4025,6 +4622,15 @@ impl Actor {
             pieces_remaining: self.picker.remaining_count(),
             verified_bytes: self.verified_bytes(),
             total_bytes: self.ctx.total_length,
+            wanted_bytes: self.wanted_bytes,
+            wanted_verified_bytes: self.wanted_bytes - self.wanted_left,
+            // A state change can race the disconnects of peers closed in bulk.
+            desired_available: if withdrawn_on_disconnect {
+                0
+            } else {
+                self.desired_available()
+            },
+            seeding_goal_reached: self.seeding_goal_reached && self.user_paused,
             downloaded: down,
             uploaded: up,
             download_rate: self.rates.down.bytes_per_second(),
@@ -4088,6 +4694,7 @@ impl Actor {
             webseeds_active: self.web.active(),
             webseed_downloaded: self.ctx.webseed_downloaded.load(Ordering::Relaxed),
             error: self.error.clone(),
+            invalid_file_index: self.invalid_file_index,
             durable: self.durable,
             moving: self.mv.is_some(),
             queued: self.queued && !self.user_paused,
@@ -4095,6 +4702,8 @@ impl Actor {
             total_downloaded: record.downloaded,
             active_secs: record.active_secs,
             seeding_secs: record.seeding_secs,
+            downloading_clock: self.ckpt.downloading_clock(),
+            seeding_clock: seeding_clock.with_base(self.ckpt.base.seeding_secs),
             added_at: record.added_at,
             completed_at: record.completed_at,
             sequential: self.sequential,
@@ -4123,8 +4732,8 @@ impl Actor {
             return;
         }
         let io = self.ctx.io.clone();
-        let Some(job) = self.checkpoint_job(now, move |ok| {
-            let _ = io.send(IoEvent::Checkpointed { ok });
+        let Some(job) = self.checkpoint_job(now, move |result| {
+            let _ = io.send(IoEvent::Checkpointed(result));
         }) else {
             return;
         };
@@ -4135,11 +4744,121 @@ impl Actor {
         self.submit_disk(job);
     }
 
+    fn on_checkpointed(&mut self, result: Result<(), resume::CheckpointError>) {
+        self.ckpt.in_flight = false;
+        if let Err(error) = result {
+            self.ckpt.dirty = true;
+            self.move_record_failed();
+            self.checkpoint_storage_loss(error);
+        }
+    }
+
+    fn checkpoint_storage_loss(&mut self, error: resume::CheckpointError) {
+        if let resume::CheckpointError::Payload(e) = error
+            && e.unavailable
+        {
+            self.fail_storage_unavailable(&e.msg);
+        }
+    }
+
+    async fn stop_checkpoint(
+        &mut self,
+        stopped_at: Instant,
+        clocks_changed: bool,
+        io_rx: &mut mpsc::UnboundedReceiver<IoEvent>,
+    ) {
+        let had_checkpoint = self.ckpt.in_flight;
+        if had_checkpoint && self.storage_lost.is_none() {
+            // A checkpoint reply may have already detected the loss. Observe it before a
+            // later checkpoint could replace the record and before we stop reading replies.
+            let pending = async {
+                let mut retry = tokio::time::interval(Duration::from_millis(20));
+                loop {
+                    tokio::select! {
+                        event = io_rx.recv() => match event {
+                            Some(IoEvent::Checkpointed(result)) => {
+                                self.on_checkpointed(result);
+                                break;
+                            }
+                            Some(IoEvent::MoveResumeInvalidated { result, sequential }) => {
+                                self.on_move_resume_invalidated(result, sequential);
+                                break;
+                            }
+                            None => break,
+                            _ => {}
+                        },
+                        _ = retry.tick(), if !self.pending_disk.is_empty() => self.retry_disk_jobs(),
+                    }
+                }
+            };
+            if tokio::time::timeout(Duration::from_secs(30), pending)
+                .await
+                .is_err()
+            {
+                warn!("the pending checkpoint did not finish in time at shutdown");
+            }
+        }
+        if self.storage_lost.is_some() {
+            return;
+        }
+
+        // The last checkpoint captures the have-set, syncs data, and writes the record.
+        // If there is no record to write, still flush the storage.
+        let final_record = self.can_write_checkpoint()
+            && (self.ckpt.dirty || had_checkpoint || self.traffic() > 0 || clocks_changed);
+        let record_job = if final_record {
+            let (tx, record_rx) = oneshot::channel();
+            let job = self.checkpoint_job(stopped_at, move |result| {
+                let _ = tx.send(result);
+            });
+            job.map(|job| (job, record_rx))
+        } else {
+            None
+        };
+        let (mut job, result) = record_job.unwrap_or_else(|| {
+            let (tx, rx) = oneshot::channel();
+            (
+                DiskJob::Flush {
+                    storage: Arc::clone(&self.ctx.storage),
+                    on_done: Box::new(move |result| {
+                        let _ =
+                            tx.send(result.map_err(|e| resume::CheckpointError::Payload(e.into())));
+                    }),
+                },
+                rx,
+            )
+        });
+        // A busy or hung disk must not hang shutdown.
+        for _ in 0..250 {
+            match self.shared.disk.try_submit(job) {
+                Ok(()) => {
+                    match tokio::time::timeout(Duration::from_secs(30), result).await {
+                        Ok(Ok(Err(error))) => self.checkpoint_storage_loss(error),
+                        Err(_) => warn!(
+                            "the final checkpoint did not finish in time; stopping without waiting"
+                        ),
+                        _ => {}
+                    }
+                    return;
+                }
+                Err(nt_storage::DiskQueueFull(j)) => {
+                    job = j;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+    }
+
     fn can_checkpoint(&self) -> bool {
+        !self.ckpt.in_flight
+            && !self.move_io_busy()
+            && self.removal.is_none()
+            && self.can_write_checkpoint()
+    }
+
+    fn can_write_checkpoint(&self) -> bool {
         self.ckpt.dir.is_some()
             && self.meta.is_some()
-            && !self.ckpt.in_flight
-            && !self.move_io_busy()
             && matches!(
                 self.state,
                 TorrentState::Downloading | TorrentState::Seeding | TorrentState::Finished
@@ -4159,18 +4878,18 @@ impl Actor {
 
     /// The counters a resume record written now carries.
     fn record_stats(&self) -> nt_resume::Stats {
-        self.record_stats_at(maintenance::now())
+        let now = maintenance::now();
+        self.record_stats_at(now, self.queue_stats.seeding_clock_at(now))
     }
 
-    fn record_stats_at(&self, now: Instant) -> nt_resume::Stats {
-        let now = self.ckpt.clock_now(now);
+    fn record_stats_at(&self, now: Instant, seeding_clock: TransferClock) -> nt_resume::Stats {
+        let downloading = self.ckpt.downloading.elapsed_at(now).as_secs();
+        let seeding = seeding_clock.elapsed_at(now).as_secs();
         self.ckpt.base.saturating_add_counters(
             self.ctx.uploaded.load(Ordering::Relaxed),
             self.ctx.downloaded.load(Ordering::Relaxed),
-            now.duration_since(self.ckpt.started).as_secs(),
-            self.ckpt
-                .seeding_since
-                .map_or(0, |t| now.duration_since(t).as_secs()),
+            downloading.saturating_add(seeding),
+            seeding,
         )
     }
 
@@ -4178,21 +4897,21 @@ impl Actor {
     /// the job exists: every piece in it was verified after its data was written, so the sync
     /// the job starts with covers all of them. Pieces verified while the job runs are not in
     /// the record. Only after the sync succeeded does the same job stat the files and write
-    /// the record atomically (on a disk thread, never on an async worker). `done` gets
-    /// whether the record is on disk.
+    /// the record atomically (on a disk thread, never on an async worker).
     fn checkpoint_job(
         &mut self,
         now: Instant,
-        done: impl FnOnce(bool) + Send + 'static,
+        done: impl FnOnce(Result<(), resume::CheckpointError>) + Send + 'static,
     ) -> Option<DiskJob> {
         let dir = self.ckpt.dir.clone()?;
         let meta = self.meta.as_ref()?;
-        self.ckpt.seq += 1;
-        let seq = self.ckpt.seq;
-        let stats = self.record_stats_at(now);
+        let write = self.ckpt.next_write();
+        let stats = self.record_stats_at(now, self.queue_stats.seeding_clock_at(now));
+        self.ckpt.checkpointed_secs = (stats.active_secs, stats.seeding_secs);
         let snapshot = Snapshot {
             info_hash: meta.info_hash,
             save_path: resume::absolute(&self.save_dir),
+            save_volume: self.save_volume.clone(),
             have: self.picker.we_have().clone(),
             hybrid_verified: self.hybrid_verified,
             bans: self.banned.snapshot(),
@@ -4204,35 +4923,45 @@ impl Actor {
         };
         let storage = Arc::clone(&self.ctx.storage);
         let layout_owner = Arc::clone(&storage);
-        let written = Arc::clone(&self.ckpt.written);
+        let warned = Arc::clone(&self.ckpt.unreadable_warned);
         let stat = Arc::clone(&self.ctx.stat);
+        let selection = self.select.selection.clone();
         Some(DiskJob::Flush {
             storage,
             on_done: Box::new(move |synced| {
-                let ok = match synced {
+                let result = match synced {
                     Ok(()) => {
-                        let mut last = written.lock().unwrap_or_else(PoisonError::into_inner);
-                        if seq <= *last {
-                            true // a newer record is already on disk
-                        } else {
-                            match resume::write(&dir, &stat, layout_owner.layout(), snapshot) {
-                                Ok(()) => {
-                                    *last = seq;
-                                    true
+                        // Have-bits for diverted slices describe the parts store. A
+                        // present real file must be checked if restart reads it instead.
+                        let stat: resume::StatFn = match selection.and_then(|s| s.diverted_files())
+                        {
+                            Some(diverted) => Arc::new(move |file| {
+                                if diverted.get(file) == Some(&true) {
+                                    Ok(None)
+                                } else {
+                                    stat(file)
                                 }
-                                Err(e) => {
-                                    warn!(error = %e, "writing the resume record failed");
-                                    false
-                                }
-                            }
-                        }
+                            }),
+                            None => stat,
+                        };
+                        resume::prepare_checkpoint(&stat, layout_owner.layout(), snapshot, &warned)
+                            .and_then(|record| {
+                                write
+                                    .commit(|| record.write(&dir, &warned))
+                                    .map_err(resume::CheckpointError::Record)
+                            })
                     }
                     Err(e) => {
                         warn!(error = %e, "syncing data failed; no resume record written");
-                        false
+                        Err(resume::CheckpointError::Payload(e.into()))
                     }
                 };
-                done(ok);
+                if let Err(resume::CheckpointError::Record(e)) = &result
+                    && !warned.load(Ordering::Relaxed)
+                {
+                    warn!(error = %e, "writing the resume record failed");
+                }
+                done(result);
             }),
         })
     }
@@ -4314,12 +5043,19 @@ impl Actor {
             return;
         };
         let wire_id = self.ctx.info_hash;
+        let swarm = self.swarm_hash;
         let max = self.shared.cfg.max_metadata_size;
         let io = self.ctx.io.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = io.send(IoEvent::SavedMetadata(resume::load_info(
-                &dir, wire_id, max,
-            )));
+            let saved = resume::load_info(&dir, wire_id, swarm, max);
+            // Only sent when it matters, so the usual cache check stays one event.
+            if saved.private || saved.unknown {
+                let _ = io.send(IoEvent::SavedPrivacy {
+                    private: saved.private,
+                    unknown: saved.unknown,
+                });
+            }
+            let _ = io.send(IoEvent::SavedMetadata(saved.info));
         });
     }
 }
@@ -4643,8 +5379,7 @@ pub(crate) mod lengths_gate {
     }
 }
 
-/// Test seam: holds a detached state write of one torrent (the symlink job, the recheck's
-/// invalidated record) on its thread until the test opens the gate.
+/// Test seam: holds a blocking step for one torrent until the test opens the gate.
 #[cfg(test)]
 pub(crate) mod write_gate {
     use std::sync::{Arc, Mutex, PoisonError};
@@ -4657,6 +5392,8 @@ pub(crate) mod write_gate {
     pub(crate) enum Point {
         Links,
         Invalidate,
+        BoundRoot,
+        RecordBinding,
     }
 
     static GATES: Mutex<Vec<(Point, Id20, Arc<Gate>)>> = Mutex::new(Vec::new());
@@ -4759,59 +5496,19 @@ mod recheck_race_tests {
 mod clock_tests {
     use super::*;
 
-    fn checkpoint(started: Instant) -> Checkpoint {
-        Checkpoint {
-            dir: None,
-            interval: Duration::from_secs(30),
-            dirty: false,
-            urgent: false,
-            in_flight: false,
-            last: started,
-            seq: 0,
-            written: Arc::new(Mutex::new(0)),
-            base: nt_resume::Stats::default(),
-            started,
-            seeding_since: None,
-            paused_at: None,
-        }
-    }
-
     #[test]
-    fn paused_span_is_excluded_from_both_clocks() {
-        let now = Instant::now();
-        let Some(origin) = now.checked_sub(Duration::from_secs(300)) else {
-            return;
-        };
-        let mut c = checkpoint(origin);
-        c.seeding_since = Some(origin + Duration::from_secs(100));
-        // Paused 60 s ago: the clocks read 240 s active and 140 s seeding, however long the
-        // pause lasts.
-        c.paused_at = Some(now - Duration::from_secs(60));
-        let active = c.clock_now(now).duration_since(c.started).as_secs();
-        let seeding = c
-            .clock_now(now)
-            .duration_since(c.seeding_since.unwrap())
-            .as_secs();
-        assert_eq!((active, seeding), (240, 140));
-        // Resuming shifts both start points by the paused span; the readings stay the same.
-        c.start_clocks(now);
-        assert!(c.paused_at.is_none());
-        let after = now + Duration::from_secs(5);
-        let active = after.duration_since(c.started).as_secs();
-        let seeding = after.duration_since(c.seeding_since.unwrap()).as_secs();
-        assert_eq!((active, seeding), (245, 145));
-    }
-
-    #[test]
-    fn stop_is_idempotent_and_start_without_stop_is_a_no_op() {
-        let started = Instant::now();
-        let mut c = checkpoint(started);
-        c.start_clocks(started);
-        assert_eq!(c.started, started);
-        c.stop_clocks(started);
-        let at = c.paused_at;
-        assert!(at.is_some());
-        c.stop_clocks(started);
-        assert_eq!(c.paused_at, at);
+    fn transfer_clock_accumulates_only_running_intervals() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut clock = TransferClock::default();
+        clock.set_running(true, at(500));
+        clock.set_running(false, at(1000));
+        clock.set_running(false, at(2000));
+        clock.set_running(true, at(3000));
+        clock.set_running(true, at(3100));
+        clock.set_running(false, at(3250));
+        assert_eq!(clock.elapsed_at(at(5000)), Duration::from_millis(750));
+        clock.set_running(true, at(5500));
+        assert_eq!(clock.elapsed_at(at(5750)), Duration::from_secs(1));
     }
 }

@@ -1,17 +1,19 @@
+use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
 use super::{
-    BoundFileStorage, CreationState, OwnedLinks, OwnedLinksError, PreparedLayout, SymlinkPolicy,
+    BoundFileStorage, CreationState, FileIdentity, OwnedLinks, OwnedLinksError, PreparedLayout,
+    RemovalAttempt, RemovalEvidence, SaveDirectory, SymlinkPolicy,
     directory::Directory,
     link::{Link, relative_target, verify_target},
     output_error,
     owned_links::portable_path,
-    reservation_changed,
+    platform, reservation_changed,
 };
-use crate::Storage;
 use crate::layout::SymlinkTarget;
+use crate::{Storage, StorageLayout};
 
 /// Number of BEP 47 entries handled by one successful creation pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +65,14 @@ impl BoundFileStorage {
     /// Like [`Self::create_symlinks`], but a failing link does not stop the pass: the
     /// counts of the whole pass come back with the first error, if any.
     pub fn create_symlinks_counted(&self) -> (SymlinkCreation, Option<io::Error>) {
+        self.create_symlinks_counted_except(&[])
+    }
+
+    /// Like [`Self::create_symlinks_counted`], excluding skipped entries by layout index.
+    pub fn create_symlinks_counted_except(
+        &self,
+        skipped: &[bool],
+    ) -> (SymlinkCreation, Option<io::Error>) {
         let symlinks = &self.layout().symlinks;
         let mut result = SymlinkCreation::default();
         let mut first_error = None;
@@ -76,7 +86,7 @@ impl BoundFileStorage {
                 result.skipped_neutralized += 1;
                 continue;
             };
-            if symlinks.policy == SymlinkPolicy::Skip {
+            if symlinks.policy == SymlinkPolicy::Skip || skipped.get(index) == Some(&true) {
                 result.skipped_policy += 1;
                 continue;
             }
@@ -191,6 +201,83 @@ impl BoundFileStorage {
     }
 }
 
+impl StorageLayout {
+    /// Resolve saved link ownership at journal capture. Stale targets are ignored
+    /// as in the normal import. The identities must still match the entries
+    /// captured for deletion before any of these links can be journaled as owned.
+    ///
+    /// # Errors
+    /// The save directory or a recorded link could not be inspected.
+    pub fn recorded_removal_links(
+        &self,
+        root: &SaveDirectory,
+        record: &OwnedLinks,
+    ) -> io::Result<BTreeMap<PathBuf, FileIdentity>> {
+        let mut owned = BTreeMap::new();
+        for (path, target) in self.removal_links() {
+            let relative = relative_target(
+                path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+                &target.path,
+            );
+            if record.target(&portable_path(path)) != Some(portable_path(&relative).as_str()) {
+                continue;
+            }
+            let parent = match root.open_parent(path) {
+                Ok(parent) => parent,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(output_error(path, error)),
+            };
+            let link = Link::new(root, parent.as_ref().unwrap_or(&root.handle), path, target)?;
+            match link.matching(&relative) {
+                Ok(Some(identity)) => {
+                    owned.insert(path.to_path_buf(), identity);
+                }
+                Ok(None) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(output_error(path, error)),
+            }
+        }
+        Ok(owned)
+    }
+
+    /// Remove links proven owned at capture, checking both the target from this
+    /// layout and the leaf identity and length from the journal.
+    ///
+    /// # Errors
+    /// The first mismatch or I/O error, after trying the other owned links.
+    pub fn remove_journaled_links(
+        &self,
+        root: &SaveDirectory,
+        expected: impl Fn(&Path) -> Option<RemovalEvidence>,
+        attempt: RemovalAttempt,
+    ) -> io::Result<()> {
+        let mut first_error = None;
+        for (path, target) in self.removal_links() {
+            if let Some(evidence) = expected(path)
+                && let Err(error) = remove_symlink(
+                    root,
+                    path,
+                    target,
+                    evidence.identity,
+                    Some((evidence, attempt)),
+                )
+            {
+                first_error.get_or_insert_with(|| output_error(path, error));
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn removal_links(&self) -> impl Iterator<Item = (&Path, &SymlinkTarget)> {
+        self.symlinks.targets.iter().filter_map(|(&index, target)| {
+            target
+                .as_ref()
+                .filter(|_| self.symlinks.reserves(index))
+                .map(|target| (self.files()[index].path.as_path(), target))
+        })
+    }
+}
+
 impl PreparedLayout {
     fn create_symlink(
         &self,
@@ -246,32 +333,43 @@ impl PreparedLayout {
         let target = self.layout.symlinks.targets[&index]
             .as_ref()
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let parent = match self.root.open_parent(path) {
-            Ok(parent) => parent,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(err) => return Err(err),
-        };
-        let link = Link::new(
-            &self.root,
-            parent.as_ref().unwrap_or(&self.root.handle),
-            path,
-            target,
-        )?;
-        let relative = relative_target(
-            path.parent().ok_or(io::ErrorKind::InvalidInput)?,
-            &target.path,
-        );
-        let removed = match link.matching(&relative)? {
-            Some(found) if found == identity => {
+        remove_symlink(&self.root, path, target, identity, None)
+    }
+}
+
+fn remove_symlink(
+    root: &SaveDirectory,
+    path: &Path,
+    target: &SymlinkTarget,
+    identity: FileIdentity,
+    evidence: Option<(RemovalEvidence, RemovalAttempt)>,
+) -> io::Result<bool> {
+    let parent = match root.open_parent(path) {
+        Ok(parent) => parent,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let parent = parent.as_ref().unwrap_or(&root.handle);
+    let link = Link::new(root, parent, path, target)?;
+    let relative = relative_target(
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+        &target.path,
+    );
+    let removed = match link.matching(&relative)? {
+        Some(found) if found == identity => {
+            if let Some((evidence, attempt)) = evidence {
+                let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                platform::remove_payload(parent, name, Some(evidence), attempt)?
+            } else {
                 link.remove()?;
                 true
             }
-            Some(_) => return Err(reservation_changed()),
-            None => false,
-        };
-        link.directory.sync()?;
-        Ok(removed)
-    }
+        }
+        Some(_) => return Err(reservation_changed()),
+        None => false,
+    };
+    link.directory.sync()?;
+    Ok(removed)
 }
 
 #[cfg(test)]

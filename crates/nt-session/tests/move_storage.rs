@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use nt_bencode::OwnedValue;
 use nt_metainfo::Metainfo;
 use nt_session::{
-    FilePriority, MoveError, MoveGate, Session, SessionConfig, TorrentHandle, TorrentState,
-    TorrentStats,
+    DetailInclude, FilePriority, MoveError, MoveGate, Session, SessionConfig, TorrentHandle,
+    TorrentState, TorrentStats,
 };
 
 const PIECE: usize = 32 * 1024;
@@ -181,7 +181,9 @@ async fn a_seeding_torrent_moves_and_keeps_seeding_from_the_new_place() {
         .await
         .unwrap();
 
+    let checked = h.stats().pieces_rechecked;
     h.move_storage(target(b.path())).await.unwrap();
+    assert_eq!(h.stats().pieces_rechecked, checked);
     assert_eq!(h.stats().state, TorrentState::Seeding, "{:?}", h.stats());
     assert_same(&target(b.path()), &all);
     assert_no_payload(a.path(), &all);
@@ -471,6 +473,105 @@ impl Drop for OpenOnDrop {
     fn drop(&mut self) {
         self.0.open();
     }
+}
+
+#[tokio::test]
+async fn a_move_drops_both_boundary_pieces_of_an_unrelated_destination_file() {
+    move_with_destination_only_file(false).await;
+}
+
+#[tokio::test]
+async fn a_move_recovers_both_boundary_pieces_of_a_matching_destination_file() {
+    move_with_destination_only_file(true).await;
+}
+
+async fn move_with_destination_only_file(matches_torrent: bool) {
+    let all = [
+        ("a", data(3 * PIECE / 2, 1)),
+        ("middle", data(PIECE, 3)),
+        ("c", data(3 * PIECE / 2, 5)),
+    ];
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source");
+    let dest = fixture.path().join("dest");
+    let state = fixture.path().join("state");
+    write_files(&source, &all);
+    let gate = std::sync::Arc::new(MoveGate::default());
+    let _open = OpenOnDrop(std::sync::Arc::clone(&gate));
+    let config = cfg(false, Some(&state));
+    let session = Session::new(SessionConfig {
+        move_gate: Some(std::sync::Arc::clone(&gate)),
+        ..config.clone()
+    })
+    .await
+    .unwrap();
+    let torrent = make_torrent(&all);
+    let info_hash = meta(&torrent).info_hash;
+    let h = session.add_torrent(meta(&torrent), &source).unwrap();
+    let seeded = wait_state(&h, 10, |s| s.state == TorrentState::Seeding).await;
+    assert_eq!(seeded.pieces_have, 4);
+
+    let mover = h.clone();
+    let dir = dest.clone();
+    let moving = tokio::spawn(async move { mover.move_storage(dir).await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gate.reached() {
+        assert!(Instant::now() < deadline, "the move never reached the gate");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    std::fs::remove_file(source.join(NAME).join("middle")).unwrap();
+    let mut replacement = all[1].1.clone();
+    if !matches_torrent {
+        for byte in &mut replacement {
+            *byte ^= 0xff;
+        }
+    }
+    write_files(&dest, &[("middle", replacement)]);
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(10), moving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let expected: &[u32] = if matches_torrent {
+        &[0, 1, 2, 3]
+    } else {
+        &[0, 3]
+    };
+    let record = nt_resume::load_record(&state.join("resume"), info_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.data.save_path, dest);
+    assert_eq!(record.data.have.iter_ones().collect::<Vec<_>>(), expected);
+    assert_eq!(h.stats().pieces_rechecked, seeded.pieces_rechecked + 2);
+    assert_have(&h, expected).await;
+    h.shutdown().await;
+    drop(session);
+
+    let reopened = Session::new(config).await.unwrap();
+    let h = reopened.add_torrent(meta(&torrent), &dest).unwrap();
+    let resumed = wait_state(&h, 10, |s| s.state != TorrentState::Checking).await;
+    assert_eq!(resumed.pieces_resumed as usize, expected.len());
+    assert_have(&h, expected).await;
+    h.shutdown().await;
+}
+
+async fn assert_have(h: &TorrentHandle, expected: &[u32]) {
+    let map = h
+        .detail(DetailInclude {
+            pieces: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .pieces
+        .unwrap();
+    let have = (0..map.piece_count)
+        .filter(|&p| (map.packed[p as usize / 4] >> (2 * (p % 4))) & 3 == 1)
+        .collect::<Vec<_>>();
+    assert_eq!(have, expected);
 }
 
 /// A `read_range` that arrives while the files are being moved waits for the move and is then
