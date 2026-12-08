@@ -6,7 +6,7 @@
 set -euo pipefail
 
 target="$1" arch="$2" version="$3" prerelease="$4" out="$5"
-beta_endpoint=https://attilanemeth.github.io/nerTorrent/updates/beta.json
+beta_endpoint=https://nertorrent.com/updates/beta.json
 script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(CDPATH='' cd -- "$script_dir/../.." && pwd -P)"
 if [[ ! -f "$repo_root/Cargo.toml" ]]; then

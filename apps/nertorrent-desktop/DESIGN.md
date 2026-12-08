@@ -191,7 +191,7 @@ nerTorrent and the process exits with an error.
 
 The bundled stable endpoint is GitHub Releases' `releases/latest/download/latest.json`. RC builds
 override `plugins.updater.endpoints` with
-`https://attilanemeth.github.io/nerTorrent/updates/beta.json` via `cargo tauri build --config`.
+`https://nertorrent.com/updates/beta.json` via `cargo tauri build --config`.
 Custom packages can use HTTPS endpoints with Tauri's `{{target}}`, `{{arch}}`,
 `{{current_version}}`, and `{{bundle_type}}` placeholders in the path or query. The app
 reads the merged configuration and expands the placeholders before requesting the manifest.

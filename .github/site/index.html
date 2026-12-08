@@ -8,12 +8,12 @@
 <meta name="theme-color" content="#000511">
 <meta name="color-scheme" content="dark">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="canonical" href="https://attilanemeth.github.io/nerTorrent/">
+<link rel="canonical" href="https://nertorrent.com/">
 <meta property="og:type" content="website">
 <meta property="og:title" content="nerTorrent">
 <meta property="og:description" content="A fast, simple BitTorrent client for macOS, Windows and Linux, with its own engine written in Rust.">
-<meta property="og:url" content="https://attilanemeth.github.io/nerTorrent/">
-<meta property="og:image" content="https://attilanemeth.github.io/nerTorrent/og.png">
+<meta property="og:url" content="https://nertorrent.com/">
+<meta property="og:image" content="https://nertorrent.com/og.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
 <meta name="twitter:card" content="summary_large_image">
@@ -144,14 +144,14 @@ brew install --cask nertorrent</code></pre><button type="button" class="copy" ar
       <ol class="steps">
         <li>
           <p>Download the signing key and check its fingerprint against the <a href="apt/FINGERPRINT">published one</a> and the release notes.</p>
-          <div class="cmd" data-label="Terminal"><pre translate="no"><code>sudo curl -fsSL https://attilanemeth.github.io/nerTorrent/apt/nertorrent-archive-keyring.gpg \
+          <div class="cmd" data-label="Terminal"><pre translate="no"><code>sudo curl -fsSL https://nertorrent.com/apt/nertorrent-archive-keyring.gpg \
   -o /usr/share/keyrings/nertorrent-archive-keyring.gpg
 gpg --show-keys --with-fingerprint /usr/share/keyrings/nertorrent-archive-keyring.gpg</code></pre><button type="button" class="copy" aria-label="Copy the key download commands">Copy</button></div>
         </li>
         <li>
           <p>Create <code translate="no">/etc/apt/sources.list.d/nertorrent.sources</code>:</p>
           <div class="cmd" data-label="nertorrent.sources"><pre translate="no"><code>Types: deb
-URIs: https://attilanemeth.github.io/nerTorrent/apt
+URIs: https://nertorrent.com/apt
 Suites: stable
 Components: main
 Signed-By: /usr/share/keyrings/nertorrent-archive-keyring.gpg</code></pre><button type="button" class="copy" aria-label="Copy the sources file">Copy</button></div>

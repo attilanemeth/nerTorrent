@@ -36,7 +36,7 @@ This repeats after a `brew upgrade`. The in-app updater is the normal way to upd
 ### APT repository (desktop app and daemon)
 
 ```sh
-sudo curl -fsSL https://attilanemeth.github.io/nerTorrent/apt/nertorrent-archive-keyring.gpg \
+sudo curl -fsSL https://nertorrent.com/apt/nertorrent-archive-keyring.gpg \
   -o /usr/share/keyrings/nertorrent-archive-keyring.gpg
 gpg --show-keys --with-fingerprint /usr/share/keyrings/nertorrent-archive-keyring.gpg
 ```
@@ -45,7 +45,7 @@ Compare the printed fingerprint with the one in the release notes before you con
 
 ```
 Types: deb
-URIs: https://attilanemeth.github.io/nerTorrent/apt
+URIs: https://nertorrent.com/apt
 Suites: stable
 Components: main
 Signed-By: /usr/share/keyrings/nertorrent-archive-keyring.gpg

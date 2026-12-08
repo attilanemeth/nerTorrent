@@ -36,7 +36,7 @@ cleanup() {
 trap cleanup EXIT
 if [[ "$prerelease" == true ]]; then
     printf '{"bundle":{"createUpdaterArtifacts":false},"plugins":{"updater":{"endpoints":["%s"]}}}\n' \
-        https://attilanemeth.github.io/nerTorrent/updates/beta.json > "$override"
+        https://nertorrent.com/updates/beta.json > "$override"
 else
     printf '{"bundle":{"createUpdaterArtifacts":false}}\n' > "$override"
 fi

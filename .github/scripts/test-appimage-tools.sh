@@ -95,7 +95,7 @@ elif command == "cargo":
         assert config["bundle"] == {"createUpdaterArtifacts": False, "useLocalToolsDir": False}
         if os.environ.get("FIXTURE_PRERELEASE") == "true":
             assert config["plugins"]["updater"]["endpoints"] == [
-                "https://attilanemeth.github.io/nerTorrent/updates/beta.json"
+                "https://nertorrent.com/updates/beta.json"
             ]
         else:
             assert "plugins" not in config
