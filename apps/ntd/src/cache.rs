@@ -14,7 +14,7 @@ pub(crate) struct Cache {
     pub(crate) refresh_count: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Entry {
     pub download: Option<u64>,
     pub upload: Option<u64>,
@@ -68,15 +68,8 @@ impl Cache {
         self.warmed_version == Some(version)
     }
 
-    /// Fill missing entries and refresh just the file count after magnet metadata arrives.
-    pub async fn refresh<F: Future<Output = Result<Option<usize>, CommandError>>>(
-        &mut self,
-        snapshot: &Snapshot,
-        is_pending: impl Fn(TorrentId) -> bool,
-        mut file_count: impl FnMut(TorrentId) -> F,
-    ) {
-        self.refresh_count += 1;
-        tracing::trace!(refresh_count = self.refresh_count, "RPC cache refreshes");
+    /// Drop stale entries and report whether an unpublished torrent lacks a file count.
+    pub fn retain(&mut self, snapshot: &Snapshot, is_pending: impl Fn(TorrentId) -> bool) -> bool {
         let mut unresolved = false;
         self.entries.retain(|&id, entry| {
             if snapshot.torrents.contains_key(&id) {
@@ -86,6 +79,18 @@ impl Cache {
             unresolved |= pending && entry.files.is_none();
             pending
         });
+        unresolved
+    }
+
+    /// Fill missing entries and refresh just the file count after magnet metadata arrives.
+    pub async fn refresh<F: Future<Output = Result<Option<usize>, CommandError>>>(
+        &mut self,
+        snapshot: &Snapshot,
+        mut unresolved: bool,
+        mut file_count: impl FnMut(TorrentId) -> F,
+    ) {
+        self.refresh_count += 1;
+        tracing::trace!(refresh_count = self.refresh_count, "RPC cache refreshes");
         for (&id, torrent) in &snapshot.torrents {
             if let Some(entry) = self.entries.get_mut(&id) {
                 if entry.files.is_none()

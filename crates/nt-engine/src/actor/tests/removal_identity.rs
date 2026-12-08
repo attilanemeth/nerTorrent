@@ -646,7 +646,7 @@ fn legacy_journal_keeps_its_payload_and_claim_alongside_a_healthy_torrent() {
                     .code,
                 CommandErrorCode::Busy
             );
-            actor.try_persist().await.unwrap();
+            actor.try_persist(ListSaveMode::Ordered).await.unwrap();
             actor.stop().await;
         });
     }

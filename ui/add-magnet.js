@@ -1,16 +1,19 @@
+import { selectionSubmission } from './file-selection.js';
+
 // Coordinates a persisted magnet selection and ignores polls from before a mutation.
 
 export function magnetAdd(invoke, existingId) {
   let id = existingId;
   let phase = id == null ? 'input' : 'fetching';
   let generation = 0;
-  let polling = false;
+  let polling;
 
   async function finish(command, args) {
     const previous = phase;
     const cancelling = command === 'cancel_file_selection';
     phase = cancelling ? 'cancelling' : 'confirming';
     generation += 1;
+    polling?.abort();
     try {
       await invoke(command, { id, ...args });
     } catch (error) {
@@ -40,12 +43,19 @@ export function magnetAdd(invoke, existingId) {
         throw error;
       }
     },
+    async page(page, signal) {
+      return invoke('get_magnet_files', { id, page }, signal);
+    },
+    async selectionSummary(request, signal) {
+      return invoke('magnet_selection_summary', { id, ...request }, signal);
+    },
     async poll() {
       if (phase !== 'fetching' || polling) return;
       const request = generation;
-      polling = true;
+      polling = new AbortController();
+      const { signal } = polling;
       try {
-        const { detail } = await invoke('get_detail', { id, general: true, parts: {} });
+        const { detail } = await invoke('get_detail', { id, general: true, parts: {} }, signal);
         if (request !== generation) return;
         if (!detail?.awaiting_file_selection) {
           phase = 'closed';
@@ -54,28 +64,28 @@ export function magnetAdd(invoke, existingId) {
         if (detail.stats?.error) throw new Error(detail.stats.error);
         const peers = detail.stats?.peers ?? 0;
         if (!detail.has_metadata) return { peers };
-        const files = await invoke('get_magnet_files', { id });
+        const preview = await invoke('get_magnet_files', { id, page: {} }, signal);
         if (request !== generation) return;
         phase = 'ready';
-        return {
-          peers, name: detail.name,
-          files: files.map((file) => ({ ...file, path: file.path.split('/') })),
-        };
+        return { peers, preview };
       } catch (error) {
         if (request !== generation) return;
         phase = 'retry';
         throw error;
       } finally {
-        polling = false;
+        polling = undefined;
       }
     },
     retry() {
       if (phase === 'retry') phase = 'fetching';
     },
+    reload() {
+      if (phase === 'ready') phase = 'retry';
+    },
     async confirm({ paused, selection }) {
       if (!['fetching', 'ready', 'retry'].includes(phase)) return false;
       if (selection && !selection.canAdd) return false;
-      return finish('confirm_file_selection', { files: selection?.payload() ?? [], paused });
+      return finish('confirm_file_selection', { ...selectionSubmission(selection), paused });
     },
     async cancel() {
       if (!['fetching', 'ready', 'retry'].includes(phase)) return false;

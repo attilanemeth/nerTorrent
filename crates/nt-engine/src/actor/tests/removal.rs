@@ -1,4 +1,7 @@
 use super::*;
+use crate::{RemovalSavePhase, SaveMatch};
+
+const SAVE_WATCHDOG: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
 #[test]
@@ -467,6 +470,166 @@ async fn keeping_files_for_an_unresolved_hybrid_magnet_preserves_its_shared_chec
 }
 
 #[tokio::test]
+async fn transfer_seconds_remains_available_with_a_full_command_budget_during_removal() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let mut actor = start_goals_actor(&state, None).await;
+    let CommandOutcome::Added { id: removed } =
+        add_paused(&mut actor, work.path(), torrent("removed", 1))
+            .await
+            .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let CommandOutcome::Added { id } = add_paused(&mut actor, work.path(), torrent("other", 2))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let index = actor.find(id).unwrap();
+    let entry = &mut actor.entries[index];
+    entry.totals.active_secs = 75;
+    entry.totals.seeding_secs = 60;
+    let (entered, release) = actor
+        .shared
+        .gate_save(SaveMatch::Removal(removed, RemovalSavePhase::Publish));
+    let (engine, task) = run_actor(actor);
+
+    let remove = engine.command(Command::Remove {
+        id: removed,
+        delete_files: false,
+    });
+    tokio::pin!(remove);
+    tokio::select! {
+        result = &mut remove => panic!("remove replied before publication: {result:?}"),
+        result = tokio::time::timeout(SAVE_WATCHDOG, entered) => result.unwrap().unwrap(),
+    }
+
+    let files =
+        Vec::with_capacity(crate::MAILBOX_PAYLOAD_BYTES / size_of::<(FileIndex, FilePriority)>());
+    let edit = engine.command(Command::SetFilePriorities { id, files });
+    tokio::pin!(edit);
+    tokio::select! {
+        biased;
+        result = &mut edit => panic!("edit replied before the held removal save: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(engine.mailbox_payload.available_permits(), 0);
+    assert_eq!(engine.tx.max_capacity() - engine.tx.capacity(), 1);
+    assert_eq!(
+        tokio::time::timeout(SAVE_WATCHDOG, engine.transfer_seconds([id]))
+            .await
+            .expect("transfer time during the held removal save"),
+        [(id, (15, 60))].into(),
+    );
+
+    release.send(Ok(())).unwrap();
+    let (removed, edited) =
+        tokio::time::timeout(SAVE_WATCHDOG, async { tokio::join!(remove, edit) })
+            .await
+            .unwrap();
+    assert!(removed.is_ok(), "{removed:?}");
+    assert!(edited.is_ok(), "{edited:?}");
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let mut actor = start_goals_actor(&state, None).await;
+    let (id, root) = add_seeding(&mut actor, work.path(), 68).await;
+    let [directory, name] = Layout::path(0);
+    let payload = root.join("payload").join(directory).join(name);
+    let contents = fs::read(&payload).unwrap();
+    let handle = actor
+        .running_handle(actor.find(id).unwrap())
+        .unwrap()
+        .clone();
+    let running = handle.stats().state;
+    actor.publish_command_effects();
+    let (entered, release) = actor
+        .shared
+        .gate_save(SaveMatch::Removal(id, RemovalSavePhase::Publish));
+    let (engine, task) = run_actor(actor);
+
+    let remove = engine.command(Command::Remove {
+        id,
+        delete_files: true,
+    });
+    tokio::pin!(remove);
+    tokio::select! {
+        result = &mut remove => panic!("remove replied before publication: {result:?}"),
+        result = tokio::time::timeout(SAVE_WATCHDOG, entered) => result.unwrap().unwrap(),
+    }
+    let read = async {
+        assert_eq!(
+            engine
+                .file_table(id, Default::default())
+                .await
+                .unwrap_err()
+                .code,
+            CommandErrorCode::Busy,
+        );
+        assert_eq!(
+            engine
+                .command(Command::GetTorrentDetail {
+                    id,
+                    include: nt_api::command::DetailParts {
+                        peers: true,
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap_err()
+                .code,
+            CommandErrorCode::Busy,
+        );
+        assert!(!engine.drain_alerts(usize::MAX).await.iter().any(|alert| {
+            matches!(alert, Alert::TorrentRemoved { id: removed } if *removed == id)
+        }));
+    };
+    tokio::time::timeout(SAVE_WATCHDOG, read)
+        .await
+        .expect("file table, detail command and alert drain while publication is held");
+    assert!(engine.snapshot().torrents.contains_key(&id));
+
+    release
+        .send(Err(io::Error::other("injected pre-rename error")))
+        .unwrap();
+    let error = tokio::time::timeout(SAVE_WATCHDOG, remove)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(error.message.contains("injected pre-rename error"));
+    assert_eq!(
+        engine.snapshot().torrents[&id].row.state,
+        nt_api::snapshot::TorrentState::Seeding
+    );
+    assert_eq!(handle.stats().state, running);
+    assert_eq!(fs::read(payload).unwrap(), contents);
+    let stored = load_state(&state).unwrap();
+    assert_eq!(stored.torrents[0].id, id);
+    assert!(!stored.torrents[0].paused);
+    assert!(stored.pending_deletes.is_empty());
+    assert_eq!(
+        tokio::time::timeout(SAVE_WATCHDOG, engine.file_table(id, Default::default()))
+            .await
+            .unwrap()
+            .unwrap()
+            .count,
+        Some(2),
+    );
+    tokio::time::timeout(SAVE_WATCHDOG, engine.shutdown())
+        .await
+        .unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn published_removal_waits_for_a_durable_list_save() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
@@ -517,6 +680,148 @@ async fn published_removal_waits_for_a_durable_list_save() {
 }
 
 #[tokio::test]
+async fn journal_clear_serves_queries_before_releasing_the_claim() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("downloads");
+    let payload = root.join("payload");
+    fs::create_dir(&root).unwrap();
+    fs::write(&payload, b"x").unwrap();
+    let mut actor = offline_actor(state.clone()).await;
+    let bytes = torrent("payload", 1);
+    let CommandOutcome::Added { id } = add_paused(&mut actor, &root, bytes.clone()).await.unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let CommandOutcome::Added { id: other } = add_paused(&mut actor, &root, torrent("other", 2))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let gate = gate_removals(&mut actor);
+    actor
+        .command(Command::Remove {
+            id,
+            delete_files: true,
+        })
+        .await
+        .unwrap();
+    let stored = load_state(&state).unwrap();
+    let metainfo = stored.pending_deletes[0].metadata_path(&state).unwrap();
+    let kept = fs::read(&metainfo).unwrap();
+    let outputs = Arc::clone(&actor.outputs);
+
+    let (entered, release) = actor
+        .shared
+        .gate_save(SaveMatch::Removal(id, RemovalSavePhase::ClearJournal));
+    let (queries, rx) = mpsc::channel(1);
+    actor.queries = rx;
+    gate.add_permits(1);
+    let done = next_removal_done(&mut actor).await;
+    let clearing = tokio::spawn(async move {
+        actor.on_removals_ready(done).await;
+        actor
+    });
+    tokio::time::timeout(SAVE_WATCHDOG, entered)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!payload.exists());
+    assert_eq!(fs::read(&metainfo).unwrap(), kept);
+    assert!(outputs.layout(id).is_some());
+    assert_eq!(load_state(&state).unwrap().pending_deletes[0].id, id);
+
+    let (reply, result) = oneshot::channel();
+    queries
+        .send(Query::FileTable(other, Default::default(), reply).into())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(SAVE_WATCHDOG, result)
+            .await
+            .expect("unrelated file table while the journal clear is held")
+            .unwrap()
+            .unwrap()
+            .count,
+        Some(1),
+    );
+    release.send(Ok(())).unwrap();
+    let mut actor = tokio::time::timeout(SAVE_WATCHDOG, clearing)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(load_state(&state).unwrap().pending_deletes.is_empty());
+    assert!(outputs.layout(id).is_none());
+    assert!(!metainfo.exists());
+    // No periodic persistence turn ran between the cleanup completion and this add.
+    assert!(matches!(
+        add_paused(&mut actor, &root, bytes).await,
+        Ok(CommandOutcome::Added { .. })
+    ));
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn completed_removal_keeps_its_claim_until_the_journal_clear_is_durable() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("downloads");
+    let payload = root.join("payload");
+    fs::create_dir(&root).unwrap();
+    fs::write(&payload, b"x").unwrap();
+    let mut actor = offline_actor(state.clone()).await;
+    let bytes = torrent("payload", 1);
+    let CommandOutcome::Added { id } = add_paused(&mut actor, &root, bytes.clone()).await.unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let gate = gate_removals(&mut actor);
+    actor
+        .command(Command::Remove {
+            id,
+            delete_files: true,
+        })
+        .await
+        .unwrap();
+    let stored = load_state(&state).unwrap();
+    assert_eq!(stored.pending_deletes.len(), 1);
+    assert_eq!(stored.pending_deletes[0].id, id);
+    let metainfo = stored.pending_deletes[0].metadata_path(&state).unwrap();
+    let kept = fs::read(&metainfo).unwrap();
+
+    actor.sync_state_dir = |_| Err(io::Error::other("injected directory sync failure"));
+    gate.add_permits(1);
+    let done = next_removal_done(&mut actor).await;
+    actor.on_removals_ready(done).await;
+    assert!(!payload.exists());
+    assert!(load_state(&state).unwrap().pending_deletes.is_empty());
+    assert!(actor.list_dirty);
+    assert_eq!(actor.completed_deletes.len(), 1);
+    assert!(actor.outputs.layout(id).is_some());
+    assert_eq!(fs::read(&metainfo).unwrap(), kept);
+    assert_eq!(
+        add_paused(&mut actor, &root, bytes.clone())
+            .await
+            .unwrap_err()
+            .code,
+        CommandErrorCode::Busy,
+    );
+
+    actor.sync_state_dir = sync_state_dir;
+    actor.on_tick().await;
+    assert!(!actor.list_dirty);
+    assert!(actor.completed_deletes.is_empty());
+    assert!(actor.outputs.layout(id).is_none());
+    assert!(!metainfo.exists());
+    assert!(matches!(
+        add_paused(&mut actor, &root, bytes).await,
+        Ok(CommandOutcome::Added { .. })
+    ));
+    actor.stop().await;
+}
+
+#[tokio::test]
 async fn pending_delete_is_not_committed_if_the_kept_metainfo_directory_disappears() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
@@ -547,7 +852,7 @@ async fn pending_delete_is_not_committed_if_the_kept_metainfo_directory_disappea
     fs::rename(&kept, &moved).unwrap();
     assert_eq!(
         actor
-            .try_persist_without(Some(id), Some(&plan))
+            .try_persist_list(ListSaveMode::Remove(id), Some(&plan))
             .await
             .unwrap_err()
             .kind(),

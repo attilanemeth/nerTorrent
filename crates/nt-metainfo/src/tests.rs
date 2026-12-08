@@ -738,6 +738,103 @@ fn tracker_and_web_seed_retention_caps() {
 }
 
 #[test]
+fn tracker_urls_in_announce_list_are_filtered_before_the_count_limit() {
+    use crate::metainfo::MAX_TRACKERS;
+
+    let prefix = "https://tracker.example/announce?passkey=";
+    let at_limit = format!("{prefix}{}", "x".repeat(4096 - prefix.len()));
+    let too_long = format!("{at_limit}x");
+    let short = "https://backup.example/announce";
+    let info = v1_multi("root", vec![v1_file(0, &["x"], false)], 0, PL);
+    let bytes = V::dict()
+        .with("info", info)
+        .with("announce", "https://fallback.example/announce")
+        .with(
+            "announce-list",
+            V::List(vec![
+                V::from(too_long.as_str()),
+                V::from(at_limit.as_str()),
+                V::List(vec![V::from(short); MAX_TRACKERS - 2]),
+                V::List(vec![
+                    V::from(too_long.as_str()),
+                    V::from(short),
+                    V::from("https://over-count.example/announce"),
+                ]),
+            ]),
+        )
+        .to_bytes();
+    let parsed = Metainfo::from_bytes(&bytes).unwrap();
+    assert_eq!(parsed.trackers.len(), 3);
+    assert_eq!(parsed.trackers[0][0].len(), at_limit.len());
+    assert_eq!(parsed.trackers[0], [at_limit]);
+    assert_eq!(parsed.trackers[1], vec![short; MAX_TRACKERS - 2]);
+    assert_eq!(parsed.trackers[2], [short]);
+}
+
+#[test]
+fn tracker_urls_with_oversized_lossy_decoding_use_announce_fallback() {
+    let fallback = "https://fallback.example/announce";
+    let mut invalid_utf8 = b"https://tracker.example/announce?passkey=".to_vec();
+    invalid_utf8.resize(4095, b'x');
+    invalid_utf8.push(0xff); // One raw byte becomes three UTF-8 bytes.
+    let bytes = V::dict()
+        .with(
+            "info",
+            v1_multi("root", vec![v1_file(0, &["x"], false)], 0, PL),
+        )
+        .with("announce", fallback)
+        .with(
+            "announce-list",
+            V::List(vec![V::List(vec![V::from(invalid_utf8.clone())])]),
+        )
+        .with("url-list", invalid_utf8.clone())
+        .to_bytes();
+    let parsed = Metainfo::from_bytes(&bytes).unwrap();
+    assert_eq!(parsed.trackers[0][0].len(), fallback.len());
+    assert_eq!(parsed.trackers, [[fallback]]);
+    assert_eq!(parsed.url_list, [String::from_utf8_lossy(&invalid_utf8)]);
+}
+
+#[test]
+fn tracker_urls_with_oversized_serialization_use_announce_fallback() {
+    let fallback = "https://fallback.example/announce";
+    let oversized = format!("https://tracker.example/{}", "é".repeat(1_000));
+    let bytes = V::dict()
+        .with(
+            "info",
+            v1_multi("root", vec![v1_file(0, &["x"], false)], 0, PL),
+        )
+        .with("announce", fallback)
+        .with(
+            "announce-list",
+            V::List(vec![V::List(vec![V::from(oversized.as_str())])]),
+        )
+        .to_bytes();
+    let parsed = Metainfo::from_bytes(&bytes).unwrap();
+    assert_eq!(parsed.trackers, [[fallback]]);
+}
+
+#[test]
+fn tracker_urls_in_announce_require_bounded_strict_utf8() {
+    let prefix = "https://tracker.example/announce?passkey=";
+    let at_limit = format!("{prefix}{}", "x".repeat(4096 - prefix.len()));
+    let too_long = format!("{at_limit}x");
+    let info = v1_multi("root", vec![v1_file(0, &["x"], false)], 0, PL);
+    let trackers = |announce: &[u8]| {
+        let bytes = V::dict()
+            .with("info", info.clone())
+            .with("announce", announce)
+            .to_bytes();
+        Metainfo::from_bytes(&bytes).unwrap().trackers
+    };
+    assert_eq!(trackers(at_limit.as_bytes()), [[at_limit.as_str()]]);
+    assert!(trackers(too_long.as_bytes()).is_empty());
+    assert!(trackers(b"https://tracker.example/announce?passkey=\xff").is_empty());
+    let oversized_serialized = format!("https://tracker.example/{}", "é".repeat(1_000));
+    assert!(trackers(oversized_serialized.as_bytes()).is_empty());
+}
+
+#[test]
 fn piece_count_and_length_limits() {
     for length in [MAX_PIECE_LENGTH - 1, MAX_PIECE_LENGTH, MAX_PIECE_LENGTH + 1] {
         let raw = v1_multi("root", vec![v1_file(1, &["x"], false)], 1, length).to_bytes();

@@ -39,6 +39,13 @@ test('loadWebSettings fills ctx.settings from get_session_settings', async () =>
   await w.loadWebSettings(async (cmd, args) => { calls.push([cmd, args]); return { download_dir: '/dl', seed_ratio_limited: true, seed_ratio_limit: 2, idle_seeding_limit_enabled: false }; }, ctx);
   assert.deepEqual(calls, [['get_session_settings', {}]]);
   assert.equal(ctx.settings.download_dir, '/dl');
+  assert.equal(ctx.settings.start_paused, false);
   assert.equal(ctx.settings.engine, null);
   assert.deepEqual(ctx.settings.seeding, { ratio_milli: 2000, seed_time_secs: null });
+});
+
+test('loadWebSettings uses the host Start paused default', async () => {
+  const ctx = {};
+  await w.loadWebSettings(async () => ({ start_paused: true }), ctx);
+  assert.equal(ctx.settings.start_paused, true);
 });

@@ -38,7 +38,7 @@ use crate::store::{
     sync_kept_metainfo, sync_state_dir, write_atomic, write_state_file,
 };
 use crate::{
-    EngineConfig, Msg, NetworkInterface, QueuedMsg, SavePathScope, Shared, TorrentSettings,
+    EngineConfig, Msg, NetworkInterface, Query, QueuedMsg, SavePathScope, Shared, TorrentSettings,
     TorrentSettingsSnapshot,
 };
 
@@ -418,6 +418,9 @@ enum PendingRemove {
     Preparing {
         task: TaskId,
         reply: oneshot::Sender<CommandResult>,
+    },
+    Publishing {
+        actor_held: bool,
     },
 }
 
@@ -977,6 +980,19 @@ struct RemovalDone {
     recovery: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ListSaveMode {
+    Ordered,
+    Remove(TorrentId),
+    RemovalJournal,
+}
+
+impl ListSaveMode {
+    fn serves_queries(self) -> bool {
+        !matches!(self, Self::Ordered)
+    }
+}
+
 #[derive(Debug)]
 enum ListSave {
     Durable,
@@ -1011,6 +1027,8 @@ struct SamplingCounters {
 }
 
 pub(crate) struct Actor {
+    queries: mpsc::Receiver<QueuedMsg<Query>>,
+    tick: tokio::time::Interval,
     moves_tx: mpsc::UnboundedSender<MoveDone>,
     moves_rx: mpsc::UnboundedReceiver<MoveDone>,
     removal_preparations: JoinSet<removal::Preparation>,
@@ -1050,9 +1068,10 @@ pub(crate) struct Actor {
     session_seeding_goals: Option<SeedingGoals>,
     /// False while a legacy checkpoint still needs the time-goal migration.
     seed_time_migrated: bool,
-    /// An observed setting changed or a save failed. Cleared by a successful save.
+    /// An observed setting changed after the last save image was taken, or a save failed.
     list_dirty: bool,
     list_save_failed: bool,
+    retry_removal_save: bool,
     network_outages_seen: u64,
     sampling: SamplingCounters,
 }
@@ -1066,17 +1085,29 @@ impl Actor {
             .ok_or_else(|| cmd_err(CommandErrorCode::InvalidState, "the torrent is not running"))
     }
 
-    pub(crate) async fn new(config: EngineConfig, shared: Arc<Shared>) -> io::Result<Self> {
+    pub(crate) async fn new(
+        config: EngineConfig,
+        shared: Arc<Shared>,
+        queries: mpsc::Receiver<QueuedMsg<Query>>,
+    ) -> io::Result<Self> {
         let session_config = config
             .settings
             .session_config(Some(config.state_dir.clone()));
-        Self::start(
+        let mut actor = Self::start(
             config.state_dir,
             session_config,
             config.settings.alert_capacity(),
             shared,
         )
-        .await
+        .await?;
+        actor.queries = queries;
+        Ok(actor)
+    }
+
+    fn sample_interval() -> tokio::time::Interval {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick
     }
 
     async fn start(
@@ -1107,6 +1138,8 @@ impl Actor {
         let (moves_tx, moves_rx) = mpsc::unbounded_channel();
         let (removals_tx, removals_rx) = mpsc::unbounded_channel();
         let mut actor = Self {
+            queries: mpsc::channel(1).1,
+            tick: Self::sample_interval(),
             moves_tx,
             moves_rx,
             removal_preparations: JoinSet::new(),
@@ -1139,6 +1172,7 @@ impl Actor {
             seed_time_migrated: true,
             list_dirty: false,
             list_save_failed: false,
+            retry_removal_save: false,
             network_outages_seen: 0,
             sampling: SamplingCounters::default(),
         };
@@ -1149,7 +1183,7 @@ impl Actor {
         // Write the marker only after the resume records have been migrated. Replaying a
         // partial migration is safe: the correction sets an absolute lower bound.
         if migrate_seed_time {
-            actor.persist().await;
+            actor.persist(ListSaveMode::Ordered).await;
         }
         for deletion in &actor.pending_deletes {
             actor.next_id = actor.next_id.max(deletion.id.0.saturating_add(1));
@@ -1447,8 +1481,7 @@ impl Actor {
 
     pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<QueuedMsg>) {
         self.history_started = tokio::time::Instant::now();
-        let mut tick = tokio::time::interval_at(self.history_started, Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.tick.reset_immediately();
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
@@ -1462,8 +1495,9 @@ impl Actor {
                 },
                 Some(d) = self.moves_rx.recv() => self.on_move_done(d).await,
                 Some(d) = self.removal_preparations.join_next_with_id() => self.on_removal_prepared(d).await,
-                Some(d) = self.removals_rx.recv() => self.on_removal_done(d),
-                _ = tick.tick() => self.on_tick().await,
+                Some(d) = self.removals_rx.recv() => self.on_removals_ready(d).await,
+                Some(query) = self.queries.recv() => self.handle_query(query).await,
+                _ = self.tick.tick() => self.on_tick().await,
             }
         }
     }
@@ -1471,9 +1505,16 @@ impl Actor {
     async fn on_tick(&mut self) {
         let second = self.history_started.elapsed().as_secs();
         self.sample_entries();
-        if self.list_dirty {
-            self.persist().await;
+        if self.list_dirty && !self.retry_removal_save {
+            self.persist(ListSaveMode::Ordered).await;
         }
+        self.publish_tick(second);
+        if self.list_dirty && self.retry_removal_save {
+            self.persist(ListSaveMode::RemovalJournal).await;
+        }
+    }
+
+    fn publish_tick(&mut self, second: u64) {
         self.publish();
         self.sample_rate_history(second);
     }
@@ -1510,33 +1551,54 @@ impl Actor {
                 self.publish_command_effects();
                 let _ = reply.send(result);
             }
-            Msg::Detail(id, include_files, reply) => {
-                let _ = reply.send(self.find(id).map(|i| self.entries[i].detail(include_files)));
-            }
-            Msg::DetailTables {
-                id,
-                include,
-                max_files,
-                reply,
-            } => {
-                let _ = reply.send(self.torrent_detail(id, include, max_files).await);
-            }
-            Msg::FileTable(id, request, reply) => {
-                if !reply.is_closed() {
-                    let _ = reply.send(self.file_table(id, request).await);
-                }
-            }
             Msg::EditFileSelection(id, edits, reply) => {
                 let result = self.edit_file_selection(id, edits).await;
                 self.publish_command_effects();
                 let _ = reply.send(result);
             }
-            Msg::SessionRateHistory(reply) => {
+            Msg::SaveTorrent(id, path, reply) => {
+                let _ = reply.send(self.save_torrent(id, path).await);
+            }
+            Msg::Shutdown(_) => {}
+        }
+    }
+    async fn handle_query(
+        &mut self,
+        QueuedMsg {
+            msg,
+            _payload_budget,
+        }: QueuedMsg<Query>,
+    ) {
+        match msg {
+            Query::Detail(id, include_files, reply) => {
+                let _ = reply.send(self.find(id).map(|i| self.entries[i].detail(include_files)));
+            }
+            Query::DetailTables {
+                id,
+                include,
+                max_files,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.torrent_detail(id, include, max_files).await);
+                }
+            }
+            Query::HeldMagnetMetainfo(id, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.held_magnet_metainfo(id));
+                }
+            }
+            Query::FileTable(id, request, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.file_table(id, request).await);
+                }
+            }
+            Query::SessionRateHistory(reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.rate_history.snapshot());
                 }
             }
-            Msg::SessionNetworkStatus(reply) => {
+            Query::SessionNetworkStatus(reply) => {
                 let session = &self.session;
                 let (peer_limit_global, peer_limit_per_torrent) = session.peer_connection_limits();
                 let _ = reply.send(crate::SessionNetworkStatus {
@@ -1549,7 +1611,7 @@ impl Actor {
                     port_forwarding_enabled: session.portmap_state().is_some(),
                 });
             }
-            Msg::TorrentSettings(ids, reply) => {
+            Query::TorrentSettings(ids, reply) => {
                 if !reply.is_closed() {
                     let (_, peer_limit_per_torrent) = self.session.peer_connection_limits();
                     let ids: HashSet<_> = ids.iter().copied().collect();
@@ -1576,7 +1638,7 @@ impl Actor {
                     });
                 }
             }
-            Msg::DesiredAvailable(id, reply) => {
+            Query::DesiredAvailable(id, reply) => {
                 if !reply.is_closed() {
                     let available = self
                         .find(id)
@@ -1585,13 +1647,13 @@ impl Actor {
                     let _ = reply.send(available);
                 }
             }
-            Msg::TransferSeconds(ids, reply) => {
+            Query::TransferSeconds(ids, reply) => {
                 if !reply.is_closed() {
                     let now = tokio::time::Instant::now().into_std();
                     let times = self
                         .entries
                         .iter()
-                        .filter(|e| ids.contains(&e.id))
+                        .filter(|e| ids.as_ref().is_none_or(|ids| ids.contains(&e.id)))
                         .map(|e| {
                             let time = e.handle.as_ref().map_or_else(
                                 || e.totals.transfer_seconds(),
@@ -1603,18 +1665,15 @@ impl Actor {
                     let _ = reply.send(times);
                 }
             }
-            Msg::MagnetUri(id, reply) => {
+            Query::MagnetUri(id, reply) => {
                 let _ = reply.send(self.find(id).and_then(|i| self.entries[i].magnet_uri()));
             }
-            Msg::SaveTorrent(id, path, reply) => {
-                let _ = reply.send(self.save_torrent(id, path).await);
-            }
-            Msg::PopAlert(reply) => {
+            Query::PopAlert(reply) => {
                 if !reply.is_closed() {
                     let _ = reply.send(self.alerts.pop());
                 }
             }
-            Msg::DrainAlerts(max, reply) => {
+            Query::DrainAlerts(max, reply) => {
                 if !reply.is_closed() {
                     let count = max.min(self.alerts.len());
                     let mut batch = Vec::with_capacity(count);
@@ -1622,7 +1681,6 @@ impl Actor {
                     let _ = reply.send(batch);
                 }
             }
-            Msg::Shutdown(_) => {}
         }
     }
 
@@ -1630,14 +1688,17 @@ impl Actor {
         self.entries.iter().position(|e| e.id == id)
     }
 
+    fn find_or_error(&self, id: TorrentId) -> Result<usize, CommandError> {
+        self.find(id)
+            .ok_or_else(|| cmd_err(CommandErrorCode::NotFound, format!("no torrent {}", id.0)))
+    }
+
     fn require(&self, id: TorrentId) -> Result<usize, CommandError> {
-        let i = self
-            .find(id)
-            .ok_or_else(|| cmd_err(CommandErrorCode::NotFound, format!("no torrent {}", id.0)))?;
+        let i = self.find_or_error(id)?;
         // The session actor can be holding for our publication decision.
         if matches!(
             self.entries[i].pending_remove,
-            Some(PendingRemove::Preparing { .. })
+            Some(PendingRemove::Preparing { .. } | PendingRemove::Publishing { .. })
         ) {
             return Err(cmd_err(
                 CommandErrorCode::Busy,
@@ -1838,8 +1899,7 @@ impl Actor {
                 self.publish_removal(i, None).await
             }
             Command::GetTorrentDetail { id, include } => {
-                let (detail, _) = self.torrent_detail(id, include, usize::MAX).await?;
-                Ok(CommandOutcome::TorrentDetail(detail))
+                crate::complete_torrent_detail(self.torrent_detail(id, include, usize::MAX).await?)
             }
             // Routed as a read-only actor message by `Engine::command`.
             Command::GetSessionRateHistory => Err(unsupported("reading session rate history")),
@@ -1992,10 +2052,23 @@ impl Actor {
     ) -> Result<nt_session::FileTable, CommandError> {
         use nt_session::FileTable;
 
-        let entry = &self.entries[self.require(id)?];
+        let entry = &self.entries[self.find_or_error(id)?];
         if let Some(handle) = &entry.handle
             && !entry.awaiting_file_selection()
         {
+            // Preparation can park the session actor before reporting back here.
+            if matches!(
+                entry.pending_remove,
+                Some(
+                    PendingRemove::Preparing { .. }
+                        | PendingRemove::Publishing { actor_held: true }
+                )
+            ) {
+                return Err(cmd_err(
+                    CommandErrorCode::Busy,
+                    "the torrent is being removed",
+                ));
+            }
             return handle.file_table(request).await.map_err(stopped_err);
         }
         if let Some(files) = &entry.offline_files {
@@ -2199,7 +2272,7 @@ impl Actor {
         })
         .await?;
         if let Err(error) = self.ensure_started(i).await {
-            self.persist().await;
+            self.persist(ListSaveMode::Ordered).await;
             return Err(error);
         }
         // A torrent started from a resume record that says "paused" starts paused in the
@@ -2208,7 +2281,7 @@ impl Actor {
             && let Err(error) = h.resume().await
         {
             self.entries[i].stop().await;
-            self.persist().await;
+            self.persist(ListSaveMode::Ordered).await;
             return Err(stopped_err(error));
         }
         let entry = &mut self.entries[i];
@@ -2335,6 +2408,14 @@ impl Actor {
             ));
         }
         Ok(i)
+    }
+
+    fn held_magnet_metainfo(&self, id: TorrentId) -> Result<Option<Arc<Metainfo>>, CommandError> {
+        let entry = &self.entries[self.require_pending_selection(id)?];
+        Ok(entry
+            .meta
+            .clone()
+            .or_else(|| entry.handle.as_ref()?.metainfo()))
     }
 
     async fn confirm_file_selection(
@@ -2493,9 +2574,15 @@ impl Actor {
             None => (None, None),
         };
         let delete_files = prepared.is_some();
+        self.entries[i].pending_remove = Some(PendingRemove::Publishing {
+            actor_held: held.is_some(),
+        });
         // Once published, recovery can see the removal. Keep the claim and let the next
         // durable save release cleanup if the directory sync failed.
-        let durability = match self.try_persist_without(Some(id), prepared.as_ref()).await {
+        let durability = match self
+            .try_persist_list(ListSaveMode::Remove(id), prepared.as_ref())
+            .await
+        {
             Ok(ListSave::Durable) => None,
             Ok(ListSave::Published(error)) => {
                 tracing::warn!("cannot sync the published torrent list: {error}");
@@ -2510,6 +2597,7 @@ impl Actor {
                 if let Some(held) = held {
                     held.restore().await;
                 }
+                self.entries[i].pending_remove = None;
                 return Err(cmd_err(
                     CommandErrorCode::Io,
                     format!("cannot save the torrent list: {error}"),
@@ -2617,29 +2705,52 @@ impl Actor {
         });
     }
 
-    fn on_removal_done(&mut self, done: RemovalDone) {
+    /// Clears completed journal records promptly, sharing one save across ready completions.
+    async fn on_removals_ready(&mut self, first: RemovalDone) {
+        // Bound each turn so a burst of completions cannot keep the actor in this branch.
+        const MAX_COMPLETIONS_PER_TURN: usize = 32;
+        let mut needs_save = self.on_removal_done(first);
+        for _ in 1..MAX_COMPLETIONS_PER_TURN {
+            let Ok(done) = self.removals_rx.try_recv() else {
+                break;
+            };
+            needs_save |= self.on_removal_done(done);
+        }
+        if needs_save {
+            self.persist(ListSaveMode::RemovalJournal).await;
+        }
+    }
+
+    /// Returns whether a successfully cleaned deletion still needs to be cleared durably.
+    fn on_removal_done(&mut self, done: RemovalDone) -> bool {
         self.removing.retain(|r| r.id != done.id);
         let pending = self
             .pending_deletes
             .iter()
             .position(|record| record.id == done.id);
-        match (pending, done.result) {
+        let needs_save = match (pending, done.result) {
             (Some(i), Ok(())) => {
                 self.completed_deletes
                     .push(self.pending_deletes.swap_remove(i));
                 self.list_dirty = true;
+                true
             }
-            (None, Ok(())) => self.outputs.release(done.id),
+            (None, Ok(())) => {
+                self.outputs.release(done.id);
+                false
+            }
             (pending, Err(error)) => {
                 if pending.is_none() {
                     self.outputs.release(done.id);
                 }
                 self.report_removal_error(done.id, &error);
+                false
             }
-        }
+        };
         if done.recovery {
             self.start_recovery();
         }
+        needs_save
     }
 
     fn report_removal_error(&mut self, id: TorrentId, error: &io::Error) {
@@ -2660,7 +2771,9 @@ impl Actor {
         let deadline = tokio::time::Instant::now() + limit;
         while !self.removing.is_empty() {
             match tokio::time::timeout_at(deadline, self.removals_rx.recv()).await {
-                Ok(Some(d)) => self.on_removal_done(d),
+                Ok(Some(d)) => {
+                    self.on_removal_done(d);
+                }
                 Ok(None) | Err(_) => break,
             }
         }
@@ -2912,7 +3025,7 @@ impl Actor {
             });
             if entry.interrupted_move_root.is_some() {
                 // Save even if no removal is waiting, or if its preparation fails.
-                self.persist().await;
+                self.persist(ListSaveMode::Ordered).await;
             }
         }
         if matches!(move_result, Err(M::Stopped)) {
@@ -3425,27 +3538,27 @@ impl Actor {
         .map_err(|e| io_err(&e))
     }
 
-    async fn persist(&mut self) {
-        if let Err(e) = self.try_persist().await {
+    async fn persist(&mut self, mode: ListSaveMode) {
+        if let Err(e) = self.try_persist(mode).await {
             tracing::warn!("cannot save the torrent list: {e}");
         }
     }
 
     /// Saves the torrent list. A failure leaves `list_dirty` set, and the tick saves again.
-    async fn try_persist(&mut self) -> io::Result<()> {
-        match self.try_persist_without(None, None).await? {
+    async fn try_persist(&mut self, mode: ListSaveMode) -> io::Result<()> {
+        match self.try_persist_list(mode, None).await? {
             ListSave::Durable => Ok(()),
             ListSave::Published(error) => Err(error),
         }
     }
 
-    async fn try_persist_without(
+    async fn try_persist_list(
         &mut self,
-        omitted: Option<TorrentId>,
+        mode: ListSaveMode,
         deletion: Option<&(StoredDelete, Arc<Metainfo>)>,
     ) -> io::Result<ListSave> {
         let mut state = self.stored_state();
-        if let Some(id) = omitted {
+        if let ListSaveMode::Remove(id) = mode {
             state.torrents.retain(|entry| entry.id != id);
         }
         if let Some((record, _)) = deletion {
@@ -3457,7 +3570,7 @@ impl Actor {
                 record.info_dictionary.then(|| Arc::clone(meta)),
             )
         });
-        self.save_list(state, deletion_metadata).await
+        self.save_list(state, deletion_metadata, mode).await
     }
 
     fn stored_state(&self) -> StoredState {
@@ -3482,13 +3595,16 @@ impl Actor {
     async fn save_proposed_list(&mut self, edit: impl FnOnce(&mut StoredState)) -> ListCommit {
         let mut state = self.stored_state();
         edit(&mut state);
-        let error = match self.save_list(state, None).await {
+        let error = match self.save_list(state, None, ListSaveMode::Ordered).await {
             Ok(ListSave::Durable) => return ListCommit::Durable,
             Ok(ListSave::Published(error)) => {
                 // Republish the previous list immediately. A failure before rename
                 // leaves the proposed list visible, so retry once before giving up.
-                if self.try_persist_without(None, None).await.is_err()
-                    && let Err(rollback) = self.try_persist_without(None, None).await
+                if self
+                    .try_persist_list(ListSaveMode::Ordered, None)
+                    .await
+                    .is_err()
+                    && let Err(rollback) = self.try_persist_list(ListSaveMode::Ordered, None).await
                 {
                     return ListCommit::Published(cmd_err(
                         CommandErrorCode::Io,
@@ -3528,6 +3644,7 @@ impl Actor {
         &mut self,
         state: StoredState,
         deletion_metadata: Option<(io::Result<PathBuf>, Option<Arc<Metainfo>>)>,
+        mode: ListSaveMode,
     ) -> io::Result<ListSave> {
         let dir = self.state_dir.clone();
         let completed = self.completed_deletes.clone();
@@ -3539,7 +3656,12 @@ impl Actor {
         let publish = publish_state;
         #[cfg(test)]
         let publish = self.publish_state;
-        let result = blocking(move || {
+        #[cfg(any(test, feature = "test-util"))]
+        let shared = Arc::clone(&self.shared);
+        // The image includes all observations up to this point. Sampling during the write
+        // can make the live state dirty again, including after a successful save.
+        self.list_dirty = false;
+        let write = blocking(move || {
             if let Some((path, backup)) = deletion_metadata {
                 let path = path?;
                 if let Some(meta) = backup {
@@ -3548,6 +3670,15 @@ impl Actor {
                     sync_kept_metainfo(&path)?;
                 }
             }
+            #[cfg(any(test, feature = "test-util"))]
+            shared.wait_before_list_save(
+                &state,
+                match mode {
+                    ListSaveMode::Remove(id) => Some(id),
+                    _ => None,
+                },
+                &completed,
+            )?;
             publish(&dir, &state)?;
             if let Err(error) = sync(&dir) {
                 return Ok(ListSave::Published(error));
@@ -3556,8 +3687,12 @@ impl Actor {
                 removal::discard_metadata(&dir, &record);
             }
             Ok(ListSave::Durable)
-        })
-        .await;
+        });
+        let result = if mode.serves_queries() {
+            self.wait_for_removal_save(write).await
+        } else {
+            write.await
+        };
         let durable = matches!(result, Ok(ListSave::Durable));
         if durable {
             for record in self.completed_deletes.drain(..) {
@@ -3576,8 +3711,29 @@ impl Actor {
             );
         }
         self.list_save_failed = !durable;
-        self.list_dirty = self.list_save_failed;
+        self.list_dirty |= !durable;
+        self.retry_removal_save = !durable && (mode.serves_queries() || self.retry_removal_save);
         result
+    }
+
+    async fn wait_for_removal_save(
+        &mut self,
+        write: impl Future<Output = io::Result<ListSave>>,
+    ) -> io::Result<ListSave> {
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                // Apply the write result before another query once it is ready.
+                biased;
+                result = &mut write => return result,
+                _ = self.tick.tick() => {
+                    let second = self.history_started.elapsed().as_secs();
+                    self.sample_entries();
+                    self.publish_tick(second);
+                }
+                Some(query) = self.queries.recv() => self.handle_query(query).await,
+            }
+        }
     }
 
     /// Records new observations and latches any list write they require.
@@ -3810,17 +3966,17 @@ impl Actor {
             self.entries[i].finish(&h);
         }
         if self.unsynced_removals.is_some() {
-            self.persist().await;
+            self.persist(ListSaveMode::Ordered).await;
             // A shutdown with no durable save leaves these records for startup recovery.
             self.unsynced_removals = None;
         }
         self.finish_removals(Duration::from_secs(30)).await;
-        self.persist().await;
+        self.persist(ListSaveMode::Ordered).await;
         self.session.shutdown().await;
     }
 }
 
-/// The detail of a torrent that has no running handle.
+/// The detail of a torrent without a running handle, or the file rows for a held magnet.
 fn offline_detail(
     entry: &Entry,
     include: nt_api::command::DetailParts,
@@ -3858,6 +4014,11 @@ fn offline_detail(
     let mut files_total = 0;
     if include.files {
         let single = m.is_single_file();
+        let max_files = if entry.awaiting_file_selection() {
+            held_detail_file_limit(m, max_files)
+        } else {
+            max_files
+        };
         let mut files = m.files.iter().enumerate().filter(|(_, f)| !f.pad);
         data.files = files
             .by_ref()
@@ -3891,6 +4052,35 @@ fn offline_detail(
         }
     }
     (data, files_total)
+}
+
+fn held_detail_file_limit(meta: &Metainfo, max_files: usize) -> usize {
+    // Keep the polling projection within the same row and JSON byte budgets as previews.
+    const MAX_ROWS: usize = 120;
+    const MAX_BYTES: usize = 256 * 1024;
+    const ROW_OVERHEAD: usize = 160;
+    const ARRAY_OVERHEAD: usize = 2;
+    let mut remaining = MAX_BYTES - ARRAY_OVERHEAD;
+    let root_cost = ROW_OVERHEAD + meta.name.len().saturating_mul(6);
+    meta.files
+        .iter()
+        .filter(|file| !file.pad)
+        .take(max_files.min(MAX_ROWS))
+        .take_while(|file| {
+            let mut cost = root_cost;
+            if !meta.is_single_file() {
+                for part in &file.path {
+                    // Bound JSON escaping and include the slash before each component.
+                    cost = cost.saturating_add(part.len().saturating_mul(6) + 1);
+                }
+            }
+            let Some(left) = remaining.checked_sub(cost) else {
+                return false;
+            };
+            remaining = left;
+            true
+        })
+        .count()
 }
 
 /// Converts the session's detail data to the API's types.

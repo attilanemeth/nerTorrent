@@ -24,6 +24,88 @@ pub struct TorrentArgs {
     pub id: TorrentId,
 }
 
+/// A request for a bounded, root-relative metainfo page.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewPageArgs {
+    /// Decimal raw metainfo index. Omit to start at the beginning.
+    pub cursor: Option<String>,
+    /// First page's verified hash. Required when a cursor is supplied.
+    pub info_hash: Option<String>,
+    /// Case-insensitive substring to match against the relative display path.
+    pub filter: Option<String>,
+}
+
+/// Request for a held magnet's file preview.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MagnetFilesArgs {
+    /// The held torrent.
+    pub id: TorrentId,
+    /// Opt in to the paged format. Omit for the legacy array.
+    pub page: Option<PreviewPageArgs>,
+}
+
+/// Compact selection with Skip as the default. Unlisted selectable files are skipped.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SkipDefaultSelection {
+    /// Verified hash from the paged preview.
+    pub info_hash: String,
+    /// Wanted files with their initial priorities.
+    pub exceptions: Vec<(FileIndex, FilePriority)>,
+}
+
+/// Ordered file and folder edits against a verified paged preview.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewSelectionRules {
+    /// Full hash from the paged preview.
+    pub info_hash: String,
+    /// Whether files are selected in the absence of an edit.
+    pub default_wanted: bool,
+    /// Later matching edits override earlier edits to the same property.
+    pub edits: Vec<PreviewSelectionEdit>,
+}
+
+/// Counts the current file selection for a held magnet.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MagnetSelectionSummaryArgs {
+    /// The held torrent.
+    pub id: TorrentId,
+    /// The file and folder choices to evaluate.
+    pub rules: PreviewSelectionRules,
+    /// Also count files in this folder, independently of pages and filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder: Option<PreviewFolder>,
+}
+
+/// A folder identified by one of its selectable files in metainfo.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewFolder {
+    /// Original metainfo index of a selectable file in the folder.
+    pub index: FileIndex,
+    /// Number of leading path components, zero for the torrent root.
+    pub folder_depth: usize,
+}
+
+/// One edit to a file or one of its parent folders.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewSelectionEdit {
+    /// Original metainfo index of a selectable file.
+    pub index: FileIndex,
+    /// Number of leading path components identifying the folder, zero for the torrent root.
+    /// Omit for a file edit.
+    pub folder_depth: Option<usize>,
+    /// Whether to download the target. Omit to keep its checked state.
+    pub wanted: Option<bool>,
+    /// A wanted priority to remember even while unchecked. Omit to retain the previous priority.
+    pub priority: Option<FilePriority>,
+}
+
 /// Arguments for an operation on an ordered selection of torrents.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -219,6 +301,11 @@ pub struct ConfirmFileSelectionArgs {
     pub id: TorrentId,
     /// Priorities by metainfo index. Unlisted files start at normal priority.
     pub files: Vec<(FileIndex, FilePriority)>,
+    /// Compact selection with a Skip default, exclusive with a nonempty files list.
+    pub skip_default: Option<SkipDefaultSelection>,
+    /// Ordered folder and file edits, exclusive with the other selection formats.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_rules: Option<PreviewSelectionRules>,
     /// Whether to start paused after confirming.
     pub paused: bool,
 }

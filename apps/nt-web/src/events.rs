@@ -9,6 +9,7 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame};
 use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::http::Extensions;
 use hyper::{HeaderMap, Response, StatusCode};
 use nt_api::diff::{self, Changes};
 use nt_api::snapshot::Snapshot;
@@ -33,8 +34,13 @@ const PING: Bytes = Bytes::from_static(b": ping\n\n");
 static STREAM_SLOTS: Semaphore = Semaphore::const_new(MAX_CLIENTS);
 
 impl Web {
-    pub(super) async fn events(&self, peer: IpAddr, headers: &HeaderMap) -> Reply {
-        let Some(auth) = self.authenticate(peer, headers).await else {
+    pub(super) async fn events(
+        &self,
+        peer: IpAddr,
+        headers: &HeaderMap,
+        extensions: &Extensions,
+    ) -> Reply {
+        let Some(auth) = self.authenticate_request(peer, headers, extensions).await else {
             return error(StatusCode::UNAUTHORIZED, "Authentication required.");
         };
         let Some(hub) = &self.hub else {

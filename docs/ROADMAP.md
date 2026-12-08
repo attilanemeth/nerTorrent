@@ -1,8 +1,32 @@
 # Roadmap
 
-Status: draft (2026-11-24), pending maintainer approval. Estimates assume 2–3 parallel implementation agents
-and depend on how fast each milestone is tested on the maintainer's machine. A milestone starts only after the
-previous one is approved.
+Status: M1–M4 done; 0.1.0 released 2026-12-01, 0.2.0 released 2026-12-04. The next release is **0.2.1**
+(see below). The M1–M4 sections are kept as the history of the original plan.
+
+## Next: 0.2.1 — bug fixes and performance
+
+0.2.1 contains bug fixes and performance work only. No new features until it ships; feature requests wait for
+the release after it. 0.2.1 is released when the work below is done, not on a date.
+
+**Bugs and robustness**
+
+- A healthy save drive can be treated as disconnected at quit, so torrents fully recheck on the next start.
+- Removing a torrent can block for seconds on a busy, slow disk, and removing a finished torrent with its data
+  is slower than in 0.1.0.
+- The global download limit may favour one torrent over another.
+- Remaining robustness items from the latest code review: size limits for update downloads, paging in the
+  torrent preview, bulk remote edits blocking other requests, oversized tracker URLs, and verified build tools
+  for the Linux AppImage.
+- Web UI: sorting and label filters on phones, the desktop app's defaults in its own web UI, and accessibility
+  labels and shortcuts.
+- Windows: removed-drive and network-share error handling, and flaky Windows tests.
+
+**Performance**
+
+- Compare throughput, CPU per GiB and memory against 0.2.0 on a simulated network after every
+  performance-sensitive change and before the release; no regression beyond noise.
+- Pick the next targets from the measurements (small-piece CPU, removal latency, idle memory on Linux), each with
+  a benchmark and before/after numbers.
 
 ## M1 — Foundations, measurement, engine core (CLI) · ~1–1.5 weeks
 

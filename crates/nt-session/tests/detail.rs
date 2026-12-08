@@ -396,6 +396,32 @@ async fn a_failing_tracker_shows_its_error() {
 }
 
 #[tokio::test]
+async fn repeated_tracker_details_exclude_oversized_imported_urls() {
+    let short = "https://tracker.example/announce";
+    let oversized = format!("{short}?{}", "x".repeat(4097 - short.len() - 1));
+    let bytes = make_torrent(&[("a.bin", vec![0])], &[vec![oversized, short.into()]]);
+    let save = tempfile::tempdir().unwrap();
+    let session = Session::new(cfg(false, false)).await.unwrap();
+    let h = session
+        .add_torrent(Metainfo::from_bytes(&bytes).unwrap(), save.path())
+        .unwrap();
+    let only_trackers = DetailInclude {
+        trackers: true,
+        ..DetailInclude::default()
+    };
+    for request in 1..=2 {
+        let detail = h.detail(only_trackers).await.unwrap();
+        assert_eq!(detail.trackers.len(), 1, "detail request {request}");
+        let tracker = &detail.trackers[0];
+        assert_eq!(
+            (tracker.url.as_str(), tracker.tier, tracker.state),
+            (short, 0, TrackerState::Disabled)
+        );
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn tracker_completed_downloads_come_from_a_scrape() {
     let files = files();
     let hash = Metainfo::from_bytes(&make_torrent(&files, &[]))

@@ -1614,8 +1614,23 @@ pub(crate) enum SaveBinding {
         expected: Option<SaveVolume>,
         create_missing: bool,
         record_binding: bool,
-        reason: String,
+        reason: SaveBindingFailure,
     },
+}
+
+impl SaveBinding {
+    pub(crate) fn volume(&self) -> Option<&SaveVolume> {
+        match self {
+            Self::Ready(volume) | Self::Unrecorded(volume) => Some(volume),
+            Self::Waiting { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum SaveBindingFailure {
+    Bind(fdlimit::DiskErr),
+    LegacyStat(fdlimit::DiskErr),
 }
 
 /// Prepares the bound layout and imports recorded link ownership on a blocking thread.
@@ -1672,42 +1687,101 @@ pub(crate) fn bind_add(
     } else {
         SaveDirectory::open_within(&path, allowed, true)
     };
-    let prepared = opened.and_then(|root| {
+    let opened = opened.and_then(|root| {
         let volume = resume::save_volume(&root, &path)?;
-        if expected.is_some_and(|expected| *expected != volume) {
-            return Ok(Err("a different volume is mounted at the save path".into()));
-        }
-        if reopening && expected.is_none() && at_path.is_none() {
-            return Ok(Err(
-                "no readable binding or payload evidence for the save path".into(),
-            ));
-        }
-        #[cfg(test)]
-        torrent::write_gate::pass(torrent::write_gate::Point::BoundRoot, wire_id);
-
-        // Inspect and reserve files through exactly the handle whose volume was checked.
-        let prepared = layout.output_path_keys_in(&root)?;
-        let keys = prepared.keys().cloned().collect();
-        let storage = shared.bound_storage(prepared, preallocation);
-        if let Some(legacy) = at_path.filter(|_| expected.is_none())
-            && !resume::legacy_payload_matches(legacy, storage.layout(), &stat_fn(&storage))
-        {
-            return Ok(Err(
-                "the checkpoint has no matching payload evidence on this volume".into(),
-            ));
-        }
-        let binding = if checkpoint_volume == Some(&volume) || shared.cfg.state_dir.is_none() {
-            SaveBinding::Ready(volume)
-        } else {
-            SaveBinding::Unrecorded(volume)
-        };
-        Ok(Ok((storage, binding, keys)))
+        Ok((root, volume))
     });
-    let outcome = match prepared {
-        Ok(outcome) => outcome,
-        Err(error) if reopening && save_root_unavailable(&error) => Err(error.to_string()),
-        Err(error) => return Err(AddTorrentError::Output(error)),
-    };
+    let outcome = match opened {
+        Err(error) if reopening && save_root_unavailable(&error) => Ok(Err(
+            SaveBindingFailure::Bind(fdlimit::DiskErr::root_error("bind save root", error)),
+        )),
+        Err(error) => Err(error),
+        Ok((root, volume)) => (|| {
+            if expected.is_some_and(|expected| *expected != volume) {
+                return Ok(Err(SaveBindingFailure::Bind(fdlimit::DiskErr::root_error(
+                    "bind save root",
+                    io::Error::other("a different volume is mounted at the save path"),
+                ))));
+            }
+            if reopening && expected.is_none() && at_path.is_none() {
+                return Ok(Err(SaveBindingFailure::Bind(fdlimit::DiskErr::root_error(
+                    "bind save root",
+                    io::Error::other("no readable binding or payload evidence for the save path"),
+                ))));
+            }
+            #[cfg(test)]
+            torrent::write_gate::pass(torrent::write_gate::Point::BoundRoot, wire_id);
+
+            // Inspect and reserve files through exactly the handle whose volume was checked.
+            let prepared = match layout.output_path_keys_in(&root) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let check = fdlimit::StorageCheck::new(&root, &path, allowed, &volume);
+                    let decision = fdlimit::DiskErr::payload(
+                        Some(&check),
+                        "prepare layout",
+                        None,
+                        &error,
+                        false,
+                    );
+                    if reopening && decision.unavailable() {
+                        return Ok(Err(SaveBindingFailure::Bind(decision)));
+                    }
+                    decision.log_decision(&meta.name);
+                    return Err(error);
+                }
+            };
+            let keys = prepared.keys().cloned().collect();
+            let storage = shared.bound_storage(prepared, preallocation);
+            if let Some(legacy) = at_path.filter(|_| expected.is_none()) {
+                #[cfg(test)]
+                torrent::write_gate::pass(torrent::write_gate::Point::LegacyPayload, wire_id);
+
+                let stat = stat_fn(&storage);
+                #[cfg(test)]
+                let stat = shared
+                    .cfg
+                    .test_legacy_stat
+                    .map_or(stat, |stat| Arc::new(stat));
+                match resume::legacy_payload_matches(legacy, storage.layout(), &stat) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Ok(Err(SaveBindingFailure::Bind(fdlimit::DiskErr::root_error(
+                            "bind save root",
+                            io::Error::other(resume::NO_LEGACY_PAYLOAD),
+                        ))));
+                    }
+                    Err(error) => {
+                        let check = fdlimit::StorageCheck::new(&root, &path, allowed, &volume);
+                        #[cfg(test)]
+                        check
+                            .fault
+                            .store(shared.cfg.test_legacy_root_error, Ordering::Relaxed);
+                        let relative = &storage.layout().files()[error.index].path;
+                        let mut decision = fdlimit::DiskErr::inspect_payload(
+                            &check,
+                            "stat",
+                            relative,
+                            &error.source,
+                        );
+                        decision.msg = error.to_string();
+                        if decision.unavailable() {
+                            return Ok(Err(SaveBindingFailure::LegacyStat(decision)));
+                        }
+                        decision.log_decision(&meta.name);
+                        return Err(error.into());
+                    }
+                }
+            }
+            let binding = if checkpoint_volume == Some(&volume) || shared.cfg.state_dir.is_none() {
+                SaveBinding::Ready(volume)
+            } else {
+                SaveBinding::Unrecorded(volume)
+            };
+            Ok(Ok((storage, binding, keys)))
+        })(),
+    }
+    .map_err(AddTorrentError::Output)?;
     let (storage, binding, keys) = match outcome {
         Ok((storage, binding, keys)) => {
             if wants_links(meta, symlinks) {
@@ -1775,7 +1849,8 @@ fn save_root_unavailable(error: &io::Error) -> bool {
     // O_NOFOLLOW can report ENOTDIR for a symlink. A path conflict is an output
     // error even though ENOTDIR on an already-open binding can indicate loss.
     error.kind() == io::ErrorKind::NotFound
-        || (error.kind() != io::ErrorKind::NotADirectory && fdlimit::storage_unavailable(error))
+        || (error.kind() != io::ErrorKind::NotADirectory
+            && fdlimit::storage_loss_candidate(error, false))
 }
 
 /// Storage for a torrent whose save root is missing: the layout over a scratch directory

@@ -27,6 +27,8 @@ impl ApiHost for Host {
                 live.download_dir
                     .unwrap_or_else(|| self.0.default_download_dir.clone()),
             ),
+            start_paused: Some(false),
+            preallocation: None,
             speed_limit_down: Some(live.speed_limit_down),
             speed_limit_down_enabled: Some(live.speed_limit_down_enabled),
             speed_limit_up: Some(live.speed_limit_up),

@@ -337,7 +337,9 @@ is allocated by the next preparation pass or, at the latest, reserved in full on
   Create wanted empty payloads and run `VerifyLengths` on the disk pool before seeding. Sync the descriptor
   that accepted the writes, retaining cached dirty handles through sync and syncing temporary handles
   before close. Flush reopens changed paths separately to validate identity and length and returns any
-  earlier writeback error. The incremental sync threshold defaults to 128 MiB per torrent (`--sync-mib`).
+  earlier writeback error. A full Recheck after a writeback error drains the old I/O, verifies
+  the save root, retries data sync, and makes a fresh storage instance over the same reservations
+  before hashing. The incremental sync threshold defaults to 128 MiB per torrent (`--sync-mib`).
   Bound storage probes the save-directory handle at bind time on macOS and Linux. On Windows,
   opening the save directory refreshes the `sysinfo` disk list once and caches the classification of
   the longest mount-point prefix of the canonical path. The probe recognizes HFS+, FAT and exFAT on
@@ -441,10 +443,14 @@ discard partial evidence and buffered ranges and drain outstanding callbacks.
   peers pay for the bytes they just read or wrote with grants of up to 64 KiB (see DECISIONS); TCP and uTP share the bucket; DHT has its own cap.
   Limited web seed lanes stream one GET per planned range and request up to 16 KiB of quota before
   each body read. Each received chunk is counted immediately. Any bytes in excess of the grant
-  are charged to the same buckets and must be repaid before another grant. Short reads refund
-  unused credit. Unlimited lanes skip the quota requests. A zero rate cancels the affected lanes
-  and admissions, returning their byte reservations and picker claims. The seed plans fresh ranges
-  on resume. The HTTP deadline excludes quota waits.
+  are charged to the same buckets. Overage beyond a torrent's share reduces its future weighted
+  grants while others are waiting, even if the chunk arrives after a refill or the web seed opens
+  a new range. A late chunk leaves the current waiters' usable credit available. Backlogged
+  torrents retain the usable part of their remaining shares across limit changes. They can also
+  use free credit as soon as another torrent releases its share. Short reads restore unused
+  reserved credit before repaying global overage debt. Unlimited lanes skip the quota requests.
+  A zero rate cancels the affected lanes and admissions, returning their byte reservations and
+  picker claims. The seed plans fresh ranges on resume. The HTTP deadline excludes quota waits.
   Requested torrent limits persist even when the bandwidth tree cannot admit another group.
   `Session::set_limits` and `TorrentHandle::set_limits` take `Option<u64>` bytes/s per direction.
 - **UDP:** one socket per address family via `quinn-udp` (GSO/GRO, batched I/O, graceful fallback); demux by first
@@ -677,12 +683,21 @@ visible ETA and lifetime-second changes. An idle tick retains the current `Arc<S
 Command effects on the publication are visible before the reply. Identical or failed
 commands advance the version only if the sampled publication changes.
 How to embed the engine in another UI, with a runnable example: [`ENGINE_API.md`](ENGINE_API.md).
+With the `nt-engine/test-util` feature, integration tests can hold a matching label save,
+removal publication or journal clear on its blocking worker and inspect the last publication
+and occupied command mailbox slots.
 
 The desktop app calls `ntops` for shared UI operations. Its typed arguments follow the
 desktop IPC field names, and its replies serialize to the existing UI data shapes. The
 desktop adapter owns native file paths, application settings and Tauri event delivery.
 Desktop pushes poll about once a second and carry the engine generation, as do pulls.
 The UI compares it before the snapshot version because each engine starts its own counter.
+For a magnet awaiting initial selection, `Engine::held_magnet_metainfo` checks the hold
+and shares the verified `Arc<Metainfo>`, or reports that metadata is pending. The app acquires
+preview admission before requesting the snapshot and projects pages on a blocking worker
+without a progress sample or storage binding. The same projector bounds local and uploaded
+previews before copying row paths. File indices stay in metainfo order across pages and the
+engine checks the hold again on confirmation.
 Desktop and SSE read snapshot and status from one publication via `Engine::snapshot_with_status()`.
 They process alerts independently of the version. SSE sends a keepalive every 15 seconds
 during snapshot silence.
@@ -746,8 +761,21 @@ during snapshot silence.
   Library claims cover normalized output paths and detect filesystem aliases for paused entries
   and pending moves.
   A magnet claims its paths after metadata verification and before the session binds
-  payload storage. Removal commits the list before scheduling cleanup and preserves
-  payloads when legacy entries share outputs. Loading and saving
+  payload storage. Removal replies after publishing the list and attempting the directory
+  sync. It preserves payloads when legacy entries share outputs. Destructive cleanup
+  waits for a durable list, and claims and kept metadata stay held until the cleanup
+  journal clear is durable. During removal publication, the journal clear and their
+  periodic retries, the engine actor serves a separate 64-slot query inbox and samples
+  snapshots and rate history. Heap-backed requests share the 16 MiB mailbox budget.
+  Bounded detail and held-magnet metainfo requests carry only fixed-size fields and
+  reply handles, so they also run while the mailbox payload budget is full.
+  When a transfer-time selection cannot fit, a fixed-size query samples the library
+  clocks and the caller filters the results.
+  Cached reads can see the old row during publication. File queries use offline data
+  when available and return `Busy` if they need an actor held for payload removal.
+  The actor applies each save result before taking mutations,
+  move and removal completions or shutdown. It starts only one list write at a time
+  and keeps any dirty state sampled after taking the save image. Loading and saving
   enforce the 64 MiB list limit and the 100,000-entry cap.
 - Each `Snapshot` has one version for the session counters and all torrent, peer and file rows.
   Versions strictly increase within an engine generation. A status-only publication advances
@@ -782,6 +810,10 @@ during snapshot silence.
   `Engine::detail_summary` provides metainfo facts and stats without building a file list.
   For desktop and web Files tabs, `ntops` uses `Engine::detail_tables` to build at most
   2,000 file rows before serialization and sends the total file count with the reply.
+  A magnet held for initial file selection applies the preview ceilings of 120 file rows and
+  256 KiB of estimated JSON before copying root-prefixed paths. If either ceiling would
+  truncate a requested file list, `GetTorrentDetail` returns `InvalidState` and directs the
+  caller to `Engine::held_magnet_metainfo` for paging.
 - A torrent actor builds its requested piece map from picker state in one sequential pass,
   with a sparse update for outstanding streaming requests. Its only output allocation is
   two bits per piece, capped by the 2,097,152-piece metainfo limit (512 KiB). JSON encodes
@@ -851,8 +883,9 @@ during snapshot silence.
   and the optional Unix-second timestamps `added_at` / `completed_at`. Each torrent actor
   accounts for downloading on the monotonic clock and seeding on the queue's capped clock.
   Both stop during verification, pauses and queue holds. `TorrentStats` carries the settled
-  durations. `Engine::transfer_seconds` samples the clocks for the requested IDs at a common
-  monotonic instant without publishing a snapshot. RPC `secondsSeeding` and time goals use
+  durations. `Engine::transfer_seconds` samples clocks at a common monotonic instant
+  and returns readings for the requested IDs without publishing a snapshot.
+  RPC `secondsSeeding` and time goals use
   the same lifetime total. For integration tests, the `test-util` feature exposes
   `Engine::start_with_test_clock` to drive the engine on a current-thread Tokio runtime.
   A clean shutdown checkpoints
@@ -1016,6 +1049,8 @@ during snapshot silence.
   still be cleaned up. A leaf already gone under a matching root
   is safe to retry and its surviving ancestors are synced. Cleanup failures emit
   `TorrentError` and retain the record, metadata and claim for the next start.
+  The engine saves the cleared journal after processing a bounded batch of cleanup completions.
+  If the save fails, it keeps the metadata and claims until a retry durably clears the journal.
   The list version stays readable and writes pending work under `pending_deletes_v2`.
   Legacy records without identity evidence are retained and alert without running deletion.
   A legacy record or a permanent mismatch can keep a conflicting add `Busy` until the
@@ -1132,8 +1167,11 @@ also answers priority requests queued behind the failed operation. Recovery retr
 initial selection and restores the last applied selection after a failed caller edit. A damaged
 checkpoint uses the binding from the torrent list, if present. A valid legacy checkpoint without a durable
 pin, including a Unix device-number record, needs at least one nonempty file matching the
-saved size and mtime, plus the files required for wholly owned verified pieces. An
-ambiguous location waits for evidence. To choose another location for an ambiguous
+saved size and mtime, plus the files required for wholly owned verified pieces. A payload stat
+error checks the bound root before classifying it as a storage outage. If the root is verified,
+adding the torrent reports the file error and preserves the checkpoint. Live root checks compare
+the current path's directory identity and, on Unix, the mount identity with the original handle.
+An ambiguous location waits for evidence. To choose another location for an ambiguous
 legacy torrent, remove the torrent while keeping its files and add it again.
 
 A storage move drains transfers before touching the files. A completed rename carries verification
@@ -1155,9 +1193,13 @@ Relocation preserves the timestamp of the torrent's first completion.
 After confirmed storage loss, atomically mark the last checkpoint for revalidation in the
 state directory. The marker is ordered with checkpoint writes and recovery waits for it to
 be recorded. It retains saved piece candidates, file observations, volume and settings.
-Recognized save-volume errors from checkpoint sync or file inspection enter recovery,
-including when the last checkpoint runs during shutdown. Resume-record write errors are
-handled as state-directory failures.
+On a candidate payload error, the disk worker checks the live bound directory against
+a fresh, non-creating open of the configured path and verifies the recorded volume.
+Only a failed binding check enters storage recovery. A checkpoint payload error on a
+verified root leaves the last good record intact and makes the torrent eligible for
+Recheck. This also applies during shutdown. Descriptor exhaustion stays transient,
+and parts-store and resume-record errors stay on their own error paths. Storage decisions
+are logged at WARN with the failing operation, available file context and OS error.
 Shutdown retries an unrecorded marker. If the retry fails, it atomically moves the
 checkpoint to its recovery name. Loading a recovery checkpoint retains the binding and
 requires revalidation. A newer published checkpoint takes precedence. If neither operation

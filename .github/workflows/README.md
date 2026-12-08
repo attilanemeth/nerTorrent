@@ -12,6 +12,14 @@ The stable DMG must contain `nerTorrent.app`, matching the cask.
 
 **Refresh the APT repository (`apt-refresh.yml`)** runs Mondays at 04:17 UTC and can be dispatched from `main`. It rebuilds the same site from published releases and renews the signed APT metadata, which is valid for 30 days.
 
+## Linux AppImage build tools
+
+The public release and private export gate use the same desktop build script. Its sibling `appimage-tools.lock` records the audited Tauri CLI and bundler versions and the SHA-256 of each original helper for amd64 and arm64. The script verifies the downloads into a per-build private cache, prefetches the locked Rust dependencies, and traces the packaging command in a fresh Linux network namespace. The lockfile uses tabs between columns. Each supported architecture requires one AppRun, linuxdeploy, AppImage output plugin and Type 2 runtime. An `UNREVIEWED` entry stops the build before downloads.
+
+For a pin update, review the CLI's published `Cargo.lock` and the selected bundler's cache and download paths. Review the upstream source revision for each helper and record its release tag, asset identity and any verified signature or provenance in lockfile comments. Prefer immutable release assets when available. Check the exact output plugin on both architectures and confirm that it forwards `LDAI_RUNTIME_FILE` to its bundled appimagetool as `--runtime-file`. Compute the pinned SHA-256 from the reviewed original bytes before any Tauri patching. Submit the pin change for review before running a release build.
+
+The build needs `util-linux` and `strace`, with user and network namespaces and child tracing enabled. After changing pins or updating Tauri, run the fixture below and the shared desktop build from cold tool caches on native Ubuntu 22.04 amd64 and arm64. The build performs the GLIBC, `.deb` and AppImage launch checks.
+
 ## GitHub Actions environments
 
 Create `release` and allow deployments from the `main` branch and tags matching `v*`. If you enable a required reviewer, approve scheduled refreshes in time to keep the APT metadata valid. Automatic refreshes need an environment without a manual approval gate. Add these environment secrets.
@@ -35,12 +43,13 @@ Allow `attilanemeth/nerTorrent` to write to the `ghcr.io/attilanemeth/ntd` conta
 From the source worktree root, run:
 
 ```sh
+bash release/public/.github/scripts/test-appimage-tools.sh
 bash release/public/.github/scripts/test-build-site.sh
 bash release/public/.github/docker/test-entrypoint.sh
 cargo test --locked -p nt-updater-sigcheck
 ```
 
-In the public checkout, use `.github/` in place of `release/public/.github/`. The APT check needs Linux APT tools and GnuPG. Set `NTD_BIN` to a built `ntd` binary to check the Docker fixture against the live `--print-default-config` output.
+In the public checkout, use `.github/` in place of `release/public/.github/`. The AppImage fixture needs Linux, `util-linux`, `strace` and Python 3. The APT check needs Linux APT tools and GnuPG. Set `NTD_BIN` to a built `ntd` binary to check the Docker fixture against the live `--print-default-config` output.
 
 To check a locally staged and signed release from the workspace root, set `VERSION` to the release version without the leading `v` and run:
 

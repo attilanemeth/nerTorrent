@@ -408,11 +408,9 @@ async fn fd_exhaustion_retries_the_completion_flush_at_active_cadence() {
     actor.flush_pending = Some(actor.completion_generation);
     actor.on_io(IoEvent::CompleteSynced {
         storage_generation: actor.storage_generation,
-        error: Some(DiskErr {
-            transient: true,
-            unavailable: false,
-            msg: "descriptor exhaustion".into(),
-        }),
+        error: Some(DiskErr::from(std::io::Error::from_raw_os_error(
+            if cfg!(unix) { 24 } else { 4 },
+        ))),
     });
     assert!(!actor.quiet_eligible());
     advance(SECOND).await;

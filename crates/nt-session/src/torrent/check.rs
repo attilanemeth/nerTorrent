@@ -4,7 +4,6 @@
 //! needs only digest confirmation on that pass.
 
 use std::collections::{HashMap, VecDeque};
-use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -18,7 +17,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use super::{Actor, IoEvent, PieceState, PieceVerdict, TorrentState, check_cap};
+use super::{
+    Actor, DiskErr, DiskPayload, IoEvent, PieceState, PieceVerdict, TorrentState, check_cap,
+};
 use crate::memory::{ByteCharge, Gauge, MemoryCounters};
 use crate::piece_buf::PartialBudget;
 
@@ -173,6 +174,7 @@ impl CheckRead {
         mut permit: RangePermit,
         memory: Option<Arc<MemoryCounters>>,
         io: mpsc::UnboundedSender<IoEvent>,
+        check: Option<(DiskPayload, bool)>,
     ) -> DiskJob {
         DiskJob::VerifyRead {
             storage,
@@ -183,6 +185,20 @@ impl CheckRead {
                 if let (Some(memory), Ok(data)) = (memory, &result) {
                     permit.spill = Some(memory.charge(Gauge::Spill, data.len()));
                 }
+                let result = result.map_err(|error| {
+                    let Some((payload, required)) = check else {
+                        return error.into();
+                    };
+                    let piece = PieceIndex(self.key.piece);
+                    payload.range_error(
+                        "check read",
+                        piece,
+                        self.key.offset,
+                        self.len(),
+                        &error,
+                        required,
+                    )
+                });
                 let _ = io.send(IoEvent::CheckRead {
                     result,
                     read: self,
@@ -745,11 +761,17 @@ impl Actor {
             },
         );
         let memory = (key.purpose == Purpose::Spill).then(|| Arc::clone(&self.shared.memory));
+        let required = key.purpose == Purpose::Spill
+            || self
+                .check_candidates
+                .as_ref()
+                .is_some_and(|have| have.get(key.piece));
         self.submit_disk(read.disk_job(
             Arc::clone(&self.ctx.storage),
             permit,
             memory,
             self.ctx.io.clone(),
+            Some((self.ctx.disk_payload(), required)),
         ));
     }
 
@@ -774,7 +796,7 @@ impl Actor {
         &mut self,
         read: CheckRead,
         permit: RangePermit,
-        result: io::Result<Bytes>,
+        result: Result<Bytes, DiskErr>,
     ) {
         let key = read.key;
         let Some(flight) = self
@@ -805,9 +827,10 @@ impl Actor {
                     flight.stage = Stage::Buffered(data, permit);
                 }
             }
-            Err(e) if crate::fdlimit::is_fd_exhaustion(&e) => {
+            Err(e) if e.transient => {
                 drop(permit);
                 self.reads.complete(key);
+                e.log_decision(self.name());
                 self.fd_backoff();
                 self.reads.retry.push(read);
             }
@@ -829,21 +852,16 @@ impl Actor {
                         ),
                     }
                 }
-                let unavailable = match &other {
-                    Err(e) if crate::fdlimit::storage_unavailable(e) => Some(e.to_string()),
-                    _ => None,
-                };
-                drop(other);
                 drop(permit);
                 self.reads.complete(key);
-                if let Some(error) = unavailable {
-                    // The save volume is gone: this is not "the piece is bad". Stop instead
-                    // of finishing the check with a partial have-set, which a checkpoint
-                    // would persist.
+                if let Err(error) = &other
+                    && self.apply_storage_decision(error)
+                {
+                    // A partial check of an unavailable volume must never be checkpointed.
                     self.reads.states.remove(&key);
-                    self.fail_storage_unavailable(&error);
                     return;
                 }
+                drop(other);
                 self.fail_check_read(key);
                 self.pump_reads();
             }

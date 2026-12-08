@@ -62,7 +62,7 @@ export const ready = selectTransport(globalThis).then((t) => {
 });
 ready.catch(() => {}); // main.js reports the failure; this keeps it from being "unhandled"
 
-export const invoke = (cmd, args) => transport.invoke(cmd, args);
+export const invoke = (cmd, args, signal) => transport.invoke(cmd, args, signal);
 export const listen = (name, fn) => transport.listen(name, fn);
 export const dialog = {
   open: (opts) => transport.dialog.open(opts),
@@ -70,9 +70,12 @@ export const dialog = {
 };
 /** Web only: upload one .torrent File. */
 export const uploadTorrent = (file, opts) => transport.uploadTorrent(file, opts);
-export const previewTorrent = (file, signal) => typeof file === 'string'
-  ? invoke('preview_torrent', { path: file })
-  : transport.previewTorrent(file, signal);
+export const previewTorrent = (file, page, signal) => typeof file === 'string'
+  ? invoke('preview_torrent', { path: file, page }, signal)
+  : transport.previewTorrent(file, page, signal);
+export const torrentSelectionSummary = (file, selection, signal) => typeof file === 'string'
+  ? invoke('torrent_selection_summary', { path: file, ...selection }, signal)
+  : transport.torrentSelectionSummary(file, selection, signal);
 
 export const ctx = {
   settings: null,

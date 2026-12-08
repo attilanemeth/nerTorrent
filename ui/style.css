@@ -361,6 +361,9 @@ input[type="checkbox"] { width: 14px; height: 14px; margin: 0; accent-color: var
 .add-files { display: flex; flex-direction: column; gap: 12px; }
 .add-file-tools { display: flex; align-items: center; gap: 8px; }
 .add-file-tools .field { flex: 1; min-width: 0; }
+.add-folder-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.add-folder-tools .field { flex: 1 1 12em; min-width: 0; }
+.add-folder-tools .add-priority { width: auto; }
 .add-text-button { border: 0; background: transparent; color: var(--accent); padding: 0 4px; min-height: 22px; border-radius: 4px; font-size: 12px; white-space: nowrap; }
 .add-text-button:hover:not(:disabled) { background: var(--hover); }
 .add-tree { border: 1px solid var(--rule); border-radius: 6px; overflow: hidden; }
@@ -519,8 +522,11 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
   .toolbar, .filterbar, .selbar, .statusbar { flex: none; }
   .main { flex: 1 1 auto; min-height: 0; }
 
-  /* Toolbar: Add, Pause, Resume ... More */
+  /* Toolbar: Add, Pause, Resume ... active label, More */
   .toolbar { height: 48px; padding: 0 8px; }
+  .toolbar .ibtn, .toolbar .sep { flex-shrink: 0; }
+  .label-filter-chip { min-width: 44px; padding-inline: 8px; background: var(--selection); }
+  .label-filter-chip .chip-text { min-width: 0; }
   .ibtn { width: 44px; height: 44px; }
   .ibtn.desk-only { display: none; }
   .ibtn.phone-only { display: inline-grid; }
@@ -627,8 +633,14 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
   .webprefs .prow { grid-template-columns: minmax(0, 1fr); gap: 4px; }
   .webprefs .prow .c { justify-content: flex-start; }
   .webprefs .prow .c .field[list] { width: 100%; }
-  .menu { min-width: 224px; max-height: calc(100vh - 8px); max-height: calc(100dvh - 8px); overflow-y: auto; }
+  .menu {
+    min-width: min(224px, calc(100vw - 8px)); max-width: calc(100vw - 8px);
+    max-height: calc(100vh - 8px); max-height: calc(100dvh - 8px); overflow-y: auto;
+  }
   .menu button { height: 44px; }
-  .menu button .lbl { font-size: inherit; font-weight: inherit; color: inherit; }
+  .menu button .lbl {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-size: inherit; font-weight: inherit; color: inherit;
+  }
   .toast { max-width: calc(100vw - 32px); }
 }

@@ -84,6 +84,7 @@ static UI: &[Asset] = &[
     ui_asset!("login.html", HTML),
     ui_asset!("style.css", "text/css; charset=utf-8"),
     ui_asset!("add-file-tree.js", JS),
+    ui_asset!("preview-pagination.js", JS),
     ui_asset!("add-magnet.js", JS),
     ui_asset!("api.js", JS),
     ui_asset!("detail-pieces.js", JS),

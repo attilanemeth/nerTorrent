@@ -215,13 +215,20 @@ Transmission RPC paths. Both services share credentials, the host whitelist and 
 per-IP failed-login throttle. `[web] enabled = false` disables web dispatch, and
 `[rpc] enabled = false` disables Transmission RPC independently.
 
-The shared HTTP listener allows at most 64 concurrent connections and up to 16 per
-non-loopback IP (IPv6 clients are grouped by /64; loopback is exempt, so a same-host
-reverse proxy is limited only by the global cap). The per-IP cap is sized for a browser
-(up to ~6 connections plus the event stream) or Sonarr/Radarr behind one Docker bridge IP;
-a reverse proxy on another host funnels all its clients through one IP, so many
-simultaneous users behind it can hit the cap and get dropped connections. Request headers time out after 10 seconds. A response write that
-cannot make progress for 15 seconds closes the connection.
+The shared HTTP listener allows 64 concurrent connections, up to 56 of them from
+non-loopback clients. Loopback clients, including a same-host reverse proxy, can use any
+free slot. Other clients share up to 16 connections per IPv4 address or IPv6 /64. This
+leaves room for browser requests alongside the event stream and for Sonarr/Radarr
+sharing a Docker bridge IP. Clients behind a reverse proxy on another host share its
+connection limits. Connections that exceed a limit are closed immediately.
+
+Non-loopback connections share 24 pre-login slots, with up to 8 per IPv4 address or
+IPv6 /64. A connection releases its pre-login slot when a request passes the web or RPC
+authentication checks. This includes page and asset requests with a valid session cookie (Basic credentials
+count only on protected API and RPC requests) and requests accepted by the host guard when authentication is disabled. A connection still
+in the pre-login pool after 30 seconds or 32 requests has up to 10 seconds to finish its
+current response before closing. Request headers time out after 10 seconds. A response
+write that cannot make progress for 15 seconds closes the connection.
 
 ### Native API and embedded web UI
 
@@ -418,6 +425,8 @@ The arrays are empty until metadata is available. `bytesCompleted`
 counts verified bytes and any received blocks within each file's byte range. Torrents
 restored while paused report data recorded in the matching resume checkpoint. Skipped
 files report unwanted with normal priority.
+During removal, the daemon omits an individual torrent from a file query if its actor
+is held for payload deletion. Other selected torrents still return their file rows.
 
 The daemon samples file rows only for these four fields and copies paths only for `files`.
 Requests beyond 16,384 file rows across the selected torrents or the 32 MiB file
@@ -499,7 +508,15 @@ an elapsed-time condition for these seeds.
   4,096 UTF-8 bytes each. UDP requires an explicit nonzero port.
   [Transmission 4.0.6 tracker RPC](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L1018-L1093)
 - `queuePosition`: phase 2.
-- Several ids are processed in order and the first error ends the request.
+- The daemon selects up to 100,000 distinct torrents once before applying edits. It
+  processes explicit IDs in request order and stops at the first error. Earlier edits
+  remain applied. Torrents added after selection are outside the batch. If a selected
+  torrent is removed before its turn, an edit that requires it returns the per-torrent
+  error.
+- A concurrent `torrent-get` requesting only snapshot fields such as `id`, `name`, and
+  `labels` can see edits already published while a later edit is saving. ID resolution
+  also remains available. Requests that need live engine details can wait for the
+  current edit and get a turn between torrents.
 
 ### Lifecycle
 

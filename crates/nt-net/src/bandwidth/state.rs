@@ -92,6 +92,14 @@ pub(super) struct Node {
     pub(super) weight: u16,
     pub(super) lanes: [Lane; 2],
     pub(super) group: Option<Group>,
+    pub(super) download_share: DownloadShare,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DownloadShare {
+    pub(super) generation: u64,
+    pub(super) remaining: u64,
+    pub(super) rounding_credit: i64,
 }
 
 impl Node {
@@ -105,6 +113,7 @@ impl Node {
                 ..Lane::default()
             }),
             group: None,
+            download_share: DownloadShare::default(),
         }
     }
 
@@ -188,8 +197,11 @@ impl Lane {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Receipt {
+    pub(super) issued_at: u128,
     pub(super) remaining: u32,
     pub(super) revision: u64,
+    pub(super) share_generation: u64,
+    pub(super) share_bytes: u32,
 }
 
 #[derive(Debug)]
@@ -254,23 +266,38 @@ impl Bucket {
         }
     }
 
-    pub(super) fn available(&mut self, wanted: u32, now: u128) -> u32 {
-        self.refresh(now);
-        u64::from(wanted).min(self.tokens) as u32
+    pub(super) fn rate(&self) -> u64 {
+        self.rate
     }
 
-    pub(super) fn refund(&mut self, bytes: u32, now: u128) {
+    pub(super) fn tokens(&self) -> u64 {
+        self.tokens
+    }
+
+    pub(super) fn balance(&mut self, now: u128) -> u64 {
+        self.refresh(now);
+        self.tokens
+    }
+
+    pub(super) fn available(&mut self, wanted: u32, now: u128) -> u32 {
+        u64::from(wanted).min(self.balance(now)) as u32
+    }
+
+    /// Restore reserved credit before using the rest to repay debt.
+    pub(super) fn refund(&mut self, bytes: u32, reserved: u64, now: u128) -> u64 {
         self.refresh(now);
         let bytes = u64::from(bytes);
-        let paid = self.debt.min(bytes);
+        let restored = reserved.min(bytes).min(self.capacity() - self.tokens);
+        let paid = self.debt.min(bytes - restored);
         self.debt -= paid;
         self.tokens += bytes - paid;
         self.clamp();
+        restored
     }
 
-    pub(super) fn charge_extra(&mut self, bytes: u64, now: u128) {
+    pub(super) fn charge_extra(&mut self, bytes: u64, allowance: u64, now: u128) {
         self.refresh(now);
-        let paid = self.tokens.min(bytes);
+        let paid = self.tokens.min(bytes).min(allowance);
         self.tokens -= paid;
         self.debt = self.debt.saturating_add(bytes - paid);
     }

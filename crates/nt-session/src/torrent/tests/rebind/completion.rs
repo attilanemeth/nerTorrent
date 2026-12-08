@@ -13,9 +13,53 @@ const FD_EXHAUSTED: i32 = 24; // EMFILE
 #[cfg(windows)]
 const FD_EXHAUSTED: i32 = 4; // ERROR_TOO_MANY_OPEN_FILES
 
+#[cfg(unix)]
+#[tokio::test]
+async fn recheck_recovers_after_repeated_payload_directory_write_errors() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    actor.set_state(TorrentState::Downloading);
+    actor.set_queued(false);
+    assert!(actor.ckpt.dir.is_none());
+
+    let obstruction = root.path().join("pay");
+    fs::write(&obstruction, b"not a directory").unwrap();
+    let block = Bytes::copy_from_slice(&data[0][..PIECE]);
+    for attempt in 1..=MAX_DISK_ERRORS {
+        assert_eq!(actor.state, TorrentState::Downloading);
+        actor.pieces.insert(0, PieceState::Writing);
+        let permit = session.shared.store.reserve(block.len()).await;
+        actor.write_piece(0, vec![block.clone()], permit);
+        let event = io.recv().await.unwrap();
+        assert!(
+            matches!(&event, IoEvent::PieceWritten { piece: 0, result: Err(error) }
+                if error.kind == io::ErrorKind::NotADirectory && error.checked_root()
+                    && !error.transient && !error.unavailable()),
+            "expected a directory error on a verified save root, got {event:?}"
+        );
+        actor.on_io(event);
+        assert_eq!(actor.disk_errors, attempt);
+    }
+    assert_eq!(actor.state, TorrentState::Error);
+    assert!(actor.storage_lost.is_none());
+
+    fs::remove_file(obstruction).unwrap();
+    actor.recheck();
+    assert_eq!(actor.state, TorrentState::Checking);
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert!(actor.error.is_none());
+    assert!(!actor.file_error);
+    assert!(actor.picker.we_have().none());
+}
+
 struct CompletionFaults {
     inner: Arc<dyn Storage>,
     code: i32,
+    flush_failed: AtomicBool,
 }
 
 impl Storage for CompletionFaults {
@@ -32,7 +76,11 @@ impl Storage for CompletionFaults {
     }
 
     fn flush(&self) -> io::Result<()> {
-        Err(io::Error::from_raw_os_error(self.code))
+        if self.flush_failed.swap(true, Ordering::Relaxed) {
+            self.inner.flush()
+        } else {
+            Err(io::Error::from_raw_os_error(self.code))
+        }
     }
 
     fn verify_file_lengths(&self) -> io::Result<()> {
@@ -72,11 +120,86 @@ impl Storage for HeldFlush {
     }
 }
 
+struct HeldReadFailure {
+    inner: Arc<dyn Storage>,
+    release: Mutex<Option<blocking_channel::Receiver<()>>>,
+}
+
+impl Storage for HeldReadFailure {
+    fn layout(&self) -> &StorageLayout {
+        self.inner.layout()
+    }
+
+    fn read(&self, piece: PieceIndex, offset: u32, len: u32) -> io::Result<Bytes> {
+        let release = self.release.lock().unwrap().take();
+        if let Some(release) = release {
+            release.recv().unwrap();
+            return Err(io::Error::from_raw_os_error(super::checkpoint::BAD_HANDLE));
+        }
+        self.inner.read(piece, offset, len)
+    }
+
+    fn write(&self, piece: PieceIndex, offset: u32, blocks: &[Bytes]) -> io::Result<()> {
+        self.inner.write(piece, offset, blocks)
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[tokio::test]
+async fn recheck_waiting_on_a_range_read_continues_after_a_file_error() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    let (release, wait) = blocking_channel::channel();
+    let ctx = Arc::get_mut(&mut actor.ctx).unwrap();
+    ctx.storage = Arc::new(HeldReadFailure {
+        inner: Arc::clone(&ctx.storage),
+        release: Mutex::new(Some(wait)),
+    });
+    set_have_all(&mut actor);
+    actor.set_state(TorrentState::Seeding);
+
+    let read = queue_piece_read(&mut actor, 0).await;
+    assert_eq!(actor.range_reads, 1);
+    actor.recheck();
+    actor.restart_check();
+    assert!(actor.recheck_drain);
+    release.send(()).unwrap();
+    let event = io.recv().await.unwrap();
+    assert!(matches!(
+        &event,
+        IoEvent::RangeReadDone { error: Some(error), .. }
+            if error.checked_root() && !error.unavailable() && !error.transient
+    ));
+    actor.on_io(event);
+    assert!(matches!(
+        read.await.unwrap(),
+        Err(crate::StreamError::Io(_))
+    ));
+    assert_eq!(actor.range_reads, 0);
+    assert!(actor.recheck_drain);
+    assert_eq!(actor.state, TorrentState::Checking);
+
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+    assert_eq!(actor.state, TorrentState::Seeding);
+    assert_eq!(actor.pieces_rechecked, 4);
+    assert!(actor.error.is_none());
+}
+
 pub(super) fn inject_completion_fault(actor: &mut Actor, code: i32) {
+    if code == DEVICE_LOST {
+        fail_root_check(actor);
+    }
     let ctx = Arc::get_mut(&mut actor.ctx).unwrap();
     ctx.storage = Arc::new(CompletionFaults {
         inner: Arc::clone(&ctx.storage),
         code,
+        flush_failed: AtomicBool::new(false),
     });
 }
 
@@ -183,6 +306,7 @@ async fn unavailable_full_allocation_preserves_the_filename_and_recovers() {
     .unwrap();
     let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
     actor.prepare_check();
+    fail_root_check(&actor);
     assert!(!actor.prepare_files());
     let reply = io.recv().await.unwrap();
     assert!(matches!(
@@ -228,12 +352,14 @@ async fn assert_stale_flush_is_ignored(code: Option<i32>) {
     actor.submit_complete_flush();
     let stale = io.recv().await.unwrap();
     assert!(matches!(stale, IoEvent::CompleteSynced { .. }));
+    let old_generation = actor.storage_generation;
     replace_binding(&mut actor, &new);
     set_have_all(&mut actor);
     actor.set_state(TorrentState::Seeding);
     actor.submit_complete_flush();
 
     actor.on_io(stale);
+    actor.on_peer(0, PeerEvent::StorageLost(old_generation, 0));
     assert_eq!(actor.state, TorrentState::Seeding);
     assert!(!actor.durable);
     assert!(!actor.flush_retry);
@@ -276,7 +402,7 @@ async fn a_late_flush_failure_does_not_replace_the_current_storage_loss() {
         IoEvent::CompleteSynced { error: Some(_), .. }
     ));
 
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     let loss = actor.error.clone();
     let schedule = actor.probe_schedule();
     actor.on_io(reply);
@@ -478,6 +604,7 @@ async fn assert_initial_skip_survives_storage_loss(coalesce_edit: bool) {
         None,
     );
     actor.stage_initial_priorities(priorities);
+    fail_root_check(&actor);
     actor
         .select
         .selection
@@ -544,6 +671,7 @@ async fn selection_merge_sync_loss_recovers_with_the_last_applied_selection() {
     actor.set_state(TorrentState::Finished);
     let selection = actor.select.selection.as_ref().unwrap();
     assert_eq!(selection.diverted(), 1);
+    fail_root_check(&actor);
     selection.fail_next_merge_sync(io::Error::from_raw_os_error(DEVICE_LOST));
 
     let error = select_file(&mut actor, &mut io, Priority::Normal)
@@ -620,4 +748,146 @@ async fn stale_file_jobs_leave_the_new_binding_jobs_pending() {
     assert!(!actor.flush_retry);
     assert!(actor.error.is_none());
     assert!(actor.storage_lost.is_none());
+}
+
+#[tokio::test]
+async fn recheck_retries_an_initial_skip_after_a_file_stat_error() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let skipped = root.path().join("pay/b");
+    fs::remove_file(&skipped).unwrap();
+    let session = Session::new(SessionConfig {
+        preallocation: Preallocation::Full,
+        ..session_config()
+    })
+    .await
+    .unwrap();
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    actor.stage_initial_priorities(Some(vec![Priority::Normal, Priority::Skip]));
+    actor
+        .select
+        .selection
+        .as_ref()
+        .unwrap()
+        .fail_next_selection_stat(io::Error::from_raw_os_error(super::checkpoint::BAD_HANDLE));
+    actor.pump_select();
+    actor.on_io(io.recv().await.unwrap());
+    assert_eq!(actor.state, TorrentState::Error);
+    assert!(actor.file_error && actor.storage_lost.is_none());
+
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+
+    assert_eq!(actor.state, TorrentState::Finished);
+    assert_eq!(actor.file_prio, [Priority::Normal, Priority::Skip]);
+    assert!(!skipped.exists());
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_retries_after_descriptor_exhaustion_without_losing_edits() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    fs::remove_file(root.path().join("pay/b")).unwrap();
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    actor.set_state(TorrentState::Downloading);
+    actor.stage_initial_priorities(Some(vec![Priority::Normal, Priority::Skip]));
+    let check = Arc::clone(actor.ctx.storage_check.as_ref().unwrap());
+    check.fault.store(FD_EXHAUSTED, Ordering::Relaxed);
+    actor
+        .select
+        .selection
+        .as_ref()
+        .unwrap()
+        .fail_next_selection_stat(io::Error::from_raw_os_error(super::checkpoint::BAD_HANDLE));
+    let (first, mut first_result) = oneshot::channel();
+    actor.on_select(Change::One(0, Priority::High), first);
+    let (second, mut second_result) = oneshot::channel();
+    actor.on_select(Change::One(0, Priority::Low), second);
+    let event = io.recv().await.unwrap();
+    assert!(matches!(
+        &event,
+        IoEvent::SelectionApplied { result: Err(error), .. }
+            if error.checked_root() && error.transient && !error.unavailable()
+    ));
+    actor.on_io(event);
+
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert_eq!(actor.file_prio, [Priority::Normal, Priority::Normal]);
+    assert!(actor.storage_lost.is_none());
+    assert_eq!(
+        first_result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    );
+    assert_eq!(
+        second_result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    );
+    let deadline = actor.fd_backoff_until.unwrap();
+    actor.pump_select();
+    actor.retry_pending(now());
+    assert!(!actor.select.busy);
+    check.fault.store(0, Ordering::Relaxed);
+    advance(deadline - now()).await;
+    actor.retry_pending(now());
+    assert!(actor.select.busy);
+
+    actor.on_io(io.recv().await.unwrap());
+    first_result.await.unwrap().unwrap();
+    assert_eq!(actor.file_prio, [Priority::High, Priority::Skip]);
+    assert_eq!(
+        second_result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    );
+    actor.on_io(io.recv().await.unwrap());
+    second_result.await.unwrap().unwrap();
+    assert_eq!(actor.file_prio, [Priority::Low, Priority::Skip]);
+    assert!(!actor.selecting());
+    assert!(actor.error.is_none());
+}
+
+#[tokio::test]
+async fn recheck_repairs_the_storage_selection_after_a_partially_applied_edit() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let skipped = root.path().join("pay/a");
+    fs::remove_file(&skipped).unwrap();
+    let session = Session::new(SessionConfig {
+        preallocation: Preallocation::Full,
+        ..session_config()
+    })
+    .await
+    .unwrap();
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    actor.set_state(TorrentState::Downloading);
+    let (reply, result) = oneshot::channel();
+    actor.on_select(Change::One(0, Priority::Skip), reply);
+    actor.on_io(io.recv().await.unwrap());
+    result.await.unwrap().unwrap();
+
+    let selection = actor.select.selection.as_ref().unwrap();
+    assert_eq!(selection.diverted(), 1);
+    selection.fail_next_selection_stat(io::Error::from_raw_os_error(super::checkpoint::BAD_HANDLE));
+    let (reply, result) = oneshot::channel();
+    actor.on_select(Change::All(vec![Priority::Normal, Priority::Skip]), reply);
+    actor.on_io(io.recv().await.unwrap());
+    assert!(matches!(
+        result.await.unwrap(),
+        Err(crate::FilePriorityError::Storage(_))
+    ));
+    assert_eq!(actor.state, TorrentState::Error);
+    assert!(actor.file_error && actor.storage_lost.is_none());
+    assert_eq!(actor.file_prio, [Priority::Skip, Priority::Normal]);
+    assert_eq!(actor.select.selection.as_ref().unwrap().diverted(), 0);
+
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+
+    assert_eq!(actor.state, TorrentState::Finished);
+    assert_eq!(actor.file_prio, [Priority::Skip, Priority::Normal]);
+    assert_eq!(actor.select.selection.as_ref().unwrap().diverted(), 1);
+    assert!(!skipped.exists());
 }

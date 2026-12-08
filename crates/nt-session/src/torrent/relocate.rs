@@ -945,6 +945,14 @@ impl Actor {
             old_ctx.io.clone(),
         );
         if let Some(c) = Arc::get_mut(&mut ctx) {
+            c.storage_check = self.save_volume.as_ref().map(|volume| {
+                Arc::new(super::StorageCheck::new(
+                    storage.save_directory(),
+                    &dir,
+                    self.allowed_save_root.as_deref(),
+                    volume,
+                ))
+            });
             c.downloaded.store(
                 old_ctx.downloaded.load(Ordering::Relaxed),
                 Ordering::Relaxed,

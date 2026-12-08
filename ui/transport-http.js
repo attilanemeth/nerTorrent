@@ -182,11 +182,11 @@ export async function createHttpTransport(deps = {}) {
     info,
     get connection() { return state; },
 
-    async invoke(cmd, args) {
+    async invoke(cmd, args, signal) {
       const reply = await request(`${API}/cmd/${encodeURIComponent(cmd)}`, {
         method: 'POST',
         headers: JSON_HEADERS,
-        body: JSON.stringify(args ?? {}),
+        body: JSON.stringify(args ?? {}), signal,
       });
       const text = await reply.text();
       return text.trim() === '' ? null : JSON.parse(text);
@@ -209,24 +209,37 @@ export async function createHttpTransport(deps = {}) {
       };
     },
 
-    async previewTorrent(file, signal) {
-      const reply = await request(`${API}/torrents/preview`, {
+    async previewTorrent(file, page, signal) {
+      const query = new URLSearchParams({ paged: '1' });
+      if (page.cursor != null) query.set('cursor', page.cursor);
+      if (page.infoHash != null) query.set('info_hash', page.infoHash);
+      if (page.filter) query.set('filter', page.filter);
+      const reply = await request(`${API}/torrents/preview?${query}`, {
         method: 'POST', headers: TORRENT_HEADERS, body: file, signal,
       });
       return reply.json();
     },
 
+    async torrentSelectionSummary(file, selection, signal) {
+      const reply = await request(`${API}/torrents/preview/selection`, {
+        method: 'POST', headers: JSON_HEADERS,
+        body: JSON.stringify({ metainfo: await base64Torrent(file), ...selection }), signal,
+      });
+      return reply.json();
+    },
+
     /** Uploads one .torrent (a File or Blob) to be added. Resolves to `{id}`. */
-    async uploadTorrent(file, { savePath, paused = false, labels, filePriorities } = {}) {
-      if (filePriorities?.length) {
+    async uploadTorrent(file, { savePath, paused, labels, filePriorities, previewInfoHash, skipDefault, selectionRules } = {}) {
+      if (filePriorities?.length || previewInfoHash != null || skipDefault || selectionRules) {
         const reply = await request(`${API}/torrents`, {
           method: 'POST',
           headers: JSON_HEADERS,
-          body: JSON.stringify({ metainfo: await base64Torrent(file), savePath, paused, labels, filePriorities }),
+          body: JSON.stringify({ metainfo: await base64Torrent(file), savePath, paused, labels, filePriorities, previewInfoHash, skipDefault, selectionRules }),
         });
         return reply.json();
       }
-      const query = new URLSearchParams({ save_path: savePath, paused: String(!!paused) });
+      const query = new URLSearchParams({ save_path: savePath });
+      if (paused !== undefined) query.set('paused', String(!!paused));
       if (labels?.length) query.set('labels', labels.join(','));
       const reply = await request(`${API}/torrents?${query}`, {
         method: 'POST',

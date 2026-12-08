@@ -65,6 +65,14 @@ export function allLabels(rows) {
   return [...seen.values()].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
+/** Label options, the current spelling, and counts from the same snapshot. */
+export function filterBarState(rows, filter) {
+  const labels = allLabels(rows);
+  const key = fold(filter.label);
+  const label = key ? labels.find((l) => fold(l) === key) ?? '' : '';
+  return { labels, label, counts: stateCounts(rows, { ...filter, label }) };
+}
+
 /** Union of the rows' labels in order of first appearance, without case-insensitive duplicates. */
 export function labelUnion(rows) {
   const seen = new Set();

@@ -1,4 +1,158 @@
 use super::*;
+use crate::actor::tests::removal::torrent;
+use crate::{RemovalSavePhase, SaveMatch};
+
+async fn held_metainfo_request(
+    actor: &mut Actor,
+    id: TorrentId,
+) -> Result<Option<Arc<Metainfo>>, CommandError> {
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle_query(Query::HeldMagnetMetainfo(id, reply).into())
+        .await;
+    result.await.unwrap()
+}
+
+async fn large_held_magnet(work: &Path) -> (Actor, TorrentId, Metainfo) {
+    let state = work.join("state");
+    let root = work.join("download");
+    let built = data::build(
+        &work.join("source"),
+        "selection",
+        &Layout {
+            sizes: vec![1; 121],
+        },
+        16 * 1024,
+        8,
+    )
+    .unwrap();
+    let meta = Metainfo::from_bytes(&built.torrent).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &meta);
+    let id = add(&mut actor, magnet_add(&meta, &root, true)).await;
+    wait_for_metadata(&actor, id).await;
+    actor.publish_command_effects();
+    (actor, id, meta)
+}
+
+#[tokio::test]
+async fn direct_detail_requires_paging_for_a_large_held_magnet() {
+    let work = tempfile::tempdir().unwrap();
+    let (mut actor, id, _) = large_held_magnet(work.path()).await;
+    let include = nt_api::command::DetailParts {
+        files: true,
+        ..Default::default()
+    };
+
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle_query(
+            Query::DetailTables {
+                id,
+                include,
+                max_files: usize::MAX,
+                reply,
+            }
+            .into(),
+        )
+        .await;
+    let (detail, count) = result.await.unwrap().unwrap();
+    assert_eq!((detail.files.len(), count), (120, 121));
+    let response = actor
+        .command(Command::GetTorrentDetail { id, include })
+        .await;
+    match response {
+        Ok(CommandOutcome::TorrentDetail(detail)) => {
+            panic!(
+                "direct detail silently returned {} file rows",
+                detail.files.len()
+            );
+        }
+        Err(error) => {
+            assert_eq!(error.code, CommandErrorCode::InvalidState);
+            assert!(error.message.contains("held_magnet_metainfo"));
+        }
+        Ok(other) => panic!("unexpected direct detail response: {other:?}"),
+    }
+
+    assert!(matches!(
+        actor
+            .command(Command::GetTorrentDetail { id, include: Default::default() })
+            .await,
+        Ok(CommandOutcome::TorrentDetail(detail)) if detail.files.is_empty()
+    ));
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn held_magnet_preview_queries_run_during_removal_publication() {
+    const WATCHDOG: Duration = Duration::from_secs(5);
+
+    let work = tempfile::tempdir().unwrap();
+    let (mut actor, id, meta) = large_held_magnet(work.path()).await;
+    let CommandOutcome::Added { id: removed } =
+        add_paused(&mut actor, &torrent("removed", 1), work.path())
+            .await
+            .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let (entered, release) = actor
+        .shared
+        .gate_save(SaveMatch::Removal(removed, RemovalSavePhase::Publish));
+    let (engine, task) = run_actor(actor);
+
+    let remove = engine.command(Command::Remove {
+        id: removed,
+        delete_files: false,
+    });
+    tokio::pin!(remove);
+    tokio::select! {
+        result = &mut remove => panic!("remove replied before publication: {result:?}"),
+        result = tokio::time::timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+    }
+
+    let shared = tokio::time::timeout(WATCHDOG, engine.held_magnet_metainfo(id))
+        .await
+        .expect("held metainfo remains readable during the save")
+        .unwrap()
+        .unwrap();
+    assert_eq!(shared.info_hash, meta.info_hash);
+    assert_eq!(shared.files.len(), 121);
+
+    let include = nt_api::command::DetailParts {
+        files: true,
+        ..Default::default()
+    };
+    let (detail, count) = tokio::time::timeout(WATCHDOG, engine.detail_tables(id, include, 2))
+        .await
+        .expect("bounded detail remains readable during the save")
+        .unwrap();
+    assert_eq!((detail.files.len(), count), (2, 121));
+    assert_eq!(detail.files[1].index, FileIndex(1));
+
+    let error = tokio::time::timeout(
+        WATCHDOG,
+        engine.command(Command::GetTorrentDetail { id, include }),
+    )
+    .await
+    .expect("full detail remains readable during the save")
+    .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::InvalidState);
+    assert!(error.message.contains("held_magnet_metainfo"));
+    assert!(!work.path().join("download").exists());
+
+    release.send(Ok(())).unwrap();
+    assert_eq!(
+        tokio::time::timeout(WATCHDOG, remove)
+            .await
+            .unwrap()
+            .unwrap(),
+        CommandOutcome::Accepted
+    );
+    engine.shutdown().await;
+    task.await.unwrap();
+}
 
 #[tokio::test]
 async fn held_magnet_survives_restart_and_creates_only_selected_files_after_confirmation() {
@@ -43,6 +197,16 @@ async fn held_magnet_survives_restart_and_creates_only_selected_files_after_conf
         actor.running_handle(0).unwrap().stats().state,
         nt_session::TorrentState::FetchingMetadata
     );
+    assert!(
+        held_metainfo_request(&mut actor, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let unknown = held_metainfo_request(&mut actor, TorrentId(u64::MAX))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code, CommandErrorCode::NotFound);
     let error = actor
         .command(Command::ConfirmFileSelection {
             id,
@@ -84,18 +248,31 @@ async fn held_magnet_survives_restart_and_creates_only_selected_files_after_conf
     assert!(row.awaiting_file_selection);
     assert_eq!(row.pieces_total, 0);
     assert!(actor.entries[0].detail(false).has_metadata);
-    let (detail, count) = actor
-        .torrent_detail(
+    let first = held_metainfo_request(&mut actor, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let continued = held_metainfo_request(&mut actor, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &continued));
+    assert!(Arc::ptr_eq(&first, &handle.metainfo().unwrap()));
+    assert_eq!(first.info_hash, meta.info_hash);
+    assert!(!root.exists());
+    let CommandOutcome::TorrentDetail(detail) = actor
+        .command(Command::GetTorrentDetail {
             id,
-            nt_api::command::DetailParts {
+            include: nt_api::command::DetailParts {
                 files: true,
                 ..Default::default()
             },
-            usize::MAX,
-        )
+        })
         .await
-        .unwrap();
-    assert_eq!(count, 3);
+        .unwrap()
+    else {
+        panic!("expected torrent detail");
+    };
     assert_eq!(detail.files.len(), 3);
     assert!(
         detail
@@ -141,6 +318,9 @@ async fn held_magnet_survives_restart_and_creates_only_selected_files_after_conf
         .unwrap();
     assert_disk_worker(worker);
     actor.publish_command_effects();
+    let resolved = held_metainfo_request(&mut actor, id).await.unwrap_err();
+    assert_eq!(resolved.code, CommandErrorCode::InvalidState);
+    assert!(resolved.message.contains("file selection"));
     assert!(
         !actor.shared.snapshot().torrents[&id]
             .row
@@ -259,6 +439,8 @@ async fn held_magnet_can_be_cancelled_without_deleting_existing_payload() {
         .await
         .unwrap();
     settle_removals(&mut actor).await;
+    let removed = held_metainfo_request(&mut actor, id).await.unwrap_err();
+    assert_eq!(removed.code, CommandErrorCode::NotFound);
     assert!(load_state(&state).unwrap().torrents.is_empty());
     assert!(file(&root, 0).exists());
     actor.stop().await;

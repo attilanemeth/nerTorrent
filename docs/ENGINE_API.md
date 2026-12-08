@@ -90,6 +90,8 @@ after the download directory, or use `--interface <name or IP>`, to restrict tor
 //! Each run needs exclusive access to `./embed-state`, a directory separate from the
 //! desktop app's torrent list. The engine resolves that relative path at startup.
 //! This file is quoted in `docs/ENGINE_API.md`; keep the two in sync.
+//! Integration tests can hold a library save with `Engine::gate_label_save` or
+//! `Engine::gate_removal_save` with the `nt-engine/test-util` feature.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -203,6 +205,29 @@ async fn run(
             .await?;
     }
 
+    // A chooser using AddMagnet with select_files_before_download can read verified
+    // metainfo without sampling progress or binding storage.
+    // This read can proceed while another torrent's removal is being saved.
+    if engine
+        .snapshot()
+        .torrents
+        .get(&id)
+        .is_some_and(|torrent| torrent.row.awaiting_file_selection)
+        && let Some(meta) = engine.held_magnet_metainfo(id).await?
+    {
+        println!("Previewing {}", meta.name);
+        // Keep the original indices when passing choices to ConfirmFileSelection.
+        for (index, file) in meta
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.pad)
+            .take(120)
+        {
+            println!("File {index}: {} bytes", file.length);
+        }
+    }
+
     let settings = engine.torrent_settings(&[id]).await?;
     if let Some(torrent) = settings.torrents.get(&id) {
         println!("Torrent {} rate caps: {:?}", id.0, torrent.limits);
@@ -210,8 +235,16 @@ async fn run(
 
     // A file selection UI can use the same indices for add-time overrides and later edits.
     // Read the file count without allocating paths or progress rows.
-    if let Some(count) = engine.file_table(id, Default::default()).await?.count {
-        println!("{count} metainfo files");
+    match engine.file_table(id, Default::default()).await {
+        Ok(table) => {
+            if let Some(count) = table.count {
+                println!("{count} metainfo files");
+            }
+        }
+        Err(error) if error.code == CommandErrorCode::Busy => {
+            eprintln!("File count is temporarily unavailable");
+        }
+        Err(error) => return Err(error.into()),
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -263,6 +296,8 @@ async fn run(
         };
         let r = &t.row;
         // Request detail when needed. A magnet may need time to install its picker.
+        // GetTorrentDetail with files requested returns InvalidState if a held
+        // magnet's file preview exceeds its limits. Page the metainfo as shown above.
         if !showed_piece_map
             && r.pieces_total > 0
             && let (detail, _) = engine
@@ -419,6 +454,11 @@ engine.shutdown().await;                // stop torrents cleanly, write resume d
   `StartError::Io` and the desktop app retries once with `listen_port: 0` (a random port).
 - The `test-util` feature provides `Engine::start_with_test_clock` for integration tests.
   It returns the engine and its current-thread Tokio runtime handle for virtual-time tests.
+  `Engine::gate_label_save` lets a test hold or fail one library save that matches a
+  torrent ID and its proposed labels. `Engine::gate_removal_save` matches a torrent ID
+  and either the removal publication or the journal clear. Both hold the blocking worker
+  before publication. Dropping the release sender lets the save proceed. Use
+  `Engine::queued_commands` while a save is held to verify that a command reached the engine.
 - `state_dir` holds the engine's torrent list. Every torrent added there comes back on the next
   start, and paused ones stay paused. The desktop app uses `nt_engine::default_state_dir()`.
   Use your own directory if your UI should have its own list. The engine resolves the
@@ -648,6 +688,8 @@ cost to request names, and enable `completed_bytes` to sample verified pieces an
 blocks held by the actor. A stopped torrent uses the matching resume checkpoint. The
 request supplies a row limit, byte budget, and per-row and per-path-byte costs. When the
 table exceeds the budget, the reply includes the total count and an empty row vector.
+During removal, stopped torrents' file tables stay readable until the torrent leaves the
+library. A table that needs a torrent actor held for payload removal can return `Busy`.
 
 ### Choose files from a magnet
 
@@ -656,8 +698,13 @@ Set `select_files_before_download: true` on `Command::AddMagnet` and leave
 records `paused: true`. While `TorrentRow::awaiting_file_selection` is true, the engine
 keeps the magnet in the library across restarts without opening, checking, allocating or
 requesting payload. The detail summary reports `has_metadata` and connected peer counts.
-Once ready, request the complete file table with
-`Command::GetTorrentDetail { id, include: DetailParts { files: true, ..Default::default() } }`.
+Use `Engine::held_magnet_metainfo(id)` for a preview. It returns `Ok(None)` while verified
+metadata is pending and `Ok(Some(Arc<Metainfo>))` once available. The engine checks that the
+hold is active and shares its immutable publication without sampling progress or opening
+storage. Project bounded pages on the caller's worker using original indices and omitting
+padding. Unknown IDs return `NotFound`, resolved holds return `InvalidState`, and an ongoing
+removal of the requested torrent can return `Busy`. A previously returned snapshot can
+outlive the hold, so the confirmation command still checks its state.
 
 Send `Command::ConfirmFileSelection { id, files, paused }` to release the hold. The engine
 claims any known output paths and durably saves the selection before acknowledging success.
@@ -748,11 +795,20 @@ failed. If the destination list was published and both attempts to republish the
 list fail before rename, the engine returns `Io`, keeps the files at the published
 destination, and retries saving the list.
 
-`Remove` replies after publishing the updated torrent list (and after any in-progress move).
+`Remove` replies after publishing the updated torrent list and attempting the directory sync.
+It also waits for any in-progress move. The filesystem commit can take several seconds on a
+busy disk. During the save, getters and alert drains continue, and snapshots keep sampling.
+These reads include bounded detail tables and held-magnet metainfo for other torrents.
+The actor applies the save result before processing queued mutations or shutdown. If a
+transfer-time selection cannot fit in the mailbox byte budget, the query requests a library-wide
+sample and the caller filters the result by ID. Both paths sample the clocks at one instant.
+
 For a payload deletion, the engine keeps the output claim and prepares the removal in the
-background. Commands for other torrents continue, and commands requiring the torrent being
-removed return `Busy` during preparation. Shutdown cancels unpublished removals, leaving
-their torrents in the saved list.
+background. Commands for other torrents continue during preparation. Detailed reads can return
+`Busy` during removal. File tables that need the actor can return `Busy` while it prepares or
+is held for deletion. Cached reads can still show that torrent until publication.
+Shutdown cancels removals still in preparation
+and lets a publication in progress settle before releasing the state-directory lock.
 A failure before publication returns `Io` and leaves the torrent in the library. Once the
 list is published, the torrent disappears from the next snapshot. If the directory sync
 fails, the command is accepted and background cleanup waits for a durable save. If another
@@ -763,7 +819,9 @@ magnet whose verified metadata is unavailable. A pending recovery reservation ca
 library for a retry. The same list save records pending payload deletions, which the engine
 retries in the background on the next start. Empty directories are pruned when their recorded
 identities match. This covers storage-created directories and directories containing listed
-files of a complete multi-file seed. A cleanup failure
+files of a complete multi-file seed. After cleanup, getters also continue during the
+journal-clear save. The engine releases the output claim and kept metadata after that
+clear is durable. A cleanup failure
 arrives as `Alert::TorrentError` for the removed ID. Adding the same torrent or claiming
 overlapping output can return `CommandErrorCode::Busy` until cleanup completes, including
 after a cleanup error.
@@ -871,9 +929,13 @@ is serialized as a decimal string. Keep the keys in memory for that run, as show
 - `engine.command(Command::GetTorrentDetail { id, include }).await` →
   `CommandOutcome::TorrentDetail(nt_api::snapshot::TorrentDetail)`: select the live peer,
   tracker, file, piece map, and rate history parts with `DetailParts`. The detail also
-  includes the torrent's limits and seeding goals. For a bounded view, use
+  includes the torrent's limits and seeding goals. When the requested list for a magnet
+  held for initial file selection exceeds the preview limits, the command returns
+  `InvalidState`. Use `held_magnet_metainfo` to page the complete list. For a bounded view, use
   `engine.detail_tables(id, include, max_files).await`. It returns the same detail type
   with at most `max_files` rows in metainfo order, along with the total number of listable files.
+  A magnet held for initial file selection further caps those rows at 120 and 256 KiB of
+  estimated JSON. Bounded detail requests can run during a removal save.
   Poll only the data needed by the visible tab.
 - Set `pieces: true` for `PieceMap { piece_count, packed }`. Piece `i` uses
   `(packed[i / 4] >> (2 * (i % 4))) & 3`. Codes are 0 missing, 1 verified, 2 downloading,

@@ -128,3 +128,47 @@ fn bounds_uri_length_and_retained_trackers() {
         Err(MutableMagnetError::Uri(MagnetError::TooLong))
     );
 }
+
+#[test]
+fn oversized_tracker_does_not_consume_the_count_limit() {
+    use nt_core::MAX_TRACKER_URL_BYTES;
+
+    let prefix = "https://tracker.example/";
+    let path = "x".repeat(MAX_TRACKER_URL_BYTES - prefix.len() - 1);
+    let uri = format!("magnet:?xs=urn:btpk:{KEY}&tr={prefix}{path}%78");
+    let limits = MagnetLimits {
+        max_trackers: 1,
+        ..MagnetLimits::default()
+    };
+    let short = "https://backup.example/announce";
+    let over_limit = format!("{uri}%78&tr={short}");
+    assert_eq!(
+        MutableMagnet::parse_with_limits(&over_limit, limits)
+            .unwrap()
+            .trackers,
+        [short]
+    );
+    let at_limit = format!("{uri}&tr={short}");
+    assert_eq!(
+        MutableMagnet::parse_with_limits(&at_limit, limits)
+            .unwrap()
+            .trackers,
+        [format!("{prefix}{path}x")]
+    );
+}
+
+#[test]
+fn oversized_serialized_tracker_does_not_consume_the_count_limit() {
+    let short = "https://backup.example/announce";
+    let uri = format!(
+        "magnet:?xs=urn:btpk:{KEY}&tr=https://t.example/{}&tr={short}",
+        "%C3%A9".repeat(1_000),
+    );
+    let limits = MagnetLimits {
+        max_trackers: 1,
+        ..MagnetLimits::default()
+    };
+
+    let magnet = MutableMagnet::parse_with_limits(&uri, limits).unwrap();
+    assert_eq!(magnet.trackers, [short]);
+}

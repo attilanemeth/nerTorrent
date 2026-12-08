@@ -24,14 +24,14 @@ const MIN_SWEEP: usize = 64;
 /// What tells two mounts of one directory apart: the filesystem id and mount flags
 /// (a read-only bind mount differs in `ST_RDONLY`) and, on Linux, the mount id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct Mount {
+pub(super) struct Mount {
     fsid: u64,
     flags: u64,
     id: u64,
 }
 
-fn mount_of(file: &File) -> Option<Mount> {
-    let vfs = rustix::fs::fstatvfs(file).ok()?;
+pub(super) fn mount_of(file: &File) -> std::io::Result<Mount> {
+    let vfs = rustix::fs::fstatvfs(file)?;
     #[cfg(target_os = "linux")]
     let id = rustix::fs::statx(
         file,
@@ -44,7 +44,7 @@ fn mount_of(file: &File) -> Option<Mount> {
     .map_or(0, |statx| statx.stx_mnt_id);
     #[cfg(not(target_os = "linux"))]
     let id = 0;
-    Some(Mount {
+    Ok(Mount {
         fsid: vfs.f_fsid,
         flags: vfs.f_flag.bits(),
         id,
@@ -98,7 +98,7 @@ static ROOTS: LazyLock<Mutex<Roots>> = LazyLock::new(|| Mutex::new(Roots::new())
 /// read, the fresh handle is used unshared. The lock is held only for the table lookup;
 /// an unused fresh handle is closed after it is released.
 pub(super) fn root_handle(fresh: File, identity: FileIdentity, path: &Path) -> Arc<File> {
-    let Some(mount) = mount_of(&fresh) else {
+    let Ok(mount) = mount_of(&fresh) else {
         return Arc::new(fresh);
     };
     let (handle, unused) = ROOTS

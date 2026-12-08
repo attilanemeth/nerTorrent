@@ -202,13 +202,13 @@ type EditTorrentSettings =
 /// One full metainfo file list fits in the budget on 64-bit platforms.
 const MAILBOX_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
-pub(crate) struct QueuedMsg {
-    msg: Msg,
+pub(crate) struct QueuedMsg<M = Msg> {
+    msg: M,
     _payload_budget: Option<OwnedSemaphorePermit>,
 }
 
-impl From<Msg> for QueuedMsg {
-    fn from(msg: Msg) -> Self {
+impl<M> From<M> for QueuedMsg<M> {
+    fn from(msg: M) -> Self {
         Self {
             msg,
             _payload_budget: None,
@@ -224,6 +224,20 @@ pub(crate) enum Msg {
         EditTorrentSettings,
         oneshot::Sender<Result<Limits, CommandError>>,
     ),
+    EditFileSelection(
+        TorrentId,
+        Vec<files::FileSelectionEdit>,
+        oneshot::Sender<Result<(), CommandError>>,
+    ),
+    SaveTorrent(
+        TorrentId,
+        PathBuf,
+        oneshot::Sender<Result<(), CommandError>>,
+    ),
+    Shutdown(oneshot::Sender<()>),
+}
+
+pub(crate) enum Query {
     Detail(TorrentId, bool, oneshot::Sender<Option<TorrentDetail>>),
     DetailTables {
         id: TorrentId,
@@ -231,38 +245,57 @@ pub(crate) enum Msg {
         max_files: usize,
         reply: oneshot::Sender<Result<(DetailTables, usize), CommandError>>,
     },
+    HeldMagnetMetainfo(
+        TorrentId,
+        oneshot::Sender<Result<Option<Arc<nt_metainfo::Metainfo>>, CommandError>>,
+    ),
     FileTable(
         TorrentId,
         files::FileTableRequest,
         oneshot::Sender<Result<files::FileTable, CommandError>>,
-    ),
-    EditFileSelection(
-        TorrentId,
-        Vec<files::FileSelectionEdit>,
-        oneshot::Sender<Result<(), CommandError>>,
     ),
     SessionRateHistory(oneshot::Sender<RateHistory>),
     SessionNetworkStatus(oneshot::Sender<SessionNetworkStatus>),
     TorrentSettings(Box<[TorrentId]>, oneshot::Sender<TorrentSettingsSnapshot>),
     DesiredAvailable(TorrentId, oneshot::Sender<u64>),
     TransferSeconds(
-        HashSet<TorrentId>,
+        Option<HashSet<TorrentId>>,
         oneshot::Sender<HashMap<TorrentId, (u64, u64)>>,
-    ),
-    SaveTorrent(
-        TorrentId,
-        PathBuf,
-        oneshot::Sender<Result<(), CommandError>>,
     ),
     MagnetUri(TorrentId, oneshot::Sender<Option<String>>),
     PopAlert(oneshot::Sender<Option<Alert>>),
     DrainAlerts(usize, oneshot::Sender<Vec<Alert>>),
-    Shutdown(oneshot::Sender<()>),
+}
+
+/// A removal's list save to hold in integration tests. Available with `test-util`.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Debug, Clone, Copy)]
+pub enum RemovalSavePhase {
+    /// Publication that removes the row and, for payload deletion, records cleanup.
+    Publish,
+    /// Publication that clears a completed payload deletion from the journal.
+    ClearJournal,
 }
 
 #[derive(Default)]
 pub(crate) struct Shared {
     publication: Mutex<(Arc<Snapshot>, EngineStatus)>,
+    #[cfg(any(test, feature = "test-util"))]
+    save_gate: Mutex<Option<SaveGate>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+enum SaveMatch {
+    #[cfg(feature = "test-util")]
+    Labels(TorrentId, Vec<String>),
+    Removal(TorrentId, RemovalSavePhase),
+}
+
+#[cfg(any(test, feature = "test-util"))]
+struct SaveGate {
+    target: SaveMatch,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<io::Result<()>>,
 }
 
 impl Shared {
@@ -281,6 +314,58 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn gate_save(
+        &self,
+        target: SaveMatch,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        *self
+            .save_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(SaveGate {
+            target,
+            entered,
+            release: proceed,
+        });
+        (waiting, release)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn wait_before_list_save(
+        &self,
+        _state: &store::StoredState,
+        removed: Option<TorrentId>,
+        completed: &[store::StoredDelete],
+    ) -> io::Result<()> {
+        let gate = {
+            let mut gate = self
+                .save_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !gate.as_ref().is_some_and(|gate| match &gate.target {
+                #[cfg(feature = "test-util")]
+                SaveMatch::Labels(id, labels) => _state
+                    .torrents
+                    .iter()
+                    .any(|entry| entry.id == *id && entry.labels == *labels),
+                SaveMatch::Removal(id, RemovalSavePhase::Publish) => removed == Some(*id),
+                SaveMatch::Removal(id, RemovalSavePhase::ClearJournal) => {
+                    completed.iter().any(|entry| entry.id == *id)
+                }
+            }) {
+                return Ok(());
+            }
+            gate.take()
+        };
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            return gate.release.blocking_recv().unwrap_or(Ok(()));
+        }
+        Ok(())
     }
 }
 
@@ -301,6 +386,7 @@ pub struct Engine {
     _stop_on_drop: oneshot::Sender<()>,
     stopped: watch::Receiver<()>,
     tx: mpsc::Sender<QueuedMsg>,
+    queries: mpsc::Sender<QueuedMsg<Query>>,
     mailbox_payload: Arc<Semaphore>,
     shared: Arc<Shared>,
     state_dir: PathBuf,
@@ -339,6 +425,16 @@ fn stopped() -> CommandError {
         message: "the engine has stopped".into(),
         existing_id: None,
     }
+}
+
+fn complete_torrent_detail((detail, files_total): (DetailTables, usize)) -> CommandResult {
+    if detail.files.len() < files_total {
+        return Err(actor::cmd_err(
+            CommandErrorCode::InvalidState,
+            "Paged file preview required. Use Engine::held_magnet_metainfo to page the full file list.",
+        ));
+    }
+    Ok(CommandOutcome::TorrentDetail(detail))
 }
 
 impl Engine {
@@ -386,6 +482,42 @@ impl Engine {
         Ok((engine, runtime))
     }
 
+    /// Holds this engine's next library save whose proposed row has exactly these labels.
+    ///
+    /// Available with `test-util`. The first receiver signals that the blocking worker
+    /// reached the point just before publication. Send `Ok(())` or drop the release sender
+    /// to let the save proceed, or send an I/O error to fail it before publication. Arming
+    /// another gate replaces any gate still waiting for a match.
+    #[cfg(feature = "test-util")]
+    pub fn gate_label_save(
+        &self,
+        id: TorrentId,
+        labels: Vec<String>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        self.shared.gate_save(SaveMatch::Labels(id, labels))
+    }
+
+    /// Holds this engine's next matching removal save on its blocking worker.
+    ///
+    /// Available with `test-util`. The entered and release signals behave as in
+    /// [`Self::gate_label_save`], including support for injecting a pre-publication I/O error.
+    #[cfg(feature = "test-util")]
+    pub fn gate_removal_save(
+        &self,
+        id: TorrentId,
+        phase: RemovalSavePhase,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        self.shared.gate_save(SaveMatch::Removal(id, phase))
+    }
+
+    /// Returns occupied command mailbox slots while the receiver is held by a test gate.
+    ///
+    /// Available with `test-util`.
+    #[cfg(feature = "test-util")]
+    pub fn queued_commands(&self) -> usize {
+        self.tx.max_capacity() - self.tx.capacity()
+    }
+
     fn start_on(
         mut config: EngineConfig,
         build_runtime: impl FnOnce(&EngineSettings) -> io::Result<tokio::runtime::Runtime>
@@ -396,6 +528,7 @@ impl Engine {
         let shared = Arc::new(Shared::default());
         let actor_shared = Arc::clone(&shared);
         let (tx, rx) = mpsc::channel(256);
+        let (queries, query_rx) = mpsc::channel(64);
         let (ready, started) = std::sync::mpsc::sync_channel(1);
         let (stop_on_drop, dropped) = oneshot::channel();
         let (done, stopped) = watch::channel(());
@@ -409,7 +542,8 @@ impl Engine {
                     let _state_lock = state_lock::acquire(&config.state_dir)?;
                     let state_dir = config.state_dir.clone();
                     let runtime = build_runtime(&config.settings)?;
-                    let actor = runtime.block_on(actor::Actor::new(config, actor_shared))?;
+                    let actor =
+                        runtime.block_on(actor::Actor::new(config, actor_shared, query_rx))?;
                     if ready
                         .send(Ok((state_dir, runtime.handle().clone())))
                         .is_ok()
@@ -435,6 +569,7 @@ impl Engine {
             _stop_on_drop: stop_on_drop,
             stopped,
             tx,
+            queries,
             mailbox_payload: Arc::new(Semaphore::new(MAILBOX_PAYLOAD_BYTES)),
             shared,
             state_dir,
@@ -448,12 +583,12 @@ impl Engine {
         &self.state_dir
     }
 
-    async fn ask<T, M: Into<QueuedMsg>>(
-        &self,
-        make: impl FnOnce(oneshot::Sender<T>) -> M,
+    async fn ask<T, M, N: Into<QueuedMsg<M>>>(
+        inbox: &mpsc::Sender<QueuedMsg<M>>,
+        make: impl FnOnce(oneshot::Sender<T>) -> N,
     ) -> Option<T> {
         let (tx, rx) = oneshot::channel();
-        self.tx.send(make(tx).into()).await.ok()?;
+        inbox.send(make(tx).into()).await.ok()?;
         rx.await.ok()
     }
 
@@ -519,7 +654,7 @@ impl Engine {
 
     async fn send_command(&self, cmd: Command, scope: Option<SavePathScope>) -> CommandResult {
         let budget = self.reserve_command_bytes(&cmd)?;
-        self.ask(|reply| QueuedMsg {
+        Self::ask(&self.tx, |reply| QueuedMsg {
             msg: match scope {
                 Some(scope) => Msg::ScopedCommand(cmd, scope, reply),
                 None => Msg::Command(cmd, reply),
@@ -548,15 +683,24 @@ impl Engine {
     /// If both rollback publications fail before rename after a move or confirmation's
     /// directory sync fails, the engine keeps the published change and its output claim,
     /// returns [`CommandErrorCode::Io`], and retries saving the list.
-    /// Removal updates the saved list before it schedules cleanup. A failure before
-    /// publication leaves the entry in the library and returns an I/O error. If directory
-    /// sync fails after publication, removal is accepted and cleanup waits for a durable save.
-    /// Preparing a payload deletion runs in the background. Commands that need the same
-    /// torrent actor return [`CommandErrorCode::Busy`] while the removal is being prepared.
+    /// Removal waits for the list write and directory sync attempt before replying.
+    /// Reads and alert drains can proceed during that wait. A failure before publication
+    /// leaves the entry in the library and returns an I/O error. If directory sync fails
+    /// after publication, removal is accepted and cleanup waits for a durable save.
+    /// Preparing a payload deletion runs in the background. Detailed reads may return
+    /// [`CommandErrorCode::Busy`] during removal. Offline file tables remain readable
+    /// until publication, and live file tables can return `Busy` if the actor is held for deletion.
     /// Removing an overlapping legacy entry preserves the payload, including when another
     /// entry references it through a filesystem alias.
+    /// [`Command::GetTorrentDetail`] returns [`CommandErrorCode::InvalidState`] when a
+    /// requested file list for a held magnet exceeds the preview limits. Use
+    /// [`Self::held_magnet_metainfo`] to page that list.
     pub async fn command(&self, cmd: Command) -> CommandResult {
         match cmd {
+            Command::GetTorrentDetail { id, include } => self
+                .detail_tables(id, include, usize::MAX)
+                .await
+                .and_then(complete_torrent_detail),
             Command::GetSessionRateHistory => self
                 .session_rate_history()
                 .await
@@ -591,9 +735,11 @@ impl Engine {
         id: TorrentId,
         update: impl FnOnce(Limits, SeedingGoalsView) -> TorrentSettingsUpdate + Send + 'static,
     ) -> Result<Limits, CommandError> {
-        self.ask(|reply| Msg::EditTorrentSettings(id, Box::new(update), reply))
-            .await
-            .unwrap_or_else(|| Err(stopped()))
+        Self::ask(&self.tx, |reply| {
+            Msg::EditTorrentSettings(id, Box::new(update), reply)
+        })
+        .await
+        .unwrap_or_else(|| Err(stopped()))
     }
 
     /// The latest published snapshot. The engine samples about once a second and keeps the
@@ -616,7 +762,7 @@ impl Engine {
     /// Takes the oldest retained alert. Returns `None` if the queue is empty or the engine
     /// has stopped. This does not wait for new alerts to arrive.
     pub async fn pop_alert(&self) -> Option<Alert> {
-        self.ask(Msg::PopAlert).await.flatten()
+        Self::ask(&self.queries, Query::PopAlert).await.flatten()
     }
 
     /// Takes up to `max` retained alerts in FIFO order in a single actor request.
@@ -625,7 +771,7 @@ impl Engine {
         if max == 0 {
             return Vec::new();
         }
-        self.ask(|reply| Msg::DrainAlerts(max, reply))
+        Self::ask(&self.queries, |reply| Query::DrainAlerts(max, reply))
             .await
             .unwrap_or_default()
     }
@@ -648,7 +794,7 @@ impl Engine {
     /// # Errors
     /// The engine has stopped.
     pub async fn session_network_status(&self) -> Result<SessionNetworkStatus, CommandError> {
-        self.ask(Msg::SessionNetworkStatus)
+        Self::ask(&self.queries, Query::SessionNetworkStatus)
             .await
             .ok_or_else(stopped)
     }
@@ -667,8 +813,8 @@ impl Engine {
             std::mem::size_of_val(ids),
             "a torrent settings request exceeds 16 MiB",
         )?;
-        self.ask(|reply| QueuedMsg {
-            msg: Msg::TorrentSettings(ids.into(), reply),
+        Self::ask(&self.queries, |reply| QueuedMsg {
+            msg: Query::TorrentSettings(ids.into(), reply),
             _payload_budget: budget,
         })
         .await
@@ -677,18 +823,22 @@ impl Engine {
 
     /// Metainfo and statistics for one torrent, including its full file list.
     pub async fn detail(&self, id: TorrentId) -> Option<TorrentDetail> {
-        self.ask(|r| Msg::Detail(id, true, r)).await.flatten()
+        Self::ask(&self.queries, |r| Query::Detail(id, true, r))
+            .await
+            .flatten()
     }
 
     /// Metainfo and statistics for a detail pane, with the file list omitted.
     pub async fn detail_summary(&self, id: TorrentId) -> Option<TorrentDetail> {
-        self.ask(|r| Msg::Detail(id, false, r)).await.flatten()
+        Self::ask(&self.queries, |r| Query::Detail(id, false, r))
+            .await
+            .flatten()
     }
 
     /// Bytes in missing wanted pieces offered by at least one connected BitTorrent peer.
     /// Reads the latest session stats publication. Returns zero when stopped, done or unknown.
     pub async fn desired_available(&self, id: TorrentId) -> u64 {
-        self.ask(|reply| Msg::DesiredAvailable(id, reply))
+        Self::ask(&self.queries, |reply| Query::DesiredAvailable(id, reply))
             .await
             .unwrap_or_default()
     }
@@ -698,6 +848,8 @@ impl Engine {
     /// Seeding uses the same elapsed time as seeding time goals, with long observation
     /// gaps capped at five seconds.
     /// Unknown torrents are omitted. An engine that has stopped returns an empty map.
+    /// If the selection cannot fit in the mailbox payload budget, the engine samples the
+    /// library clocks and the caller filters the result. Both paths can run during a removal save.
     /// Reading the clocks does not advance the [snapshot version](Self::snapshot).
     pub async fn transfer_seconds(
         &self,
@@ -707,24 +859,48 @@ impl Engine {
         if ids.is_empty() {
             return HashMap::new();
         }
-        self.ask(|reply| Msg::TransferSeconds(ids, reply))
+        // Account conservatively for hash buckets, control bytes and spare capacity.
+        let bytes = ids
+            .capacity()
+            .saturating_mul(2)
+            .saturating_add(16)
+            .saturating_mul(size_of::<TorrentId>() + 1);
+        if let Ok(budget) =
+            self.reserve_mailbox_bytes(bytes, "a transfer time request exceeds 16 MiB")
+        {
+            return Self::ask(&self.queries, |reply| QueuedMsg {
+                msg: Query::TransferSeconds(Some(ids), reply),
+                _payload_budget: budget,
+            })
+            .await
+            .unwrap_or_default();
+        }
+        // Keep this selection outside both mailboxes. The query carries only a reply handle.
+        Self::ask(&self.queries, |reply| Query::TransferSeconds(None, reply))
             .await
             .unwrap_or_default()
+            .into_iter()
+            .filter(|(id, _)| ids.contains(id))
+            .collect()
     }
 
     /// Samples the selected detail parts, like [`Command::GetTorrentDetail`], with
     /// at most `max_files` file rows in metainfo order. The second result is the total
     /// number of listable files, or zero if the file table was not requested.
+    /// Magnets held for file selection additionally cap the file rows at 120 and
+    /// 256 KiB of estimated JSON. Use [`Self::held_magnet_metainfo`] to page the full list.
+    /// The query can run while a removal save is pending.
     ///
     /// # Errors
-    /// The torrent is unknown, its actor stopped while sampling, or the engine has stopped.
+    /// The torrent is unknown or being removed, its actor stopped while sampling, or the
+    /// engine has stopped.
     pub async fn detail_tables(
         &self,
         id: TorrentId,
         include: DetailParts,
         max_files: usize,
     ) -> Result<(DetailTables, usize), CommandError> {
-        self.ask(|reply| Msg::DetailTables {
+        Self::ask(&self.queries, |reply| Query::DetailTables {
             id,
             include,
             max_files,
@@ -734,18 +910,38 @@ impl Engine {
         .unwrap_or_else(|| Err(stopped()))
     }
 
-    /// Reads a bounded table in metainfo order, including explicit padding. A count-only
-    /// request sets `max_rows` to zero. Paths and block coverage are sampled only if requested
-    /// and the full table fits the budget. A stopped torrent uses its resume checkpoint.
+    /// Shares the verified metainfo of a magnet still held for initial file selection.
+    /// Returns `Ok(None)` while metadata is pending. The snapshot is immutable and
+    /// does not bind storage or sample download progress. Confirmation must still
+    /// check the hold because it can be resolved after this read.
+    /// The query can run while a removal save is pending.
     ///
     /// # Errors
-    /// The torrent is unknown, or the torrent actor or engine stopped.
+    /// The torrent is unknown or being removed, the hold has been resolved, or the
+    /// engine has stopped.
+    pub async fn held_magnet_metainfo(
+        &self,
+        id: TorrentId,
+    ) -> Result<Option<Arc<nt_metainfo::Metainfo>>, CommandError> {
+        Self::ask(&self.queries, |reply| Query::HeldMagnetMetainfo(id, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Reads a bounded table in metainfo order, including explicit padding. A count-only
+    /// request sets `max_rows` to zero. Paths and block coverage are sampled only if requested
+    /// and the full table fits the budget. A stopped torrent uses its resume checkpoint,
+    /// including while its removal is being saved.
+    ///
+    /// # Errors
+    /// The torrent is unknown, or the torrent actor or engine stopped. Returns
+    /// [`CommandErrorCode::Busy`] if the table needs a torrent actor held for payload removal.
     pub async fn file_table(
         &self,
         id: TorrentId,
         request: files::FileTableRequest,
     ) -> Result<files::FileTable, CommandError> {
-        self.ask(|reply| Msg::FileTable(id, request, reply))
+        Self::ask(&self.queries, |reply| Query::FileTable(id, request, reply))
             .await
             .unwrap_or_else(|| Err(stopped()))
     }
@@ -770,7 +966,7 @@ impl Engine {
             files::FileSelectionEdit::batch_bytes(&edits),
             "a file priority batch exceeds 16 MiB",
         )?;
-        self.ask(|reply| QueuedMsg {
+        Self::ask(&self.tx, |reply| QueuedMsg {
             msg: Msg::EditFileSelection(id, edits, reply),
             _payload_budget: budget,
         })
@@ -784,7 +980,9 @@ impl Engine {
     /// # Errors
     /// The engine has stopped.
     pub async fn session_rate_history(&self) -> Result<RateHistory, CommandError> {
-        self.ask(Msg::SessionRateHistory).await.ok_or_else(stopped)
+        Self::ask(&self.queries, Query::SessionRateHistory)
+            .await
+            .ok_or_else(stopped)
     }
 
     /// Writes the torrent as a `.torrent` file with its current tracker list. Requires metadata.
@@ -824,13 +1022,15 @@ impl Engine {
 
     /// A `magnet:` link for the torrent with its current tracker list.
     pub async fn magnet_uri(&self, id: TorrentId) -> Option<String> {
-        self.ask(|r| Msg::MagnetUri(id, r)).await.flatten()
+        Self::ask(&self.queries, |r| Query::MagnetUri(id, r))
+            .await
+            .flatten()
     }
 
     /// Stops every torrent (writing resume data), the DHT and port mappings.
     /// Waits for the runtime to stop and release the state directory lock. Idempotent.
     pub async fn shutdown(&self) {
-        let _ = self.ask(Msg::Shutdown).await;
+        let _ = Self::ask(&self.tx, Msg::Shutdown).await;
         let _ = self.stopped.clone().changed().await;
     }
 }
@@ -843,23 +1043,29 @@ mod tests {
 
     use super::*;
 
-    fn engine_with_unread_mailbox() -> (Arc<Engine>, mpsc::Receiver<QueuedMsg>) {
+    fn engine_with_unread_mailbox() -> (
+        Arc<Engine>,
+        mpsc::Receiver<QueuedMsg>,
+        mpsc::Receiver<QueuedMsg<Query>>,
+    ) {
         let (tx, rx) = mpsc::channel(8);
+        let (queries, query_rx) = mpsc::channel(8);
         let engine = Engine {
             _stop_on_drop: oneshot::channel().0,
             stopped: watch::channel(()).1,
             tx,
+            queries,
             mailbox_payload: Arc::new(Semaphore::new(MAILBOX_PAYLOAD_BYTES)),
             shared: Arc::default(),
             state_dir: PathBuf::new(),
             runtime: tokio::runtime::Handle::current(),
         };
-        (Arc::new(engine), rx)
+        (Arc::new(engine), rx, query_rx)
     }
 
     #[tokio::test]
     async fn priority_commands_share_the_engine_mailbox_byte_budget() {
-        let (engine, mut rx) = engine_with_unread_mailbox();
+        let (engine, mut rx, _queries) = engine_with_unread_mailbox();
         let id = TorrentId(1);
         let capacity = MAILBOX_PAYLOAD_BYTES / size_of::<(FileIndex, FilePriority)>();
         let edit = Command::SetFilePriorities {
@@ -910,7 +1116,7 @@ mod tests {
 
     #[tokio::test]
     async fn torrent_settings_and_file_selection_edits_share_the_mailbox_budget() {
-        let (engine, mut rx) = engine_with_unread_mailbox();
+        let (engine, mut rx, mut queries) = engine_with_unread_mailbox();
         let id = TorrentId(1);
         let timeout = Duration::from_secs(2);
         let settings = tokio::spawn({
@@ -920,11 +1126,11 @@ mod tests {
                 engine.torrent_settings(&ids).await
             }
         });
-        let queued = tokio::time::timeout(timeout, rx.recv())
+        let queued = tokio::time::timeout(timeout, queries.recv())
             .await
             .unwrap()
             .unwrap();
-        assert!(matches!(queued.msg, Msg::TorrentSettings(..)));
+        assert!(matches!(queued.msg, Query::TorrentSettings(..)));
 
         let edits = || {
             vec![files::FileSelectionEdit {
@@ -961,7 +1167,7 @@ mod tests {
 
     #[tokio::test]
     async fn tracker_edits_validate_and_charge_allocated_capacity_before_enqueueing() {
-        let (engine, mut rx) = engine_with_unread_mailbox();
+        let (engine, mut rx, _queries) = engine_with_unread_mailbox();
         let id = TorrentId(1);
         let edit = move |url| Command::ReplaceTrackers {
             id,
@@ -1011,7 +1217,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_priority_commands_are_rejected_before_enqueueing() {
-        let (engine, mut rx) = engine_with_unread_mailbox();
+        let (engine, mut rx, _queries) = engine_with_unread_mailbox();
         let files = || {
             Vec::with_capacity(MAILBOX_PAYLOAD_BYTES / size_of::<(FileIndex, FilePriority)>() + 1)
         };

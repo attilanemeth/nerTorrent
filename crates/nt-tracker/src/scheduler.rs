@@ -36,7 +36,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nt_core::{Id20, InfoHash, PeerId, SwarmKind};
+use nt_core::{Id20, InfoHash, MAX_TRACKER_URL_BYTES, PeerId, SwarmKind};
 use rand::{RngExt, SeedableRng, rngs::SmallRng};
 use url::Url;
 
@@ -132,7 +132,7 @@ impl Default for MetadataLimits {
         Self {
             tiers: 128,
             urls: 512,
-            url_bytes: 4096,
+            url_bytes: MAX_TRACKER_URL_BYTES,
         }
     }
 }

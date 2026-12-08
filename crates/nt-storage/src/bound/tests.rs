@@ -1103,6 +1103,7 @@ fn a_read_only_bind_mount_over_the_path_does_not_borrow_the_writable_handle() {
     let writable = SaveDirectory::open(&save).unwrap();
     run(&["mount", "--bind", path, path]);
     run(&["mount", "-o", "remount,bind,ro", path]);
+    let verified = writable.verify_root(&save, None);
     let read_only = SaveDirectory::open(&save);
     let result = match &read_only {
         Ok(root) => Ok((
@@ -1115,6 +1116,10 @@ fn a_read_only_bind_mount_over_the_path_does_not_borrow_the_writable_handle() {
     // The read-only bind holds a descriptor on the mount: close it so it can go.
     drop(read_only);
     run(&["umount", path]);
+    assert!(
+        verified.is_err(),
+        "the path now identifies a different mount"
+    );
     let (same, shared, written) = result.unwrap();
     assert!(same, "the bind mount shows the same directory");
     assert!(
@@ -1137,4 +1142,29 @@ fn io_errors_of_a_live_directory_are_returned_unchanged() {
     }
     let other = root.explain_io_error(std::io::Error::from_raw_os_error(28));
     assert_eq!(other.raw_os_error(), Some(28));
+}
+
+#[test]
+fn verifies_the_fresh_save_root_identity_without_creating_a_missing_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().canonicalize().unwrap();
+    let save = allowed.join("save");
+    let other = allowed.join("other");
+    let missing = allowed.join("missing");
+    let root = SaveDirectory::open_within(&save, Some(&allowed), true).unwrap();
+    let _other = SaveDirectory::open_within(&other, Some(&allowed), true).unwrap();
+
+    root.verify_root(&save, Some(&allowed)).unwrap();
+    let mismatch = root.verify_root(&other, Some(&allowed)).unwrap_err();
+    assert!(
+        mismatch.to_string().contains("identity changed"),
+        "{mismatch}"
+    );
+    assert_eq!(
+        root.verify_root(&missing, Some(&allowed))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(!missing.exists());
 }

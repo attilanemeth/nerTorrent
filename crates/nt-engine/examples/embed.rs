@@ -8,6 +8,8 @@
 //! Each run needs exclusive access to `./embed-state`, a directory separate from the
 //! desktop app's torrent list. The engine resolves that relative path at startup.
 //! This file is quoted in `docs/ENGINE_API.md`; keep the two in sync.
+//! Integration tests can hold a library save with `Engine::gate_label_save` or
+//! `Engine::gate_removal_save` with the `nt-engine/test-util` feature.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -121,6 +123,29 @@ async fn run(
             .await?;
     }
 
+    // A chooser using AddMagnet with select_files_before_download can read verified
+    // metainfo without sampling progress or binding storage.
+    // This read can proceed while another torrent's removal is being saved.
+    if engine
+        .snapshot()
+        .torrents
+        .get(&id)
+        .is_some_and(|torrent| torrent.row.awaiting_file_selection)
+        && let Some(meta) = engine.held_magnet_metainfo(id).await?
+    {
+        println!("Previewing {}", meta.name);
+        // Keep the original indices when passing choices to ConfirmFileSelection.
+        for (index, file) in meta
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.pad)
+            .take(120)
+        {
+            println!("File {index}: {} bytes", file.length);
+        }
+    }
+
     let settings = engine.torrent_settings(&[id]).await?;
     if let Some(torrent) = settings.torrents.get(&id) {
         println!("Torrent {} rate caps: {:?}", id.0, torrent.limits);
@@ -128,8 +153,16 @@ async fn run(
 
     // A file selection UI can use the same indices for add-time overrides and later edits.
     // Read the file count without allocating paths or progress rows.
-    if let Some(count) = engine.file_table(id, Default::default()).await?.count {
-        println!("{count} metainfo files");
+    match engine.file_table(id, Default::default()).await {
+        Ok(table) => {
+            if let Some(count) = table.count {
+                println!("{count} metainfo files");
+            }
+        }
+        Err(error) if error.code == CommandErrorCode::Busy => {
+            eprintln!("File count is temporarily unavailable");
+        }
+        Err(error) => return Err(error.into()),
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -181,6 +214,8 @@ async fn run(
         };
         let r = &t.row;
         // Request detail when needed. A magnet may need time to install its picker.
+        // GetTorrentDetail with files requested returns InvalidState if a held
+        // magnet's file preview exceeds its limits. Page the metainfo as shown above.
         if !showed_piece_map
             && r.pieces_total > 0
             && let (detail, _) = engine

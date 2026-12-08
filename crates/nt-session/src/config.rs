@@ -8,6 +8,9 @@ use nt_storage::{Preallocation, SymlinkPolicy};
 use crate::portmap::PortmapGateway;
 use crate::tuning::Tuning;
 
+#[cfg(test)]
+type LegacyStat = fn(usize) -> std::io::Result<Option<nt_storage::bound::FileStat>>;
+
 /// Message stream encryption (MSE/PE) policy for peer connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EncryptionPolicy {
@@ -203,6 +206,10 @@ pub struct SessionConfig {
     pub symlinks: SymlinkPolicy,
     #[cfg(test)]
     pub(crate) test_full_allocator: Option<TestFullAllocator>,
+    #[cfg(test)]
+    pub(crate) test_legacy_stat: Option<LegacyStat>,
+    #[cfg(test)]
+    pub(crate) test_legacy_root_error: i32,
     /// Written bytes per torrent after which a disk thread `fdatasync`s the files, so the
     /// completion flush only covers the tail (0: sync at checkpoints and completion only).
     /// On filesystems without sparse files (HFS+, exFAT, FAT) the threshold is ignored unless
@@ -399,6 +406,10 @@ impl Default for SessionConfig {
             symlinks: SymlinkPolicy::Skip,
             #[cfg(test)]
             test_full_allocator: None,
+            #[cfg(test)]
+            test_legacy_stat: None,
+            #[cfg(test)]
+            test_legacy_root_error: 0,
             connect_timeout: Duration::from_secs(15),
             handshake_timeout: Duration::from_secs(10),
             mse_key_timeout: Duration::from_secs(4),

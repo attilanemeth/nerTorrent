@@ -11,6 +11,7 @@ use std::ops::RangeInclusive;
 use nt_core::{Id20, Id32, InfoHash};
 
 use crate::error::MagnetError;
+use crate::metainfo::tracker_url_fits;
 
 /// Longest URI accepted, in bytes.
 pub const MAX_URI_LEN: usize = 64 * 1024;
@@ -24,6 +25,8 @@ pub struct MagnetLimits {
     /// Maximum URI bytes, including the scheme (default [`MAX_URI_LEN`]).
     pub max_uri_len: usize,
     /// Maximum tracker URLs retained (default [`MAX_PARAMETER_VALUES`]).
+    /// URLs longer than [`nt_core::MAX_TRACKER_URL_BYTES`] after decoding or URL
+    /// serialisation are skipped before counting towards this limit.
     pub max_trackers: usize,
     /// Maximum web seed URLs retained (default [`MAX_PARAMETER_VALUES`]).
     pub max_web_seeds: usize,
@@ -261,7 +264,9 @@ impl Magnet {
                 "dn" => {
                     m.display_name.get_or_insert(val);
                 }
-                "tr" => push_capped(&mut m.trackers, val, limits.max_trackers),
+                "tr" if tracker_url_fits(&val) => {
+                    push_capped(&mut m.trackers, val, limits.max_trackers);
+                }
                 "ws" => push_capped(&mut m.web_seeds, val, limits.max_web_seeds),
                 "x.pe" if m.peers.len() < limits.max_peers => {
                     if let Ok(a) = val.parse::<SocketAddr>() {
@@ -336,6 +341,7 @@ fn strip_urn<'a>(val: &'a str, prefix: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nt_core::MAX_TRACKER_URL_BYTES;
     use proptest::prelude::*;
 
     const H1: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -474,6 +480,48 @@ mod tests {
                 assert_eq!(result, Err(MagnetError::TooLong));
             }
         }
+    }
+
+    #[test]
+    fn oversized_tracker_does_not_consume_the_count_limit() {
+        let prefix = "https://tracker.example/";
+        let path = "x".repeat(MAX_TRACKER_URL_BYTES - prefix.len() - 1);
+        let uri = format!("magnet:?xt=urn:btih:{H1}&tr={prefix}{path}%78");
+        let limits = MagnetLimits {
+            max_trackers: 1,
+            ..MagnetLimits::default()
+        };
+        let short = "https://backup.example/announce";
+        let over_limit = format!("{uri}%78&tr={short}");
+        assert_eq!(
+            Magnet::parse_with_limits(&over_limit, limits)
+                .unwrap()
+                .trackers,
+            [short]
+        );
+        let at_limit = format!("{uri}&tr={short}");
+        assert_eq!(
+            Magnet::parse_with_limits(&at_limit, limits)
+                .unwrap()
+                .trackers,
+            [format!("{prefix}{path}x")]
+        );
+    }
+
+    #[test]
+    fn oversized_serialized_tracker_does_not_consume_the_count_limit() {
+        let short = "https://backup.example/announce";
+        let uri = format!(
+            "magnet:?xt=urn:btih:{H1}&tr=https://t.example/{}&tr={short}",
+            "%C3%A9".repeat(1_000),
+        );
+        let limits = MagnetLimits {
+            max_trackers: 1,
+            ..MagnetLimits::default()
+        };
+
+        let magnet = Magnet::parse_with_limits(&uri, limits).unwrap();
+        assert_eq!(magnet.trackers, [short]);
     }
 
     proptest! {

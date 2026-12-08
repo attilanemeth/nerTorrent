@@ -368,24 +368,8 @@ pub(crate) fn spawn(
     if let Ok(mut g) = counters.node_id.lock() {
         *g = driver.id().0;
     }
-    let task = Task {
-        sender,
-        v6,
-        counters,
-        port: announce_port,
-        driver,
-        rekeyed: false,
-        tracked: HashMap::new(),
-        routers: Vec::new(),
-        saved: Vec::new(),
-        state_dir,
-        offered: HashSet::new(),
-        offer_window: Instant::now(),
-        offer_count: 0,
-        counts_at: Instant::now(),
-        counts_stale: false,
-    };
-    let task = tokio::spawn(task.run(cmds_rx, receiver, bootstrap, binding));
+    let task = Task::new(driver, v6, counters, announce_port, state_dir);
+    let task = tokio::spawn(task.run(cmds_rx, sender, receiver, bootstrap, binding));
     let handle = DhtHandle {
         cmds: cmds_tx,
         counters: handle_counters,
@@ -443,7 +427,6 @@ fn build_driver(id_ip: IpAddr, unlimited_queries: bool) -> DhtDriver {
 }
 
 struct Task {
-    sender: UdpSender,
     v6: bool,
     counters: Arc<Counters>,
     /// The port announced to the DHT; follows port mapping.
@@ -466,9 +449,35 @@ struct Task {
 }
 
 impl Task {
+    fn new(
+        driver: DhtDriver,
+        v6: bool,
+        counters: Arc<Counters>,
+        port: watch::Receiver<u16>,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            v6,
+            counters,
+            port,
+            driver,
+            rekeyed: false,
+            tracked: HashMap::new(),
+            routers: Vec::new(),
+            saved: Vec::new(),
+            state_dir,
+            offered: HashSet::new(),
+            offer_window: Instant::now(),
+            offer_count: 0,
+            counts_at: Instant::now(),
+            counts_stale: false,
+        }
+    }
+
     async fn run(
         mut self,
         mut cmds: mpsc::Receiver<Cmd>,
+        sender: UdpSender,
         mut rx: Receiver,
         bootstrap: Vec<String>,
         binding: Option<Binding>,
@@ -484,7 +493,7 @@ impl Task {
         let mut port_open = true;
         let mut next_save = Instant::now() + SAVE_EVERY;
         self.load_saved().await;
-        self.pump();
+        self.pump(&sender);
         loop {
             let now = Instant::now();
             let mut wake = self
@@ -500,16 +509,16 @@ impl Task {
                     resolving = false;
                     self.routers = r.unwrap_or_default();
                     self.set_bootstrap();
-                    self.pump();
+                    self.pump(&sender);
                 }
                 dg = rx.recv(), if rx_open => match dg {
                     Some(dg) => {
-                        self.on_datagram(&dg);
+                        self.on_datagram(&sender, &dg);
                         for _ in 1..INPUT_BATCH {
                             let Ok(dg) = rx.try_recv() else { break };
-                            self.on_datagram(&dg);
+                            self.on_datagram(&sender, &dg);
                         }
-                        self.pump();
+                        self.pump(&sender);
                     }
                     None => rx_open = false,
                 },
@@ -520,7 +529,7 @@ impl Task {
                             let Ok(cmd) = cmds.try_recv() else { break };
                             self.on_cmd(cmd);
                         }
-                        self.pump();
+                        self.pump(&sender);
                     }
                     // Every handle is gone: the session was dropped.
                     None => return,
@@ -530,7 +539,7 @@ impl Task {
                         port_open = false;
                     } else {
                         self.on_port_change();
-                        self.pump();
+                        self.pump(&sender);
                     }
                 }
                 () = tokio::time::sleep_until(tokio::time::Instant::from_std(next_save)),
@@ -538,7 +547,7 @@ impl Task {
                     next_save = Instant::now() + SAVE_EVERY;
                     self.save(None);
                 }
-                () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => self.pump(),
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => self.pump(&sender),
             }
         }
     }
@@ -676,13 +685,13 @@ impl Task {
         }
     }
 
-    fn on_datagram(&mut self, dg: &Datagram) {
+    fn on_datagram(&mut self, sender: &UdpSender, dg: &Datagram) {
         self.counters.received.fetch_add(1, Ordering::Relaxed);
         let now = Instant::now();
         let mut result = self.driver.handle(&dg.payload, dg.source, now);
         if matches!(result, Err(IncomingError::Backpressure)) {
             // Drain the node's queues, then try the same datagram once more.
-            self.pump();
+            self.pump(sender);
             result = self.driver.handle(&dg.payload, dg.source, now);
         }
         if let Err(e) = result {
@@ -692,7 +701,7 @@ impl Task {
     }
 
     /// Advances the driver and hands its output to the mux and the torrents.
-    fn pump(&mut self) {
+    fn pump(&mut self, sender: &UdpSender) {
         let now = Instant::now();
         // The driver votes on our external IP (≥ 2 reporters from distinct /16 or /48).
         let (outs, voted_ip) = self.driver.poll_with_external_address_vote(now);
@@ -700,7 +709,7 @@ impl Task {
         for out in outs {
             match out {
                 Out::Send { to, bytes } => {
-                    self.send(to, bytes);
+                    self.send(sender, to, bytes);
                 }
                 Out::Peers { info_hash, peers } => {
                     let n = peers.len() as u64;
@@ -765,8 +774,8 @@ impl Task {
         }
     }
 
-    fn send(&self, to: SocketAddr, bytes: Vec<u8>) -> bool {
-        match self.sender.try_send(Class::Dht, to, Bytes::from(bytes)) {
+    fn send(&self, sender: &UdpSender, to: SocketAddr, bytes: Vec<u8>) -> bool {
+        match sender.try_send(Class::Dht, to, Bytes::from(bytes)) {
             Ok(()) => {
                 self.counters.sent.fetch_add(1, Ordering::Relaxed);
                 true
@@ -859,6 +868,152 @@ async fn resolve(
             () = tx.closed() => return,
         }
         delay = (delay * 2).min(RESOLVE_RETRY_MAX);
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use std::{fs, path::Path};
+
+    use nt_dht::krpc::{self, Body, Message, Query, Response};
+    use nt_net::udp::{Config, UdpMux};
+
+    use super::*;
+
+    async fn assert_startup_save(
+        seed: impl FnOnce(&Path) + Send + 'static,
+        expected_loaded: usize,
+    ) {
+        let dir = tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir().expect("create DHT state directory");
+            seed(dir.path());
+            dir
+        })
+        .await
+        .expect("seed DHT state");
+
+        // Keep the mux alive without running it, so no probe can receive a reply.
+        let (mux, receivers) = UdpMux::bind(([127, 0, 0, 1], 0).into(), Config::default())
+            .expect("bind loopback UDP mux");
+        let local = mux.local_addr();
+        let (_port, announce_port) = watch::channel(local.port());
+        let (dht, task) = spawn(
+            mux.sender(),
+            receivers.dht,
+            local,
+            Vec::new(),
+            None,
+            announce_port,
+            Some(dir.path().to_path_buf()),
+            false,
+        );
+
+        // On the current-thread runtime the task cannot run until we yield.
+        let (done, saved) = oneshot::channel();
+        dht.cmds
+            .try_send(Cmd::Save(done))
+            .expect("queue shutdown save");
+        saved.await.expect("shutdown save completed");
+        assert_eq!(dht.stats().saved_nodes_loaded, expected_loaded);
+
+        tokio::task::spawn_blocking(move || {
+            // Save acknowledges write failures too, so require a readable replacement.
+            let snapshot = dht_state::load(dir.path(), false).expect("decode shutdown snapshot");
+            assert_eq!(snapshot, Some(Vec::new()));
+            let entries = fs::read_dir(dir.path())
+                .expect("list DHT state directory")
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read DHT state directory entries");
+            assert_eq!(entries, [dht_state::FILE_NAME]);
+        })
+        .await
+        .expect("check shutdown snapshot");
+
+        drop(dht);
+        task.await.expect("join DHT task");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn immediate_save_waits_for_startup_load_and_excludes_unverified_contact() {
+        assert_startup_save(
+            |dir| {
+                let contact = (NodeId([7; 20]), ([127, 0, 0, 1], 6881).into());
+                dht_state::save(dir, false, &[contact]).expect("write saved DHT contact");
+            },
+            1,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn save_persists_a_contact_verified_by_its_ping_reply() {
+        let dir = tokio::task::spawn_blocking(tempfile::tempdir)
+            .await
+            .expect("join DHT state directory creation")
+            .expect("create DHT state directory");
+        let now = Instant::now();
+        let local: SocketAddr = ([127, 0, 0, 1], 6881).into();
+        let driver = DhtDriver::new(
+            Dht::new(local.ip(), [0; 32], now, DhtConfig::default()),
+            DriverConfig::default(),
+        );
+        let (_port, announce_port) = watch::channel(local.port());
+        let mut task = Task::new(
+            driver,
+            false,
+            Arc::default(),
+            announce_port,
+            Some(dir.path().to_path_buf()),
+        );
+        let id = NodeId([7; 20]);
+        let addr = ([127, 0, 0, 2], 6882).into();
+        assert!(task.driver.add_node(addr, Some(id), now));
+        let ping = task
+            .driver
+            .poll(now)
+            .into_iter()
+            .find_map(|out| match out {
+                Out::Send { to, bytes } if to == addr => Some(bytes),
+                _ => None,
+            })
+            .expect("probe for the known contact");
+        let ping = krpc::decode(&ping).expect("decode the probe");
+        assert!(matches!(
+            ping.body,
+            Body::Query {
+                method: Query::Ping,
+                ..
+            }
+        ));
+        let reply = krpc::encode(&Message::new(
+            ping.transaction,
+            Body::Response(Response::new(id)),
+        ));
+        task.driver
+            .handle(&reply, addr, now)
+            .expect("accept the matching ping reply");
+
+        let (done, saved) = oneshot::channel();
+        task.on_cmd(Cmd::Save(done));
+        saved.await.expect("save completed");
+        let snapshot = tokio::task::spawn_blocking(move || dht_state::load(dir.path(), false))
+            .await
+            .expect("join DHT snapshot read")
+            .expect("decode DHT snapshot");
+        assert_eq!(snapshot, Some(vec![(id, addr)]));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn immediate_save_replaces_corrupt_state() {
+        assert_startup_save(
+            |dir| {
+                fs::write(dht_state::path(dir, false), b"not bencode")
+                    .expect("write corrupt DHT state");
+            },
+            0,
+        )
+        .await;
     }
 }
 

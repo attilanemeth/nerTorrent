@@ -240,6 +240,7 @@ pub(super) struct Window {
 
 /// A `read_range` waiting for its pieces.
 pub(super) struct Reader {
+    file: usize,
     /// Torrent byte offset of the range and its length.
     start: u64,
     len: u64,
@@ -476,14 +477,14 @@ impl Actor {
         self.stream = None;
     }
 
-    /// Torrent byte offset and length of the layout file behind metainfo file `file`.
-    fn file_span(&self, file: usize) -> Result<(u64, u64), StreamError> {
+    /// Layout index, torrent byte offset and length of metainfo file `file`.
+    fn file_span(&self, file: usize) -> Result<(usize, u64, u64), StreamError> {
         let meta = self.meta.as_ref().ok_or(StreamError::NoMetadata)?;
         let layout = self.ctx.storage.layout();
         let map = select::meta_to_layout(meta, layout);
         let &l = map.get(file).ok_or(StreamError::BadIndex)?;
         let start: u64 = layout.files()[..l].iter().map(|f| f.length).sum();
-        Ok((start, layout.files()[l].length))
+        Ok((l, start, layout.files()[l].length))
     }
 
     fn set_streaming_range(
@@ -493,7 +494,7 @@ impl Actor {
         len: u64,
         bytes_per_sec: u64,
     ) -> Result<(), StreamError> {
-        let (start, file_len) = self.file_span(file)?;
+        let (_, start, file_len) = self.file_span(file)?;
         if bytes_per_sec == 0 {
             return Err(StreamError::BadRate);
         }
@@ -821,6 +822,12 @@ impl Actor {
 
     // ---- read_range -----------------------------------------------------------------------
 
+    pub(super) fn fail_queued_reads(&mut self, reason: &str) {
+        for reader in self.readers.drain(..) {
+            let _ = reader.reply.send(Err(StreamError::Io(reason.into())));
+        }
+    }
+
     fn queue_read(
         &mut self,
         file: usize,
@@ -833,7 +840,7 @@ impl Actor {
             if self.readers.len() >= MAX_PENDING_READS {
                 return Err(StreamError::Busy);
             }
-            let (start, file_len) = self.file_span(file)?;
+            let (layout_file, start, file_len) = self.file_span(file)?;
             if len > MAX_READ_RANGE {
                 return Err(StreamError::TooLarge);
             }
@@ -846,11 +853,12 @@ impl Actor {
             if pieces.clone().any(|p| self.skip_mask.get(p)) {
                 return Err(StreamError::Skipped);
             }
-            Ok((first, pieces))
+            Ok((layout_file, first, pieces))
         })();
         match checked {
-            Ok((start, pieces)) => {
+            Ok((layout_file, start, pieces)) => {
                 self.readers.push(Reader {
+                    file: layout_file,
                     start,
                     len,
                     pieces,
@@ -868,9 +876,13 @@ impl Actor {
     /// store buffer admits; drops ranges whose caller went away.
     pub(super) fn pump_readers(&mut self) {
         // Wait for storage to settle after a move or prepared removal. While storage is
-        // lost, answer with an error without submitting any read.
+        // lost, answer with an error without submitting any read. Recheck also drains these
+        // reads before replacing the picker or reopening storage.
         let storage_lost = self.storage_lost.is_some();
-        if self.readers.is_empty() || self.removal.is_some() || (self.mv.is_some() && !storage_lost)
+        if self.readers.is_empty()
+            || self.removal.is_some()
+            || self.recheck_drain
+            || (self.mv.is_some() && !storage_lost)
         {
             return;
         }
@@ -909,6 +921,7 @@ impl Actor {
         let pl = u64::from(self.ctx.piece_length);
         let (tx, rx) = mpsc::unbounded_channel();
         let mut segments = 0usize;
+        let file = r.file;
         let mut at = r.start;
         let end = r.start + r.len;
         while at < end {
@@ -920,7 +933,9 @@ impl Actor {
                 break;
             }
             let tx = tx.clone();
+            let payload = self.ctx.disk_payload();
             let io = self.ctx.io.clone();
+            let generation = self.storage_generation;
             let index = segments;
             let job = DiskJob::Read {
                 storage: Arc::clone(&self.ctx.storage),
@@ -928,13 +943,20 @@ impl Actor {
                 offset: off,
                 len: take,
                 on_done: Box::new(move |res| {
-                    if let Err(e) = &res
-                        && crate::fdlimit::storage_unavailable(e)
-                    {
-                        let _ = io.send(IoEvent::StorageUnavailable(e.to_string()));
-                    }
+                    let error = res
+                        .as_ref()
+                        .err()
+                        .map(|e| {
+                            payload.error(
+                                "read range",
+                                Some(&payload.storage.layout().files()[file].path),
+                                e,
+                                true,
+                            )
+                        })
+                        .filter(super::DiskErr::checked_root);
                     let _ = tx.send((index, res));
-                    let _ = io.send(IoEvent::RangeReadDone);
+                    let _ = io.send(IoEvent::RangeReadDone { generation, error });
                 }),
             };
             self.range_reads += 1;

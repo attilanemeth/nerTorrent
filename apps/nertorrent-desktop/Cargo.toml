@@ -26,6 +26,8 @@ sysinfo = { workspace = true, features = ["network"] }
 tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Reads updater manifests and artifacts with app-enforced byte limits.
+reqwest.workspace = true
 # Turns file:// URLs from the OS into paths.
 url.workspace = true
 # The 1 s snapshot push ticker.
@@ -46,7 +48,7 @@ tauri-plugin-opener = "2.7"
 tauri-plugin-notification = "2.8.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
-# Checks release manifests and verifies and installs minisign-signed updates. It enables
+# Selects releases and verifies and installs minisign-signed updates. It enables
 # rustls's `ring` feature, so main() installs the engine's aws-lc-rs provider first.
 tauri-plugin-updater = "2.14.1"
 # Provides the Tauri process restart lifecycle.
@@ -57,6 +59,13 @@ rustls.workspace = true
 [target.'cfg(windows)'.dependencies]
 # Parentless error dialog after the updater has torn down Tauri's window resources.
 rfd = { version = "0.17.2", default-features = false }
+
+[dev-dependencies]
+# Local HTTPS updater tests and streamed response fixtures.
+rcgen.workspace = true
+tokio-rustls.workspace = true
+hyper.workspace = true
+tauri = { version = "2.12", features = ["test"] }
 
 [lints]
 workspace = true

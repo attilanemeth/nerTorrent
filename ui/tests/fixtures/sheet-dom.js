@@ -1,8 +1,11 @@
-// The sheet code builds its own DOM. Keep just the operations needed to show and close it.
+import { createHttpTransport } from '../../transport-http.js';
+
+// Minimal DOM for UI tests that mount elements or dispatch events.
 class Element extends EventTarget {
   children = [];
+  dataset = {};
   checked = false;
-  value = '';
+  #value = '';
   classList = {
     replace: (before, after) => { this.className = this.className.replace(before, after); },
     toggle: (name, enabled) => {
@@ -13,11 +16,16 @@ class Element extends EventTarget {
   };
 
   get firstElementChild() { return this.children.find((child) => child.tag); }
+  get value() { return this.#value; }
+  set value(value) { this.#value = String(value); }
 
   constructor(tag, text = '') { super(); this.tag = tag; this.text = text; }
   get textContent() { return this.text + this.children.map((child) => child.textContent).join(''); }
   set textContent(text) { this.text = text; this.children = []; }
-  setAttribute(name, value) { this[name] = value; }
+  setAttribute(name, value) {
+    this[name] = value;
+    if (name.startsWith('data-')) this.dataset[name.slice(5)] = value;
+  }
   removeAttribute(name) { delete this[name]; }
   append(...children) {
     for (const child of children) {
@@ -50,18 +58,38 @@ class Element extends EventTarget {
   click() { if (!this.disabled) this.dispatchEvent(new Event('click')); }
 }
 
-export function installSheetDom() {
+export function installSheetDom(extraIds = []) {
   const root = new Element('div');
   const viewport = new Element('div');
-  const elements = { 'sheet-root': root, app: new Element('div'), viewport };
+  const elements = { 'sheet-root': root, app: new Element('div'), toasts: new Element('div'), viewport };
+  for (const id of extraIds) elements[id] = new Element('div');
   globalThis.Node = Element;
-  globalThis.document = {
+  globalThis.document = Object.assign(new EventTarget(), {
     activeElement: viewport,
     documentElement: { dataset: {} },
     getElementById: (id) => elements[id],
     createElement: (tag) => new Element(tag),
     createTextNode: (text) => new Element(null, text),
     contains: (node) => Object.values(elements).some((el) => el.find((child) => child === node)),
-  };
+  });
   return root;
+}
+
+// Each test file shares api.js with its native sheet tests. Swap the adapter for this test.
+export async function useHttpSheetTransport(t, fetch) {
+  const { ctx, transport } = await import('../../api.js');
+  const http = await createHttpTransport({
+    fetch: (url, init) => url === '/api/v1/info' ? Response.json({}) : fetch(url, init),
+  });
+  const previous = { ...transport };
+  const caps = ctx.caps;
+  Object.assign(transport, http);
+  ctx.caps = http.caps;
+  t.after(() => {
+    for (const key of Object.keys(http)) {
+      if (!Object.hasOwn(previous, key)) delete transport[key];
+    }
+    Object.assign(transport, previous);
+    ctx.caps = caps;
+  });
 }

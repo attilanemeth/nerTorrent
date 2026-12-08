@@ -17,7 +17,31 @@ use super::*;
 const PIECE: usize = 16384;
 /// Two files of two pieces each: pieces 0-1 are `a`, pieces 2-3 are `b`.
 const FILE: usize = 2 * PIECE;
-const LOST: &str = "Device not configured (os error 6)";
+fn lost(operation: &'static str) -> DiskErr {
+    DiskErr::root_error(operation, std::io::Error::other("save device disconnected"))
+}
+
+#[cfg(any(unix, windows))]
+fn fail_root_check(actor: &Actor) {
+    actor
+        .ctx
+        .storage_check
+        .as_ref()
+        .unwrap()
+        .fault
+        .store(completion::DEVICE_LOST, Ordering::Relaxed);
+}
+
+#[cfg(any(unix, windows))]
+fn simulated_loss(actor: &Actor) -> DiskErr {
+    fail_root_check(actor);
+    actor.ctx.disk_payload().error(
+        "read range",
+        None,
+        &std::io::Error::from_raw_os_error(completion::DEVICE_LOST),
+        true,
+    )
+}
 
 fn content(seed: u8) -> Vec<u8> {
     (0..FILE)
@@ -26,6 +50,10 @@ fn content(seed: u8) -> Vec<u8> {
 }
 
 fn two_files() -> (Arc<Metainfo>, [Vec<u8>; 2]) {
+    named_two_files("pay")
+}
+
+fn named_two_files(name: &str) -> (Arc<Metainfo>, [Vec<u8>; 2]) {
     let data = [content(3), content(7)];
     let all: Vec<u8> = data.iter().flatten().copied().collect();
     let pieces: Vec<u8> = all.chunks(PIECE).flat_map(|c| nt_hash::sha1(c).0).collect();
@@ -35,7 +63,7 @@ fn two_files() -> (Arc<Metainfo>, [Vec<u8>; 2]) {
             .with("length", FILE as i64)
     };
     let info = OwnedValue::dict()
-        .with("name", "pay")
+        .with("name", name)
         .with("piece length", PIECE as i64)
         .with("pieces", pieces)
         .with("files", OwnedValue::List(vec![file("a"), file("b")]));
@@ -152,6 +180,8 @@ async fn seeding_then_lost(
 ) -> (Run, Session, nt_resume::ResumeRecord) {
     let session = Session::new(config(state)).await.unwrap();
     let (actor, rx, io_rx, stats) = actor_with_metainfo(&session, save, Arc::clone(meta));
+    let error = simulated_loss(&actor);
+    let loss_message = error.msg.clone();
     let run = Run::start(actor, rx, io_rx, stats);
     until(&run.stats, "seeding", |s| s.state == TorrentState::Seeding).await;
     for _ in 0..400 {
@@ -164,7 +194,10 @@ async fn seeding_then_lost(
     let before = record(state, meta).expect("record written");
     assert_eq!(before.data.have.count_ones(), 4);
     run.io
-        .send(IoEvent::StorageUnavailable(LOST.into()))
+        .send(IoEvent::RangeReadDone {
+            generation: 0,
+            error: Some(error),
+        })
         .unwrap();
     until(&run.stats, "error", |s| s.state == TorrentState::Error).await;
     let message = run.stats.borrow().error.clone().unwrap();
@@ -174,7 +207,7 @@ async fn seeding_then_lost(
     );
     assert!(message.contains(&save.display().to_string()), "{message}");
     assert!(
-        message.contains(LOST) && message.contains("come back"),
+        message.contains(&loss_message) && message.contains("come back"),
         "{message}"
     );
     (run, session, before)
@@ -334,7 +367,7 @@ async fn probes_back_off_from_five_to_sixty_seconds() {
     let session = session().await;
     let (mut actor, _rx, mut io_rx, _stats) = actor_with_metainfo(&session, &save, meta);
     let t0 = now();
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     let (due, interval, probing) = actor.probe_schedule().unwrap();
     assert_eq!(
         (due - t0, interval, probing),
@@ -377,7 +410,11 @@ async fn range_reads_fail_while_waiting_even_with_a_pre_loss_have_bit() {
     let (mut actor, _rx, _io, _stats) = actor_with_metainfo(&session, &save, meta);
     actor.mark_checked_piece(0);
     actor.set_state(TorrentState::Downloading);
-    actor.on_io(IoEvent::StorageUnavailable(LOST.into()));
+    let error = simulated_loss(&actor);
+    actor.on_io(IoEvent::RangeReadDone {
+        generation: 0,
+        error: Some(error),
+    });
     assert_eq!(actor.state, TorrentState::Error);
     assert!(actor.storage_lost.is_some());
     assert!(
@@ -550,7 +587,7 @@ async fn range_reads_wait_for_new_verdicts_after_the_storage_swap() {
     }
     assert_eq!(actor.state, TorrentState::Seeding);
 
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     remount(&save, &tampered_payload(&data));
     actor.resume();
     actor.storage_tick(now());
@@ -600,7 +637,7 @@ async fn a_second_loss_keeps_the_original_check_mask_including_skipped_pieces() 
     assert!(actor.skip_mask.get(2));
     assert!(actor.picker.we_have().is_full());
 
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     actor.resume();
     actor.storage_tick(now());
     let probed = probe_reply(&mut io).await;
@@ -608,7 +645,7 @@ async fn a_second_loss_keeps_the_original_check_mask_including_skipped_pieces() 
     assert_eq!(actor.state, TorrentState::Checking);
     assert!(actor.picker.we_have().none());
     // Lose the binding again with verification in flight and no new verdicts yet.
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     while !actor.reads.idle() {
         actor.on_io(io.recv().await.unwrap());
     }
@@ -702,7 +739,7 @@ async fn marker_write_failure_blocks_recovery_and_retry_fences_an_older_checkpoi
         .unwrap();
     let blocker = block_checkpoint_write(state.path());
 
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     assert!(!marker_reply(&mut actor, &mut io).await);
     assert_eq!(record(state.path(), &meta).unwrap(), before);
     actor.resume();
@@ -743,7 +780,7 @@ async fn shutdown_preserves_the_binding_when_the_marker_needs_retry_or_recovery(
         assert!(!before.data.needs_revalidation);
         let blocker = block_checkpoint_write(state.path());
 
-        actor.fail_storage_unavailable(LOST);
+        actor.fail_storage_unavailable(&lost("read"));
         assert!(!marker_reply(&mut actor, &mut io).await);
         assert_eq!(record(state.path(), &meta).as_ref(), Some(&before));
         rename_when_released(&save, &save.with_extension("away"));
@@ -902,7 +939,7 @@ async fn a_checkpoint_that_reappears_during_initial_check_recovery_only_supplies
     assert!(matches!(loaded, IoEvent::ResumeLoaded(_)));
     actor.on_io(loaded);
     assert!(actor.check_in_flight > 0);
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     loop {
         match io.recv().await.unwrap() {
             IoEvent::StorageLossRecorded { seq, result } => {
@@ -992,7 +1029,7 @@ async fn save_volume_is_required_by_timer_resume_and_recheck_before_selection_io
             actor.preallocation = Preallocation::Full;
             actor.save_volume = Some(expected.clone());
             actor.stage_initial_priorities(Some(vec![Priority::Normal, Priority::Skip]));
-            actor.fail_storage_unavailable(LOST);
+            actor.fail_storage_unavailable(&lost("read"));
             assert!(marker_reply(&mut actor, &mut io).await);
             let (reply, mut result) = oneshot::channel();
             actor.on_select(
@@ -1140,7 +1177,7 @@ async fn save_volume_recheck_accepts_missing_payload_on_the_expected_volume() {
         actor_with_metainfo(&session, root.path(), Arc::clone(&meta));
     save_initial_checkpoint(&mut actor, &mut io).await;
     let expected = actor.save_volume.clone();
-    actor.fail_storage_unavailable(LOST);
+    actor.fail_storage_unavailable(&lost("read"));
     assert!(marker_reply(&mut actor, &mut io).await);
     rename_when_released(&root.path().join("pay"), &root.path().join("away"));
 
@@ -1176,6 +1213,55 @@ async fn save_volume_recheck_accepts_missing_payload_on_the_expected_volume() {
     assert!(!saved.needs_revalidation);
     assert!(saved.have.none());
     assert_eq!(saved.save_volume, expected);
+}
+
+#[tokio::test]
+async fn recovery_binding_starts_queued_selection_before_full_recheck() {
+    use super::super::rebind::BindingStart;
+    use super::super::selection::Change;
+    use crate::session::SaveBinding;
+
+    let (meta, data) = two_files();
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = Session::new(config(state.path())).await.unwrap();
+    let (mut actor, _rx, mut io, _stats) =
+        actor_with_metainfo(&session, root.path(), Arc::clone(&meta));
+    let volume = actor.save_volume.clone().unwrap();
+    actor.start_save_binding(SaveBinding::Unrecorded(volume), BindingStart::Recovery);
+    assert!(actor.binding_pending);
+
+    let (reply, mut result) = oneshot::channel();
+    actor.on_select(Change::One(0, Priority::Skip), reply);
+    assert!(actor.selecting());
+    assert!(!actor.select.busy);
+    actor.recheck();
+    assert!(actor.recheck_drain);
+
+    let recorded = io.recv().await.unwrap();
+    assert!(matches!(
+        recorded,
+        IoEvent::BindingRecorded(BindingStart::Recovery, Ok(()))
+    ));
+    actor.on_io(recorded);
+    assert!(!actor.recheck_drain);
+    assert!(actor.full_recheck);
+    assert!(
+        actor.select.busy,
+        "queued selection must start on binding completion"
+    );
+    assert_eq!(actor.pieces_rechecked, 0);
+
+    while actor.state == TorrentState::Checking {
+        actor.on_io(io.recv().await.unwrap());
+    }
+    assert!(matches!(result.try_recv(), Ok(Ok(()))));
+    assert_eq!(actor.file_prio, [Priority::Skip, Priority::Normal]);
+    assert_eq!(actor.pieces_rechecked, meta.num_pieces());
+    assert_eq!(actor.state, TorrentState::Seeding);
+    drop(actor);
+    session.shutdown().await;
 }
 
 #[tokio::test]
@@ -1263,9 +1349,9 @@ async fn failed_selection_replies_to_running_and_queued_callers() {
     assert!(matches!(
         &event,
         IoEvent::SelectionApplied {
-            result: Err(crate::select::ApplyError::Payload(error)),
+            result: Err(error),
             ..
-        } if error.kind() == std::io::ErrorKind::StorageFull
+        } if error.kind == std::io::ErrorKind::StorageFull
     ));
     // Handle a priority command before dispatching the completed I/O event.
     actor.on_select(Change::One(0, Priority::High), queued);

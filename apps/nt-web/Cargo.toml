@@ -11,6 +11,9 @@ publish = false
 [lib]
 name = "ntweb"
 
+[features]
+test-util = []
+
 [dependencies]
 nt-api.workspace = true
 nt-engine.workspace = true

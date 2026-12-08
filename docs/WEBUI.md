@@ -55,13 +55,14 @@ with the engine's message.
 | `GET /api/v1/events` | | SSE stream, see §4 |
 | `POST /api/v1/cmd/<name>` | the command's arguments, exactly as the desktop UI passes them to `invoke` | the command's result as JSON (`null` for `()`) |
 | `POST /api/v1/torrents` | raw `.torrent` bytes (`application/x-bittorrent`) with query `save_path`, `paused`, `labels`, or a JSON upload body (see below) | `{id}`; metainfo limit 32 MiB |
-| `POST /api/v1/torrents/preview` | raw `.torrent` bytes (`application/x-bittorrent`) | `{name, total_size, info_hash, files}`; metainfo limit 32 MiB |
+| `POST /api/v1/torrents/preview` | raw `.torrent` bytes (`application/x-bittorrent`) | legacy preview or bounded page with `?paged=1`; metainfo limit 32 MiB |
+| `POST /api/v1/torrents/preview/selection` | JSON with base64 `metainfo`, selection `rules`, and optional `folder` | `{selected, size}` across all pages, plus `folder` when requested |
 | `GET /api/v1/torrents/<id>/torrent` | | the `.torrent` file (`Content-Disposition: attachment`), replaces the desktop "Save .torrent…" |
 | `GET /`, `/login`, static files | | embedded `ui/` files |
 
 `<name>` is a fixed allow-list (unknown → 404). v1 list, same names as today's Tauri commands:
 `get_snapshot, get_detail, get_session_rate_history, get_torrent_settings, add_magnet, add_magnet_for_selection,
-get_magnet_files, confirm_file_selection, cancel_file_selection, pause, resume, remove, recheck,
+get_magnet_files, magnet_selection_summary, confirm_file_selection, cancel_file_selection, pause, resume, remove, recheck,
 force_reannounce, replace_trackers, move_storage, set_sequential, set_auto_managed, queue_move,
 set_torrent_limits, set_seeding_goals, clear_seeding_goals, set_file_priorities, magnet_uri`,
 `set_labels, get_network_interfaces` plus web-only `get_session_settings, set_session_settings` (download dir, global
@@ -107,12 +108,27 @@ The responses use snake_case field names.
 command with no arguments returns the same history object at the top level, summed across
 torrents at each tick. The snapshot and event stream contain neither piece maps nor rate histories.
 
-**Previewing a torrent.** The preview endpoint validates metainfo using the same parser as add.
-It requires the usual authentication and request header and does not add a torrent.
-`total_size` is the payload size in bytes and `info_hash` is the hexadecimal wire info hash.
-Each file is `{index, path, size}`, with a metainfo index as a decimal string, an array of
-sanitized path components relative to the download directory, and a byte count. Padding is
-omitted and can leave gaps in the indices. Use these indices when submitting file priorities.
+**Previewing a torrent.** Send the raw `.torrent` as `application/x-bittorrent`. The usual
+authentication and request header apply. With no query parameters the legacy response is
+`{name, total_size, info_hash, files}`. In that response paths are arrays relative to the download
+directory and `info_hash` is the hexadecimal 20-byte wire ID.
+
+Use `POST /api/v1/torrents/preview?paged=1` for a bounded preview. The response is
+`{name, single_file, info_hash, total_size, files_total, files, next_cursor}`. Every file is
+`{index, path, size}`. The index is a decimal string in original metainfo order. Padding is
+omitted and can leave gaps. Paths are relative to the shared torrent name. A single-file torrent
+has an empty path and uses `name` as its file label. `files_total` and `total_size` count selectable
+files and bytes across the whole torrent, even with a filter. The hash is the full verified digest,
+with hybrids using `<v1>/<v2>` in hexadecimal.
+
+Pass `cursor=<next_cursor>&info_hash=<info_hash>` and resend the same upload for the next page.
+A null cursor in the response marks the end. Use the same hash when going back or restarting the
+cursor for a new filter. A different hash returns HTTP 422 and requires a fresh first page.
+The optional `filter` is a case-insensitive substring of the slash-joined
+relative path, or of `name` for a single-file torrent. Filters are limited to 1024 UTF-8 bytes.
+Each preview returns up to 120 file rows and 256 KiB of JSON. Legacy requests whose complete
+response exceeds the projection budget return HTTP 422 with a “Paged preview required” error.
+Uploads are limited to 32 MiB of metainfo per request.
 
 **Choosing files from a magnet.** `POST /api/v1/cmd/add_magnet_for_selection` accepts
 `{uri, savePath, paused}` and an optional `preallocation` override. It returns `{id}` and
@@ -120,8 +136,11 @@ starts metadata discovery with all payload work on hold. The snapshot row's
 `awaiting_file_selection` flag survives reloads and engine restarts. Subscribe to
 `GET /api/v1/events` for snapshots or poll `POST /api/v1/cmd/get_detail` with
 `{id, general: true, parts: {}}` for `detail.has_metadata` and `detail.stats.peers`.
-Once metadata is available, `POST /api/v1/cmd/get_magnet_files` with `{id}` returns the complete
-file table with the same row format as `get_detail` and with padding omitted.
+Once metadata is available, `POST /api/v1/cmd/get_magnet_files` with `{id, page: {}}` returns
+the same paged preview. Put `cursor`, `infoHash`, and `filter` in the `page` object for subsequent
+requests. The legacy `{id}` request returns a bare array of complete detail rows when it fits the
+same projection budget, or HTTP 422 with a “Paged preview required” error. Page reads require an
+active hold. Before verification, a paged request returns a metadata-pending error.
 
 Send `{id, files: [["1", "skip"], ["3", "high"]], paused}` to
 `POST /api/v1/cmd/confirm_file_selection` to apply the initial selection and release the hold
@@ -129,11 +148,54 @@ in one request. Unlisted files use normal priority. An empty `files` list select
 and can be submitted before metadata arrives. Send `{id}` to
 `POST /api/v1/cmd/cancel_file_selection` to remove the held entry and preserve any existing
 files in the destination. Both commands require an active hold. The JSON body limit for
-`confirm_file_selection` and `set_file_priorities` is 24 MiB.
+`confirm_file_selection`, `magnet_selection_summary` and `set_file_priorities` is 24 MiB.
+
+**Defaults for new adds.** `get_session_settings` reports read-only `start_paused`
+and `preallocation` fields. The desktop host reports its current preferences.
+The daemon reports `false` and `null`, leaving allocation to the engine default.
+`set_session_settings` ignores both fields. The browser refreshes settings before
+showing a new file, batch, or magnet dialog and submits the checkbox as shown.
+A reopened magnet selection uses the torrent's saved pause state.
+
+An omitted `paused` in a raw or JSON upload inherits the host default when the
+server accepts the add. An explicit `false` overrides that default, and supplied
+values must be booleans. Both magnet add commands require `paused`.
+Raw uploads always inherit the current host allocation policy. For JSON uploads
+and both magnet add commands, omitting `preallocation` or sending `null` inherits
+the current host policy. The explicit values are `"sparse"`, `"full"`, and
+`"none"`, which selects no preallocation. The server resolves allocation when
+accepting the add, so changes made while the dialog is open apply to the new torrent.
 
 **Adding with a file selection.** Send `Content-Type: application/json` to
 `POST /api/v1/torrents` with the base64-encoded `.torrent` in `metainfo` and the
 upload options in the body.
+
+The optional `previewInfoHash` checks that the uploaded metainfo still matches the preview.
+For a Skip default, send `skipDefault: {infoHash, exceptions: [["121", "high"]]}` in place of
+a nonempty `filePriorities` list. For magnet confirmation, send the same `skipDefault` option
+with `files: []`. The exceptions contain only wanted non-padding files. The server verifies
+the hash and expands the selection against the verified metainfo on submission.
+
+For choices that include folders, use `selectionRules: {infoHash, defaultWanted, edits}`
+instead. Use an empty `filePriorities` or `files` list and omit `skipDefault`. Each edit
+identifies a selectable file by its string `index`. An optional `folderDepth` identifies an
+ancestor by the number of leading components in its root-relative path, with zero selecting
+the whole folder of a multi-file torrent.
+An edit applies to that file or all selectable files in that folder, across pages
+and filters. Include `wanted`, `priority` (low, normal or high), or both. Later matching
+edits win independently for each property. The server verifies the preview hash, resolves
+the indices and folders from metainfo and rejects a selection with no wanted files.
+
+To count the current selection before submitting, send the same rules as `rules` to
+`POST /api/v1/torrents/preview/selection` with the base64 `metainfo`, or to
+`POST /api/v1/cmd/magnet_selection_summary` with the held magnet's `id`.
+The reply gives the number of wanted files in `selected` and their combined payload bytes
+in `size`, excluding padding. An empty selection returns zero for both fields.
+Either request accepts an optional `folder: {index, folderDepth}`, using the same index and
+depth as a folder edit. The reply then includes `folder: {selected, count}` across all pages
+and filters, excluding padding.
+The upload preview accepts the same 32 MiB metainfo limit and combined JSON body limit
+as a JSON torrent upload.
 
 ```json
 {
@@ -216,6 +278,11 @@ DNS rebinding.
   `[web] session_idle_days` (default 7) without use, and all die on restart. Changing the
   password in the config and restarting logs everyone out.
 - **Scripts.** `/api/v1` also accepts `Authorization: Basic` (curl, Home Assistant).
+- **HTTP connections.** The desktop and daemon use the same
+  [listener limits](DAEMON.md#4-http-layer). With authentication enabled, the listener
+  allows up to eight pre-login connections per IPv4 address or IPv6 /64. A valid session
+  cookie on a page or asset request releases its pre-login slot; Basic credentials do so
+  only on protected API requests, where failures count toward the login throttle.
 - **CSRF.** Every non-GET API request must carry `X-NT-Request: 1` (a custom header cannot be
   sent cross-origin without a CORS preflight, and we never answer preflights), and if an
   `Origin` header is present it must match the `Host`. Plus `SameSite=Strict`.
@@ -313,7 +380,10 @@ like a SaaS dashboard.
   "nertorrent" 15 px/600, Username, Password, one accent **Log in** button; an inline error
   under the field on failure. Nothing else.
 - **Phone (≤ 640 px):** the toolbar keeps Add (one button, menu: File / Magnet), Pause,
-  Resume, and an overflow menu. The table becomes a list: each row 56 px, two lines (name;
+  Resume, and More. Use **More → Sort by** to choose any column or reverse the current sort
+  by choosing it again. Use **More → Filter by label** to choose a label or **All labels**.
+  Tap the active label beside More to clear it, even while selecting torrents or when no
+  torrents match. The table becomes a list: each row 56 px, two lines (name;
   state dot + state, progress bar, ↓/↑ rates), full-width hairlines, selection by long-press,
   tap opens the detail as a full-screen page with a back button and the same tabs. Sheets
   become full-width bottom-aligned panels. Touch targets ≥ 44 px. The status bar stays.
@@ -338,7 +408,7 @@ Differences between the design above and what shipped:
   `idle_seeding_limit`, `idle_seeding_limit_enabled`, `announce_to_all_tiers`,
   `announce_to_all_trackers`. Speed limits are in kB/s (1000 bytes per
   second) and the idle seeding limit is in minutes. `get_session_settings` also returns the
-  read-only `allowed_dirs`.
+  read-only `allowed_dirs`, `start_paused` and `preallocation`.
 - The filter bar also has a Labels filter, next to state and name search.
 - Label edits on a multi-selection are deltas: only the labels the user added or removed change,
   and a label that only some of the selected torrents have is shown as "label (n of m)".

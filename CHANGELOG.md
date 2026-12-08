@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-08
+
+### Fixed
+
+- Release signing builds the Tauri CLI from source instead of running a downloaded binary next to the updater signing key, and release builds no longer fall back to third-party prebuilt tools.
+- The web UI and Transmission RPC keep connection slots available for local clients when remote clients stay connected without logging in.
+- Linux desktop releases verify AppImage build tools and stop packaging if it attempts a network connection.
+- Release checks now verify uTP download buffering and TCP fallback with deterministic tests.
+- Release checks verify that saved DHT contacts are read and damaged state files are replaced without relying on peer discovery.
+- Large torrent and magnet file lists open in pages in the desktop app and web UI, with filtering and file choices preserved across pages.
+- The desktop and web interfaces stay usable while a torrent removal is being saved. Transmission-compatible clients can keep polling during the save, and removal still reports success only after the updated list is published.
+- On phones, use More to sort torrents or filter by label. Tap the active label beside More to clear it, even when no torrents match.
+- New torrents added in the desktop app’s web UI use the desktop’s Start paused setting when the add dialog opens and its disk preallocation setting when you submit.
+- Active torrents share the global download limit more fairly, even when one torrent consistently resumes first.
+- The desktop updater stops oversized update checks and downloads and verifies that the installer was signed for the offered version.
+- The desktop log now records why a save location was treated as disconnected.
+- Transmission-compatible remote clients can keep reading torrent names and labels while a bulk edit is saving.
+- Torrents removed with their data can now be added again as soon as cleanup finishes and is saved.
+- A file error on an available drive no longer marks saved torrent progress for a full recheck on restart.
+- Settings fields now use their visible captions as accessible labels on desktop and web, and the web UI lets the browser's New Window shortcut work.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
@@ -24,6 +45,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Importing a torrent skips tracker URLs longer than 4,096 bytes and keeps the remaining trackers in order. If none remain in the tracker list, the torrent can still use its primary tracker.
 - Desktop releases now verify that every updater signature matches the download, release version, and signing key trusted by the app before the release can be published.
 - UDP trackers configured with an IPv4 address now work without DNS when torrent traffic is bound to a network interface or local address.
 - UDP tracker announces now send the path and query from their configured URLs, so trackers that require a passkey can authenticate requests. Distinct URLs on the same server stay separate when you edit the tracker list.

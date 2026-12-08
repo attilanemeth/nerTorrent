@@ -2,16 +2,23 @@
 //!
 //! Each direction has its own global → torrent → peer token path. DHT and
 //! tracker are direct children of the global bucket. Tokens stay with their
-//! bucket until a grant is issued, so an idle child leaves its share available
-//! to siblings. A session actor can call [`Bandwidth::refill`] on a 100 ms tick
+//! bucket until a grant is issued. Under a global download limit, backlogged
+//! children get weighted allowances that last through the refill even after
+//! their pending grants are delivered. A session actor can call
+//! [`Bandwidth::refill`] on a 100 ms tick
 //! and drain [`Bandwidth::poll_grant`] until it returns `None`.
 //!
 //! A consumer can have one queued request per direction (at most 64 KiB).
 //! Each successful grant completes that request, including partial grants.
 //! Retry for more bytes after settling the grant. All time comes from the caller.
 //!
-//! Requests take amortized O(1) time. Refunds, limit changes, and tick
-//! advancement take O(1) time. Tick credit is materialized lazily on access.
+//! Requests and refunds normally take amortized O(1) time between refills.
+//! Tick credit is materialized lazily on access. A global download limit change
+//! can visit its children to shrink allowances or clear overage debt. A downstream
+//! limit change, peer removal, and refunds of older grants can scan a torrent's
+//! peers to retain its usable allowance. Late download overage can scan active
+//! queues to protect usable credit. A contended download refill visits the
+//! active queues and sorts eligible root children.
 //! A poll normally visits the next eligible path, but can scan O(Q) queued
 //! consumers when limits block some of them. An unsuccessful scan is cached
 //! per direction until eligibility can change. Active queues and generational
@@ -19,11 +26,14 @@
 //! peer scans its siblings' active queues, and removing a torrent scans the
 //! root queues and removes its own registered peers.
 
+mod download;
 mod state;
 
 use std::time::{Duration, Instant};
 
-use state::{Arena, Budget, Key, Node, Receipt, Scheduled};
+pub use download::DownloadShareDebt;
+use download::DownloadShares;
+use state::{Arena, Bucket, Budget, Key, Node, Receipt, Scheduled};
 
 /// Suggested request size for a single BitTorrent block.
 pub const BLOCK_GRANT: u32 = 16 * 1024;
@@ -35,6 +45,7 @@ pub const REFILL_INTERVAL: Duration = Duration::from_millis(100);
 const ROOT: usize = 0;
 const DHT: usize = 1;
 const TRACKER: usize = 2;
+const DOWNLOAD: usize = Direction::Download.index();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Direction {
@@ -189,6 +200,7 @@ pub struct Bandwidth {
     peers: usize,
     tick: Option<Instant>,
     elapsed_ns: u128,
+    download_shares: DownloadShares,
     revision: u64,
     blocked: [bool; 2],
     next_direction: usize,
@@ -209,6 +221,7 @@ impl Bandwidth {
             nodes: Arena::default(),
             tick: None,
             elapsed_ns: 0,
+            download_shares: DownloadShares::default(),
             revision: 0,
             blocked: [false; 2],
             next_direction: 0,
@@ -284,6 +297,14 @@ impl Bandwidth {
         }
         self.detach_child(index);
         self.peers -= 1;
+        if self.nodes[parent].group_mut().members.is_empty() {
+            self.discard_download_share(parent);
+        } else if self
+            .download_shares
+            .trim(&mut self.nodes, parent, self.elapsed_ns)
+        {
+            self.blocked[DOWNLOAD] = false;
+        }
         true
     }
 
@@ -301,8 +322,31 @@ impl Bandwidth {
         for peer in peers {
             self.nodes.remove(peer);
         }
+        self.discard_download_share(index);
+        self.download_shares.take_debt(index);
         self.detach_child(index);
         true
+    }
+
+    /// Returns whether a registered torrent still owes credit for download share overage.
+    pub fn has_download_share_debt(&self, torrent: TorrentId) -> bool {
+        self.torrent_index(torrent)
+            .is_some_and(|index| self.download_shares.has_debt(index))
+    }
+
+    /// Takes the torrent's unpaid download share debt before its group is removed.
+    /// Global and per-torrent bucket balances are unaffected.
+    pub fn take_download_share_debt(&mut self, torrent: TorrentId) -> Option<DownloadShareDebt> {
+        let index = self.torrent_index(torrent)?;
+        self.download_shares.take_debt(index)
+    }
+
+    /// Restores unpaid share debt to a newly registered group for the same torrent.
+    /// Callers must discard saved debt if the global download limit is disabled.
+    pub fn restore_download_share_debt(&mut self, torrent: TorrentId, debt: DownloadShareDebt) {
+        if let Some(index) = self.torrent_index(torrent) {
+            self.download_shares.restore_debt(index, debt);
+        }
     }
 
     /// Apply new rates at the current tick. Call `refill(now)` first to account for
@@ -318,9 +362,39 @@ impl Bandwidth {
         let Some(index) = index else {
             return false;
         };
+        let old_download_rate = self.nodes[index].lanes[DOWNLOAD]
+            .bucket
+            .as_ref()
+            .map(Bucket::rate);
+        let changed_download = old_download_rate != limits.download;
+        let old_balance = self.nodes[index].lanes[DOWNLOAD]
+            .bucket
+            .as_ref()
+            .map_or(0, Bucket::tokens);
         self.revision = self.revision.saturating_add(1);
         for (lane, rate) in self.nodes[index].lanes.iter_mut().zip(limits.rates()) {
             lane.set_rate(rate, self.elapsed_ns, self.revision);
+        }
+        if changed_download {
+            if index == ROOT {
+                match (
+                    old_download_rate,
+                    self.nodes[ROOT].lanes[DOWNLOAD].bucket.as_ref(),
+                ) {
+                    (_, None) => self.download_shares.disable(),
+                    (Some(old), Some(bucket)) if old > 0 && bucket.rate() > 0 => {
+                        let balance = bucket.tokens();
+                        if balance < old_balance {
+                            self.download_shares.resize(&mut self.nodes, balance);
+                        }
+                    }
+                    _ => self.download_shares.invalidate(),
+                }
+            } else {
+                let child = self.root_child(index);
+                self.download_shares
+                    .trim(&mut self.nodes, child, self.elapsed_ns);
+            }
         }
         self.blocked = [false; 2];
         true
@@ -353,25 +427,36 @@ impl Bandwidth {
             lane.receipt.remaining = 0;
         }
 
-        let mut available = wanted;
+        let contended = dir == DOWNLOAD && self.download_shares.active();
+        let mut available = if contended {
+            self.download_shares
+                .bound(&self.nodes, self.root_child(leaf), wanted)
+        } else {
+            wanted
+        };
         let mut limited = false;
         let mut index = leaf;
-        loop {
+        while available != 0 {
             let node = &mut self.nodes[index];
-            if let Some(bucket) = &mut node.lanes[dir].bucket {
-                limited = true;
-                if node
+            // Contended downloads arbitrate pending requests within the
+            // torrent, even if its own bucket is unlimited.
+            let guard_queue = if contended {
+                index != ROOT
+            } else {
+                node.lanes[dir].bucket.is_some()
+            };
+            if guard_queue
+                && node
                     .group
                     .as_ref()
-                    .is_some_and(|g| g.queues[dir].queued_bytes != 0)
-                {
-                    available = 0;
-                    break;
-                }
+                    .is_some_and(|group| group.queues[dir].queued_bytes != 0)
+            {
+                available = 0;
+                break;
+            }
+            if let Some(bucket) = &mut node.lanes[dir].bucket {
+                limited = true;
                 available = bucket.available(available, self.elapsed_ns);
-                if available == 0 {
-                    break;
-                }
             }
             if index == ROOT {
                 break;
@@ -409,6 +494,8 @@ impl Bandwidth {
         if delta >= REFILL_INTERVAL {
             self.tick = Some(now);
             self.elapsed_ns += delta.as_nanos();
+            self.download_shares
+                .refill(&mut self.nodes, self.elapsed_ns);
             self.blocked = [false; 2];
         }
     }
@@ -456,18 +543,42 @@ impl Bandwidth {
         }
         receipt.remaining -= bytes;
         let revision = receipt.revision;
+        let share_generation = receipt.share_generation;
+        // Reservations are spent before free credit. Refund the tail first.
+        let share_refund = receipt.share_bytes.saturating_sub(receipt.remaining);
+        receipt.share_bytes -= share_refund;
         let mut index = leaf;
-        loop {
+        while index != ROOT {
             let node = &mut self.nodes[index];
             if let Some(bucket) = &mut node.lanes[dir].bucket
                 && bucket.enabled_at <= revision
             {
-                bucket.refund(bytes, self.elapsed_ns);
-            }
-            if index == ROOT {
-                break;
+                bucket.refund(bytes, 0, self.elapsed_ns);
             }
             index = node.parent;
+        }
+        let child = self.root_child(leaf);
+        let reserved = if share_refund == 0 {
+            0
+        } else {
+            // Descendant refunds above have already restored any usable credit.
+            let recheck_at = (revision != self.revision).then_some(self.elapsed_ns);
+            self.download_shares.refundable(
+                &mut self.nodes,
+                child,
+                share_generation,
+                share_refund.into(),
+                recheck_at,
+            )
+        };
+        if let Some(bucket) = &mut self.nodes[ROOT].lanes[dir].bucket
+            && bucket.enabled_at <= revision
+        {
+            let restored = bucket.refund(bytes, reserved, self.elapsed_ns);
+            if restored != 0 {
+                self.download_shares
+                    .restore(&mut self.nodes, child, restored);
+            }
         }
         self.totals[dir].released_bytes =
             self.totals[dir].released_bytes.saturating_add(bytes.into());
@@ -476,9 +587,10 @@ impl Bandwidth {
     }
 
     /// Accounts bytes received beyond a download grant when the transport supplies a whole
-    /// frame at once. Each active bucket on the consumer's path pays from its balance first.
-    /// The remaining debt must be refilled before the bucket can issue another grant.
-    /// Debt belongs to the buckets and survives removal of the consumer.
+    /// frame at once. Each active bucket on the consumer's path pays from its available
+    /// balance. New credit repays bucket debt, and overage beyond the child's root
+    /// allowance also reduces its future weighted shares. Overages from grants
+    /// issued before the latest refill preserve other waiters' usable credit.
     pub fn charge_download_overage(
         &mut self,
         consumer: impl Into<Consumer>,
@@ -488,12 +600,31 @@ impl Bandwidth {
         let Some(mut index) = self.consumer_index(consumer.into()).filter(|_| bytes != 0) else {
             return;
         };
-        let dir = Direction::Download.index();
         self.refill(now);
+        let child = self.root_child(index);
+        let receipt = self.nodes[index].lanes[DOWNLOAD].receipt;
+        let grant = (receipt.remaining != 0
+            && self.nodes[ROOT].lanes[DOWNLOAD]
+                .bucket
+                .as_ref()
+                .is_some_and(|bucket| bucket.enabled_at <= receipt.revision))
+        .then_some(receipt);
+        let root_allowance = self.download_shares.charge_overage(
+            &mut self.nodes,
+            child,
+            bytes,
+            grant,
+            self.elapsed_ns,
+        );
         loop {
             let node = &mut self.nodes[index];
-            if let Some(bucket) = &mut node.lanes[dir].bucket {
-                bucket.charge_extra(bytes, self.elapsed_ns);
+            if let Some(bucket) = &mut node.lanes[DOWNLOAD].bucket {
+                let allowance = if index == ROOT {
+                    root_allowance
+                } else {
+                    u64::MAX
+                };
+                bucket.charge_extra(bytes, allowance, self.elapsed_ns);
             }
             if index == ROOT {
                 break;
@@ -511,6 +642,17 @@ impl Bandwidth {
             }
         });
         Stats { upload, download }
+    }
+
+    fn root_child(&self, index: usize) -> usize {
+        let parent = self.nodes[index].parent;
+        if parent == ROOT { index } else { parent }
+    }
+
+    fn discard_download_share(&mut self, child: usize) {
+        if self.download_shares.discard(&mut self.nodes, child) {
+            self.blocked[DOWNLOAD] = false;
+        }
     }
 
     fn consumer_index(&self, consumer: Consumer) -> Option<usize> {
@@ -596,13 +738,22 @@ impl Bandwidth {
                 self.advance(parent, child, dir, false);
                 continue;
             }
+            let available = if parent == ROOT && dir == DOWNLOAD {
+                self.download_shares.bound(&self.nodes, child, budget.bytes)
+            } else {
+                budget.bytes
+            };
+            if available == 0 {
+                self.advance(parent, child, dir, true);
+                continue;
+            }
             let quantum = budget.quantum() * u32::from(self.nodes[child].weight);
             let lane = &mut self.nodes[child].lanes[dir];
             if lane.deficit == 0 {
                 lane.deficit = quantum;
             }
             let mut allowance = Budget {
-                bytes: budget.bytes.min(lane.deficit),
+                bytes: available.min(lane.deficit),
                 ..budget
             };
             let grant = if self.nodes[child].group.is_some() {
@@ -664,10 +815,21 @@ impl Bandwidth {
         self.totals[dir].granted_bytes =
             self.totals[dir].granted_bytes.saturating_add(bytes.into());
         if limited {
-            self.nodes[leaf].lanes[dir].receipt = Receipt {
+            let mut receipt = Receipt {
+                issued_at: self.elapsed_ns,
                 remaining: bytes,
                 revision: self.revision,
+                ..Receipt::default()
             };
+            if dir == DOWNLOAD && self.download_shares.active() {
+                let child = self.root_child(leaf);
+                let (reserved, generation) =
+                    self.download_shares
+                        .spend(&mut self.nodes, child, bytes.into());
+                receipt.share_bytes = reserved as u32;
+                receipt.share_generation = generation;
+            }
+            self.nodes[leaf].lanes[dir].receipt = receipt;
         }
     }
 }

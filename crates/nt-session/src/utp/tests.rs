@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used)]
 
+use std::cell::Cell;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
 use super::*;
 use nt_net::udp::{self, UdpMux};
 use nt_utp::pmtu::MAX_PAYLOAD_SIZE;
@@ -45,39 +49,46 @@ async fn read_all(s: &mut UtpStream, len: usize) -> Vec<u8> {
     out.to_vec()
 }
 
+fn stream_pair() -> (UtpStream, Fwd, mpsc::UnboundedReceiver<Cmd>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (cmds, commands) = mpsc::unbounded_channel();
+    let shared = Arc::new(ConnShared {
+        rx_queued: AtomicUsize::new(0),
+        rx_blocked: AtomicBool::new(false),
+        tx: Arc::new(Semaphore::new(TX_LIMIT)),
+        pmtu_reset: AtomicBool::new(false),
+    });
+    let stream = UtpStream {
+        id: Ref {
+            key: ConnectionKey {
+                remote: "127.0.0.1:1".parse().unwrap(),
+                recv_id: 0,
+            },
+            gen_id: 0,
+        },
+        rx,
+        stash: Bytes::new(),
+        ended: None,
+        shared: Arc::clone(&shared),
+        counters: Arc::new(Counters::default()),
+        cmds,
+    };
+    (stream, Fwd { tx, shared }, commands)
+}
+
 impl UtpStream {
     /// A socket-free incoming stream that reaches EOF after the supplied chunks.
     pub(crate) fn with_test_input(chunks: impl IntoIterator<Item = Bytes>) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (stream, forward, _commands) = stream_pair();
         let mut queued = 0;
         for data in chunks {
             queued += data.len();
-            assert!(tx.send(Item::Data(data)).is_ok());
+            assert!(forward.tx.send(Item::Data(data)).is_ok());
         }
-        assert!(tx.send(Item::End(None)).is_ok());
-        Self {
-            id: Ref {
-                key: ConnectionKey {
-                    remote: "127.0.0.1:1".parse().unwrap(),
-                    recv_id: 0,
-                },
-                gen_id: 0,
-            },
-            rx,
-            stash: Bytes::new(),
-            ended: None,
-            shared: Arc::new(ConnShared {
-                rx_queued: AtomicUsize::new(queued),
-                rx_blocked: AtomicBool::new(false),
-                tx: Arc::new(Semaphore::new(TX_LIMIT)),
-                pmtu_reset: AtomicBool::new(false),
-            }),
-            counters: Arc::new(Counters {
-                rx_queued: AtomicUsize::new(queued),
-                ..Counters::default()
-            }),
-            cmds: mpsc::unbounded_channel().0,
-        }
+        assert!(forward.tx.send(Item::End(None)).is_ok());
+        stream.shared.rx_queued.store(queued, Ordering::SeqCst);
+        stream.counters.rx_queued.store(queued, Ordering::Relaxed);
+        stream
     }
 }
 
@@ -91,6 +102,163 @@ async fn limited_read_preserves_queued_bytes_and_eof() {
     assert_eq!(stream.read_buf_limited(&mut buf, 2).await.unwrap(), 2);
     assert_eq!(&buf[..], b"abcdef");
     assert_eq!(stream.read_buf(&mut buf).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn receive_forwarding_stops_at_the_limit_and_resumes_below_half() {
+    const CHUNK: usize = 1400;
+    let (mut stream, forward, mut commands) = stream_pair();
+    let counters = Arc::clone(&stream.counters);
+    let chunks_to_limit = RX_LIMIT.div_ceil(CHUNK);
+    let queued = chunks_to_limit * CHUNK;
+    let expected = pattern(queued + CHUNK);
+    let mut input = (0..expected.len())
+        .step_by(CHUNK)
+        .map(|start| expected.slice(start..start + CHUNK));
+    let reads = Cell::new(0);
+    let mut read = || {
+        reads.set(reads.get() + 1);
+        input.next()
+    };
+    let mut rx_dead = false;
+
+    assert!(!forward.forward_received(&counters, &mut rx_dead, &mut read, || {}));
+    let stats = counters.snapshot();
+    assert!(stats.rx_queued_max > RX_LIMIT);
+    assert!(stats.rx_queued_max <= RX_LIMIT + CHUNK);
+    assert_eq!(stats.rx_queued_max, queued);
+    assert_eq!(reads.get(), chunks_to_limit);
+    assert!(!forward.forward_received(&counters, &mut rx_dead, &mut read, || {}));
+    assert_eq!(reads.get(), chunks_to_limit, "the extra chunk must wait");
+
+    let mut data = BytesMut::with_capacity(expected.len());
+    let before_resume = (queued - RX_LIMIT / 2) / CHUNK * CHUNK;
+    assert_eq!(
+        stream
+            .read_buf_limited(&mut data, before_resume)
+            .await
+            .unwrap(),
+        before_resume
+    );
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(
+        stream.read_buf_limited(&mut data, CHUNK).await.unwrap(),
+        CHUNK
+    );
+    assert!(stream.shared.rx_queued.load(Ordering::SeqCst) < RX_LIMIT / 2);
+    let Cmd::Resume(id) = commands.try_recv().unwrap() else {
+        panic!("expected a resume after draining below half the receive limit");
+    };
+    assert_eq!((id.key, id.gen_id), (stream.id.key, stream.id.gen_id));
+
+    assert!(forward.forward_received(&counters, &mut rx_dead, &mut read, || {}));
+    assert_eq!(
+        reads.get(),
+        chunks_to_limit + 2,
+        "one chunk plus the empty read"
+    );
+    let remaining = expected.len() - data.len();
+    assert_eq!(
+        stream.read_buf_limited(&mut data, remaining).await.unwrap(),
+        remaining
+    );
+    assert_eq!(data.as_ref(), expected.as_ref());
+    assert_eq!(counters.rx_queued.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn receive_forwarding_continues_when_reader_drains_before_blocked_flag() {
+    const CHUNK: usize = 1024;
+    let (mut stream, forward, mut commands) = stream_pair();
+    let counters = Arc::clone(&stream.counters);
+    let queued = RX_LIMIT.div_ceil(CHUNK) * CHUNK;
+    let expected = pattern(queued + CHUNK);
+    let mut input = (0..expected.len())
+        .step_by(CHUNK)
+        .map(|start| expected.slice(start..start + CHUNK));
+    let mut data = BytesMut::with_capacity(expected.len());
+    let drain = queued - RX_LIMIT / 2 + 1;
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut rx_dead = false;
+
+    let drained = forward.forward_received(
+        &counters,
+        &mut rx_dead,
+        || input.next(),
+        || {
+            // Consume queued data after the driver sees a full queue, before it marks it blocked.
+            let Poll::Ready(Ok(n)) = pin!(stream.read_buf_limited(&mut data, drain)).poll(&mut cx)
+            else {
+                panic!("the full receive queue must be readable immediately");
+            };
+            assert_eq!(n, drain);
+            assert!(stream.shared.rx_queued.load(Ordering::SeqCst) < RX_LIMIT / 2);
+            assert!(matches!(
+                commands.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        },
+    );
+    assert!(
+        drained,
+        "forwarding should finish without waiting for Resume"
+    );
+    assert_eq!(data.len(), drain);
+    let remaining = expected.len() - data.len();
+    assert_eq!(
+        stream.read_buf_limited(&mut data, remaining).await.unwrap(),
+        remaining
+    );
+    assert_eq!(data.as_ref(), expected.as_ref());
+}
+
+#[tokio::test]
+async fn stream_write_waits_for_send_capacity_at_the_limit() {
+    let (mut stream, _forward, mut commands) = stream_pair();
+    let counters = Arc::clone(&stream.counters);
+    let mut cx = Context::from_waker(Waker::noop());
+    let payload = pattern(TX_LIMIT);
+    assert!(matches!(
+        pin!(stream.write_bytes(payload)).poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+
+    let mut held = Vec::new();
+    let mut outstanding = 0;
+    while let Ok(command) = commands.try_recv() {
+        let Cmd::Write { data, permit, .. } = command else {
+            panic!("expected a write command");
+        };
+        assert_eq!(permit.num_permits(), data.len());
+        outstanding += data.len();
+        held.push(permit);
+    }
+    assert_eq!(outstanding, TX_LIMIT);
+    assert_eq!(counters.snapshot().tx_pending_max, TX_LIMIT);
+
+    let mut write = pin!(stream.write_bytes(Bytes::from_static(b"x")));
+    assert!(write.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        commands.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+
+    // The driver accepts one queued write and returns its permits.
+    let permit = held.pop().unwrap();
+    counters
+        .tx_pending
+        .fetch_sub(permit.num_permits(), Ordering::Relaxed);
+    drop(permit);
+    assert!(matches!(write.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+    let Cmd::Write { data, permit, .. } = commands.try_recv().unwrap() else {
+        panic!("expected the write that waited for capacity");
+    };
+    assert_eq!(data.as_ref(), b"x");
+    assert_eq!(permit.num_permits(), 1);
+    assert_eq!(counters.snapshot().tx_pending_max, TX_LIMIT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

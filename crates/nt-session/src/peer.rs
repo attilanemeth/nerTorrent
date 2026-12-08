@@ -1,6 +1,7 @@
 //! One task per peer connection: socket, framing, request pipeline, uploads.
 
 use std::collections::{HashSet, VecDeque};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -30,6 +31,7 @@ use nt_net::bandwidth::Direction;
 use crate::bandwidth::PeerBw;
 use crate::config::{EncryptionPolicy, UtpPolicy};
 use crate::crypt::{self, Crypto};
+use crate::fdlimit::DiskErr;
 use crate::memory::{ByteCharge, Gauge};
 use crate::peer_cmd::{CloseWatch, PeerRx};
 use crate::session::network::Network;
@@ -40,7 +42,7 @@ mod recv_lowat;
 use recv_lowat::{RecvLowat, piece_recv_lowat};
 
 /// A finished batched upload read: its requests and their data in the same order.
-type UploadRead = (Vec<BlockRef>, io::Result<Vec<Bytes>>);
+type UploadRead = (Vec<BlockRef>, Result<Vec<Bytes>, DiskErr>);
 
 /// Incoming requests we queue per peer (ARCHITECTURE §5 accepts up to 2000; M1 keeps it small).
 const MAX_INCOMING_REQUESTS: usize = 500;
@@ -427,9 +429,8 @@ async fn establish(
             plaintext_only,
             order,
         } => {
-            let mut last = Exit::Closed;
-            for (i, kind) in order.into_iter().flatten().enumerate() {
-                match establish_outgoing(
+            establish_with_fallback(order, |kind| {
+                establish_outgoing(
                     ctx,
                     network,
                     info_hash,
@@ -439,17 +440,8 @@ async fn establish(
                     plaintext_only,
                     false,
                 )
-                .await
-                {
-                    Ok(mut est) => {
-                        est.transport_fell_back = i > 0;
-                        return Ok(est);
-                    }
-                    Err(Fail::Connect(e)) => last = e,
-                    Err(Fail::Other(e)) => return Err(e),
-                }
-            }
-            Err(last)
+            })
+            .await
         }
         Conn::Holepunch(swarm_id) => establish_outgoing(
             ctx,
@@ -498,6 +490,27 @@ async fn establish(
             })
         }
     }
+}
+
+async fn establish_with_fallback<S, F>(
+    order: [Option<TransportKind>; 2],
+    mut attempt: impl FnMut(TransportKind) -> F,
+) -> Result<Established<S>, Exit>
+where
+    F: Future<Output = Result<Established<S>, Fail>>,
+{
+    let mut last = Exit::Closed;
+    for (i, kind) in order.into_iter().flatten().enumerate() {
+        match attempt(kind).await {
+            Ok(mut est) => {
+                est.transport_fell_back = i > 0;
+                return Ok(est);
+            }
+            Err(Fail::Connect(e)) => last = e,
+            Err(Fail::Other(e)) => return Err(e),
+        }
+    }
+    Err(last)
 }
 
 /// One outgoing connection over `kind`: the MSE attempt if the policy asks for one, and the
@@ -628,12 +641,19 @@ async fn connect(
                     utp.connect(addr).await
                 }
             };
-            let stream = tokio::time::timeout(cfg.utp_connect_timeout, opening)
-                .await
-                .map_err(|_| Exit::Timeout("utp connect"))??;
+            let stream = utp_connect_with_deadline(cfg.utp_connect_timeout, opening).await?;
             Ok(Transport::Utp(stream))
         }
     }
+}
+
+async fn utp_connect_with_deadline<S>(
+    deadline: Duration,
+    opening: impl Future<Output = io::Result<S>>,
+) -> Result<S, Exit> {
+    Ok(tokio::time::timeout(deadline, opening)
+        .await
+        .map_err(|_| Exit::Timeout("utp connect"))??)
 }
 
 /// The established byte stream's I/O and optional TCP socket.
@@ -919,8 +939,8 @@ struct Peer<S> {
     /// Pieces whose data went missing on disk during an upload read, still to be reported to
     /// the torrent (once per piece: it is only queued when it leaves `have`).
     lost: Vec<u32>,
-    /// An upload read found the save location gone; told to the torrent once.
-    storage_unavailable: Option<String>,
+    /// An upload read failed with a verdict on the save location.
+    payload_read_error: Option<DiskErr>,
     up_tx: mpsc::UnboundedSender<UploadRead>,
     up_rx: mpsc::UnboundedReceiver<UploadRead>,
     // Timers and rates.
@@ -1055,7 +1075,7 @@ impl<S: PeerIo> Peer<S> {
             requested_bytes: 0,
             unrequested_bytes: 0,
             lost: Vec::new(),
-            storage_unavailable: None,
+            payload_read_error: None,
             up_tx,
             up_rx,
             last_recv: now,
@@ -2004,11 +2024,15 @@ impl<S: PeerIo> Peer<S> {
             };
             let tx = self.up_tx.clone();
             let done_blocks = blocks.clone();
+            let payload = self.ctx.disk_payload();
+            let len = self.ctx.piece_len(first.0);
             let job = ReadBlocksJob {
                 storage: Arc::clone(&self.ctx.storage),
                 batch,
                 on_done: Box::new(move |r| {
-                    let _ = tx.send((done_blocks, r));
+                    let result =
+                        r.map_err(|e| payload.range_error("read upload", first, 0, len, &e, true));
+                    let _ = tx.send((done_blocks, result));
                 }),
             };
             match self.ctx.shared.disk.try_submit_read_blocks(job) {
@@ -2027,30 +2051,31 @@ impl<S: PeerIo> Peer<S> {
         }
     }
 
-    fn on_read_done(&mut self, blocks: &[BlockRef], res: io::Result<Vec<Bytes>>) {
+    fn on_read_done(&mut self, blocks: &[BlockRef], res: Result<Vec<Bytes>, DiskErr>) {
         let bytes: usize = blocks.iter().map(|b| b.len as usize).sum();
         self.read_bytes_in_flight = self.read_bytes_in_flight.saturating_sub(bytes);
-        // The whole save location is gone (volume unmounted or unplugged): not this piece's
-        // fault. The torrent stops and waits for it.
-        if let Err(e) = &res
-            && crate::fdlimit::storage_unavailable(e)
-            && self.storage_unavailable.is_none()
-        {
-            self.storage_unavailable = Some(e.to_string());
-        }
-        // The data is gone from disk (file deleted or truncated): stop claiming the pieces.
-        // Other errors (descriptor limits, I/O hiccups) may pass.
-        if res.as_ref().is_err_and(|e| {
-            matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
-            )
-        }) {
-            for b in blocks {
-                self.lose_piece(b.piece);
+        let mut data = match res {
+            Ok(data) => Some(data).filter(|data| data.len() == blocks.len()),
+            Err(error) => {
+                if error.checked_root() {
+                    if self
+                        .payload_read_error
+                        .as_ref()
+                        .is_none_or(|pending| !pending.unavailable())
+                    {
+                        self.payload_read_error = Some(error);
+                    }
+                } else if matches!(
+                    error.kind,
+                    io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
+                ) {
+                    for b in blocks {
+                        self.lose_piece(b.piece);
+                    }
+                }
+                None
             }
-        }
-        let mut data = res.ok().filter(|d| d.len() == blocks.len());
+        };
         for (i, &b) in blocks.iter().enumerate() {
             // Prefer a dropped (already rejected) entry when the peer asked for the same block twice.
             let at = self
@@ -2113,11 +2138,16 @@ impl<S: PeerIo> Peer<S> {
     /// Tells the torrent about pieces this connection found missing on disk, so the actor (the
     /// owner of the have-set) can recheck, withdraw them from every peer and update its state.
     async fn report_lost(&mut self) -> Result<(), Exit> {
-        if let Some(error) = self.storage_unavailable.take() {
-            self.emit(PeerEvent::StorageUnavailable(error)).await?;
+        if let Some(error) = self.payload_read_error.take() {
+            self.emit(PeerEvent::PayloadReadError(
+                self.ctx.storage_generation,
+                error,
+            ))
+            .await?;
         }
         for piece in std::mem::take(&mut self.lost) {
-            self.emit(PeerEvent::StorageLost(piece)).await?;
+            self.emit(PeerEvent::StorageLost(self.ctx.storage_generation, piece))
+                .await?;
         }
         Ok(())
     }
@@ -2498,6 +2528,12 @@ fn first_port(seen: &mut bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::io;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+    use std::time::Duration;
+
     #[test]
     fn proxied_connections_do_not_exchange_dht_ports() {
         let (dht, _commands) = crate::dht::DhtHandle::test_channel();
@@ -2549,14 +2585,15 @@ mod tests {
     use nt_wire::{ExtendedHandshake, ExtensionIds, UT_METADATA};
 
     use super::{
-        IDLE_READ_CHUNK, MAX_BDP_QUEUE, MAX_QUEUE, MAX_READ_CHUNK, MIN_QUEUE, MIN_READ,
-        MIN_READ_CHUNK, ReadSizing, RequestWindow, START_QUEUE,
+        Crypto, Established, Exit, Fail, Handshake, IDLE_READ_CHUNK, MAX_BDP_QUEUE, MAX_QUEUE,
+        MAX_READ_CHUNK, MIN_QUEUE, MIN_READ, MIN_READ_CHUNK, ReadSizing, RequestWindow, Reserved,
+        START_QUEUE, TransportKind,
         TransportKind::{Tcp, Utp},
-        UNREQUESTED_SLACK, UtpPolicy, merged_metadata_size, plan_transports, request_target,
-        unrequested_excess,
+        UNREQUESTED_SLACK, UtpPolicy, establish_with_fallback, merged_metadata_size,
+        plan_transports, request_target, unrequested_excess, utp_connect_with_deadline,
     };
     use bytes::{Bytes, BytesMut};
-    use nt_core::{BLOCK_SIZE, BlockRef, PieceIndex};
+    use nt_core::{BLOCK_SIZE, BlockRef, Id20, PieceIndex};
     use nt_wire::{Decoder, Message, encode, ut_metadata};
 
     #[test]
@@ -2886,6 +2923,94 @@ mod tests {
             plan_transports(UtpPolicy::Prefer, true, Some(Tcp), true),
             tcp_first
         );
+    }
+
+    fn established_for_test(stream: TransportKind) -> Established<TransportKind> {
+        let swarm_id = Id20([1; 20]);
+        Established {
+            stream,
+            swarm_id,
+            remote: Handshake {
+                reserved: Reserved::NONE,
+                info_hash: swarm_id,
+                peer_id: Id20([2; 20]),
+            },
+            buf: BytesMut::new(),
+            crypto: Crypto::plain(),
+            fell_back: false,
+            transport_fell_back: false,
+            proxied: false,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn utp_connect_deadline_triggers_tcp_fallback() {
+        let order = plan_transports(UtpPolicy::Prefer, true, None, false);
+        let (reply, receiver) = tokio::sync::oneshot::channel::<io::Result<()>>();
+        let mut receiver = Some(receiver);
+        let attempts = RefCell::new(Vec::new());
+        let mut run = pin!(establish_with_fallback(order, |kind| {
+            attempts.borrow_mut().push(kind);
+            let receiver = receiver.take();
+            async move {
+                if kind == Utp {
+                    let receiver = receiver.expect("only one uTP open is planned");
+                    utp_connect_with_deadline(Duration::from_millis(700), async {
+                        receiver.await.expect("the reply sender stays alive")
+                    })
+                    .await
+                    .map_err(|exit| {
+                        assert!(matches!(exit, Exit::Timeout("utp connect")), "{exit:?}");
+                        Fail::Connect(exit)
+                    })?;
+                }
+                Ok(established_for_test(kind))
+            }
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Arm the deadline before moving the clock.
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_millis(699)).await;
+        assert!(run.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(*attempts.borrow(), [Utp]);
+        assert!(!reply.is_closed());
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        // Advancing the clock does not wait for the timer driver to process expired timers.
+        let est = tokio::time::timeout(Duration::from_millis(5), run.as_mut())
+            .await
+            .expect("the uTP deadline must trigger fallback")
+            .expect("TCP must succeed after the uTP deadline");
+        assert_eq!(*attempts.borrow(), [Utp, Tcp]);
+        assert_eq!(est.stream, Tcp);
+        assert!(est.transport_fell_back);
+        assert!(
+            reply.is_closed(),
+            "the timed-out uTP open must be cancelled"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn utp_handshake_failure_does_not_trigger_tcp_fallback() {
+        let order = plan_transports(UtpPolicy::Prefer, true, None, false);
+        let mut attempts = Vec::new();
+        let result = establish_with_fallback(order, |kind| {
+            attempts.push(kind);
+            async move {
+                if kind == Utp {
+                    utp_connect_with_deadline(Duration::from_millis(700), async { Ok(()) })
+                        .await
+                        .map_err(Fail::Connect)?;
+                    return Err(Fail::Other(Exit::Protocol("bad handshake")));
+                }
+                Ok(established_for_test(kind))
+            }
+        })
+        .await;
+
+        assert!(matches!(result, Err(Exit::Protocol("bad handshake"))));
+        assert_eq!(attempts, [Utp]);
     }
 }
 

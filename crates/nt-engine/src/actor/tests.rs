@@ -44,14 +44,18 @@ fn assert_disk_worker(mut worker: oneshot::Receiver<Option<String>>) {
     );
 }
 
-/// Waits for the background removals to finish and takes their outcome, as the run loop does.
+async fn next_removal_done(actor: &mut Actor) -> RemovalDone {
+    tokio::time::timeout(Duration::from_secs(20), actor.removals_rx.recv())
+        .await
+        .expect("a removal did not finish")
+        .unwrap()
+}
+
+/// Collects background outcomes without saving the list, as during shutdown.
 async fn settle_removals(actor: &mut Actor) {
     while !actor.removing.is_empty() {
-        let d = tokio::time::timeout(Duration::from_secs(20), actor.removals_rx.recv())
-            .await
-            .expect("a removal did not finish")
-            .unwrap();
-        actor.on_removal_done(d);
+        let done = next_removal_done(actor).await;
+        actor.on_removal_done(done);
     }
 }
 
@@ -98,6 +102,8 @@ async fn offline_actor_session(
     let (moves_tx, moves_rx) = tokio::sync::mpsc::unbounded_channel();
     let (removals_tx, removals_rx) = tokio::sync::mpsc::unbounded_channel();
     Actor {
+        queries: mpsc::channel(1).1,
+        tick: Actor::sample_interval(),
         moves_tx,
         moves_rx,
         removal_preparations: JoinSet::new(),
@@ -127,9 +133,32 @@ async fn offline_actor_session(
         seed_time_migrated: true,
         list_dirty: false,
         list_save_failed: false,
+        retry_removal_save: false,
         network_outages_seen: 0,
         sampling: SamplingCounters::default(),
     }
+}
+
+fn run_actor(mut actor: Actor) -> (crate::Engine, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(8);
+    let (queries, query_rx) = mpsc::channel(8);
+    actor.queries = query_rx;
+    let (done, stopped) = watch::channel(());
+    let engine = crate::Engine {
+        _stop_on_drop: oneshot::channel().0,
+        stopped,
+        tx,
+        queries,
+        mailbox_payload: Arc::new(tokio::sync::Semaphore::new(crate::MAILBOX_PAYLOAD_BYTES)),
+        shared: Arc::clone(&actor.shared),
+        state_dir: actor.state_dir.clone(),
+        runtime: tokio::runtime::Handle::current(),
+    };
+    let task = tokio::spawn(async move {
+        actor.run(rx).await;
+        drop(done);
+    });
+    (engine, task)
 }
 
 #[tokio::test]
@@ -927,7 +956,9 @@ async fn detail_summary_and_capped_file_sample_for_a_paused_multifile_torrent() 
     };
 
     let (tx, rx) = oneshot::channel();
-    actor.handle(Msg::Detail(id, false, tx)).await;
+    actor
+        .handle_query(Query::Detail(id, false, tx).into())
+        .await;
     let summary = rx.await.unwrap().unwrap();
     assert!(summary.files.is_empty());
     assert_eq!(summary.content_size, Some(COUNT as u64));
@@ -935,15 +966,18 @@ async fn detail_summary_and_capped_file_sample_for_a_paused_multifile_torrent() 
 
     let (tx, rx) = oneshot::channel();
     actor
-        .handle(Msg::DetailTables {
-            id,
-            include: nt_api::command::DetailParts {
-                files: true,
-                ..Default::default()
-            },
-            max_files: LIMIT,
-            reply: tx,
-        })
+        .handle_query(
+            Query::DetailTables {
+                id,
+                include: nt_api::command::DetailParts {
+                    files: true,
+                    ..Default::default()
+                },
+                max_files: LIMIT,
+                reply: tx,
+            }
+            .into(),
+        )
         .await;
     let (sample, total) = rx.await.unwrap().unwrap();
     assert_eq!(total, COUNT);
@@ -2109,8 +2143,8 @@ fn pending_deletion_survives_a_crash_after_the_library_save() {
     runtime().block_on(async {
         let mut actor = start_goals_actor(&state, None).await;
         assert!(actor.find(id).is_none());
-        settle_removals(&mut actor).await;
-        actor.on_tick().await;
+        let done = next_removal_done(&mut actor).await;
+        actor.on_removals_ready(done).await;
         assert!(!payload.exists());
         assert!(!save_path.join("shared").exists());
         assert_eq!(fs::read(unrelated).unwrap(), b"keep");
@@ -2300,6 +2334,8 @@ async fn a_removal_with_files_does_not_block_the_actor() {
     assert!(actor.find(first).is_none());
     let stored = load_state(&state).unwrap();
     assert_eq!(stored.torrents.len(), 1);
+    assert_eq!(stored.pending_deletes.len(), 1);
+    assert_eq!(stored.pending_deletes[0].id, first);
     assert_eq!(actor.removing.len(), 1);
     assert!(payload.exists());
 
@@ -2307,7 +2343,7 @@ async fn a_removal_with_files_does_not_block_the_actor() {
     let (dtx, drx) = oneshot::channel();
     tokio::time::timeout(
         Duration::from_secs(5),
-        actor.handle(Msg::Detail(second, true, dtx)),
+        actor.handle_query(Query::Detail(second, true, dtx).into()),
     )
     .await
     .unwrap();
@@ -2331,9 +2367,10 @@ async fn a_removal_with_files_does_not_block_the_actor() {
     assert!(actor.find(first).is_none());
 
     gate.add_permits(1);
-    settle_removals(&mut actor).await;
+    let done = next_removal_done(&mut actor).await;
+    actor.on_removals_ready(done).await;
     assert!(!payload.exists());
-    actor.on_tick().await;
+    assert!(load_state(&state).unwrap().pending_deletes.is_empty());
     assert!(matches!(
         add_paused(&mut actor, &torrent, &src).await,
         Ok(CommandOutcome::Added { .. })

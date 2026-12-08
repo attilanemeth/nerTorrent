@@ -1,12 +1,13 @@
 // Modal sheets: add torrent, add magnet, remove, create torrent, limits, seeding goals, labels, settings.
 
 import { formatTrackerTiers, trackerDraft } from './tracker-editor.js';
-import { addFileTree, fileCount, textButton } from './add-file-tree.js';
+import { addFileTree, addPagedFileTable, fileCount, textButton } from './add-file-tree.js';
 import { magnetAdd } from './add-magnet.js';
-import { applyTheme, ctx, dialog, errText, invoke, listen, previewTorrent, transport, uploadTorrent } from './api.js';
-import { fileSelection } from './file-selection.js';
+import { applyTheme, ctx, dialog, errText, invoke, listen, previewTorrent, torrentSelectionSummary, transport, uploadTorrent } from './api.js';
+import { previewSelection, selectionSubmission } from './file-selection.js';
 import { addLabels, labelChips, planLabelEdits } from './filter.js';
 import { icon } from './icons.js';
+import { previewChanged } from './preview-pagination.js';
 import { networkInterfacePicker, networkStatus } from './network-interface.js';
 import { NO_TLS_HINT, addDir, buildPayload, canEnable, draftFromState, enableHint, isDirty, parsePort, removeDir, statusOf, validate } from './remote.js';
 import { basename, dirname, fmtBytes, fmtGoals, h, seedTimeParts, toast } from './util.js';
@@ -15,11 +16,26 @@ import { goalsFromSession, goalsToSession, loadWebSettings, pathChoices, readApp
 const root = document.getElementById('sheet-root');
 const app = document.getElementById('app');
 const stack = [];
+let opening = false; // a sheet's settings are loading: ignore a second open
 
 const FOCUSABLE = ':is(button, input, select, textarea, [tabindex]):not(:disabled):not([tabindex="-1"])';
 
 export function sheetOpen() {
   return stack.length > 0;
+}
+
+async function openWithWebSettings(show) {
+  if (opening || sheetOpen()) return;
+  opening = true;
+  try {
+    await loadWebSettings(invoke, ctx);
+  } catch (e) {
+    toast(errText(e), true);
+    return;
+  } finally {
+    opening = false;
+  }
+  if (!sheetOpen()) show();
 }
 
 /**
@@ -128,8 +144,11 @@ function checkbox(label, checked = false) {
 
 async function submitTorrent(file, folder, paused, selection, infoHash) {
   const savePath = folder.input.value;
-  const opts = { savePath, paused: paused.input.checked, filePriorities: selection?.payload() };
-  if (typeof file === 'string') await invoke('add_torrent_file', { path: file, ...opts, previewInfoHash: infoHash });
+  const { files, skipDefault, selectionRules } = selectionSubmission(selection);
+  const opts = {
+    savePath, paused: paused.input.checked, filePriorities: files, skipDefault, selectionRules, previewInfoHash: infoHash,
+  };
+  if (typeof file === 'string') await invoke('add_torrent_file', { path: file, ...opts });
   else { await uploadTorrent(file, opts); rememberPath(savePath); }
 }
 
@@ -158,12 +177,15 @@ function addSingleTorrentSheet(file, onAdded) {
   const error = h('div', { class: 'err-text add-error', role: 'alert' });
   let selection, tree, infoHash;
   let request;
+  let generation = 0;
   let closed = false;
   const refreshDiskSpace = trackDiskSpace(folder, () => tree);
 
   function cancel(ctl) {
     closed = true;
+    generation += 1;
     request?.abort();
+    tree?.stop?.();
     ctl.close();
   }
 
@@ -192,35 +214,60 @@ function addSingleTorrentSheet(file, onAdded) {
     try {
       await submitTorrent(file, folder, paused, selection, infoHash);
     } catch (e) {
-      error.textContent = errText(e);
       ctl.busy = false;
       folder.input.disabled = folder.browse.disabled = paused.input.disabled = cancelButton.disabled = false;
-      tree.setBusy(false);
-      updateAdd();
-      ctl.defaultBtn.focus();
+      if (previewChanged(e)) {
+        tree.stop?.();
+        invalidate(errText(e));
+      } else {
+        error.textContent = errText(e);
+        tree.setBusy(false);
+        updateAdd();
+        ctl.defaultBtn.focus();
+      }
       return;
     }
-    ctl.close();
+    cancel(ctl);
     onAdded?.();
+  }
+
+  const fetchPage = (page, signal) => previewTorrent(file, page, signal);
+
+  function invalidate(message) {
+    tree = selection = infoHash = undefined;
+    error.textContent = message;
+    const restart = textButton('Review file list again', load);
+    preview.replaceChildren(restart);
+    updateAdd();
+    restart.focus();
   }
 
   async function load() {
     error.textContent = '';
+    const version = ++generation;
+    request?.abort();
     request = new AbortController();
     preview.replaceChildren(h('div', { class: 'add-preview-status', role: 'status' },
       h('span', { class: 'add-spinner', 'aria-hidden': 'true' }), 'Reading file list…'));
     try {
-      const { files, total_size, info_hash } = await previewTorrent(file, request.signal);
-      if (closed) return;
-      infoHash = info_hash;
-      selection = fileSelection(files);
-      tree = addFileTree(selection, updateAdd);
-      ctl.setSubtitle(`${name} · ${fileCount(files.length)} · ${fmtBytes(total_size)}`);
+      const page = await fetchPage({}, request.signal);
+      if (closed || version !== generation) return;
+      infoHash = page.info_hash;
+      selection = previewSelection(page);
+      tree = page.next_cursor == null
+        ? addFileTree(selection, updateAdd)
+        : addPagedFileTable(selection, page, {
+          fetchPage,
+          fetchSummary: (request, signal) => torrentSelectionSummary(file, request, signal),
+          onChange: updateAdd,
+          onInvalid: invalidate,
+        });
+      ctl.setSubtitle(`${page.name} · ${fileCount(page.files_total)} · ${fmtBytes(page.total_size)}`);
       preview.replaceChildren(tree.node);
       refreshDiskSpace();
       updateAdd();
     } catch (e) {
-      if (closed) return;
+      if (closed || version !== generation) return;
       error.textContent = errText(e);
       preview.replaceChildren(textButton('Retry', load));
     }
@@ -233,6 +280,11 @@ function addSingleTorrentSheet(file, onAdded) {
  * File (browser: it is uploaded).
  */
 export function addFilesSheet(initialPaths, onAdded) {
+  if (transport.name === 'http') return openWithWebSettings(() => showAddFilesSheet(initialPaths, onAdded));
+  showAddFilesSheet(initialPaths, onAdded);
+}
+
+function showAddFilesSheet(initialPaths, onAdded) {
   if (initialPaths.length === 1) return addSingleTorrentSheet(initialPaths[0], onAdded);
   let paths = [...initialPaths];
   const folder = folderField(ctx.settings.download_dir);
@@ -276,6 +328,11 @@ export function addFilesSheet(initialPaths, onAdded) {
 
 /** Add a magnet link or reopen a held entry from the library. */
 export function addMagnetSheet(prefill = '', onChanged, held) {
+  if (!held && transport.name === 'http') return openWithWebSettings(() => showAddMagnetSheet(prefill, onChanged));
+  showAddMagnetSheet(prefill, onChanged, held);
+}
+
+function showAddMagnetSheet(prefill, onChanged, held) {
   const input = h('input', { class: 'field', id: 'magnet-input', value: prefill, spellcheck: false, autocomplete: 'off', placeholder: 'magnet:?xt=urn:btih:…', 'aria-describedby': 'magnet-error' });
   const linkField = h('div', { class: 'fld', hidden: !!held }, h('label', { for: 'magnet-input' }, 'Magnet link'), input);
   const error = h('div', { class: 'err-text add-error', id: 'magnet-error', role: 'alert' });
@@ -333,16 +390,28 @@ export function addMagnetSheet(prefill = '', onChanged, held) {
     updateAdd();
   }
 
-  function showFiles(files, name) {
-    if (!files.length) {
+  function showFiles(page) {
+    if (!page.files_total) {
       error.textContent = 'This magnet has no selectable files.';
       return;
     }
-    selection = fileSelection(files);
-    tree = addFileTree(selection, updateAdd);
+    selection = previewSelection(page);
+    tree = page.next_cursor == null
+      ? addFileTree(selection, updateAdd)
+      : addPagedFileTable(selection, page, {
+        fetchPage: flow.page,
+        fetchSummary: flow.selectionSummary,
+        onChange: updateAdd,
+        onInvalid(message) {
+          tree = selection = undefined;
+          error.textContent = message;
+          flow.reload();
+          preview.replaceChildren(waiting);
+          render();
+        },
+      });
     ctl.el.classList.replace('w520', 'w620');
-    const { count, total } = selection.summary;
-    ctl.setSubtitle(`${name} · ${fileCount(count)} · ${fmtBytes(total)}`);
+    ctl.setSubtitle(`${page.name} · ${fileCount(page.files_total)} · ${fmtBytes(page.total_size)}`);
     const focus = [skip, retry, cancelButton, input].includes(document.activeElement);
     preview.replaceChildren(tree.node);
     refreshDiskSpace();
@@ -353,6 +422,7 @@ export function addMagnetSheet(prefill = '', onChanged, held) {
     if (closed) return;
     closed = true;
     clearTimeout(pollTimer);
+    tree?.stop?.();
     ctl.close();
     onChanged?.();
   }
@@ -368,7 +438,7 @@ export function addMagnetSheet(prefill = '', onChanged, held) {
       if (flow.phase === 'closed') { close(); return; }
       if (!result) return;
       peers = result.peers;
-      if (result.files) showFiles(result.files, result.name);
+      if (result.preview) showFiles(result.preview);
     } catch (e) {
       error.textContent = errText(e);
     } finally {
@@ -488,19 +558,29 @@ export function removeSheet(rows, onDone) {
     buttons: [],
     focus: null,
   });
+  let submitted = false;
   ctl.setButtons([
     { label: 'Cancel', action: () => ctl.close() },
     {
       label: 'Remove', kind: 'danger',
       action: async () => {
+        if (submitted) return;
+        submitted = true;
+        const request = { ids: rows.map((r) => r.id), deleteFiles: del.input.checked };
+        ctl.close();
+        const dismiss = toast(`Removing ${what}…`, false, { persistent: true });
         try {
-          await invoke('remove', { ids: rows.map((r) => r.id), deleteFiles: del.input.checked });
-          ctl.close(); onDone?.();
-        } catch (e) { toast(errText(e), true); ctl.close(); onDone?.(); }
+          await invoke('remove', request);
+        } catch (e) {
+          toast(errText(e), true);
+        } finally {
+          dismiss();
+          onDone?.();
+        }
       },
     },
   ]);
-  ctl.el.querySelector('.sheet-foot .btn').focus();
+  ctl.foot.querySelector('.btn').focus();
 }
 
 /**
@@ -756,10 +836,12 @@ const toKib = (bytes) => (bytes == null ? null : bytes === 0 ? 0 : Math.max(1, M
  * Returns the controls, a note shown while the limit is 0, and `value()` = { changed, kib };
  * `onChange(kib)` fires on every edit.
  */
-function limitField(label, kib, mixed = false, onChange = null, unitName = 'KiB') {
+function limitField(kib, mixed = false, onChange = null, unitName = 'KiB') {
   const dflt = kib ?? 1024;
-  const input = h('input', { class: 'field num', type: 'number', min: 0, max: MAX_KIB, step: 1, value: mixed ? '' : dflt, placeholder: mixed ? (mixed === 'unknown' ? '—' : 'Mixed') : null, 'aria-label': `${label} in ${unitName} per second` });
-  const none = h('input', { type: 'checkbox', checked: !mixed && kib == null });
+  const input = h('input', { class: 'field num', type: 'number', min: 0, max: MAX_KIB, step: 1, value: mixed ? '' : dflt, placeholder: mixed ? (mixed === 'unknown' ? '—' : 'Mixed') : null });
+  const toggle = checkbox('No limit', !mixed && kib == null);
+  const none = toggle.input;
+  const unit = h('span', { class: 'unit' }, `${unitName}/s`);
   const note = h('div', { class: 'note0', hidden: true }, 'Transfer in this direction is stopped.');
   let touched = false;
   const blank = () => !none.checked && input.value.trim() === '';
@@ -778,7 +860,10 @@ function limitField(label, kib, mixed = false, onChange = null, unitName = 'KiB'
   none.addEventListener('change', edited);
   sync();
   return {
-    controls: [input, h('span', { class: 'unit' }, `${unitName}/s`), h('label', { class: 'chk' }, none, h('span', {}, 'No limit'))],
+    input,
+    toggle,
+    unit,
+    controls: [input, unit, toggle.node],
     note,
     value,
   };
@@ -842,8 +927,6 @@ function goalFields(goals, onChange) {
   };
 }
 
-let opening = false; // a sheet's settings are loading: ignore a second open
-
 /**
  * Per-torrent (rows) download and upload limits, prefilled from the engine. Only a direction the
  * user touched is written. When the selected torrents agree on a direction that value is shown; when they differ the field is empty ("Mixed")
@@ -863,9 +946,12 @@ export async function limitsSheet(rows, onDone) {
     return vals.every((v) => v === vals[0]) ? { kib: toKib(vals[0]) } : { kib: null, mixed: true };
   };
   const [d0, u0] = [common('download'), common('upload')];
-  const down = limitField('Download limit', d0.kib, d0.mixed);
-  const up = limitField('Upload limit', u0.kib, u0.mixed);
-  const line = (label, f) => h('div', { class: 'limit' }, h('div', { class: 'lr' }, h('span', { class: 'ln' }, label), h('div', { class: 'lc' }, f.controls)), f.note);
+  const down = limitField(d0.kib, d0.mixed);
+  const up = limitField(u0.kib, u0.mixed);
+  const line = (label, f) => {
+    f.input.setAttribute('aria-label', `${label} in KiB per second`);
+    return h('div', { class: 'limit' }, h('div', { class: 'lr' }, h('span', { class: 'ln' }, label), h('div', { class: 'lc' }, f.controls)), f.note);
+  };
   const ctl = openSheet({
     title: 'Limits',
     subtitle: rows.length === 1 ? rows[0].name : `${rows.length} torrents`,
@@ -965,6 +1051,33 @@ function set(o, path, v) {
   ks.reduce((a, k) => a[k], o)[last] = v;
 }
 
+let settingsFieldSeq = 0;
+
+function settingsRow(caption, control, note, field = control) {
+  if (field && !field.id) field.id = `settings-field-${++settingsFieldSeq}`;
+  return h('div', { class: 'prow' },
+    h('div', { class: 'l' }, field ? h('label', { htmlFor: field.id }, caption) : caption,
+      note ? h('small', {}, note) : null),
+    h('div', { class: 'c' }, control));
+}
+
+function qualifySettingsToggle(row, toggle) {
+  const caption = row.querySelector('.l').querySelector('label');
+  const text = toggle.node.querySelector('span');
+  caption.id = `${caption.htmlFor}-caption`;
+  text.id = `${caption.htmlFor}-toggle`;
+  toggle.input.setAttribute('aria-labelledby', `${caption.id} ${text.id}`);
+}
+
+function settingsLimitRow(label, kib, onChange, unitName) {
+  const field = limitField(kib, false, onChange, unitName);
+  const row = settingsRow(label, field.controls, null, field.input);
+  field.unit.id = `${field.input.id}-unit`;
+  field.input.setAttribute('aria-describedby', field.unit.id);
+  qualifySettingsToggle(row, field.toggle);
+  row.querySelector('.l').append(field.note);
+  return row;
+}
 
 /**
  * The desktop-only "Remote access" section of the Settings sheet (the web UI never shows it).
@@ -996,13 +1109,12 @@ function remoteAccess() {
         const d = ra.draft;
         if (!d) { box.replaceChildren(h('p', { class: 'psec-note' }, ra.loadError ? `Remote access is unavailable: ${ra.loadError}` : 'Loading…')); return; }
         const errs = () => validate(d);
-        const prow = (label, control, note) => h('div', { class: 'prow' }, h('div', { class: 'l' }, label, note ? h('small', {}, note) : null), h('div', { class: 'c' }, control));
-        const enable = h('input', { type: 'checkbox', checked: d.enabled, 'aria-label': 'Enable remote access', onchange: (e) => { d.enabled = e.target.checked; sync(); } });
+        const enable = h('input', { type: 'checkbox', checked: d.enabled, onchange: (e) => { d.enabled = e.target.checked; sync(); } });
         const hint = h('small', { class: 'err-text' });
-        const port = h('input', { class: 'field', type: 'text', inputMode: 'numeric', value: d.port, 'aria-label': 'Port', oninput: (e) => { d.port = e.target.value; sync(); } });
-        const lan = h('input', { type: 'checkbox', checked: d.allowLan, 'aria-label': 'Allow access from other devices on the network', onchange: (e) => { d.allowLan = e.target.checked; } });
-        const user = h('input', { class: 'field', value: d.username, autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Username', oninput: (e) => { d.username = e.target.value; sync(); } });
-        const pass = h('input', { class: 'field', type: 'password', value: d.password, autocomplete: 'new-password', placeholder: d.passwordSet ? 'saved' : '', 'aria-label': 'Password', oninput: (e) => { d.password = e.target.value; sync(); } });
+        const port = h('input', { class: 'field', type: 'text', inputMode: 'numeric', value: d.port, oninput: (e) => { d.port = e.target.value; sync(); } });
+        const lan = h('input', { type: 'checkbox', checked: d.allowLan, onchange: (e) => { d.allowLan = e.target.checked; } });
+        const user = h('input', { class: 'field', value: d.username, autocomplete: 'off', spellcheck: 'false', oninput: (e) => { d.username = e.target.value; sync(); } });
+        const pass = h('input', { class: 'field', type: 'password', value: d.password, autocomplete: 'new-password', placeholder: d.passwordSet ? 'saved' : '', oninput: (e) => { d.password = e.target.value; sync(); } });
         const dirs = h('ul', { class: 'dirs' });
         const drawDirs = () => dirs.replaceChildren(...(d.allowedDirs.length
           ? d.allowedDirs.map((p) => h('li', {}, h('span', { class: 'chip-text', title: p }, p),
@@ -1033,12 +1145,12 @@ function remoteAccess() {
         drawDirs(); drawStatus(); sync();
         box.replaceChildren(
           h('div', { class: 'rbox' }, status, h('p', { class: 'psec-note' }, NO_TLS_HINT)),
-          prow('Enable remote access', enable, 'Control nerTorrent from a browser on another device.'),
+          settingsRow('Enable remote access', enable, 'Control nerTorrent from a browser on another device.'),
           h('div', { class: 'prow-hint' }, hint),
-          prow('Port', port),
-          prow('Allow access from other devices on the network', lan, 'Off: only this computer can connect.'),
-          prow('Username', user),
-          prow('Password', pass, d.passwordSet ? 'Leave empty to keep the saved password.' : null),
+          settingsRow('Port', port),
+          settingsRow('Allow access from other devices on the network', lan, 'Off: only this computer can connect.'),
+          settingsRow('Username', user),
+          settingsRow('Password', pass, d.passwordSet ? 'Leave empty to keep the saved password.' : null),
           folders,
         );
       };
@@ -1055,14 +1167,14 @@ const trackerAnnounceOptions = [
   ['announce_to_all_trackers', 'Announce to all trackers in a tier'],
 ];
 
-function trackerAnnounceRows(prow, values, update) {
+function trackerAnnounceRows(values, update) {
   return trackerAnnounceOptions.map(([key, label]) => {
     const hint = `tracker-setting-${key}`;
     const control = h('input', {
-      type: 'checkbox', 'aria-label': label, 'aria-describedby': hint, checked: values[key],
+      type: 'checkbox', 'aria-describedby': hint, checked: values[key],
       onchange: (e) => update(key, e.target.checked),
     });
-    const row = prow(label, control, 'Private torrents always use one tracker at a time.');
+    const row = settingsRow(label, control, 'Private torrents always use one tracker at a time.');
     row.querySelector('small').id = hint;
     return row;
   });
@@ -1116,10 +1228,7 @@ export async function settingsSheet() {
   const baseline = ctx.settings;
   const draft = structuredClone(baseline);
   const remote = ctx.caps.appSettings ? remoteAccess() : null;
-  const prow = (label, control, note) => h('div', { class: 'prow' },
-    h('div', { class: 'l' }, label, note ? h('small', {}, note) : null), h('div', { class: 'c' }, control));
-  const text = (path, ro = true) => h('input', { class: `field${ro ? ' ro' : ''}`, readOnly: ro, value: get(draft, path), 'aria-label': path });
-  const check = (path, label) => h('input', { type: 'checkbox', 'aria-label': label, checked: !!get(draft, path), onchange: (e) => set(draft, path, e.target.checked) });
+  const check = (path) => h('input', { type: 'checkbox', checked: !!get(draft, path), onchange: (e) => set(draft, path, e.target.checked) });
   const num = (path, min, max) => h('input', {
     class: 'field', type: 'number', min, max, value: get(draft, path),
     oninput: (e) => { if (e.target.value.trim() !== '') set(draft, path, Math.min(max, Math.max(min, Math.round(Number(e.target.value) || 0)))); },
@@ -1137,10 +1246,10 @@ export async function settingsSheet() {
     return s;
   };
   const group = (title, note) => [h('h3', { class: 'pgroup' }, title), note ? h('p', { class: 'psec-note' }, note) : null];
-  const portmap = check('engine.enable_portmap', 'Port forwarding');
+  const portmap = check('engine.enable_portmap');
   const portmapNote = h('small', { id: 'portmap-note' });
   portmap.setAttribute('aria-describedby', 'portmap-note');
-  const portmapRow = prow('Port forwarding', portmap);
+  const portmapRow = settingsRow('Port forwarding', portmap);
   portmapRow.querySelector('.l').append(portmapNote);
   let saveButton;
   const picker = connectionPicker({
@@ -1158,16 +1267,9 @@ export async function settingsSheet() {
         : `UPnP, NAT-PMP, PCP. ${mapping}`;
     },
   });
-  const limitRow = (label, key) => {
-    const f = limitField(label, draft.limits[key], false, (v) => { draft.limits[key] = v; });
-    const row = prow(label, f.controls);
-    row.querySelector('.l').append(f.note);
-    return row;
-  };
-
-  const dirInput = text('download_dir');
-  const notifyLabel = 'Notify when a download finishes';
-  const autoUpdatesLabel = 'Check for updates automatically';
+  const limitRow = (label, key) => settingsLimitRow(label, draft.limits[key], (v) => { draft.limits[key] = v; });
+  const dirInput = h('input', { class: 'field ro', readOnly: true, value: draft.download_dir });
+  const autoUpdates = ctx.updates && check('auto_check_updates');
   const checkUpdates = ctx.updates && h('button', {
     class: 'btn', type: 'button',
     onclick: async () => {
@@ -1183,38 +1285,41 @@ export async function settingsSheet() {
       }
     },
   }, 'Check now');
-  const general = () => [
-    prow('Default download folder', [dirInput, h('button', {
-      class: 'btn', type: 'button', hidden: !ctx.caps.nativeDialogs,
-      onclick: async () => { const p = await dialog.open({ directory: true, defaultPath: draft.download_dir }); if (typeof p === 'string') { draft.download_dir = p; dirInput.value = p; } },
-    }, 'Browse…')]),
-    prow('Start torrents paused', check('start_paused')),
-    ...(ctx.caps.appSettings ? [prow(notifyLabel, check('notify_download_finished', notifyLabel))] : []),
-    prow('Appearance', sel('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
-    prow('State directory', [h('input', { class: 'field ro', readOnly: true, value: ctx.info.state_dir, title: ctx.info.state_dir, 'aria-label': 'State directory' }),
-      h('button', { class: 'btn', type: 'button', hidden: !ctx.caps.reveal, onclick: () => invoke('reveal', { savePath: ctx.info.state_dir, name: '' }).catch((e) => toast(errText(e), true)) }, 'Reveal')],
-      'Torrent list, resume data and DHT nodes'),
-    prow('Keep resume data', check('engine.keep_resume_data'), 'Avoids a full recheck after a restart. Applies after restart.'),
-    checkUpdates ? prow(autoUpdatesLabel, [check('auto_check_updates', autoUpdatesLabel), checkUpdates]) : null,
-  ];
+  const general = () => {
+    const stateDir = h('input', { class: 'field ro', readOnly: true, value: ctx.info.state_dir, title: ctx.info.state_dir });
+    return [
+      settingsRow('Default download folder', [dirInput, h('button', {
+        class: 'btn', type: 'button', hidden: !ctx.caps.nativeDialogs,
+        onclick: async () => { const p = await dialog.open({ directory: true, defaultPath: draft.download_dir }); if (typeof p === 'string') { draft.download_dir = p; dirInput.value = p; } },
+      }, 'Browse…')], null, dirInput),
+      settingsRow('Start torrents paused', check('start_paused')),
+      ...(ctx.caps.appSettings ? [settingsRow('Notify when a download finishes', check('notify_download_finished'))] : []),
+      settingsRow('Appearance', sel('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
+      settingsRow('State directory', [stateDir,
+        h('button', { class: 'btn', type: 'button', hidden: !ctx.caps.reveal, onclick: () => invoke('reveal', { savePath: ctx.info.state_dir, name: '' }).catch((e) => toast(errText(e), true)) }, 'Reveal')],
+        'Torrent list, resume data and DHT nodes', stateDir),
+      settingsRow('Keep resume data', check('engine.keep_resume_data'), 'Avoids a full recheck after a restart. Applies after restart.'),
+      ...(checkUpdates ? [settingsRow('Check for updates automatically', [autoUpdates, checkUpdates], null, autoUpdates)] : []),
+    ];
+  };
   const connection = () => {
     picker.drawEdit();
     return [
       picker.node,
       h('p', { class: 'psec-note' }, 'Connection and discovery changes apply after restart.'),
-      prow('Listen port', num('engine.listen_port', 0, 65535), `0 picks a random port. Now: ${ctx.status.listen_port ?? '—'}.`),
+      settingsRow('Listen port', num('engine.listen_port', 0, 65535), `0 picks a random port. Now: ${ctx.status.listen_port ?? '—'}.`),
       portmapRow,
-      prow('Max peers per torrent', num('engine.max_peers_per_torrent', 1, 5000)),
-      prow('New connections per second', num('engine.connects_per_second', 1, 1000)),
-      prow('Upload slots per torrent', num('engine.upload_slots', 1, 100)),
-      prow('Encryption', sel('engine.encryption', [['enabled', 'Enabled'], ['required', 'Required'], ['disabled', 'Disabled']])),
-      prow('uTP', sel('engine.utp', [['enabled', 'Enabled'], ['prefer', 'Prefer'], ['disabled', 'Disabled']])),
-      prow('DHT', check('engine.enable_dht')),
-      prow('Peer exchange (PEX)', check('engine.enable_pex')),
-      prow('Trackers', check('engine.enable_trackers')),
-      prow('Local peer discovery', check('engine.enable_lsd'), 'Finds peers on your local network.'),
+      settingsRow('Max peers per torrent', num('engine.max_peers_per_torrent', 1, 5000)),
+      settingsRow('New connections per second', num('engine.connects_per_second', 1, 1000)),
+      settingsRow('Upload slots per torrent', num('engine.upload_slots', 1, 100)),
+      settingsRow('Encryption', sel('engine.encryption', [['enabled', 'Enabled'], ['required', 'Required'], ['disabled', 'Disabled']])),
+      settingsRow('uTP', sel('engine.utp', [['enabled', 'Enabled'], ['prefer', 'Prefer'], ['disabled', 'Disabled']])),
+      settingsRow('DHT', check('engine.enable_dht')),
+      settingsRow('Peer exchange (PEX)', check('engine.enable_pex')),
+      settingsRow('Trackers', check('engine.enable_trackers')),
+      settingsRow('Local peer discovery', check('engine.enable_lsd'), 'Finds peers on your local network.'),
       ...group('Tracker announce policy', 'Changes apply when you save.'),
-      ...trackerAnnounceRows(prow, draft.engine, (key, value) => { draft.engine[key] = value; }),
+      ...trackerAnnounceRows(draft.engine, (key, value) => { draft.engine[key] = value; }),
     ];
   };
   const bandwidth = () => {
@@ -1224,25 +1329,25 @@ export async function settingsSheet() {
       limitRow('Download limit', 'download_kib'),
       limitRow('Upload limit', 'upload_kib'),
       ...group('Queue', '0 disables that kind of slot.'),
-      prow('Active downloads', num('queue.active_downloads', 0, 10000)),
-      prow('Active seeds', num('queue.active_seeds', 0, 10000)),
-      prow('Active checking', num('queue.active_checking', 0, 10000)),
-      prow('Total active', num('queue.active_limit', 0, 100000)),
+      settingsRow('Active downloads', num('queue.active_downloads', 0, 10000)),
+      settingsRow('Active seeds', num('queue.active_seeds', 0, 10000)),
+      settingsRow('Active checking', num('queue.active_checking', 0, 10000)),
+      settingsRow('Total active', num('queue.active_limit', 0, 100000)),
       ...group('Seeding', 'Default goals for torrents without their own. When a goal is reached the torrent is paused.'),
       ...goals.rows,
     ];
   };
   const advanced = () => [
     h('p', { class: 'psec-note' }, 'Changes in this section apply after restart, except preallocation.'),
-    prow('Preallocation', sel('preallocation', [['sparse', 'Sparse'], ['full', 'Full'], ['none', 'None']]), 'How space is reserved for new downloads.'),
-    prow('Create symlinks from torrents (BEP 47)', check('engine.create_symlinks'), 'Only for torrents you trust; never overwrites files.'),
-    prow('Store buffer (MiB)', autoNum('engine.store_buffer_mib', 1, 4095), 'Memory for blocks waiting to be written. Auto: RAM/128, 64–128 MiB. Empty uses Auto.'),
-    prow('Sync threshold (MiB)', num('engine.sync_threshold_mib', 0, 65536), 'Written bytes after which files are flushed'),
-    prow('Resume checkpoint interval (s)', num('engine.checkpoint_secs', 1, 3600)),
-    prow('Disk threads', autoNum('engine.disk_threads', 1, 64), 'Auto: one per 4 cores, 4–8. Empty uses Auto.'),
-    prow('Hasher threads', autoNum('engine.hasher_threads', 1, 64), 'Auto: one per 2 cores, 2–16. Empty uses Auto.'),
-    prow('Network worker threads', autoNum('engine.worker_threads', 1, 16), 'Auto: one per 4 cores, 4–16. Empty uses Auto.'),
-    prow('Largest accepted magnet metadata (KiB)', num('engine.max_metadata_kib', 16, 65536)),
+    settingsRow('Preallocation', sel('preallocation', [['sparse', 'Sparse'], ['full', 'Full'], ['none', 'None']]), 'How space is reserved for new downloads.'),
+    settingsRow('Create symlinks from torrents (BEP 47)', check('engine.create_symlinks'), 'Only for torrents you trust; never overwrites files.'),
+    settingsRow('Store buffer (MiB)', autoNum('engine.store_buffer_mib', 1, 4095), 'Memory for blocks waiting to be written. Auto: RAM/128, 64–128 MiB. Empty uses Auto.'),
+    settingsRow('Sync threshold (MiB)', num('engine.sync_threshold_mib', 0, 65536), 'Written bytes after which files are flushed'),
+    settingsRow('Resume checkpoint interval (s)', num('engine.checkpoint_secs', 1, 3600)),
+    settingsRow('Disk threads', autoNum('engine.disk_threads', 1, 64), 'Auto: one per 4 cores, 4–8. Empty uses Auto.'),
+    settingsRow('Hasher threads', autoNum('engine.hasher_threads', 1, 64), 'Auto: one per 2 cores, 2–16. Empty uses Auto.'),
+    settingsRow('Network worker threads', autoNum('engine.worker_threads', 1, 16), 'Auto: one per 4 cores, 4–16. Empty uses Auto.'),
+    settingsRow('Largest accepted magnet metadata (KiB)', num('engine.max_metadata_kib', 16, 65536)),
   ];
   const sections = [['General', general], ['Connection', connection], ['Bandwidth', bandwidth], ['Advanced', advanced]];
   if (remote) sections.push(['Remote access', () => [remote.section()]]);
@@ -1334,11 +1439,11 @@ export function moveSheet(rows, onDone) {
  * The browser's Settings: what `ntd` lets a session change (default folder, global limits, queue
  * sizes, default seeding goals and tracker announce policy), browser appearance and Log out.
  */
-export async function webSettingsSheet() {
-  if (opening || sheetOpen()) return;
-  opening = true;
-  try { await loadWebSettings(invoke, ctx); } catch (e) { toast(errText(e), true); return; } finally { opening = false; }
-  if (sheetOpen()) return;
+export function webSettingsSheet() {
+  return openWithWebSettings(showWebSettingsSheet);
+}
+
+function showWebSettingsSheet() {
   const s = ctx.session;
   const editable = s.network_interface_editable === true;
   const picker = connectionPicker({
@@ -1363,36 +1468,34 @@ export async function webSettingsSheet() {
   // client changed meanwhile is not overwritten with this sheet's stale copy.
   const opened = { ...draft, ...goalsToSession(goals) };
   let appearance = readAppearance();
-  const prow = (label, control, note) => h('div', { class: 'prow' },
-    h('div', { class: 'l' }, label, note ? h('small', {}, note) : null), h('div', { class: 'c' }, control));
   const dir = folderField(draft.download_dir, 'Default download folder');
+  dir.input.removeAttribute('aria-label');
   dir.input.addEventListener('input', () => { draft.download_dir = dir.input.value; });
-  const speed = (label, key) => {
-    const f = limitField(label, draft[`${key}_enabled`] ? draft[key] : null, false, (v) => {
+  const speed = (label, key) => settingsLimitRow(label, draft[`${key}_enabled`] ? draft[key] : null,
+    (v) => {
       draft[`${key}_enabled`] = v != null;
       if (v != null) draft[key] = v;
     }, 'kB');
-    const row = prow(label, f.controls);
-    row.querySelector('.l').append(f.note);
-    return row;
-  };
   // `base` is download_queue or seed_queue: the server fields are <base>_size and <base>_enabled.
   const queue = (label, base) => {
     const key = `${base}_size`;
     const en = `${base}_enabled`;
-    const on = h('input', { type: 'checkbox', checked: draft[en] });
-    const n = h('input', { class: 'field num', type: 'number', min: 0, max: 10000, step: 1, value: draft[key], disabled: !draft[en], 'aria-label': label });
+    const toggle = checkbox('Limit', draft[en]);
+    const on = toggle.input;
+    const n = h('input', { class: 'field num', type: 'number', min: 0, max: 10000, step: 1, value: draft[key], disabled: !draft[en] });
     on.addEventListener('change', () => { draft[en] = on.checked; n.disabled = !on.checked; });
     n.addEventListener('change', () => { const v = intIn(n, 0, 10000, draft[key]); n.value = v; draft[key] = v; });
-    return prow(label, [n, h('label', { class: 'chk' }, on, h('span', {}, 'Limit'))]);
+    const row = settingsRow(label, [n, toggle.node], null, n);
+    qualifySettingsToggle(row, toggle);
+    return row;
   };
-  const theme = h('select', { class: 'field', 'aria-label': 'Appearance',
+  const theme = h('select', { class: 'field',
     onchange: (e) => { appearance = e.target.value; applyTheme(appearance); } },
     [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => h('option', { value: v, selected: appearance === v }, l)));
   const goalFieldsView = goalFields({ ...goals, action_on_reach: 'pause' }, (v) => { goals = v; });
   const body = [
     h('h3', { class: 'pgroup first' }, 'Downloads'),
-    prow('Default download folder', dir.node.querySelector('.hrow'), 'Must be inside an allowed folder.'),
+    settingsRow('Default download folder', dir.node.querySelector('.hrow'), 'Must be inside an allowed folder.', dir.input),
     h('h3', { class: 'pgroup' }, 'Speed limits'),
     speed('Download limit', 'speed_limit_down'),
     speed('Upload limit', 'speed_limit_up'),
@@ -1404,12 +1507,12 @@ export async function webSettingsSheet() {
     ...goalFieldsView.rows,
     h('h3', { class: 'pgroup' }, 'Connection'),
     picker.node,
-    ...trackerAnnounceRows(prow, draft, (key, value) => { draft[key] = value; }),
+    ...trackerAnnounceRows(draft, (key, value) => { draft[key] = value; }),
     h('h3', { class: 'pgroup' }, 'This browser'),
-    prow('Appearance', theme),
-    transport?.caps.logout ? prow('Session', h('button', { class: 'btn', type: 'button', onclick: async () => {
+    settingsRow('Appearance', theme),
+    transport?.caps.logout ? settingsRow('Session', h('button', { class: 'btn', type: 'button', onclick: async () => {
       try { await transport.logout(); } catch (e) { toast(errText(e), true); }
-    } }, 'Log out')) : null,
+    } }, 'Log out'), null, null) : null,
   ];
   const ctl = openSheet({ title: 'Settings', width: 'w560', body: h('div', { class: 'webprefs' }, body), buttons: [], focus: null,
     onCancel: (c) => { applyTheme(ctx.settings.appearance); c.close(); }, onClose: picker.close });

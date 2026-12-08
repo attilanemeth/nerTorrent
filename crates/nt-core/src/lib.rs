@@ -22,6 +22,9 @@ pub const BLOCK_SIZE: u32 = 16 * 1024;
 /// some send up to 128 KiB). Requests above this are a protocol violation.
 pub const MAX_REQUEST_LEN: u32 = 128 * 1024;
 
+/// Maximum bytes per tracker URL on import or edit, and the scheduler's default limit.
+pub const MAX_TRACKER_URL_BYTES: usize = 4096;
+
 /// Number of blocks in a piece of `piece_len` bytes.
 #[must_use]
 pub const fn blocks_in_piece(piece_len: u32) -> u32 {

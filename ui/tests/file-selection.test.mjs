@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fileSelection } from '../file-selection.js';
+import { fileSelection, pagedFileSelection } from '../file-selection.js';
 
 const files = [
   { index: '0', path: ['Pack', 'a.iso'], size: 10 },
@@ -70,4 +70,52 @@ test('a confirmation sends priorities relative to normal', () => {
   assert.deepEqual(tree.payload(), [['0', 'skip'], ['2', 'high']]);
   tree.setAll(true);
   assert.deepEqual(tree.payload(), [['2', 'high']]);
+});
+
+test('paged counts and bytes include unseen files and preserve preferred priorities', () => {
+  const selection = pagedFileSelection({ files_total: 10_000, total_size: 60_000, info_hash: 'hash' });
+  const first = { index: '1', size: 10 };
+  const later = { index: '751', size: 0 };
+  selection.setPriority(first, 'high');
+  selection.setPriority(later, 'low');
+  selection.setChecked(first, false);
+  assert.deepEqual(selection.summary, { selected: 9999, count: 10_000, size: 59_990, total: 60_000 });
+  assert.deepEqual(selection.submission(), { files: [['1', 'skip'], ['751', 'low']] });
+  selection.setAll(false);
+  assert.equal(selection.canAdd, false);
+  selection.setChecked(later, true);
+  assert.equal(selection.canAdd, true);
+  assert.deepEqual(selection.summary, { selected: 1, count: 10_000, size: 0, total: 60_000 });
+  assert.deepEqual(selection.submission(), {
+    files: [], skipDefault: { infoHash: 'hash', exceptions: [['751', 'low']] },
+  });
+  selection.setAll(true);
+  assert.deepEqual(selection.submission(), { files: [['1', 'high'], ['751', 'low']] });
+});
+
+test('paged folder choices match components and remember file and folder priorities', () => {
+  const selection = pagedFileSelection({ files_total: 121, total_size: 1000, info_hash: 'hash' });
+  const first = { index: '0', path: ['pack', 'first'], size: 2 };
+  const later = { index: '121', path: ['pack', 'sub', 'later'], size: 5 };
+  const sibling = { index: '122', path: ['pack-other', 'sibling'], size: 3 };
+  const folder = { ...first, folderDepth: 1 };
+  selection.setPriority(folder, 'high');
+  selection.setPriority(later, 'low');
+  assert.deepEqual(selection.folderState(folder), { checked: true, priority: 'mixed' });
+  selection.setChecked(folder, false);
+  assert.equal(selection.priorityOf(first), 'skip');
+  assert.equal(selection.priorityOf(later), 'skip');
+  assert.equal(selection.priorityOf(sibling), 'normal');
+  selection.setChecked(later, true);
+  assert.equal(selection.folderState(folder).checked, null);
+  selection.applySummary({ selected: 120, size: 998, folder: { selected: 1, count: 2 } }, folder);
+  assert.deepEqual(selection.folderState(folder), { checked: 'mixed', priority: 'mixed' });
+  assert.equal(selection.priorityOf(later), 'low');
+  selection.setAll(true);
+  assert.equal(selection.priorityOf(first), 'high');
+  assert.equal(selection.priorityOf(later), 'low');
+  assert.deepEqual(selection.summary, { selected: 121, count: 121, size: 1000, total: 1000 });
+  selection.setPriority({ ...first, folderDepth: 0 }, 'low');
+  assert.equal(selection.priorityOf(first), 'low');
+  assert.equal(selection.priorityOf(sibling), 'low');
 });

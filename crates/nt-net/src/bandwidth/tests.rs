@@ -9,6 +9,10 @@ fn upload(rate: u64) -> Limits {
     Limits::new(Some(rate), None)
 }
 
+fn download(rate: u64) -> Limits {
+    Limits::new(None, Some(rate))
+}
+
 fn both(rate: u64) -> Limits {
     Limits::new(Some(rate), Some(rate))
 }
@@ -22,6 +26,352 @@ fn manager(global: Limits) -> Bandwidth {
 
 fn peer(bw: &mut Bandwidth, torrent: TorrentId, weight: u16) -> PeerId {
     bw.add_peer(torrent, weight).expect("registered torrent")
+}
+
+#[test]
+fn download_shares_survive_draining_the_queue() {
+    let (mut bw, now, _, [a, b]) = contended_download_refill();
+    assert_eq!(bw.stats().download.queued_bytes, 0);
+
+    let remainder = 48 * 1024;
+    assert_eq!(
+        bw.request(a, DOWN, remainder, now),
+        Grant::Granted(remainder)
+    );
+    assert_eq!(bw.request(a, DOWN, BLOCK_GRANT, now), Grant::Queued);
+    assert_eq!(
+        bw.request(b, DOWN, remainder, now),
+        Grant::Granted(remainder)
+    );
+    assert_eq!(bw.stats().download.granted_bytes, 128 * 1024);
+    assert_eq!(bw.poll_grant(), None);
+
+    // B stays idle. A's pending request and subsequent direct grants can use the full tick.
+    let next = now + REFILL_INTERVAL;
+    bw.refill(next);
+    assert_eq!(bw.poll_grant(), Some((a.into(), DOWN, BLOCK_GRANT)));
+    for bytes in [MAX_GRANT, remainder] {
+        assert_eq!(bw.request(a, DOWN, bytes, next), Grant::Granted(bytes));
+    }
+    assert_eq!(bw.stats().download.granted_bytes, 256 * 1024);
+}
+
+#[test]
+fn download_shares_follow_torrent_weights_and_redistribute_capped_credit() {
+    for (b_limits, expected_a, expected_b) in [
+        (Limits::UNLIMITED, 64 * 1024, 192 * 1024),
+        (download(32 * 1024 * 10), 224 * 1024, 32 * 1024),
+    ] {
+        let start = Instant::now();
+        let mut bw = manager(download(0));
+        let a = bw.add_torrent(Limits::UNLIMITED);
+        let b = bw.add_torrent_with_weight(Limits::UNLIMITED, 3);
+        bw.set_limits(LimitTarget::Torrent(b), b_limits);
+        let [a1, a2, b] = [a, a, b].map(|torrent| peer(&mut bw, torrent, 1));
+        for peer in [a1, a2, b] {
+            assert_eq!(bw.request(peer, DOWN, BLOCK_GRANT, start), Grant::Queued);
+        }
+        bw.set_limits(LimitTarget::Global, download(256 * 1024 * 10));
+        let now = start + REFILL_INTERVAL;
+        // A request can advance the refill clock before the ticker reaches it.
+        assert_eq!(bw.request(a1, DOWN, BLOCK_GRANT, now), Grant::Queued);
+        let mut totals = [0; 2];
+        while let Some((consumer, DOWN, bytes)) = bw.poll_grant() {
+            totals[usize::from(consumer == b.into())] += bytes;
+        }
+        assert_eq!(bw.stats().download.queued_bytes, 0);
+        for (i, peer) in [a2, b].into_iter().enumerate() {
+            while let Grant::Granted(bytes) = bw.request(peer, DOWN, MAX_GRANT, now) {
+                totals[i] += bytes;
+            }
+        }
+        assert_eq!(totals, [expected_a, expected_b]);
+    }
+}
+
+#[test]
+fn download_shares_carry_fractional_credit_between_ticks() {
+    // Cover odd whole-byte refills with spare credit after the handoff, and
+    // refills with fewer whole bytes than torrents (including zero-byte ticks).
+    for (rate, expected) in [(54, [135, 405]), (4, [10, 30])] {
+        let start = Instant::now();
+        let mut bw = manager(download(0));
+        let a = bw.add_torrent(Limits::UNLIMITED);
+        let b = bw.add_torrent_with_weight(Limits::UNLIMITED, 3);
+        let peers = [a, b].map(|torrent| peer(&mut bw, torrent, 1));
+        for peer in peers {
+            assert_eq!(bw.request(peer, DOWN, 1, start), Grant::Queued);
+        }
+        bw.set_limits(LimitTarget::Global, download(rate));
+        let mut totals = [0; 2];
+        for tick in 1..=100 {
+            let now = start + REFILL_INTERVAL * tick;
+            bw.refill(now);
+            while let Some((consumer, DOWN, bytes)) = bw.poll_grant() {
+                totals[usize::from(consumer == peers[1].into())] += bytes;
+            }
+            for (peer, total) in peers.into_iter().zip(&mut totals) {
+                while let Grant::Granted(bytes) = bw.request(peer, DOWN, 1, now) {
+                    *total += bytes;
+                }
+            }
+        }
+        assert_eq!(totals, expected, "global cap {rate} B/s");
+    }
+}
+
+fn contended_download_refill() -> (Bandwidth, Instant, [TorrentId; 2], [PeerId; 2]) {
+    download_pair(128 * 1024, Limits::UNLIMITED)
+}
+
+fn download_pair(
+    tick_bytes: u32,
+    first_limits: Limits,
+) -> (Bandwidth, Instant, [TorrentId; 2], [PeerId; 2]) {
+    let start = Instant::now();
+    let mut bw = manager(download(0));
+    let torrents = [first_limits, Limits::UNLIMITED].map(|limits| bw.add_torrent(limits));
+    let peers = torrents.map(|torrent| peer(&mut bw, torrent, 1));
+    for peer in peers {
+        assert_eq!(bw.request(peer, DOWN, BLOCK_GRANT, start), Grant::Queued);
+    }
+    bw.set_limits(LimitTarget::Global, download(u64::from(tick_bytes) * 10));
+    let now = start + REFILL_INTERVAL;
+    bw.refill(now);
+    for peer in peers {
+        assert_eq!(
+            bw.poll_grant(),
+            Some((peer.into(), DOWN, (tick_bytes / 2).min(BLOCK_GRANT)))
+        );
+    }
+    (bw, now, torrents, peers)
+}
+
+#[test]
+fn a_short_download_can_reuse_its_refund_while_another_torrent_owes_overage() {
+    let (mut bw, now, [a_torrent, _], [a, b]) = download_pair(BLOCK_GRANT, Limits::UNLIMITED);
+    bw.charge_download_overage(a, 16 * 1024, now);
+    assert!(bw.has_download_share_debt(a_torrent));
+    assert_eq!(bw.release(b, DOWN, 4 * 1024), 4 * 1024);
+    assert_eq!(bw.request(a, DOWN, BLOCK_GRANT, now), Grant::Queued);
+    assert_eq!(
+        bw.request(b, DOWN, BLOCK_GRANT, now),
+        Grant::Granted(4 * 1024)
+    );
+
+    bw.refill(now + REFILL_INTERVAL);
+    assert_eq!(bw.poll_grant(), None);
+}
+
+#[test]
+fn late_web_seed_overage_preserves_queued_credit_and_reduces_later_shares() {
+    for refill_before_chunk in [false, true] {
+        let (mut bw, now, [a_torrent, _], [web, b]) = download_pair(BLOCK_GRANT, Limits::UNLIMITED);
+        assert_eq!(bw.request(b, DOWN, BLOCK_GRANT, now), Grant::Queued);
+        let next = now + REFILL_INTERVAL;
+        if refill_before_chunk {
+            bw.refill(next);
+        }
+        bw.charge_download_overage(web, 16 * 1024, next);
+        assert_eq!(bw.poll_grant(), Some((b.into(), DOWN, BLOCK_GRANT)));
+        assert!(bw.has_download_share_debt(a_torrent));
+
+        for peer in [web, b] {
+            assert_eq!(bw.request(peer, DOWN, BLOCK_GRANT, next), Grant::Queued);
+        }
+        bw.refill(next + REFILL_INTERVAL);
+        assert_eq!(bw.poll_grant(), None);
+        bw.refill(next + 2 * REFILL_INTERVAL);
+        assert_eq!(bw.poll_grant(), Some((b.into(), DOWN, BLOCK_GRANT)));
+        assert_eq!(bw.poll_grant(), None);
+    }
+}
+
+#[test]
+fn late_web_seed_overage_from_an_uncontended_grant_preserves_queued_credit() {
+    let start = Instant::now();
+    let mut bw = manager(download(u64::from(BLOCK_GRANT) * 10));
+    let a_torrent = bw.add_torrent(Limits::UNLIMITED);
+    let b_torrent = bw.add_torrent(Limits::UNLIMITED);
+    let web = peer(&mut bw, a_torrent, 1);
+    let b = peer(&mut bw, b_torrent, 1);
+    assert_eq!(
+        bw.request(web, DOWN, BLOCK_GRANT, start),
+        Grant::Granted(BLOCK_GRANT)
+    );
+    assert_eq!(bw.request(b, DOWN, BLOCK_GRANT, start), Grant::Queued);
+
+    let next = start + REFILL_INTERVAL;
+    bw.charge_download_overage(web, u64::from(BLOCK_GRANT), next);
+    assert_eq!(bw.poll_grant(), Some((b.into(), DOWN, BLOCK_GRANT)));
+    assert!(bw.has_download_share_debt(a_torrent));
+
+    for peer in [web, b] {
+        assert_eq!(bw.request(peer, DOWN, BLOCK_GRANT, next), Grant::Queued);
+    }
+    bw.refill(next + REFILL_INTERVAL);
+    assert_eq!(bw.poll_grant(), None);
+    bw.refill(next + 2 * REFILL_INTERVAL);
+    assert_eq!(bw.poll_grant(), Some((b.into(), DOWN, BLOCK_GRANT)));
+    assert_eq!(bw.poll_grant(), None);
+}
+
+#[test]
+fn increasing_a_positive_torrent_limit_preserves_its_download_share() {
+    let rate = 128 * 1024 * 10;
+    let (mut bw, now, [a_torrent, _], [a, b]) = download_pair(128 * 1024, download(rate));
+    assert!(bw.set_limits(LimitTarget::Torrent(a_torrent), download(2 * rate)));
+    assert_eq!(
+        bw.request(b, DOWN, MAX_GRANT, now),
+        Grant::Granted(48 * 1024)
+    );
+    assert_eq!(
+        bw.request(a, DOWN, MAX_GRANT, now),
+        Grant::Granted(48 * 1024)
+    );
+}
+
+#[test]
+fn pausing_a_peer_releases_only_the_share_its_torrent_cannot_use() {
+    let (mut bw, now, [a_torrent, _], [a, b]) = contended_download_refill();
+    let sibling = peer(&mut bw, a_torrent, 1);
+    assert!(bw.set_limits(LimitTarget::Peer(sibling), download(32 * 1024 * 10)));
+    let next = now + REFILL_INTERVAL;
+    // Queue A and B with their current shares already spent. The sibling can
+    // use 32 KiB at the next refill even though it has no queued request.
+    for peer in [a, b] {
+        assert_eq!(
+            bw.request(peer, DOWN, MAX_GRANT, now),
+            Grant::Granted(48 * 1024)
+        );
+        assert_eq!(bw.request(peer, DOWN, BLOCK_GRANT, now), Grant::Queued);
+    }
+    bw.refill(next);
+    for peer in [a, b] {
+        assert_eq!(bw.poll_grant(), Some((peer.into(), DOWN, BLOCK_GRANT)));
+    }
+    assert!(bw.set_limits(LimitTarget::Peer(a), download(0)));
+    assert_eq!(
+        bw.request(b, DOWN, MAX_GRANT, next),
+        Grant::Granted(MAX_GRANT)
+    );
+    assert_eq!(bw.request(b, DOWN, MAX_GRANT, next), Grant::Queued);
+    assert_eq!(
+        bw.request(sibling, DOWN, MAX_GRANT, next),
+        Grant::Granted(32 * 1024)
+    );
+    // Refunding A's old grant after the limit change cannot restore an
+    // allowance when neither peer in A can spend it.
+    assert_eq!(bw.release(a, DOWN, BLOCK_GRANT), BLOCK_GRANT);
+    assert_eq!(bw.poll_grant(), Some((b.into(), DOWN, BLOCK_GRANT)));
+}
+
+#[test]
+fn removing_the_only_download_capable_peer_releases_its_torrents_share() {
+    let (mut bw, now, [a_torrent, _], [a, b]) = contended_download_refill();
+    let paused = peer(&mut bw, a_torrent, 1);
+    assert!(bw.set_limits(LimitTarget::Peer(paused), download(0)));
+    assert_eq!(bw.request(paused, DOWN, BLOCK_GRANT, now), Grant::Queued);
+    assert_eq!(
+        bw.request(b, DOWN, MAX_GRANT, now),
+        Grant::Granted(48 * 1024)
+    );
+    assert_eq!(bw.request(b, DOWN, MAX_GRANT, now), Grant::Queued);
+    assert_eq!(bw.poll_grant(), None);
+
+    assert!(bw.remove_peer(a));
+    assert_eq!(bw.poll_grant(), Some((b.into(), DOWN, 48 * 1024)));
+    assert_eq!(bw.poll_grant(), None);
+    assert_eq!(bw.stats().download.queued_bytes, u64::from(BLOCK_GRANT));
+}
+
+#[test]
+fn download_shares_account_for_refunds_and_overage() {
+    let (mut bw, now, _, [a, b]) = contended_download_refill();
+    assert_eq!(bw.release(a, DOWN, 8 * 1024), 8 * 1024);
+    bw.charge_download_overage(a, 4 * 1024, now);
+    assert_eq!(
+        bw.request(a, DOWN, MAX_GRANT, now),
+        Grant::Granted(52 * 1024)
+    );
+    assert_eq!(bw.request(a, DOWN, BLOCK_GRANT, now), Grant::Queued);
+    assert_eq!(
+        bw.request(b, DOWN, MAX_GRANT, now),
+        Grant::Granted(48 * 1024)
+    );
+    assert_eq!(bw.poll_grant(), None);
+    let stats = bw.stats().download;
+    assert_eq!(
+        stats.granted_bytes - stats.released_bytes + 4 * 1024,
+        128 * 1024
+    );
+}
+
+#[test]
+fn download_shares_are_released_when_a_torrent_is_removed_or_paused() {
+    for remove in [false, true] {
+        let (mut bw, now, [_, b], [a, old_peer]) = contended_download_refill();
+        let newcomer = bw.add_torrent(Limits::UNLIMITED);
+        let newcomer = peer(&mut bw, newcomer, 1);
+        assert_eq!(bw.request(newcomer, DOWN, MAX_GRANT, now), Grant::Queued);
+        assert_eq!(bw.poll_grant(), None);
+        if remove {
+            assert!(bw.remove_torrent(b));
+        } else {
+            assert!(bw.set_limits(LimitTarget::Torrent(b), download(0)));
+        }
+        assert_eq!(bw.poll_grant(), Some((newcomer.into(), DOWN, 48 * 1024)));
+        // The newcomer spent only the credit released by B.
+        assert_eq!(
+            bw.request(a, DOWN, MAX_GRANT, now),
+            Grant::Granted(48 * 1024)
+        );
+        assert_eq!(
+            bw.request(old_peer, DOWN, BLOCK_GRANT, now),
+            if remove {
+                Grant::Granted(0)
+            } else {
+                Grant::Queued
+            }
+        );
+    }
+}
+
+#[test]
+fn an_existing_download_can_spend_a_removed_torrents_share() {
+    let (mut bw, now, [_, b], [a, _]) = contended_download_refill();
+    assert_eq!(
+        bw.request(a, DOWN, 48 * 1024, now),
+        Grant::Granted(48 * 1024)
+    );
+    assert_eq!(bw.request(a, DOWN, MAX_GRANT, now), Grant::Queued);
+    assert_eq!(bw.poll_grant(), None);
+
+    assert!(bw.remove_torrent(b));
+    assert_eq!(bw.poll_grant(), Some((a.into(), DOWN, 48 * 1024)));
+    assert_eq!(bw.stats().download.granted_bytes, 128 * 1024);
+}
+
+#[test]
+fn refunding_a_mixed_grant_restores_free_and_reserved_credit() {
+    let (mut bw, now, [_, b], [a, _]) = contended_download_refill();
+    assert!(bw.remove_torrent(b));
+    assert_eq!(
+        bw.request(a, DOWN, MAX_GRANT, now),
+        Grant::Granted(MAX_GRANT)
+    );
+    assert_eq!(bw.release(a, DOWN, 24 * 1024), 24 * 1024);
+
+    let newcomer = bw.add_torrent(Limits::UNLIMITED);
+    let newcomer = peer(&mut bw, newcomer, 1);
+    assert_eq!(
+        bw.request(newcomer, DOWN, MAX_GRANT, now),
+        Grant::Granted(48 * 1024)
+    );
+    assert_eq!(
+        bw.request(a, DOWN, BLOCK_GRANT, now),
+        Grant::Granted(8 * 1024)
+    );
 }
 
 #[test]

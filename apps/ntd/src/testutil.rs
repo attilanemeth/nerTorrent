@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use nt_engine::{Engine, EngineConfig, EngineSettings};
+use nt_engine::{Engine, EngineConfig, EngineSettings, ProxyKind, ProxySettings};
 
 use crate::rpc::{Context, Rpc};
 use crate::state::LiveSettings;
@@ -30,6 +30,24 @@ pub(crate) struct TestDaemon {
 impl TestDaemon {
     pub(crate) fn start() -> Self {
         Self::start_in(tempfile::tempdir().expect("temp dir"))
+    }
+
+    pub(crate) fn start_without_sockets() -> Self {
+        Self::start_with_settings(
+            tempfile::tempdir().expect("temp dir"),
+            EngineSettings {
+                // Force-proxy mode disables listeners. With no peer endpoints or
+                // trackers, the engine never connects to this address.
+                proxy: ProxySettings {
+                    kind: ProxyKind::Socks5,
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    force_proxy: true,
+                    ..ProxySettings::default()
+                },
+                ..offline_settings()
+            },
+        )
     }
 
     pub(crate) fn start_in(dir: tempfile::TempDir) -> Self {

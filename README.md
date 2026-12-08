@@ -187,7 +187,7 @@ xattr -dr com.apple.quarantine /path/to/nerTorrent.app
 
 In GitHub, open **Actions → Linux release build → Run workflow** and select the branch to build. From the command line, run `gh workflow run linux-release.yml --ref <branch>`.
 
-The manual workflow builds on `ubuntu-latest` for x86_64. The workflow run lists two downloads under **Artifacts**.
+The manual workflow builds on `ubuntu-22.04` for x86_64. The workflow run lists two downloads under **Artifacts**.
 
 - `nertorrent-linux-x86_64-installer` contains the unsigned `.AppImage` and `.deb` desktop bundles.
 - `nt-cli-linux-x86_64` contains `nt-cli-linux-x86_64.tar.gz`, with the stripped `nt` executable, `README.md`, `LICENSE-APACHE`, and `LICENSE-MIT`. Extract the archive and run `./nt --help`.

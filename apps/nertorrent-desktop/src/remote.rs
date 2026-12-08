@@ -340,6 +340,8 @@ fn session_settings(settings: &SavedSettings) -> SessionSettings {
     let app = &settings.app;
     SessionSettings {
         download_dir: Some(app.download_dir.clone()),
+        start_paused: Some(app.start_paused),
+        preallocation: Some(app.preallocation),
         speed_limit_down: Some(app.limits.download_kib.map_or(100, kib_to_kb)),
         speed_limit_down_enabled: Some(app.limits.download_kib.is_some()),
         speed_limit_up: Some(app.limits.upload_kib.map_or(100, kib_to_kb)),

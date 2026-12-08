@@ -45,7 +45,7 @@ use nt_resume::{BanMetadata, FileState, ResumeData, ResumeRecord, SaveVolume, St
 use nt_storage::{FileStat, StorageLayout, bound::SaveDirectory};
 use tracing::{info, warn};
 
-use crate::fdlimit::DiskErr;
+use crate::fdlimit::{DiskErr, StorageCheck};
 use crate::file_table::{Coverage, FileTable, FileTableRequest};
 
 /// `BanMetadata::reason` of a peer banned for sending corrupt data.
@@ -487,20 +487,26 @@ pub(crate) fn write_binding(
     Ok(())
 }
 
+pub(crate) const NO_LEGACY_PAYLOAD: &str =
+    "the checkpoint has no matching payload evidence on this volume";
+
 /// A legacy checkpoint needs positive evidence on the bound volume before it can
 /// establish a pin. No wholly-owned pieces does not make an empty location evidence.
 pub(crate) fn legacy_payload_matches(
     data: &ResumeData,
     layout: &StorageLayout,
     stat: &StatFn,
-) -> bool {
-    data.have.len() == layout.num_pieces()
-        && data.files.len() == layout.files().len()
-        && trustworthy_file_states(layout, stat, &data.have).is_ok_and(|observed| {
-            observed.iter().zip(&data.files).any(|(current, saved)| {
-                current == saved && current.size != 0 && current.mtime.is_some()
-            })
-        })
+) -> Result<bool, FileStateError> {
+    if data.have.len() != layout.num_pieces() || data.files.len() != layout.files().len() {
+        return Ok(false);
+    }
+    match trustworthy_file_states(layout, stat, &data.have) {
+        Ok(observed) => Ok(observed.iter().zip(&data.files).any(|(current, saved)| {
+            current == saved && current.size != 0 && current.mtime.is_some()
+        })),
+        Err(error) if error.stat_failed => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 fn is_binding_only(data: &ResumeData) -> bool {
@@ -761,8 +767,9 @@ fn owned_pieces(layout: &StorageLayout) -> Vec<Range<u32>> {
 #[derive(Debug, thiserror::Error)]
 #[error("file {index}: {source}")]
 pub(crate) struct FileStateError {
-    index: usize,
-    source: io::Error,
+    pub(crate) index: usize,
+    pub(crate) source: io::Error,
+    stat_failed: bool,
 }
 
 impl From<FileStateError> for io::Error {
@@ -801,26 +808,37 @@ pub(crate) fn trustworthy_file_states(
             .and_then(|r| r.clone().rev().find(|&piece| have.get(piece)))
             .map(|piece| ((u64::from(piece) + 1) * pl).min(start + f.length) - start);
         let holds_pieces = needed.is_some();
-        let error = |source| FileStateError { index: i, source };
+        let error = |source, stat_failed| FileStateError {
+            index: i,
+            source,
+            stat_failed,
+        };
         match stat(i) {
             Ok(Some(m)) if needed.is_none_or(|n| m.len >= n) => states.push(FileState {
                 size: m.len,
                 mtime: m.modified.map(timestamp),
             }),
             Ok(Some(m)) => {
-                return Err(error(io::Error::other(format!(
-                    "has {} bytes, its verified pieces need {}",
-                    m.len,
-                    needed.unwrap_or(f.length)
-                ))));
+                return Err(error(
+                    io::Error::other(format!(
+                        "has {} bytes, its verified pieces need {}",
+                        m.len,
+                        needed.unwrap_or(f.length)
+                    )),
+                    false,
+                ));
             }
             Ok(None) if !holds_pieces => states.push(FileState::default()),
             Ok(None) => {
-                return Err(error(io::Error::other(
-                    "is missing but holds verified pieces",
-                )));
+                return Err(error(
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "is missing but holds verified pieces",
+                    ),
+                    false,
+                ));
             }
-            Err(e) => return Err(error(e)),
+            Err(e) => return Err(error(e, true)),
         }
     }
     Ok(states)
@@ -877,6 +895,7 @@ pub(crate) fn prepare_checkpoint(
     layout: &StorageLayout,
     snapshot: Snapshot,
     warned: &AtomicBool,
+    storage_check: Option<&StorageCheck>,
 ) -> Result<PreparedCheckpoint, CheckpointError> {
     let states = match trustworthy_file_states(layout, stat, &snapshot.have) {
         Ok(states) => states,
@@ -884,14 +903,16 @@ pub(crate) fn prepare_checkpoint(
             if !warned.swap(true, Ordering::Relaxed) {
                 warn!(
                     error = %e,
-                    "save location unreadable; keeping the previous resume record"
+                    "payload could not be inspected; keeping the previous resume record"
                 );
             }
-            let msg = e.to_string();
-            return Err(CheckpointError::Payload(DiskErr {
-                msg,
-                ..DiskErr::from(e.source)
-            }));
+            return Err(CheckpointError::Payload(DiskErr::payload(
+                storage_check,
+                "checkpoint stat",
+                Some(&layout.files()[e.index].path),
+                &e.source,
+                true,
+            )));
         }
     };
     let info_hash = snapshot.info_hash;
@@ -920,7 +941,7 @@ pub(crate) fn write(
     snapshot: Snapshot,
     warned: &AtomicBool,
 ) -> Result<(), CheckpointError> {
-    prepare_checkpoint(stat, layout, snapshot, warned)?.write(dir, warned)?;
+    prepare_checkpoint(stat, layout, snapshot, warned, None)?.write(dir, warned)?;
     Ok(())
 }
 
@@ -1514,7 +1535,7 @@ mod refused_checkpoint_tests {
 
         answers.lock().unwrap()[1] = Answer::Gone;
         let e = write(dir.path(), &stat, &layout, snapshot(ih, &[0]), &warned).unwrap_err();
-        assert!(e.to_string().contains("file 1"), "{e}");
+        assert!(e.to_string().contains("output \"b\""), "{e}");
         assert!(warned.load(Ordering::Relaxed));
         assert_eq!(record_bytes(dir.path()), before);
         // A second refusal changes nothing either.

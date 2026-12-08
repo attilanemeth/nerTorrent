@@ -703,6 +703,14 @@ impl Actor {
             }
         }
         let stat = crate::session::stat_fn(&storage);
+        let storage_check = binding.volume().map(|volume| {
+            Arc::new(super::StorageCheck::new(
+                storage.save_directory(),
+                &self.save_dir,
+                self.allowed_save_root.as_deref(),
+                volume,
+            ))
+        });
         let (selection, selective) = self
             .shared
             .selective(self.ctx.info_hash, Arc::clone(&storage));
@@ -716,7 +724,7 @@ impl Actor {
             Arc::new(crate::guard::GuardedStorage::new(selective, guard));
         self.released = Some(released);
         info!(name = %meta.name, pieces = meta.num_pieces(), "metadata received; checking existing data");
-        let ctx = make_ctx(
+        let mut ctx = make_ctx(
             &self.shared,
             self.ctx.info_hash,
             Some(&meta),
@@ -725,6 +733,7 @@ impl Actor {
             self.ctx.events.clone(),
             self.ctx.io.clone(),
         );
+        Arc::get_mut(&mut ctx).expect("new context").storage_check = storage_check;
         self.install_storage_context(ctx);
         self.picker = super::make_picker(&self.ctx);
         self.reset_picker_modes();

@@ -187,13 +187,13 @@ async fn persistent_session_error_is_reported_once_until_a_save_succeeds() {
         code: CommandErrorCode::Io,
     };
 
-    assert!(actor.try_persist().await.is_err());
-    assert!(actor.try_persist().await.is_err());
+    assert!(actor.try_persist(ListSaveMode::Ordered).await.is_err());
+    assert!(actor.try_persist(ListSaveMode::Ordered).await.is_err());
     assert_eq!(take_alerts(&mut actor), [error]);
     fs::remove_file(&state).unwrap();
-    actor.try_persist().await.unwrap();
+    actor.try_persist(ListSaveMode::Ordered).await.unwrap();
     actor.state_dir = state.join("torrents.json");
-    assert!(actor.try_persist().await.is_err());
+    assert!(actor.try_persist(ListSaveMode::Ordered).await.is_err());
     assert_eq!(take_alerts(&mut actor), [error]);
     actor.state_dir = state;
     actor.stop().await;
@@ -204,21 +204,7 @@ async fn alert_reads_share_a_fifo_and_overflow_is_counted_in_snapshots() {
     let work = tempfile::tempdir().unwrap();
     let mut actor = offline_actor(work.path().join("state")).await;
     actor.alerts = AlertQueue::with_capacity(2);
-    let (tx, rx) = mpsc::channel(8);
-    let (done, stopped) = tokio::sync::watch::channel(());
-    let engine = crate::Engine {
-        _stop_on_drop: oneshot::channel().0,
-        stopped,
-        tx,
-        mailbox_payload: Arc::new(tokio::sync::Semaphore::new(crate::MAILBOX_PAYLOAD_BYTES)),
-        shared: Arc::clone(&actor.shared),
-        state_dir: actor.state_dir.clone(),
-        runtime: tokio::runtime::Handle::current(),
-    };
-    let task = tokio::spawn(async move {
-        actor.run(rx).await;
-        drop(done);
-    });
+    let (engine, task) = run_actor(actor);
 
     let add = |hash: u8| Command::AddMagnet {
         uri: format!("magnet:?xt=urn:btih:{hash:040x}"),

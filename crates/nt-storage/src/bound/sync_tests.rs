@@ -92,22 +92,79 @@ fn flush_syncs_the_writing_descriptor_even_after_a_file_switch() {
     drop(writer);
     drop(storage.read_piece(PieceIndex(1)).unwrap());
     let mut synced = storage.sync.lock().unwrap();
-    storage.sync_dirty(&mut synced, |file| {
-        assert!(ptr::eq(file, expected));
-        Err(io::Error::other("injected writeback failure"))
-    });
+    storage
+        .sync_dirty(&mut synced, |file| {
+            assert!(ptr::eq(file, expected));
+            Err(io::Error::other("injected writeback failure"))
+        })
+        .unwrap_err();
     assert!(synced.is_empty());
 
-    storage.sync_dirty(&mut synced, |file| {
-        assert!(ptr::eq(file, expected));
-        file.sync_data()
-    });
+    storage
+        .sync_dirty(&mut synced, |file| {
+            assert!(ptr::eq(file, expected));
+            file.sync_data()
+        })
+        .unwrap();
     assert!(synced.contains(&0));
     drop(synced);
     assert_eq!(
         storage.flush().unwrap_err().to_string(),
         "injected writeback failure"
     );
+}
+
+#[test]
+fn flush_reports_current_sync_error_before_sticky_writeback_error() {
+    #[cfg(unix)]
+    let (disk_full, device_lost) = (
+        rustix::io::Errno::NOSPC.raw_os_error(),
+        rustix::io::Errno::NODEV.raw_os_error(),
+    );
+    #[cfg(windows)]
+    let (disk_full, device_lost) = (112, 55); // ERROR_DISK_FULL, ERROR_DEV_NOT_EXIST
+
+    let (_temp, storage) = fixture(1);
+    storage
+        .write(PieceIndex(0), 0, &[Bytes::from_static(b"data")])
+        .unwrap();
+    storage.fail_next_sync_data(io::Error::from_raw_os_error(disk_full));
+    assert_eq!(storage.flush().unwrap_err().raw_os_error(), Some(disk_full));
+
+    storage.fail_next_sync_data(io::Error::from_raw_os_error(device_lost));
+    assert_eq!(
+        storage.flush().unwrap_err().raw_os_error(),
+        Some(device_lost)
+    );
+    assert_eq!(dirty_files(&storage), 1);
+
+    assert_eq!(storage.flush().unwrap_err().raw_os_error(), Some(disk_full));
+    assert_eq!(dirty_files(&storage), 0);
+}
+
+#[test]
+fn recheck_propagates_a_second_sync_failure_on_the_writing_descriptor() {
+    let (_temp, storage) = fixture(1);
+    storage
+        .write(PieceIndex(0), 0, &[Bytes::from_static(b"data")])
+        .unwrap();
+    storage.fail_next_sync_data(io::Error::other("initial writeback failure"));
+    assert_eq!(
+        storage.flush().unwrap_err().to_string(),
+        "initial writeback failure"
+    );
+
+    storage.fail_next_sync_data(io::Error::other("recheck writeback failure"));
+    assert_eq!(
+        storage.reopen_for_recheck().unwrap_err().to_string(),
+        "recheck writeback failure"
+    );
+    assert_eq!(dirty_files(&storage), 1);
+    assert!(storage.has_writeback_error());
+
+    let reopened = storage.reopen_for_recheck().unwrap();
+    assert!(!reopened.has_writeback_error());
+    assert_eq!(reopened.read_piece(PieceIndex(0)).unwrap(), b"data"[..]);
 }
 
 #[test]
@@ -132,10 +189,12 @@ fn a_write_completed_during_sync_remains_dirty() {
         .write(PieceIndex(0), 0, &[Bytes::from_static(b"data")])
         .unwrap();
     let mut synced = storage.sync.lock().unwrap();
-    storage.sync_dirty(&mut synced, |file| {
-        file.sync_data()?;
-        storage.write(PieceIndex(0), 0, &[Bytes::from_static(b"next")])
-    });
+    storage
+        .sync_dirty(&mut synced, |file| {
+            file.sync_data()?;
+            storage.write(PieceIndex(0), 0, &[Bytes::from_static(b"next")])
+        })
+        .unwrap();
     assert_eq!(storage.pool.dirty(storage.id).len(), 1);
     drop(synced);
     storage.flush().unwrap();
@@ -211,14 +270,18 @@ fn another_storage_skips_dirty_descriptors_until_sync_completes() {
 
     assert!(!second.handle(0, Access::Read).unwrap().is_cached());
     let mut synced = first.sync.lock().unwrap();
-    first.sync_dirty(&mut synced, |_| {
-        Err(io::Error::other("injected sync failure"))
-    });
+    first
+        .sync_dirty(&mut synced, |_| {
+            Err(io::Error::other("injected sync failure"))
+        })
+        .unwrap_err();
     assert!(!second.handle(0, Access::Read).unwrap().is_cached());
-    first.sync_dirty(&mut synced, |file| {
-        assert!(!second.handle(0, Access::Read).unwrap().is_cached());
-        file.sync_data()
-    });
+    first
+        .sync_dirty(&mut synced, |file| {
+            assert!(!second.handle(0, Access::Read).unwrap().is_cached());
+            file.sync_data()
+        })
+        .unwrap();
     assert!(synced.contains(&0));
     assert!(second.handle(0, Access::Read).unwrap().is_cached());
     assert!(first.pool.get((first.id, 0), false).is_none());

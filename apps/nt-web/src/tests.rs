@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::Future as _;
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -9,11 +11,22 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use http_body_util::BodyExt;
 use hyper::body::Frame;
 use hyper::header::{CONTENT_LENGTH, COOKIE, ETAG, IF_NONE_MATCH, ORIGIN, WWW_AUTHENTICATE};
+use nt_api::command::Preallocation;
+use nt_engine::{Engine, EngineConfig, EngineSettings, ProxyKind, ProxySettings};
 use serde_json::Value;
+use tokio::sync::oneshot;
 
 use super::*;
+use crate::paths::{AuthorizedPath, authorize_path};
 use crate::request::{BODY_READ_TIMEOUT, read_body};
 use ntops::MAX_TORRENT_BYTES;
+
+mod preview_fixture {
+    include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../nt-ops/tests/fixtures/preview.rs"
+    ));
+}
 
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const OTHER: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
@@ -77,6 +90,341 @@ fn assert_headers(reply: &Reply, cache: &str) {
     assert!(!reply.headers().contains_key("access-control-allow-origin"));
 }
 
+struct AddDefaultsHost {
+    root: PathBuf,
+    defaults: Mutex<(bool, Preallocation)>,
+}
+
+impl ApiHost for AddDefaultsHost {
+    fn check_save_path(&self, path: &Path) -> Result<AuthorizedPath, String> {
+        authorize_path(std::slice::from_ref(&self.root), path).map_err(|error| error.to_string())
+    }
+
+    fn get_session_settings(&self) -> SessionSettings {
+        let (paused, preallocation) = *self.defaults.lock().unwrap();
+        SessionSettings {
+            start_paused: Some(paused),
+            preallocation: Some(preallocation),
+            ..SessionSettings::default()
+        }
+    }
+
+    fn set_session_settings(
+        &self,
+        settings: SessionSettings,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        Box::pin(async move {
+            let mut defaults = self.defaults.lock().unwrap();
+            if let Some(paused) = settings.start_paused {
+                defaults.0 = paused;
+            }
+            if let Some(preallocation) = settings.preallocation {
+                defaults.1 = preallocation;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn web_with_add_defaults(
+    root: &Path,
+    paused: bool,
+    preallocation: Preallocation,
+) -> (Web, Arc<Engine>, Arc<AddDefaultsHost>) {
+    let engine = Arc::new(
+        Engine::start(EngineConfig {
+            state_dir: root.join("state"),
+            settings: EngineSettings {
+                // These requests need no sockets or discovery to persist an add.
+                proxy: ProxySettings {
+                    kind: ProxyKind::Http,
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    force_proxy: true,
+                    ..ProxySettings::default()
+                },
+                enable_trackers: false,
+                worker_threads: Some(2),
+                ..EngineSettings::default()
+            },
+        })
+        .unwrap(),
+    );
+    let host = Arc::new(AddDefaultsHost {
+        root: root.to_owned(),
+        defaults: Mutex::new((paused, preallocation)),
+    });
+    let web = Web::new(config()).with_api(Arc::clone(&engine), host.clone());
+    (web, engine, host)
+}
+
+const ADD: &str = "/api/v1/torrents";
+
+fn unique_metainfo(suffix: char) -> Bytes {
+    Bytes::from(format!(
+        "d4:infod6:lengthi1e4:name5:test{suffix}12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee"
+    ))
+}
+
+fn raw_add<B>(root: &Path, paused: Option<&str>, body: B) -> Request<B> {
+    let mut query = url::form_urlencoded::Serializer::new(String::new());
+    query.append_pair("save_path", root.to_str().unwrap());
+    if let Some(paused) = paused {
+        query.append_pair("paused", paused);
+    }
+    let mut request = post(&format!("{ADD}?{}", query.finish()), body);
+    request.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-bittorrent"),
+    );
+    request
+}
+
+fn json_post(path: &str, args: Value) -> Request<Full<Bytes>> {
+    let mut request = post(path, Full::new(Bytes::from(args.to_string())));
+    request
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    request
+}
+
+fn last_saved_torrent(root: &Path) -> Value {
+    let bytes = std::fs::read(root.join("state").join("torrents.json")).unwrap();
+    let mut state: Value = serde_json::from_slice(&bytes).unwrap();
+    state["torrents"].as_array_mut().unwrap().pop().unwrap()
+}
+
+#[tokio::test]
+async fn web_adds_inherit_host_defaults_and_keep_explicit_overrides() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let (web, engine, _) = web_with_add_defaults(root, true, Preallocation::Full);
+    let cookie = issued_cookie(&web).await;
+    let json_add = |suffix, overrides: Value| {
+        let mut args = json!({
+            "metainfo": STANDARD.encode(unique_metainfo(suffix)),
+            "savePath": root,
+            "filePriorities": [["0", "high"]],
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(overrides.as_object().unwrap().clone());
+        json_post(ADD, args)
+    };
+    let magnet_add = |name, hash: u8, paused, preallocation: Option<&str>| {
+        let mut args = json!({
+            "uri": format!("magnet:?xt=urn:btih:{hash:040x}"),
+            "savePath": root,
+            "paused": paused,
+        });
+        if let Some(preallocation) = preallocation {
+            args["preallocation"] = json!(preallocation);
+        }
+        json_post(&format!("/api/v1/cmd/{name}"), args)
+    };
+    let cases = [
+        (
+            "raw inherited",
+            raw_add(root, None, Full::new(unique_metainfo('a'))),
+            true,
+            "full",
+        ),
+        (
+            "raw explicit",
+            raw_add(root, Some("false"), Full::new(unique_metainfo('b'))),
+            false,
+            "full",
+        ),
+        ("JSON inherited", json_add('c', json!({})), true, "full"),
+        (
+            "JSON null allocation",
+            json_add('d', json!({"preallocation": null})),
+            true,
+            "full",
+        ),
+        (
+            "JSON explicit",
+            json_add('e', json!({"paused": false, "preallocation": "none"})),
+            false,
+            "none",
+        ),
+        (
+            "magnet inherited",
+            magnet_add("add_magnet", 1, true, None),
+            true,
+            "full",
+        ),
+        (
+            "magnet explicit",
+            magnet_add("add_magnet", 2, false, Some("none")),
+            false,
+            "none",
+        ),
+        (
+            "held inherited",
+            magnet_add("add_magnet_for_selection", 3, true, None),
+            true,
+            "full",
+        ),
+        (
+            "held explicit",
+            magnet_add("add_magnet_for_selection", 4, false, Some("none")),
+            false,
+            "none",
+        ),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (name, request, paused, preallocation) in cases {
+        let reply = web
+            .handle(PEER, with_cookie(request, &cookie))
+            .await
+            .unwrap();
+        let status = reply.status();
+        let result: Value = serde_json::from_slice(&body(reply).await).unwrap();
+        assert_eq!(status, StatusCode::OK, "{name}: {result}");
+        let entry = last_saved_torrent(root);
+        if let Some(id) = result.get("id") {
+            assert_eq!(entry["id"], *id, "{name}");
+        }
+        assert_eq!(
+            entry["save_scope"]["allowed_root"],
+            json!(root.canonicalize().unwrap()),
+            "{name}"
+        );
+        if name.starts_with("JSON") {
+            assert_eq!(entry["file_priorities"], json!([["0", "high"]]), "{name}");
+        }
+        if name.starts_with("held") {
+            assert_eq!(entry["magnet_selection"], "awaiting", "{name}");
+        }
+        actual.push((
+            name,
+            entry["paused"].clone(),
+            entry["preallocation"].clone(),
+        ));
+        expected.push((name, json!(paused), json!(preallocation)));
+    }
+    engine.shutdown().await;
+    assert_eq!(actual, expected);
+}
+
+#[tokio::test]
+async fn web_adds_reject_supplied_paused_values_other_than_booleans() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let (web, engine, _) = web_with_add_defaults(root, true, Preallocation::Full);
+    let cookie = issued_cookie(&web).await;
+    let raw = raw_add(root, Some("1"), Full::new(unique_metainfo('f')));
+    let json = [Value::Null, json!("false"), json!(0)].map(|paused| {
+        json_post(
+            ADD,
+            json!({
+                "metainfo": STANDARD.encode(unique_metainfo('f')),
+                "savePath": root,
+                "paused": paused,
+            }),
+        )
+    });
+    let magnet = ["add_magnet", "add_magnet_for_selection"].map(|name| {
+        json_post(
+            &format!("/api/v1/cmd/{name}"),
+            json!({
+                "uri": format!("magnet:?xt=urn:btih:{:040x}", 5),
+                "savePath": root,
+            }),
+        )
+    });
+    for request in [raw].into_iter().chain(json).chain(magnet) {
+        let reply = web
+            .handle(PEER, with_cookie(request, &cookie))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn web_settings_ignore_echoed_add_defaults() {
+    let work = tempfile::tempdir().unwrap();
+    let (web, engine, host) = web_with_add_defaults(work.path(), false, Preallocation::Sparse);
+    let cookie = issued_cookie(&web).await;
+    let request = json_post(
+        "/api/v1/cmd/set_session_settings",
+        json!({
+            "start_paused": true,
+            "preallocation": "full",
+        }),
+    );
+    let reply = web
+        .handle(PEER, with_cookie(request, &cookie))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    engine.shutdown().await;
+    assert_eq!(
+        *host.defaults.lock().unwrap(),
+        (false, Preallocation::Sparse)
+    );
+}
+
+#[derive(Debug)]
+struct DeferredUpload {
+    first_poll: Option<oneshot::Sender<()>>,
+    last_frame: Option<oneshot::Receiver<Bytes>>,
+}
+
+impl Body for DeferredUpload {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Some(signal) = self.first_poll.take() {
+            signal.send(()).unwrap();
+        }
+        let Some(frame) = &mut self.last_frame else {
+            return Poll::Ready(None);
+        };
+        let bytes = std::task::ready!(Pin::new(frame).poll(cx)).unwrap();
+        self.last_frame = None;
+        Poll::Ready(Some(Ok(Frame::data(bytes))))
+    }
+}
+
+#[tokio::test]
+async fn raw_upload_reads_host_defaults_after_body_arrives() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path();
+    let (web, engine, host) = web_with_add_defaults(root, false, Preallocation::Sparse);
+    let cookie = issued_cookie(&web).await;
+    let (first_poll, polled) = oneshot::channel();
+    let (release_frame, last_frame) = oneshot::channel();
+    let upload = raw_add(
+        root,
+        None,
+        DeferredUpload {
+            first_poll: Some(first_poll),
+            last_frame: Some(last_frame),
+        },
+    );
+    let (reply, ()) = tokio::join!(web.handle(PEER, with_cookie(upload, &cookie)), async {
+        polled.await.unwrap();
+        *host.defaults.lock().unwrap() = (true, Preallocation::Full);
+        release_frame.send(unique_metainfo('g')).unwrap();
+    });
+    assert_eq!(reply.unwrap().status(), StatusCode::OK);
+    let entry = last_saved_torrent(root);
+    engine.shutdown().await;
+    assert_eq!(
+        (entry["paused"].clone(), entry["preallocation"].clone()),
+        (json!(true), json!("full"))
+    );
+}
+
 #[tokio::test]
 async fn torrent_preview_validates_uploads_without_needing_a_running_engine() {
     const PREVIEW: &str = "/api/v1/torrents/preview";
@@ -117,6 +465,108 @@ async fn torrent_preview_validates_uploads_without_needing_a_running_engine() {
         ])
     );
 
+    let paged = |query: &str, bytes: Bytes| {
+        let mut req = post(&format!("{PREVIEW}{query}"), Full::new(bytes));
+        req.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-bittorrent"),
+        );
+        with_cookie(req, &cookie)
+    };
+    let root = "r".repeat(255);
+    let many = Bytes::from(preview_fixture::many_files(&root, 10_000, "", true));
+    let legacy = web.handle(PEER, paged("", many.clone())).await.unwrap();
+    assert_eq!(legacy.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        std::str::from_utf8(&body(legacy).await)
+            .unwrap()
+            .contains("Paged preview required")
+    );
+    // The row count fits, but repeating the root alongside long paths exhausts the
+    // conservative JSON allowance. The root-relative version fits in one page.
+    let long = Bytes::from(preview_fixture::many_files(
+        &root,
+        120,
+        &"x".repeat(120),
+        false,
+    ));
+    let legacy = web.handle(PEER, paged("", long.clone())).await.unwrap();
+    assert_eq!(legacy.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let compact = web.handle(PEER, paged("?paged=1", long)).await.unwrap();
+    assert_eq!(compact.status(), StatusCode::OK);
+    let compact: Value = serde_json::from_slice(&body(compact).await).unwrap();
+    assert_eq!(compact["files"].as_array().unwrap().len(), 120);
+    assert!(compact["next_cursor"].is_null());
+
+    let first = web
+        .handle(PEER, paged("?paged=1", many.clone()))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let bytes = body(first).await;
+    assert!(bytes.len() <= ntops::MAX_PREVIEW_BYTES);
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap().matches(&root).count(),
+        1
+    );
+    let first: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(first["files_total"], 10_000);
+    assert_eq!(first["files"].as_array().unwrap().len(), 120);
+    assert_eq!(
+        first["files"][0],
+        serde_json::json!({"index": "1", "path": ["file-0"], "size": 0})
+    );
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let hash = first["info_hash"].as_str().unwrap();
+    let next = web
+        .handle(
+            PEER,
+            paged(
+                &format!("?paged=1&cursor={cursor}&info_hash={hash}"),
+                many.clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.status(), StatusCode::OK);
+    let bytes = body(next).await;
+    assert!(bytes.len() <= ntops::MAX_PREVIEW_BYTES);
+    let next: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(next["files"][0]["index"], cursor);
+    assert_eq!(next["files"][0]["path"], serde_json::json!(["file-120"]));
+    for cursor in ["-1", "%2B1", "oops", "999999", "18446744073709551616"] {
+        let reply = web
+            .handle(
+                PEER,
+                paged(
+                    &format!("?paged=1&cursor={cursor}&info_hash={hash}"),
+                    many.clone(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            std::str::from_utf8(&body(reply).await)
+                .unwrap()
+                .contains("Invalid preview cursor")
+        );
+    }
+    let missing_hash = web
+        .handle(PEER, paged("?paged=1&cursor=1", many))
+        .await
+        .unwrap();
+    assert_eq!(missing_hash.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    let mut wrong_type = with_cookie(request(metainfo), &cookie);
+    wrong_type
+        .headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    assert_eq!(
+        web.handle(PEER, wrong_type).await.unwrap().status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+
     let invalid = web
         .handle(PEER, with_cookie(request(b"invalid"), &cookie))
         .await
@@ -131,6 +581,325 @@ async fn torrent_preview_validates_uploads_without_needing_a_running_engine() {
         web.handle(PEER, oversized).await.unwrap().status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
+}
+
+#[tokio::test]
+async fn paged_choices_submit_unopened_files_for_upload_and_held_magnet() {
+    paginated_selection_routes(false).await;
+    paginated_selection_routes(true).await;
+}
+
+async fn paginated_selection_routes(use_folders: bool) {
+    use nt_api::command::{Command, CommandOutcome, DetailParts, FilePriority};
+    use nt_api::{FileIndex, TorrentId};
+    use nt_engine::{EngineConfig, EngineSettings, ProxyKind, ProxySettings};
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let engine = Arc::new(
+        Engine::start(EngineConfig {
+            state_dir: state.clone(),
+            settings: EngineSettings {
+                enable_trackers: false,
+                enable_dht: false,
+                enable_lsd: false,
+                enable_portmap: false,
+                worker_threads: Some(2),
+                proxy: ProxySettings {
+                    kind: ProxyKind::Socks5,
+                    host: Ipv4Addr::LOCALHOST.to_string(),
+                    port: 1,
+                    force_proxy: true,
+                    ..ProxySettings::default()
+                },
+                ..EngineSettings::default()
+            },
+        })
+        .unwrap(),
+    );
+    let host = Arc::new(AddDefaultsHost {
+        root: dir.path().into(),
+        defaults: Mutex::new((true, Preallocation::Full)),
+    });
+    let web = Web::new(config()).with_api(Arc::clone(&engine), host);
+    let cookie = issued_cookie(&web).await;
+    let send = |uri: &str, ty: &'static str, bytes| {
+        let mut req = with_cookie(post(uri, Full::new(bytes)), &cookie);
+        req.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(ty));
+        web.handle(PEER, req)
+    };
+    let json = |uri: &str, value: Value| {
+        send(
+            uri,
+            "application/json",
+            Bytes::from(serde_json::to_vec(&value).unwrap()),
+        )
+    };
+    let assert_priorities = async |id, wanted: Vec<_>| {
+        let detail = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let detail = engine
+                    .command(Command::GetTorrentDetail {
+                        id,
+                        include: DetailParts {
+                            files: true,
+                            ..Default::default()
+                        },
+                    })
+                    .await
+                    .unwrap();
+                let CommandOutcome::TorrentDetail(detail) = detail else {
+                    panic!("expected torrent detail");
+                };
+                // A confirmed magnet can publish paths while its initial priorities
+                // still await the storage binding. Wait for the selection to be visible.
+                if detail
+                    .files
+                    .iter()
+                    .any(|file| file.priority != FilePriority::Normal)
+                {
+                    break detail;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("selected file table becomes available");
+        assert_eq!(detail.files.len(), 121);
+        let selected: Vec<_> = detail
+            .files
+            .into_iter()
+            .filter(|file| file.priority != FilePriority::Skip)
+            .map(|file| (file.index, file.priority))
+            .collect();
+        assert_eq!(
+            selected,
+            wanted
+                .into_iter()
+                .map(|index| (index, FilePriority::High))
+                .collect::<Vec<_>>()
+        );
+    };
+
+    for (upload, long) in [(true, false), (false, false), (false, true)] {
+        if use_folders && long {
+            continue;
+        }
+        let root = if long {
+            "r".repeat(255)
+        } else {
+            format!("selection-{upload}")
+        };
+        let suffix = if long { "x".repeat(120) } else { String::new() };
+        let bytes = Bytes::from(preview_fixture::files_with_directories(
+            &root,
+            121,
+            &suffix,
+            true,
+            |index| match (use_folders, index) {
+                (true, 0 | 120) => Some("pack"),
+                (true, _) => Some("pack-other"),
+                _ => None,
+            },
+        ));
+        let reply = send(
+            "/api/v1/torrents/preview?paged=1",
+            "application/x-bittorrent",
+            bytes.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let page: Value = serde_json::from_slice(&body(reply).await).unwrap();
+        let hash = page["info_hash"].as_str().unwrap();
+        let wanted = page["next_cursor"].as_str().unwrap();
+        let wanted_index = FileIndex(wanted.parse().unwrap());
+        let target = dir.path().join(match (upload, long) {
+            (true, _) => "upload",
+            (false, true) => "held-long",
+            (false, false) => "held",
+        });
+        let (key, selection, selected) = if use_folders {
+            let first = page["files"][0]["index"].as_str().unwrap();
+            (
+                "selectionRules",
+                serde_json::json!({
+                    "infoHash": hash, "defaultWanted": false,
+                    "edits": [{ "index": first, "folderDepth": 1, "wanted": true, "priority": "high" }],
+                }),
+                vec![FileIndex(first.parse().unwrap()), wanted_index],
+            )
+        } else {
+            (
+                "skipDefault",
+                serde_json::json!({ "infoHash": hash, "exceptions": [[wanted, "high"]] }),
+                vec![wanted_index],
+            )
+        };
+        if upload {
+            if use_folders {
+                let summary = json(
+                    "/api/v1/torrents/preview/selection",
+                    serde_json::json!({ "metainfo": STANDARD.encode(&bytes), "rules": selection,
+                        "folder": { "index": wanted, "folderDepth": 1 } }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(summary.status(), StatusCode::OK);
+                let summary: Value = serde_json::from_slice(&body(summary).await).unwrap();
+                assert_eq!(
+                    summary,
+                    serde_json::json!({ "selected": 2, "size": 1,
+                    "folder": { "selected": 2, "count": 2 } })
+                );
+            }
+            let mismatch = json(
+                "/api/v1/torrents",
+                serde_json::json!({
+                    "metainfo": STANDARD.encode(&bytes),
+                    "savePath": target,
+                    "filePriorities": [],
+                    "previewInfoHash": "0000000000000000000000000000000000000000",
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                std::str::from_utf8(&body(mismatch).await)
+                    .unwrap()
+                    .contains("metadata changed")
+            );
+            assert!(!target.exists());
+            let reply = json(
+                "/api/v1/torrents",
+                serde_json::json!({
+                    "metainfo": STANDARD.encode(bytes),
+                    "savePath": target,
+                    "previewInfoHash": hash,
+                    (key): selection,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let added: Value = serde_json::from_slice(&body(reply).await).unwrap();
+            let id: TorrentId = serde_json::from_value(added["id"].clone()).unwrap();
+            let entry = last_saved_torrent(dir.path());
+            assert_eq!(entry["id"], added["id"]);
+            assert_eq!(
+                (&entry["paused"], &entry["preallocation"]),
+                (&json!(true), &json!("full"))
+            );
+            assert_priorities(id, selected).await;
+        } else {
+            let resume = state.join("resume");
+            std::fs::create_dir_all(&resume).unwrap();
+            // The fixture's only top-level key is info.
+            std::fs::write(
+                resume.join(format!("{hash}.info")),
+                &bytes[7..bytes.len() - 1],
+            )
+            .unwrap();
+            let reply = json(
+                "/api/v1/cmd/add_magnet_for_selection",
+                serde_json::json!({
+                    "uri": format!("magnet:?xt=urn:btih:{hash}&so=1"),
+                    "savePath": target, "paused": true,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            let added: Value = serde_json::from_slice(&body(reply).await).unwrap();
+            let id: TorrentId = serde_json::from_value(added["id"].clone()).unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while engine.held_magnet_metainfo(id).await.unwrap().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if !use_folders {
+                // Wait for the engine entry to publish metadata, as the detail pane does.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while !engine.detail_summary(id).await.unwrap().has_metadata {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let detail = json(
+                    "/api/v1/cmd/get_detail",
+                    serde_json::json!({ "id": id, "general": false, "parts": { "files": true } }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(detail.status(), StatusCode::OK);
+                let detail: Value = serde_json::from_slice(&body(detail).await).unwrap();
+                assert_eq!(detail["files_total"], 121);
+                let files = detail["parts"]["files"].as_array().unwrap();
+                assert_eq!(files.len() < ntops::MAX_PREVIEW_ROWS, long);
+                assert!(files.len() <= ntops::MAX_PREVIEW_ROWS);
+                assert!(serde_json::to_vec(files).unwrap().len() <= ntops::MAX_PREVIEW_BYTES);
+                assert_eq!(files[0]["path"], format!("{root}/file-0{suffix}"));
+            }
+            let path = "/api/v1/cmd/get_magnet_files";
+            let legacy = json(path, serde_json::json!({ "id": id })).await.unwrap();
+            assert_eq!(legacy.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let first = json(path, serde_json::json!({ "id": id, "page": {} }))
+                .await
+                .unwrap();
+            assert_eq!(first.status(), StatusCode::OK);
+            let first: Value = serde_json::from_slice(&body(first).await).unwrap();
+            assert_eq!(first, page);
+            if use_folders {
+                let summary = json(
+                    "/api/v1/cmd/magnet_selection_summary",
+                    serde_json::json!({ "id": id, "rules": selection,
+                        "folder": { "index": wanted, "folderDepth": 1 } }),
+                )
+                .await
+                .unwrap();
+                assert_eq!(summary.status(), StatusCode::OK);
+                let summary: Value = serde_json::from_slice(&body(summary).await).unwrap();
+                assert_eq!(
+                    summary,
+                    serde_json::json!({ "selected": 2, "size": 1,
+                    "folder": { "selected": 2, "count": 2 } })
+                );
+            }
+            let next_args = serde_json::json!({
+                "id": id, "page": { "cursor": wanted, "infoHash": hash },
+            });
+            if !use_folders {
+                let next = json(path, next_args.clone()).await.unwrap();
+                assert_eq!(next.status(), StatusCode::OK);
+                let next: Value = serde_json::from_slice(&body(next).await).unwrap();
+                assert_eq!(next["files"].as_array().unwrap().len(), 1);
+                assert_eq!(next["files"][0]["index"], wanted);
+            }
+            assert!(!target.exists());
+            let confirm = json(
+                "/api/v1/cmd/confirm_file_selection",
+                serde_json::json!({
+                    "id": id, "paused": true, "files": [], (key): selection,
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(confirm.status(), StatusCode::OK);
+            assert_priorities(id, selected).await;
+            let resolved = json(path, next_args).await.unwrap();
+            assert_eq!(resolved.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                std::str::from_utf8(&body(resolved).await)
+                    .unwrap()
+                    .contains("file selection")
+            );
+        }
+    }
+    engine.shutdown().await;
 }
 
 async fn body(reply: Reply) -> Bytes {

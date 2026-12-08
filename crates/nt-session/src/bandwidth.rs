@@ -3,8 +3,8 @@
 //!
 //! # Ownership
 //!
-//! The manager lives behind one short `std` mutex inside [`BandwidthHub`]. Every call into it
-//! is synchronous, O(1) amortized and never holds the lock across an `.await`. A ticker task
+//! The manager lives behind a `std` mutex inside [`BandwidthHub`]. Calls are synchronous
+//! and never hold the lock across an `.await`. A ticker task
 //! (spawned when a limit is set, gone again once nothing is limited and nobody waits)
 //! refills the buckets every 100 ms and hands queued grants to the waiting peers through a
 //! per-consumer [`Slot`] (an atomic counter plus a `Notify`).
@@ -46,8 +46,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use nt_core::Id20;
 use nt_net::bandwidth::{
-    Bandwidth, Config, Consumer, ConsumerLimits, Direction, Grant, LimitTarget, Limits, MAX_GRANT,
-    PeerId, REFILL_INTERVAL, TorrentId,
+    Bandwidth, Config, Consumer, ConsumerLimits, Direction, DownloadShareDebt, Grant, LimitTarget,
+    Limits, MAX_GRANT, PeerId, REFILL_INTERVAL, TorrentId,
 };
 use nt_webseed::fetch::{FetchError, RangeThrottle};
 use tokio::sync::Notify;
@@ -79,6 +79,21 @@ struct TorrentEntry {
     limits: Limits,
     consumers: usize,
     download_epoch: u64,
+    download_share_debt: Option<DownloadShareDebt>,
+}
+
+impl TorrentEntry {
+    /// Releases an idle unlimited group, retaining web seed share debt and the interrupt epoch.
+    fn prune(&mut self, bw: &mut Bandwidth) -> bool {
+        if self.consumers != 0 || self.limits != Limits::UNLIMITED {
+            return false;
+        }
+        if let Some(id) = self.id.take() {
+            self.download_share_debt = bw.take_download_share_debt(id);
+            bw.remove_torrent(id);
+        }
+        self.download_share_debt.is_none() && self.download_epoch == 0
+    }
 }
 
 /// Scope-specific revisions that also detect a pause followed by an immediate resume.
@@ -288,6 +303,13 @@ impl BandwidthHub {
         inner.global = limits;
         self.apply(&mut inner, LimitTarget::Global, limits);
         if old != limits.download {
+            if limits.download.is_none() {
+                let Inner { bw, torrents, .. } = &mut *inner;
+                torrents.retain(|_, entry| {
+                    entry.download_share_debt = None;
+                    !entry.prune(bw)
+                });
+            }
             self.download_limits_changed.notify_waiters();
         }
     }
@@ -325,6 +347,7 @@ impl BandwidthHub {
         if let Some(e) = inner.torrents.remove(ih) {
             if let Some(id) = e.id {
                 inner.bw.remove_torrent(id);
+                inner.drain();
             }
             self.refresh(&mut inner);
             if e.limits.download.is_some() || e.download_epoch != 0 {
@@ -344,21 +367,17 @@ impl BandwidthHub {
             inner.bw.refill(Instant::now().into_std());
             inner.bw.set_limits(LimitTarget::Torrent(id), entry.limits);
         }
+        if let Some(debt) = entry.download_share_debt.take() {
+            inner.bw.restore_download_share_debt(id, debt);
+        }
         Some(id)
     }
 
-    /// Releases an idle unlimited group. Keep its interrupt epoch until torrent removal.
     fn prune(inner: &mut Inner, ih: Id20) {
         if let Some(e) = inner.torrents.get_mut(&ih)
-            && e.consumers == 0
-            && e.limits == Limits::UNLIMITED
+            && e.prune(&mut inner.bw)
         {
-            if let Some(id) = e.id.take() {
-                inner.bw.remove_torrent(id);
-            }
-            if e.download_epoch == 0 {
-                inner.torrents.remove(&ih);
-            }
+            inner.torrents.remove(&ih);
         }
     }
 
@@ -426,6 +445,7 @@ impl Registered {
         }
         inner.slots.remove(&self.id);
         BandwidthHub::prune(inner, self.ih);
+        inner.drain();
     }
 }
 
@@ -520,7 +540,6 @@ impl Drop for WebDownload<'_> {
             let unclaimed = reg.slot.granted[Direction::Download as usize].load(Ordering::Relaxed);
             inner.bw.release(reg.id, Direction::Download, unclaimed);
             reg.remove(&mut inner);
-            inner.drain();
         }
     }
 }
@@ -680,6 +699,127 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn web_body_reads_share_torrent_peer_quota_tick_by_tick() {
         assert_web_body_reads_share_peer_quota(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_web_chunks_preserve_weighted_torrent_throughput() {
+        for (reopen_range, other_request) in [(false, BLOCK_GRANT), (true, 4 * 1024)] {
+            assert_oversized_web_chunks_share_download_quota(reopen_range, other_request).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn web_share_debt_survives_reusing_an_idle_torrent_slot() {
+        const HALF_TICK: u32 = BLOCK_GRANT / 2;
+        let hub = BandwidthHub::new(Limits::new(None, Some(0)), 2, 2, 1);
+        let [a, b, c] = [1, 2, 3].map(|i| Id20([i; 20]));
+        let mut web = WebDownload::new(&hub, a);
+        let mut other = Saturating::new(&hub, b, Direction::Download);
+        other.run();
+        {
+            let mut grant = std::pin::pin!(web.acquire(BLOCK_GRANT));
+            assert!(
+                poll_fn(|cx| Poll::Ready(grant.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            hub.set_global(Limits::new(
+                None,
+                Some(u64::from(BLOCK_GRANT) * TICKS_PER_SEC),
+            ));
+            advance(REFILL_INTERVAL).await;
+            hub.tick();
+            assert!(matches!(
+                poll_fn(|cx| Poll::Ready(grant.as_mut().poll(cx))).await,
+                Poll::Ready(Ok(HALF_TICK))
+            ));
+        }
+        other.run();
+        assert_eq!(
+            other.bw.debt[Direction::Download as usize],
+            u64::from(HALF_TICK)
+        );
+        web.received(HALF_TICK, 24 * 1024);
+        drop(web);
+
+        let newcomer = PeerBw::register(&hub, c);
+        assert!(
+            newcomer.limited(Direction::Download),
+            "the idle torrent held the last bandwidth slot"
+        );
+        drop(newcomer);
+
+        let mut returned = WebDownload::new(&hub, a);
+        let mut grant = std::pin::pin!(returned.acquire(BLOCK_GRANT));
+        assert!(
+            poll_fn(|cx| Poll::Ready(grant.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        // The first refill pays the global bucket debt. At the second, A's share
+        // still goes to B while A pays its own overage against its entitlement.
+        for _ in 0..2 {
+            step(&hub, &mut [&mut other], 0).await;
+            assert!(
+                poll_fn(|cx| Poll::Ready(grant.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+        }
+        step(&hub, &mut [&mut other], 0).await;
+        assert!(matches!(
+            poll_fn(|cx| Poll::Ready(grant.as_mut().poll(cx))).await,
+            Poll::Ready(Ok(HALF_TICK))
+        ));
+    }
+
+    async fn assert_oversized_web_chunks_share_download_quota(
+        reopen_range: bool,
+        other_request: u32,
+    ) {
+        const KIB: u64 = 1024;
+        const RATE: u64 = 16 * KIB * 10;
+        const TICKS: u64 = 60;
+        let hub = hub(Some(0));
+        let moved = [AtomicU64::new(0), AtomicU64::new(0)];
+        let webseed = AtomicU64::new(0);
+        let (hub, moved, webseed) = (&hub, &moved, &webseed);
+        let fetch = |i: usize| {
+            let open = move || {
+                WebDownload::new(hub, Id20([i as u8; 20])).with_counters(&moved[i], webseed)
+            };
+            async move {
+                let mut web = open();
+                let request = if i == 0 { BLOCK_GRANT } else { other_request };
+                loop {
+                    let granted = web.acquire(request).await.unwrap();
+                    let bytes = if i == 0 { 24 * 1024 } else { granted as usize };
+                    web.received(granted, bytes);
+                    if reopen_range && i == 0 {
+                        drop(web);
+                        web = open();
+                    }
+                }
+            }
+        };
+        let mut both = std::pin::pin!(async { tokio::join!(biased; fetch(0), fetch(1)) });
+        for tick in 0..=TICKS {
+            if tick > 0 {
+                advance(REFILL_INTERVAL).await;
+                hub.tick();
+            }
+            assert!(
+                poll_fn(|cx| Poll::Ready(both.as_mut().poll(cx)))
+                    .await
+                    .is_pending()
+            );
+            if tick == 0 {
+                hub.set_global(Limits::new(None, Some(RATE)));
+            }
+        }
+        let totals = moved.each_ref().map(|bytes| bytes.load(Ordering::Relaxed));
+        let expected = TICKS * RATE / TICKS_PER_SEC / 2;
+        assert_eq!(totals, [expected; 2], "reopen_range={reopen_range}");
     }
 
     async fn assert_web_body_reads_share_peer_quota(per_torrent: bool) {
@@ -964,22 +1104,40 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum RunOrder {
+        Fixed(usize),
+        Rotating,
+    }
+
     /// One simulated tick: refill and hand out grants, then let every peer run.
-    async fn step(hub: &Arc<BandwidthHub>, peers: &mut [&mut Saturating], turn: usize) {
+    async fn step(hub: &Arc<BandwidthHub>, peers: &mut [&mut Saturating], first: usize) {
         advance(REFILL_INTERVAL).await;
         hub.tick();
-        // Tasks run in no fixed order: rotate who gets to spend leftover credit first.
         let n = peers.len();
         for i in 0..n {
-            peers[(i + turn) % n].run();
+            peers[(i + first) % n].run();
         }
     }
 
     /// Runs `secs` simulated seconds and returns the bytes each peer moved in that window.
     async fn window(hub: &Arc<BandwidthHub>, peers: &mut [&mut Saturating], secs: u64) -> Vec<u64> {
+        window_in_order(hub, peers, secs, RunOrder::Rotating).await
+    }
+
+    async fn window_in_order(
+        hub: &Arc<BandwidthHub>,
+        peers: &mut [&mut Saturating],
+        secs: u64,
+        order: RunOrder,
+    ) -> Vec<u64> {
         let before: Vec<u64> = peers.iter().map(|p| p.bytes).collect();
         for turn in 0..secs * TICKS_PER_SEC {
-            step(hub, peers, turn as usize).await;
+            let first = match order {
+                RunOrder::Fixed(first) => first,
+                RunOrder::Rotating => turn as usize,
+            };
+            step(hub, peers, first).await;
         }
         peers.iter().zip(before).map(|(p, b)| p.bytes - b).collect()
     }
@@ -1067,15 +1225,69 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn two_torrents_share_a_global_limit_fairly() {
         const RATE: u64 = 2 * 1024 * 1024;
-        let hub = hub(Some(RATE));
-        let mut a = Saturating::new(&hub, Id20([1; 20]), Direction::Download);
-        let mut b = Saturating::new(&hub, Id20([2; 20]), Direction::Download);
-        a.run();
-        b.run();
-        window(&hub, &mut [&mut a, &mut b], 2).await;
-        let moved = window(&hub, &mut [&mut a, &mut b], 5).await;
-        assert_paced(moved[0] + moved[1], RATE, 5, 2 * FRAME as u64);
-        assert_paced(moved[0], RATE / 2, 5, FRAME as u64);
-        assert_paced(moved[1], RATE / 2, 5, FRAME as u64);
+        for order in [RunOrder::Fixed(0), RunOrder::Fixed(1), RunOrder::Rotating] {
+            let hub = hub(Some(RATE));
+            let mut a = Saturating::new(&hub, Id20([1; 20]), Direction::Download);
+            let mut b = Saturating::new(&hub, Id20([2; 20]), Direction::Download);
+            a.run();
+            b.run();
+            window_in_order(&hub, &mut [&mut a, &mut b], 2, order).await;
+            let moved = window_in_order(&hub, &mut [&mut a, &mut b], 5, order).await;
+            eprintln!(
+                "{order:?}, bytes in 5 s: A {}, B {}, total {}",
+                moved[0],
+                moved[1],
+                moved[0] + moved[1]
+            );
+            assert_paced(moved[0] + moved[1], RATE, 5, 2 * FRAME as u64);
+            assert_paced(moved[0], RATE / 2, 5, FRAME as u64);
+            assert_paced(moved[1], RATE / 2, 5, FRAME as u64);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fixed_peer_wake_order_stays_fair_during_positive_limit_changes() {
+        const INITIAL: u64 = 192 * 1024 * TICKS_PER_SEC;
+        for (rate, expected_frames) in [(2 * INITIAL, 6), (320 * 1024, 4)] {
+            let hub = hub(Some(0));
+            let mut peers =
+                [1, 2].map(|i| Saturating::new(&hub, Id20([i; 20]), Direction::Download));
+            for peer in &mut peers {
+                peer.run();
+            }
+            hub.set_global(Limits::new(None, Some(INITIAL)));
+
+            advance(REFILL_INTERVAL).await;
+            hub.tick();
+            assert_eq!(hub.lock().bw.stats().download.queued_bytes, 0);
+            hub.set_global(Limits::new(None, Some(rate)));
+            let actual = peers.each_mut().map(|peer| {
+                let before = peer.bytes;
+                peer.run();
+                peer.bytes - before
+            });
+            assert_eq!(actual, [expected_frames * FRAME as u64; 2], "cap {rate}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removing_a_torrent_wakes_an_existing_download_without_a_tick() {
+        let hub = hub(Some(0));
+        let [a, b] = [1, 2].map(|i| Registered::new(&hub, Id20([i; 20])).unwrap());
+        let dir = Direction::Download;
+        for peer in [&a, &b] {
+            assert_eq!(hub.request(peer.id, dir, BLOCK_GRANT), Grant::Queued);
+        }
+        hub.set_global(Limits::new(None, Some(128 * 1024 * TICKS_PER_SEC)));
+        advance(REFILL_INTERVAL).await;
+        hub.tick();
+        let slot = &a.slot.granted[dir as usize];
+        assert_eq!(slot.swap(0, Ordering::Relaxed), BLOCK_GRANT);
+        assert_eq!(hub.request(a.id, dir, MAX_GRANT), Grant::Granted(48 * 1024));
+        assert_eq!(hub.request(a.id, dir, MAX_GRANT), Grant::Queued);
+        assert_eq!(slot.load(Ordering::Relaxed), 0);
+
+        hub.forget_torrent(&b.ih);
+        assert_eq!(slot.load(Ordering::Relaxed), 48 * 1024);
     }
 }

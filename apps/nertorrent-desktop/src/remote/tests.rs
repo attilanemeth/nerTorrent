@@ -1,6 +1,7 @@
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use nt_api::command::Preallocation;
 use nt_engine::{EngineConfig, EngineSettings, ProxyKind, ProxySettings};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -272,6 +273,48 @@ fn offline_engine(dir: &Path) -> Arc<Engine> {
         })
         .unwrap(),
     )
+}
+
+#[tokio::test]
+async fn web_add_defaults_follow_committed_desktop_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = offline_engine(dir.path());
+    let path = dir.path().join("settings.json");
+    let mut initial = SavedSettings::default();
+    initial.app.start_paused = false;
+    initial.app.preallocation = Preallocation::Sparse;
+    let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
+    let host = DesktopHost {
+        engine: Arc::clone(&engine),
+        settings: Arc::clone(&store),
+    };
+
+    let before = host.get_session_settings();
+    let baseline = store.app();
+    let mut draft = baseline.clone();
+    draft.start_paused = true;
+    draft.preallocation = Preallocation::Full;
+    assert_eq!(
+        store
+            .update_app(|| Some(Arc::clone(&engine)), baseline, draft)
+            .await
+            .unwrap(),
+        None
+    );
+    let after = host.get_session_settings();
+    let saved = settings::load(&path).unwrap().app;
+    engine.shutdown().await;
+
+    assert_eq!(
+        (before.start_paused, before.preallocation),
+        (Some(false), Some(Preallocation::Sparse))
+    );
+    assert_eq!(
+        (after.start_paused, after.preallocation),
+        (Some(saved.start_paused), Some(saved.preallocation))
+    );
+    assert!(saved.start_paused);
+    assert_eq!(saved.preallocation, Preallocation::Full);
 }
 
 async fn info(port: u16, path: &str, auth: &str) -> String {

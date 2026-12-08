@@ -13,7 +13,7 @@ use hyper::header::{
 use hyper::http::response::Parts;
 use hyper::{Method, Request, StatusCode};
 use nt_engine::create::{CancelToken, CreateFormat, CreateOptions, create_torrent};
-use nt_engine::{Engine, EngineConfig, EngineSettings};
+use nt_engine::{Engine, EngineConfig, EngineSettings, ProxyKind, ProxySettings};
 use ntdaemon::config::{Config, RpcConfig, WebConfig};
 use ntdaemon::http::HttpState;
 use ntdaemon::rpc::{Context, Rpc};
@@ -83,10 +83,14 @@ async fn web_api_round_trip() {
             ..RpcConfig::default()
         },
         engine: EngineSettings {
-            listen_port: 0,
-            enable_portmap: false,
-            enable_dht: false,
-            enable_lsd: false,
+            // The test calls the HTTP handler directly and needs no engine listeners.
+            proxy: ProxySettings {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: 1,
+                force_proxy: true,
+                ..ProxySettings::default()
+            },
             enable_trackers: false,
             worker_threads: Some(2),
             ..EngineSettings::default()
@@ -439,6 +443,8 @@ async fn web_api_round_trip() {
     assert_eq!(initial_settings["announce_to_all_tiers"], true);
     assert_eq!(initial_settings["announce_to_all_trackers"], false);
     assert_eq!(initial_settings["network_interface_editable"], false);
+    assert_eq!(initial_settings["start_paused"], false);
+    assert_eq!(initial_settings.get("preallocation"), Some(&Value::Null));
     let (status, interfaces) = command(&web, cookie, "get_network_interfaces", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     assert!(interfaces.as_array().unwrap().iter().all(|interface| {
@@ -465,17 +471,20 @@ async fn web_api_round_trip() {
     assert_eq!(settings["download_dir"], json!(new_dir));
     assert_eq!(settings["speed_limit_up"], 83);
     assert_eq!(settings["allowed_dirs"], json!(config.web.allowed_dirs));
-    // `allowed_dirs` is read-only: a client round-tripping it neither fails nor changes it.
+    // Read-only fields are accepted in updates and keep their original values.
     let (status, _) = command(
         &web,
         cookie,
         "set_session_settings",
-        json!({"allowed_dirs": ["/etc"], "speed_limit_up": 83}),
+        json!({"allowed_dirs": ["/etc"], "speed_limit_up": 83, "start_paused": true,
+            "preallocation": "full"}),
     )
     .await;
     assert_eq!(status, 200);
     let (_, settings) = command(&web, cookie, "get_session_settings", json!({})).await;
     assert_eq!(settings["allowed_dirs"], json!(config.web.allowed_dirs));
+    assert_eq!(settings["start_paused"], false);
+    assert_eq!(settings.get("preallocation"), Some(&Value::Null));
     assert_eq!(settings["announce_to_all_tiers"], false);
     assert_eq!(settings["announce_to_all_trackers"], true);
     let saved = state::load(&state::path(&config.state_dir))

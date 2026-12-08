@@ -11,6 +11,7 @@ publish = false
 [features]
 bench-counters = []
 test-preallocation = []
+test-writeback = []
 
 [dependencies]
 nt-core.workspace = true

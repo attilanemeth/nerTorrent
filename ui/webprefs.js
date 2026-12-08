@@ -69,7 +69,7 @@ export async function loadWebSettings(invoke, ctx) {
   ctx.settings = {
     download_dir: session.download_dir ?? '',
     allowed_dirs: session.allowed_dirs ?? [],
-    start_paused: false,
+    start_paused: session.start_paused ?? false,
     appearance: readAppearance(),
     seeding: goalsFromSession(session),
     engine: null,

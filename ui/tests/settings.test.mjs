@@ -8,6 +8,9 @@ globalThis.window = new EventTarget();
 
 let saved = { appearance: 'system', download_dir: '/downloads',
   engine: { announce_to_all_tiers: true, announce_to_all_trackers: false },
+  limits: { download_kib: 1024, upload_kib: null },
+  queue: { active_downloads: 8, active_seeds: 20, active_checking: 1, active_limit: 500 },
+  seeding: { ratio_milli: 1500, seed_time_secs: 3600, action_on_reach: 'pause' },
   notify_download_finished: true };
 const writes = [];
 const goalWrites = [];
@@ -37,19 +40,131 @@ const { seedingGoalsSheet, settingsSheet, webSettingsSheet } = await import('../
 await api.ready;
 
 const label = 'Notify when a download finishes';
-const checkbox = () => root.find((el) => el.tag === 'input' && el['aria-label'] === label);
+const checkbox = () => fieldWithName(label);
 const button = (label) => root.find((el) => el.tag === 'button' && el.textContent === label);
 const trackerLabels = ['Announce to all tiers', 'Announce to all trackers in a tier'];
+const isField = (el) => ['input', 'select', 'textarea'].includes(el?.tag);
+const hasClass = (el, name) => el.className?.split(' ').includes(name);
+
+function* walk(node) {
+  yield node;
+  for (const child of node.children) yield* walk(child);
+}
+
+function fieldName(field) {
+  if (field['aria-labelledby']) {
+    return field['aria-labelledby'].split(/\s+/).map((id) => root.find((el) => el.id === id)?.textContent).join(' ');
+  }
+  if (field['aria-label']) return field['aria-label'];
+  return root.find((el) => el.tag === 'label'
+    && (el.htmlFor ? el.htmlFor === field.id : el.find((child) => child === field)))?.textContent ?? '';
+}
+
+const fieldWithName = (name) => root.find((el) => isField(el) && fieldName(el) === name);
+
+function assertSettingsAssociations() {
+  const nodes = [...walk(root)];
+  const ids = nodes.filter((el) => el.id).map((el) => el.id);
+  assert.equal(new Set(ids).size, ids.length, 'mounted IDs are unique');
+  for (const node of nodes) {
+    if (node.tag === 'label') {
+      if (node.htmlFor) assert.ok(isField(root.find((el) => el.id === node.htmlFor)), node.textContent);
+      else assert.equal([...walk(node)].filter(isField).length, 1, node.textContent);
+    }
+    if (isField(node)) assert.ok(fieldName(node).trim(), `unnamed ${node.type ?? node.tag}`);
+    for (const attr of ['aria-labelledby', 'aria-describedby']) {
+      for (const id of node[attr]?.split(/\s+/) ?? []) {
+        assert.ok(ids.includes(id), `${attr} target ${id} is mounted`);
+      }
+    }
+    if (hasClass(node, 'prow')) {
+      const field = node.find((el) => hasClass(el, 'c')).find(isField);
+      const caption = node.find((el) => hasClass(el, 'l')).find((el) => el.tag === 'label');
+      if (!field) {
+        assert.equal(caption, null, 'button-only rows keep their own names');
+        continue;
+      }
+      assert.ok(caption?.htmlFor, 'the field row has a native label');
+      assert.equal(caption.htmlFor, field.id, caption.textContent);
+      assert.equal(fieldName(field), caption.textContent);
+      assert.equal(caption.find((el) => el.tag === 'small'), null);
+    }
+  }
+}
+
+function assertQualifiedToggle(caption, text) {
+  const toggle = fieldWithName(`${caption} ${text}`);
+  assert.equal(toggle?.type, 'checkbox');
+  const [captionId, textId] = toggle['aria-labelledby'].split(' ');
+  const mainLabel = root.find((el) => el.id === captionId);
+  assert.equal(mainLabel?.tag, 'label');
+  assert.equal(mainLabel.htmlFor, fieldWithName(caption).id);
+  assert.equal(toggle.parent.tag, 'label');
+  assert.equal(toggle.parent.find((el) => el.id === textId)?.textContent, text);
+}
+
+function assertRateFields(unit) {
+  for (const caption of ['Download limit', 'Upload limit']) {
+    const rate = fieldWithName(caption);
+    assert.equal(rate?.type, 'number');
+    assert.equal(root.find((el) => el.id === rate['aria-describedby'])?.textContent, unit);
+    assertQualifiedToggle(caption, 'No limit');
+  }
+}
 
 function trackerCheckboxes() {
   return trackerLabels.map((label) => {
-    const input = root.find((el) => el.tag === 'input' && el['aria-label'] === label);
+    const input = fieldWithName(label);
     assert.equal(input?.type, 'checkbox');
     const hint = root.find((el) => el.id && el.id === input['aria-describedby']);
     assert.equal(hint?.textContent, 'Private torrents always use one tracker at a time.');
     return input;
   });
 }
+
+test('desktop Settings associates captions with fields in every section and after revisiting', async () => {
+  const updates = api.ctx.updates;
+  api.ctx.updates = { checkNow: async () => null };
+  try {
+    await settingsSheet();
+    assertSettingsAssociations();
+    assert.equal(fieldWithName('Default download folder')?.value, '/downloads');
+    assert.equal(fieldWithName('Start torrents paused')?.type, 'checkbox');
+    assert.equal(fieldWithName('Appearance')?.tag, 'select');
+    assert.equal(fieldWithName('Check for updates automatically')?.type, 'checkbox');
+    assert.ok(button('Check now'));
+
+    button('Connection').click();
+    assertSettingsAssociations();
+    assert.equal(fieldWithName('Listen port')?.type, 'number');
+    assert.equal(fieldWithName('DHT')?.type, 'checkbox');
+    const firstPort = fieldWithName('Listen port');
+
+    button('Bandwidth').click();
+    assertSettingsAssociations();
+    assertRateFields('KiB/s');
+    assert.equal(fieldWithName('Ratio')?.type, 'number');
+    assert.equal(fieldWithName('Seeding time')?.type, 'number');
+    assert.equal(fieldWithName('Time unit')?.tag, 'select');
+
+    button('Advanced').click();
+    assertSettingsAssociations();
+    assert.equal(fieldWithName('Store buffer (MiB)')?.type, 'number');
+
+    button('Remote access').click();
+    assertSettingsAssociations();
+    assert.equal(fieldWithName('Password')?.type, 'password');
+
+    button('Connection').click();
+    assertSettingsAssociations();
+    assert.equal(fieldWithName('Listen port')?.type, 'number');
+    assert.ok(!document.contains(firstPort));
+    assert.notEqual(fieldWithName('Listen port'), firstPort);
+  } finally {
+    button('Cancel')?.click();
+    api.ctx.updates = updates;
+  }
+});
 
 test('desktop Settings shows and saves the accessible completion checkbox', async () => {
   await settingsSheet();
@@ -161,13 +276,13 @@ test('Windows shows disabled Any and keeps the configured value in unrelated sav
   api.ctx.status = {};
 });
 
-test('web Settings saves a tracker preference as a partial update', async () => {
+test('web Settings associates field captions and saves a tracker preference as a partial update', async () => {
   const { invoke, caps } = api.transport;
   const session = { download_dir: '/downloads', announce_to_all_tiers: true, announce_to_all_trackers: false };
   const updates = [];
   const web = await api.selectTransport({
     fetch: async (url, options) => {
-      if (url === '/api/v1/info') return Response.json({ auth_required: false, logged_in: true });
+      if (url === '/api/v1/info') return Response.json({ auth_required: true, logged_in: true });
       if (url.endsWith('/set_session_settings')) {
         const update = JSON.parse(options.body);
         updates.push(update);
@@ -183,6 +298,15 @@ test('web Settings saves a tracker preference as a partial update', async () => 
   api.ctx.caps = web.caps;
   try {
     await webSettingsSheet();
+    assertSettingsAssociations();
+    assert.equal(fieldWithName('Default download folder')?.value, '/downloads');
+    assert.equal(fieldWithName('Appearance')?.tag, 'select');
+    assertRateFields('kB/s');
+    for (const caption of ['Active downloads', 'Active seeds']) {
+      assert.equal(fieldWithName(caption)?.type, 'number');
+      assertQualifiedToggle(caption, 'Limit');
+    }
+    assert.ok(button('Log out'));
     assert.ok(root.find((el) => el.tag === 'h3' && el.textContent === 'Connection'));
     const [tiers, trackers] = trackerCheckboxes();
     assert.equal(tiers.checked, true);
@@ -195,6 +319,7 @@ test('web Settings saves a tracker preference as a partial update', async () => 
     await new Promise(setImmediate);
     assert.deepEqual(updates, [{ announce_to_all_trackers: true }]);
   } finally {
+    button('Cancel')?.click();
     api.transport.invoke = invoke;
     api.transport.caps = caps;
     api.ctx.caps = caps;

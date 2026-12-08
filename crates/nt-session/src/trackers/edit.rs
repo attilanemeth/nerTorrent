@@ -1,12 +1,10 @@
 use std::collections::HashSet;
 
+pub use nt_core::MAX_TRACKER_URL_BYTES;
 use url::Url;
 
 /// Maximum number of configured URLs in an edited tracker list.
 pub const MAX_EDITED_TRACKERS: usize = u32::BITS as usize;
-
-/// Maximum UTF-8 bytes in one edited tracker URL.
-pub const MAX_TRACKER_URL_BYTES: usize = 4096;
 
 /// Validate edited tracker tiers. The empty list clears all trackers. Nonempty lists
 /// must contain nonempty tiers and at most 32 distinct HTTP(S) or UDP URLs. UDP

@@ -1,4 +1,5 @@
 import { icon } from './icons.js';
+import { previewPagination, previewSelectionSummary } from './preview-pagination.js';
 import { fmtBytes, fmtInt, h } from './util.js';
 
 const PAGE_SIZE = 120;
@@ -205,3 +206,217 @@ export function textButton(label, onclick) {
 }
 
 export const fileCount = (n) => `${fmtInt(n)} ${n === 1 ? 'file' : 'files'}`;
+
+function pageFolders({ files, name, single_file: singleFile }) {
+  const folders = new Map();
+  for (const file of files) {
+    let path = '';
+    for (let depth = 1; depth < file.path.length; depth += 1) {
+      path += `${depth === 1 ? '' : '/'}${file.path[depth - 1]}`;
+      if (!folders.has(path)) folders.set(path, { ...file, folderDepth: depth, label: path });
+    }
+  }
+  if (!singleFile && files.length) {
+    folders.set('', { ...files[0], folderDepth: 0, label: `${name} (all files)` });
+  }
+  return folders;
+}
+
+/** Renders only the fetched rows. The model owns choices across all pages. */
+export function addPagedFileTable(model, first, { fetchPage, fetchSummary, onChange, onInvalid }) {
+  const filter = h('input', { class: 'field', type: 'search', placeholder: 'Filter files…', 'aria-label': 'Filter files' });
+  const rows = h('div', { class: 'add-tree-rows', role: 'rowgroup' });
+  const range = h('span', { class: 'add-tree-range', role: 'status' });
+  const feedback = h('span', { class: 'err-text', role: 'alert' });
+  const summary = h('div', { class: 'add-summary', role: 'status' });
+  const free = h('span', { class: 'add-free-space', hidden: true });
+  const previous = textButton('Previous', () => pagination.previous());
+  const more = textButton('Show more', () => pagination.next());
+  const retry = textButton('Retry', () => {
+    if (pagination.state.error != null) pagination.retry();
+    else {
+      selectionSummary.retry();
+      renderStatus();
+    }
+  });
+  const all = textButton('Select all', () => setAll(true));
+  const none = textButton('Select none', () => setAll(false));
+  const pagination = previewPagination(first, fetchPage, render, invalidate);
+  const selectionSummary = previewSelectionSummary(model, fetchSummary, () => {
+    syncFolder();
+    renderStatus();
+    onChange();
+  }, invalidate);
+  let busy = false;
+  let folderPage;
+  let folders;
+  const folderPicker = h('select', { class: 'field', 'aria-label': 'Folder on this page', onchange: () => {
+    refreshSelection();
+    syncFolder();
+    renderStatus();
+  } });
+  const folderCheck = h('input', { type: 'checkbox',
+    onchange: () => changeFolder((folder) => model.setChecked(folder, folderCheck.checked)) });
+  const folderPriority = h('select', { class: 'add-priority',
+    onchange: () => changeFolder((folder) => model.setPriority(folder, folderPriority.value)) },
+  ['high', 'normal', 'low', 'skip', 'mixed'].map((value) =>
+    h('option', { value, disabled: value === 'skip' || value === 'mixed' }, priorityLabel[value])));
+  const folderTools = h('div', { class: 'add-folder-tools' },
+    folderPicker, h('label', { class: 'chk' }, folderCheck, 'Download folder'), folderPriority);
+
+  const node = h('div', { class: 'add-files' },
+    h('div', { class: 'fld' }, h('span', { class: 'lbl' }, 'Files'),
+      h('div', { class: 'add-file-tools' }, filter, all, none)),
+    folderTools,
+    h('div', { class: 'add-tree' },
+      h('div', { role: 'table', 'aria-label': 'Files' },
+        h('div', { class: 'add-tree-header', role: 'row' },
+          h('span', { role: 'columnheader' }, 'Name'),
+          h('span', { class: 'add-file-size', role: 'columnheader' }, 'Size'),
+          h('span', { role: 'columnheader' }, 'Priority')),
+        rows),
+      h('div', { class: 'add-tree-pages' }, feedback, range, previous, more, retry)),
+    h('div', { class: 'add-file-footer' }, summary, free));
+
+  function stop() {
+    pagination.stop();
+    selectionSummary.stop();
+  }
+
+  function invalidate(message) {
+    stop();
+    onInvalid(message);
+  }
+
+  function renderStatus() {
+    const state = pagination.state;
+    const selection = selectionSummary.state;
+    const error = state.error ?? selection.error;
+    range.textContent = state.loading ? 'Reading file list…' : `Page ${fmtInt(state.pageNumber + 1)}`;
+    feedback.textContent = error ?? '';
+    retry.hidden = error == null;
+    retry.disabled = busy || state.loading;
+    previous.disabled = busy || state.loading || !!state.error || !state.previous;
+    more.disabled = busy || state.loading || !!state.error || !state.next;
+    const { selected, count, size, total } = model.summary;
+    if (selected === null) {
+      summary.textContent = selection.loading ? 'Counting selected files…' : '';
+      return;
+    }
+    summary.replaceChildren(h('strong', {}, `${fmtInt(selected)} of ${fileCount(count)}`),
+      document.createTextNode(` · ${fmtBytes(size)} of ${fmtBytes(total)} will be downloaded`));
+  }
+
+  function setAll(checked) {
+    model.setAll(checked);
+    refreshSelection();
+    render();
+    onChange();
+  }
+
+  function changeFolder(change) {
+    const folder = folders.get(folderPicker.value);
+    if (busy || !folder) return;
+    change(folder);
+    refreshSelection();
+    render();
+    onChange();
+  }
+
+  function refreshSelection() {
+    selectionSummary.refresh(folders.get(folderPicker.value));
+  }
+
+  function syncFolder() {
+    const folder = folders.get(folderPicker.value);
+    if (!folder) return;
+    const { checked, priority } = model.folderState(folder);
+    folderCheck.setAttribute('aria-label', `Select folder ${folder.label}`);
+    folderCheck.checked = checked === true;
+    folderCheck.indeterminate = checked === 'mixed';
+    folderCheck.disabled = busy || checked === null;
+    folderPriority.setAttribute('aria-label', `Priority for folder ${folder.label}`);
+    folderPriority.disabled = busy || checked === false || checked === null;
+    folderPriority.value = priority;
+  }
+
+  function fileRow(file, page) {
+    const label = page.single_file ? page.name : file.path.join('/');
+    const check = h('input', { type: 'checkbox', disabled: busy, 'aria-label': label,
+      onchange: () => { model.setChecked(file, check.checked); update(); } });
+    const priority = h('select', {
+      class: 'add-priority', 'aria-label': `Priority for ${label}`,
+      onchange: () => { model.setPriority(file, priority.value); update(); },
+    }, ['high', 'normal', 'low', 'skip'].map((value) =>
+      h('option', { value, disabled: value === 'skip' }, priorityLabel[value])));
+    const row = h('div', { class: 'add-tree-row', role: 'row' },
+      h('div', { class: 'add-file-name', role: 'cell' }, check,
+        h('span', { class: 'add-file-title', title: label }, label)),
+      h('span', { class: 'add-file-size', role: 'cell' }, fmtBytes(file.size)),
+      h('div', { role: 'cell' }, priority));
+
+    function sync() {
+      const current = model.priorityOf(file);
+      check.checked = current !== 'skip';
+      priority.disabled = busy || !check.checked;
+      priority.value = current;
+      priority.classList.toggle('high', current === 'high');
+      row.classList.toggle('skipped', !check.checked);
+    }
+
+    function update() {
+      refreshSelection();
+      sync();
+      syncFolder();
+      renderStatus();
+      onChange();
+    }
+
+    sync();
+    return row;
+  }
+
+  function render() {
+    const state = pagination.state;
+    filter.disabled = all.disabled = none.disabled = busy;
+    folderPicker.disabled = busy;
+    if (folderPage !== state.page) {
+      const current = folderPage ? folderPicker.value : undefined;
+      folderPage = state.page;
+      folders = pageFolders(folderPage);
+      const names = [...folders.keys()];
+      folderPicker.replaceChildren(...names.map((name) => h('option', { value: name }, folders.get(name).label)));
+      folderPicker.value = folders.has(current) ? current : names[0] ?? '';
+      folderTools.hidden = !folders.size;
+      refreshSelection();
+    }
+    syncFolder();
+    rows.setAttribute('aria-busy', String(state.loading));
+    rows.replaceChildren(...state.page.files.map((file) => fileRow(file, state.page)));
+    if (!state.page.files.length) {
+      rows.append(h('div', { role: 'row' },
+        h('p', { class: 'add-tree-empty', role: 'cell' }, 'No matching files')));
+    }
+    renderStatus();
+  }
+
+  filter.addEventListener('input', () => pagination.filter(filter.value));
+  render();
+  return {
+    node,
+    stop,
+    setBusy(value) {
+      if (busy === value) return;
+      busy = value;
+      if (value) {
+        pagination.interrupt();
+        filter.value = pagination.state.filter;
+      }
+      render();
+    },
+    setFreeSpace(bytes) {
+      free.hidden = bytes == null;
+      if (bytes != null) free.textContent = `Free on disk: ${fmtBytes(bytes)}`;
+    },
+  };
+}

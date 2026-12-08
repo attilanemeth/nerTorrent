@@ -114,8 +114,11 @@ pub(crate) struct SelectState {
     /// The target of the running storage phase: not applied yet, so a request that arrives
     /// meanwhile has to build on it.
     pub(crate) inflight: Option<Vec<Priority>>,
-    /// At most one job: queued requests coalesce.
+    /// At most one coalesced job behind the job waiting for a retry.
     pub(crate) queue: VecDeque<SelectJob>,
+    /// Priorities to restore after a failed storage phase partially changed the selection.
+    pub(super) recovery: Option<Vec<Priority>>,
+
     /// Bumped whenever the selection is about to change or has changed; a result computed
     /// under an older value (`VerifyLengths`) may describe a different wanted set.
     pub(crate) generation: u64,
@@ -230,11 +233,12 @@ impl SelectState {
             .back()
             .map(|j| &j.prios)
             .or(self.inflight.as_ref())
+            .or(self.recovery.as_ref())
             .map_or(applied, Vec::as_slice)
     }
 
     /// Queues `prios` (built on [`latest`](Self::latest)): it replaces the waiting job's
-    /// target and joins its callers, so the queue never holds more than one vector.
+    /// target and joins its callers.
     fn push(&mut self, prios: Vec<Priority>, reply: Option<Reply>) {
         if let Some(back) = self.queue.back_mut() {
             if reply.is_some() && back.replies.is_empty() {
@@ -263,7 +267,7 @@ impl SelectState {
 impl Actor {
     /// The initial check has passed its start-up (queue slot, resume record). Files are
     /// prepared by `pump_check` itself, after the selection is resolved.
-    fn check_scanning(&self) -> bool {
+    pub(super) fn check_scanning(&self) -> bool {
         !self.check_deferred && !self.resume_pending
     }
 
@@ -370,13 +374,16 @@ impl Actor {
 
     /// True while a change is running or waiting: the initial check holds back.
     pub(super) fn selecting(&self) -> bool {
-        self.select.busy || !self.select.queue.is_empty()
+        self.select.busy
+            || !self.select.queue.is_empty()
+            || (self.state != TorrentState::Error && self.select.recovery.is_some())
     }
 
     /// A failed merge may also come from materializing a file during a payload write.
     /// Replay its boundary bytes before the recovery check even without a selection request.
     pub(super) fn stage_merge_replay(&mut self) {
         if self.select.queue.is_empty()
+            && self.select.recovery.is_none()
             && self
                 .select
                 .selection
@@ -404,6 +411,12 @@ impl Actor {
     }
 
     pub(super) fn pump_select(&mut self) {
+        if !self.recheck_drain {
+            self.start_select();
+        }
+    }
+
+    pub(super) fn start_select(&mut self) {
         // Stage changes while storage moves, awaits a volume, or records its first pin.
         if self.select.busy
             || self.move_io_busy()
@@ -412,10 +425,19 @@ impl Actor {
             || (self.state == TorrentState::Error && !self.file_error && self.error.is_some())
             || self.binding_pending
             || self.start_binding.is_some()
+            || self.fd_starved(super::maintenance::now())
         {
             return;
         }
-        let Some(job) = self.select.queue.pop_front() else {
+        let job = match self.select.recovery.take() {
+            Some(prios) => Some(SelectJob {
+                prios,
+                replies: Vec::new(),
+                internal: None,
+            }),
+            None => self.select.queue.pop_front(),
+        };
+        let Some(job) = job else {
             return;
         };
         let Some(sel) = self.select.selection.clone() else {
@@ -429,11 +451,22 @@ impl Actor {
         self.select.generation += 1;
         let skipped: Vec<bool> = job.prios.iter().map(|&p| p == Priority::Skip).collect();
         // The storage Arc keeps the output reservation alive for the blocking task.
-        let guard = Arc::clone(&self.ctx.storage);
+        let ctx = Arc::clone(&self.ctx);
         let io = self.ctx.io.clone();
         tokio::task::spawn_blocking(move || {
-            let result = sel.apply(&skipped);
-            drop(guard);
+            let result = sel.apply(&skipped).map_err(|error| match error {
+                select::ApplyError::Payload(file, error) => {
+                    let path = file.map(|i| ctx.storage.layout().files()[i].path.as_path());
+                    ctx.disk_payload()
+                        .error("apply selection", path, &error, false)
+                }
+                select::ApplyError::Parts(error) => {
+                    let mut error = super::DiskErr::from(error);
+                    error.parts_store = true;
+                    error
+                }
+            });
+            drop(ctx);
             let _ = io.send(IoEvent::SelectionApplied { job, result });
         });
     }
@@ -441,16 +474,24 @@ impl Actor {
     pub(super) fn on_selection_applied(
         &mut self,
         job: SelectJob,
-        result: Result<(), select::ApplyError>,
+        result: Result<(), super::DiskErr>,
     ) {
+        self.select.busy = false;
+        self.select.inflight = None;
+        self.select.generation += 1;
+        if let Err(error) = &result
+            && error.transient
+            && !self.apply_storage_decision(error)
+        {
+            self.select.queue.push_front(job);
+            self.fd_backoff();
+            return;
+        }
         let SelectJob {
             prios,
             replies,
             internal,
         } = job;
-        self.select.busy = false;
-        self.select.inflight = None;
-        self.select.generation += 1;
         match result {
             Ok(()) => {
                 let changed = prios != self.file_prio;
@@ -492,22 +533,22 @@ impl Actor {
                 for r in replies {
                     let _ = r.send(Err(FilePriorityError::Storage(reason.clone())));
                 }
-                if self.storage_lost.is_none() {
-                    if let select::ApplyError::Payload(cause) = &e
-                        && crate::fdlimit::storage_unavailable(cause)
-                    {
-                        self.fail_storage_unavailable(&reason);
+                if !self.apply_storage_decision(&e) {
+                    self.fail_queued_selection(&reason);
+                    if !e.parts_store {
+                        self.fail_payload_file(format!(
+                            "cannot apply the file selection: {reason}"
+                        ));
                     } else {
-                        self.fail_queued_selection(&reason);
                         self.fail(format!("cannot apply the file selection: {reason}"));
                     }
                 }
-                if self.storage_lost.is_some() && self.select.queue.is_empty() {
+                if self.select.queue.is_empty() {
                     // Retry internal priorities, or restore the last acknowledged selection
                     // if only a caller's request failed.
-                    self.select
-                        .push(internal.unwrap_or_else(|| self.file_prio.clone()), None);
+                    self.select.recovery = Some(internal.unwrap_or_else(|| self.file_prio.clone()));
                 }
+                return;
             }
         }
         self.pump_select();

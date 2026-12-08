@@ -114,7 +114,41 @@ pub struct SaveDirectory {
 
 type ParentCheck<'a> = dyn Fn(&SaveDirectory, &Path) -> io::Result<()> + 'a;
 
+fn absolute_root_path(path: &Path) -> io::Result<PathBuf> {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    std::path::absolute(path.components().collect::<PathBuf>())
+}
+
 impl SaveDirectory {
+    /// Verifies that the live handle and a fresh, non-creating open of the
+    /// configured path still identify the directory originally bound.
+    /// Call on a blocking worker, with the original confinement.
+    ///
+    /// # Errors
+    /// Returns an open or inspection error, or an error if the directories or mounts differ.
+    pub fn verify_root(&self, path: &Path, allowed_root: Option<&Path>) -> io::Result<()> {
+        let live = platform::directory_identity(&self.handle)?;
+        let path = absolute_root_path(path)?;
+        let (fresh, _) = match allowed_root {
+            Some(allowed) => root::open_confined(&path, allowed, false, &|_, _| Ok(()))?,
+            None => root::open_local(&path, false)?,
+        };
+        // Inspect before the Unix handle pool can substitute an older handle
+        // or a Windows bind can enumerate disks.
+        if live != self.identity || platform::directory_identity(&fresh)? != live {
+            return Err(io::Error::other("save directory identity changed"));
+        }
+        #[cfg(unix)]
+        if shared::mount_of(&self.handle)? != shared::mount_of(&fresh)? {
+            return Err(io::Error::other("save directory mount changed"));
+        }
+        Ok(())
+    }
+
     /// Explains a generic I/O error of an operation under this directory. A volume that is
     /// force-unmounted or unplugged makes reads of open files fail with a plain `EIO`, which
     /// also means "bad sector". If the bound directory itself can no longer be inspected,
@@ -206,12 +240,7 @@ impl SaveDirectory {
         create: bool,
         check_parent: Option<&ParentCheck<'_>>,
     ) -> io::Result<Self> {
-        let path = if path.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            path
-        };
-        let path = std::path::absolute(path.components().collect::<PathBuf>())?;
+        let path = absolute_root_path(path)?;
         let check = |path: &Path, handle: &File| {
             if let Some(check_parent) = check_parent {
                 check_parent(

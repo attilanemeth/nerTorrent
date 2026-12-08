@@ -462,6 +462,49 @@ struct Fwd {
     shared: Arc<ConnShared>,
 }
 
+impl Fwd {
+    /// Returns whether all received data has been forwarded or discarded.
+    fn forward_received(
+        &self,
+        counters: &Counters,
+        rx_dead: &mut bool,
+        mut read: impl FnMut() -> Option<Bytes>,
+        #[cfg(test)] mut before_rx_blocked: impl FnMut(),
+    ) -> bool {
+        loop {
+            if *rx_dead {
+                while read().is_some() {}
+                return true;
+            }
+            if self.shared.rx_queued.load(Ordering::SeqCst) >= RX_LIMIT {
+                #[cfg(test)]
+                before_rx_blocked();
+                self.shared.rx_blocked.store(true, Ordering::SeqCst);
+                // A concurrent reader may have freed space before seeing the blocked flag.
+                if self.shared.rx_queued.load(Ordering::SeqCst) >= RX_LIMIT {
+                    return false;
+                }
+                self.shared.rx_blocked.store(false, Ordering::SeqCst);
+            }
+            let Some(chunk) = read() else {
+                return true;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let len = chunk.len();
+            self.shared.rx_queued.fetch_add(len, Ordering::SeqCst);
+            let now = counters.rx_queued.fetch_add(len, Ordering::Relaxed) + len;
+            counters.rx_queued_max.fetch_max(now, Ordering::Relaxed);
+            if self.tx.send(Item::Data(chunk)).is_err() {
+                *rx_dead = true;
+                self.shared.rx_queued.fetch_sub(len, Ordering::SeqCst);
+                counters.rx_queued.fetch_sub(len, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Remote addresses whose connections were reset by a PMTU black hole, and what the next
 /// connection to them uses.
 ///
@@ -1010,39 +1053,13 @@ impl Driver {
                 fwd.shared.pmtu_reset.store(true, Ordering::SeqCst);
             }
             // Received data, as far as the reader has room for.
-            let mut drained = false;
-            loop {
-                if st.rx_dead {
-                    while conn.read().is_some() {}
-                    drained = true;
-                    break;
-                }
-                if fwd.shared.rx_queued.load(Ordering::SeqCst) >= RX_LIMIT {
-                    fwd.shared.rx_blocked.store(true, Ordering::SeqCst);
-                    if fwd.shared.rx_queued.load(Ordering::SeqCst) >= RX_LIMIT {
-                        break;
-                    }
-                    fwd.shared.rx_blocked.store(false, Ordering::SeqCst);
-                }
-                let Some(chunk) = conn.read() else {
-                    drained = true;
-                    break;
-                };
-                if chunk.is_empty() {
-                    continue;
-                }
-                let len = chunk.len();
-                fwd.shared.rx_queued.fetch_add(len, Ordering::SeqCst);
-                let now = self.counters.rx_queued.fetch_add(len, Ordering::Relaxed) + len;
-                self.counters
-                    .rx_queued_max
-                    .fetch_max(now, Ordering::Relaxed);
-                if fwd.tx.send(Item::Data(chunk)).is_err() {
-                    st.rx_dead = true;
-                    fwd.shared.rx_queued.fetch_sub(len, Ordering::SeqCst);
-                    self.counters.rx_queued.fetch_sub(len, Ordering::Relaxed);
-                }
-            }
+            let drained = fwd.forward_received(
+                &self.counters,
+                &mut st.rx_dead,
+                || conn.read(),
+                #[cfg(test)]
+                || {},
+            );
             // EOF as soon as the peer's FIN is in and everything before it was handed over,
             // not only when the connection is fully closed; an error otherwise.
             if drained && !st.end_sent {

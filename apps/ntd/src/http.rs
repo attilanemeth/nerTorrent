@@ -17,7 +17,7 @@ use hyper::header::{
 use hyper::{Method, Request, Response, StatusCode};
 use ntweb::auth::SharedThrottle;
 pub use ntweb::auth::{Credentials, Throttle, ct_eq, host_allowed, new_session_id, parse_basic};
-use ntweb::{AvailableUpdate, Web, WebBody, WebConfig, collect_body};
+use ntweb::{AvailableUpdate, Web, WebBody, WebConfig, collect_body, mark_authenticated};
 pub use ntweb::{HEADER_READ_TIMEOUT, MAX_CONNECTIONS, SHUTDOWN_GRACE};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -254,6 +254,7 @@ impl HttpState {
                 }
             }
         }
+        mark_authenticated(&parts.extensions);
 
         let session_ok = parts
             .headers
@@ -297,7 +298,7 @@ impl HttpState {
 /// in-flight requests finish for [`SHUTDOWN_GRACE`] and returns.
 ///
 /// # Errors
-/// Only an unusable semaphore, which does not happen; accept errors are logged and retried.
+/// Accept errors are logged and retried.
 pub async fn serve(
     listener: TcpListener,
     state: Arc<HttpState>,
@@ -309,6 +310,9 @@ pub async fn serve(
     })
     .await
 }
+
+#[cfg(test)]
+mod quota_tests;
 
 #[cfg(test)]
 mod tests {

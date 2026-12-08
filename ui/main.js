@@ -1,9 +1,9 @@
 import { applyTheme, ctx, dialog, errText, invoke, listen, ready, transport } from './api.js';
 import { DetailPane } from './detail.js';
 import { createSnapshotOrder } from './diff.js';
-import { NO_FILTER, STATE_FILTERS, allLabels, applyFilter, compareRows, labelsSortKey, labelsText, stateCounts, visibleSelection } from './filter.js';
+import { NO_FILTER, STATE_FILTERS, allLabels, applyFilter, compareRows, filterBarState, labelsSortKey, labelsText, visibleSelection } from './filter.js';
 import { icon } from './icons.js';
-import { emptyText, tidyMenu, watchPhone } from './layout.js';
+import { dispatchToolbarShortcut, emptyText, listViewMenuItems, tidyMenu, watchPhone } from './layout.js';
 import { createLongPress } from './longpress.js';
 import { menuOpen, openMenu } from './menu.js';
 import { networkStatus } from './network-interface.js';
@@ -129,8 +129,9 @@ function compare(a, b) {
 }
 
 function renderTable() {
-  syncFilterBar();
-  const list = applyFilter([...rows.values()], filter).sort(compare);
+  const all = [...rows.values()];
+  syncFilterBar(all);
+  const list = applyFilter(all, filter).sort(compare);
   visible = list.map((r) => r.id);
   const seen = new Set(visible);
   for (const [id, el] of els) if (!seen.has(id)) { el.remove(); els.delete(id); }
@@ -340,6 +341,7 @@ const BUTTONS = [
   { id: 'settings', icon: 'settings', label: 'Settings…', key: () => `${K('⌘', 'Ctrl+')},`, run: openSettings, cap: canSettings, desk: true },
 ];
 const btnEls = {};
+let labelChip, labelChipText;
 
 function buildToolbar() {
   const tb = $('toolbar');
@@ -355,6 +357,12 @@ function buildToolbar() {
       tb.append(el);
     }
   }
+  labelChipText = h('span', { class: 'chip-text' });
+  labelChip = h('button', { class: 'chip label-filter-chip', type: 'button', hidden: true, onclick: () => {
+    setLabelFilter('');
+    btnEls.more.focus();
+  } }, labelChipText, h('span', { 'aria-hidden': 'true', html: icon('x', 'sm') }));
+  btnEls.more.before(labelChip);
 }
 
 // Phone: the Add button opens a File / Magnet menu, the ellipsis button the remaining actions.
@@ -372,7 +380,10 @@ function openAddMenu(button) {
 
 function overflowItems() {
   const sel = selectedRows();
-  const items = [];
+  const items = listViewMenuItems({
+    columns: COLS, labels: allLabels(rows.values()), sortKey, sortDir, label: filter.label, sortBy, setLabelFilter,
+  });
+  items.push('hr');
   if (sel.length) {
     const own = contextItems(sel);
     const pick = (label) => own.find((i) => i !== 'hr' && i.label === label);
@@ -392,6 +403,11 @@ function openOverflowMenu(button) { openMenuBelow(overflowItems(), button, true)
 // ---- Filter bar ----
 const fbar = { buttons: {}, counts: {}, options: {}, stateSelect: null, select: null, search: null, labelKey: null };
 
+function setLabelFilter(value) {
+  filter.label = value;
+  renderTable();
+}
+
 function buildFilterBar() {
   const seg = h('div', { class: 'seg', role: 'group', 'aria-label': 'State' });
   for (const f of STATE_FILTERS) {
@@ -409,7 +425,7 @@ function buildFilterBar() {
     fbar.stateSelect.append(fbar.options[f.key]);
   }
   fbar.select = h('select', { class: 'field label-select', 'aria-label': 'Label',
-    onchange: (e) => { filter.label = e.target.value; renderTable(); } });
+    onchange: (e) => setLabelFilter(e.target.value) });
   fbar.search = h('input', { id: 'filter', type: 'search', placeholder: 'Filter', 'aria-label': 'Filter torrents by name', spellcheck: false,
     oninput: (e) => { filter.query = e.target.value; renderTable(); },
     onkeydown: (e) => { if (e.key === 'Escape') { e.target.value = ''; filter.query = ''; renderTable(); viewport.focus(); } } });
@@ -418,25 +434,26 @@ function buildFilterBar() {
 }
 
 /** Refreshes counts and the label list from the current rows; a vanished label resets to All. */
-function syncFilterBar() {
-  const all = [...rows.values()];
-  const counts = stateCounts(all, filter);
+function syncFilterBar(all) {
+  const { labels, label, counts } = filterBarState(all, filter);
+  filter.label = label;
   for (const f of STATE_FILTERS) {
     setText(fbar.counts[f.key], String(counts[f.key]));
     fbar.buttons[f.key].setAttribute('aria-pressed', String(f.key === filter.state));
     setText(fbar.options[f.key], `${f.label} (${counts[f.key]})`);
   }
   if (fbar.stateSelect.value !== filter.state) fbar.stateSelect.value = filter.state;
-  const labels = allLabels(all);
-  if (filter.label && !labels.some((l) => l.toLowerCase() === filter.label.toLowerCase())) filter.label = '';
   const key = labels.join('\n');
   if (key !== fbar.labelKey) {
     fbar.labelKey = key;
     fbar.select.replaceChildren(h('option', { value: '' }, 'All labels'), ...labels.map((l) => h('option', { value: l }, l)));
   }
-  const current = labels.find((l) => l.toLowerCase() === filter.label.toLowerCase()) ?? '';
-  filter.label = current;
-  if (fbar.select.value !== current) fbar.select.value = current;
+  if (fbar.select.value !== label) fbar.select.value = label;
+  labelChip.hidden = !phone || !label;
+  if (labelChipText.textContent !== label) {
+    setText(labelChipText, label);
+    labelChip.setAttribute('aria-label', `Clear label filter: ${label}`);
+  }
 }
 
 function updateActions() {
@@ -771,6 +788,7 @@ document.addEventListener('paste', (e) => {
 // ---- Global keys ----
 document.addEventListener('keydown', (e) => {
   if (menuOpen() || sheetOpen()) return;
+  if (dispatchToolbarShortcut(e, btnEls, ctx.isMac)) return;
   if (e.key === 'Escape' && phone) {
     if (detailPage) { closeDetailPage(); return; }
     if (selectedRows().length) { clearSelection(); return; }
@@ -779,12 +797,14 @@ document.addEventListener('keydown', (e) => {
   const key = e.key.toLowerCase();
   const inDetail = !!e.target.closest?.('#detail');
   if (mod(e)) {
-    if (key === 'o') { e.preventDefault(); if (e.shiftKey) addMagnetSheet('', pull); else if (canAddFile()) addFiles(); return; }
-    if (key === 'u') { e.preventDefault(); addMagnetSheet('', pull); return; }
-    if (key === 'n') { e.preventDefault(); if (ctx.caps.createTorrent) createSheet(pull); return; }
-    if (key === ',') { e.preventDefault(); if (canSettings()) openSettings(); return; }
-    if (key === 'f') { e.preventDefault(); $('filter').focus(); $('filter').select(); return; }
-    if (key === 'i') { e.preventDefault(); toggleDetail(); return; }
+    if (key === 'f') {
+      const search = $('filter');
+      if (!search) return;
+      e.preventDefault();
+      search.focus();
+      search.select();
+      return;
+    }
     if (key === 'a' && !typing && !inDetail) {
       e.preventDefault();
       for (const id of visible) selected.add(id);

@@ -188,6 +188,8 @@ pub enum Command {
     ///
     /// Replies [`CommandOutcome::TorrentDetail`]. Read the tables, piece map and rate
     /// history here independently of the list snapshot.
+    /// Returns [`CommandErrorCode::InvalidState`] if a held magnet's requested file list
+    /// exceeds the preview limits. Use `Engine::held_magnet_metainfo` to page that list.
     GetTorrentDetail {
         /// The torrent to sample.
         id: TorrentId,

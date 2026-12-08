@@ -43,6 +43,10 @@ serde_json = "1"
 tracing = "0.1"
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+# app_state_json includes the engine store module directly, including its fsync helper.
+rustix = { version = "1.1.6", features = ["fs"] }
+
 [profile.release]
 debug = 1
 
@@ -350,6 +354,13 @@ bench = false
 [[bin]]
 name = "ntd_release_response"
 path = "fuzz_targets/ntd_release_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "desktop_update_manifest"
+path = "fuzz_targets/desktop_update_manifest.rs"
 test = false
 doc = false
 bench = false

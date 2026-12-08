@@ -7,11 +7,12 @@ pub(super) mod trackers;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-use nt_api::command::{Command, FilePriority, MetainfoSource, QueueMove};
+use nt_api::command::{Command, FilePriority, Limits, MetainfoSource, QueueMove};
 use nt_api::labels::normalize_labels;
 use nt_api::{FileIndex, TorrentId};
 use nt_engine::{Engine, TorrentSettingsUpdate};
@@ -168,13 +169,18 @@ impl Set {
         }
     }
 
+    fn changes_limits(&self) -> bool {
+        !self.download.is_empty() || !self.upload.is_empty()
+    }
+
     async fn apply(
         &self,
         engine: &Engine,
         id: TorrentId,
-        cached: Option<&mut Entry>,
+        mut cached: Option<Entry>,
         live: &LiveSettings,
-    ) -> Result<(), String> {
+        previous_limits: Option<Arc<OnceLock<Limits>>>,
+    ) -> Result<Option<Entry>, String> {
         if let Some(labels) = &self.labels {
             command(
                 engine,
@@ -186,18 +192,21 @@ impl Set {
             .await?;
         }
         self.files.apply(engine, id).await?;
-        if self.seeding.is_none() && self.download.is_empty() && self.upload.is_empty() {
-            return Ok(());
+        if self.seeding.is_none() && !self.changes_limits() {
+            return Ok(None);
         }
 
-        let remembered_download = cached.as_ref().and_then(|entry| entry.download);
-        let remembered_upload = cached.as_ref().and_then(|entry| entry.upload);
+        let remembered_download = cached.and_then(|entry| entry.download);
+        let remembered_upload = cached.and_then(|entry| entry.upload);
         let download = self.download;
         let upload = self.upload;
         let seeding = self.seeding.clone();
         let live = live.clone();
         let previous = engine
             .update_torrent_settings(id, move |mut limits, current| {
+                if let Some(previous) = previous_limits {
+                    let _ = previous.set(limits);
+                }
                 if !download.is_empty() {
                     limits.download = download
                         .merge(RateLimit::from_engine(limits.download, remembered_download))
@@ -215,11 +224,11 @@ impl Set {
             })
             .await
             .map_err(|error| error.message)?;
-        if let Some(entry) = cached {
+        if let Some(entry) = &mut cached {
             entry.download = download.remember(previous.download, remembered_download);
             entry.upload = upload.remember(previous.upload, remembered_upload);
         }
-        Ok(())
+        Ok(cached)
     }
 }
 

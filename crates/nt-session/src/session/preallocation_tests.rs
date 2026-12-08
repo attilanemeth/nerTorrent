@@ -681,3 +681,73 @@ async fn save_volume_validation_and_layout_use_the_same_open_directory() {
     handle.shutdown().await;
     session.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_checkpoint_file_stat_error_checks_the_save_root() {
+    use crate::torrent::write_gate::{Point, install};
+
+    for (byte, lose_root) in [(113, false), (114, true)] {
+        let session_state = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let save = parent.path().join("save");
+        fs::create_dir(&save).unwrap();
+        fs::write(save.join(PAYLOAD), vec![byte; LENGTH]).unwrap();
+        let meta = metainfo_with_byte(byte);
+        let dir = crate::resume::dir(session_state.path());
+        let hash = meta.info_hash;
+        let shared_config = SessionConfig {
+            state_dir: Some(session_state.path().to_path_buf()),
+            ..config()
+        };
+        let session = Session::new(shared_config).await.unwrap();
+        let root = SaveDirectory::open(&save).unwrap();
+        let layout = layout_for(&meta, SymlinkPolicy::Skip).unwrap();
+        let prepared = layout.output_path_keys_in(&root).unwrap();
+        let bound = session
+            .shared
+            .bound_storage(prepared, Preallocation::default());
+        let files = crate::resume::file_states(bound.layout(), &stat_fn(&bound));
+        let legacy = nt_resume::ResumeData::new(
+            hash,
+            crate::resume::absolute(&save),
+            nt_core::Bitfield::full(meta.num_pieces()),
+            files,
+        );
+        fs::create_dir_all(&dir).unwrap();
+        nt_resume::write_atomic(&dir, hash, &legacy.encode()).unwrap();
+        let before = nt_resume::load_record(&dir, hash).unwrap().unwrap();
+        let gate = install(Point::LegacyPayload, hash.wire_id());
+        let add = session.add_torrent_async(meta, &save);
+        tokio::pin!(add);
+        let added = tokio::select! {
+            _ = &mut add => panic!("the bind finished before the payload was replaced"),
+            () = wait_for_gate(&gate) => {
+                let displaced = parent.path().join("displaced");
+                let live = if lose_root { &displaced } else { &save };
+                let replaced = (|| {
+                    if lose_root {
+                        fs::rename(&save, &displaced)?;
+                    }
+                    fs::remove_file(live.join(PAYLOAD))?;
+                    fs::create_dir(live.join(PAYLOAD))
+                })();
+                gate.open();
+                replaced.unwrap();
+                add.await
+            }
+        };
+        if lose_root {
+            let mut handle = added.unwrap();
+            wait_for(&mut handle, TorrentState::Error).await;
+            handle.shutdown().await;
+            let mut marked = before;
+            marked.data.needs_revalidation = true;
+            assert_eq!(nt_resume::load_record(&dir, hash).unwrap(), Some(marked));
+        } else {
+            assert!(matches!(added, Err(AddTorrentError::Output(_))));
+            assert_eq!(nt_resume::load_record(&dir, hash).unwrap(), Some(before));
+        }
+        session.try_shutdown().await.unwrap();
+    }
+}

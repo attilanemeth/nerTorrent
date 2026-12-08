@@ -3,9 +3,11 @@
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::sync::Arc;
 
-use nt_api::command::{Command, CommandErrorCode};
+use nt_api::command::{Command, CommandErrorCode, CommandResult};
 use nt_api::{TorrentId, TrackerRevision};
-use nt_engine::{Engine, MAX_EDITED_TRACKERS, MAX_TRACKER_URL_BYTES, validate_tracker_tiers};
+use nt_engine::{
+    MAX_EDITED_TRACKERS, MAX_TRACKER_URL_BYTES, TorrentDetail, validate_tracker_tiers,
+};
 use reqwest::Url;
 use serde_json::{Map, Value, json};
 
@@ -17,11 +19,19 @@ const LIST_ERROR: &str = "Invalid tracker list";
 pub(super) struct TrackerIds {
     torrents: HashMap<TorrentId, TrackerListIds>,
     next: u64,
+    pending: Option<PendingEdit>,
 }
 
 struct TrackerListIds {
     revision: TrackerRevision,
     rows: Vec<Vec<u64>>,
+}
+
+struct PendingEdit {
+    id: TorrentId,
+    previous_revision: TrackerRevision,
+    tiers: Vec<Vec<String>>,
+    list: TrackerListIds,
 }
 
 impl TrackerIds {
@@ -64,6 +74,16 @@ impl TrackerIds {
         revision: TrackerRevision,
         tiers: &[Vec<String>],
     ) -> Vec<Value> {
+        // The engine can publish the replacement while an RPC read is sampling
+        // trackers. Use its prepared IDs if the sampled list matches the edit.
+        if let Some(pending) = self.pending.take_if(|pending| {
+            pending.id == id
+                && pending.list.revision == revision
+                && pending.previous_revision != revision
+                && pending.tiers == tiers
+        }) {
+            self.torrents.insert(id, pending.list);
+        }
         let ids = self.sync(id, revision, tiers);
         tiers
             .iter()
@@ -82,6 +102,30 @@ impl TrackerIds {
                 })
             })
             .collect()
+    }
+
+    pub fn finish_edit(&mut self, edit: Edit<'_>, result: CommandResult) -> Result<(), String> {
+        let pending = self.pending.take();
+        result.map_err(|error| {
+            if error.code == CommandErrorCode::InvalidInput {
+                if matches!(edit, Edit::List(_)) {
+                    LIST_ERROR.into()
+                } else {
+                    EDIT_ERROR.into()
+                }
+            } else {
+                error.message
+            }
+        })?;
+        if let Some(pending) = pending
+            && self
+                .torrents
+                .get(&pending.id)
+                .is_none_or(|current| current.revision == pending.previous_revision)
+        {
+            self.torrents.insert(pending.id, pending.list);
+        }
+        Ok(())
     }
 }
 
@@ -124,14 +168,14 @@ pub(super) fn format_list(tiers: &[Vec<String>]) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum Edit<'a> {
+pub(super) enum Edit<'a> {
     Add(&'a [Value]),
     Remove(&'a [Value]),
     Replace(&'a [Value]),
     List(&'a str),
 }
 
-fn edits(args: &Map<String, Value>) -> impl Iterator<Item = Edit<'_>> {
+pub(super) fn edits(args: &Map<String, Value>) -> impl Iterator<Item = Edit<'_>> {
     [
         args.get("trackerAdd")
             .and_then(Value::as_array)
@@ -157,58 +201,12 @@ pub(super) fn fuzz_arguments(args: &Map<String, Value>) {
     }
 }
 
-pub(super) async fn apply(
-    engine: &Engine,
-    id: TorrentId,
-    args: &Map<String, Value>,
-    tracker_ids: &mut TrackerIds,
-) -> Result<(), String> {
-    let mut editor = TrackerEditor::default();
-    let mut cached_revision = None;
-    for edit in edits(args) {
-        let current = engine.detail_summary(id).await.ok_or("torrent not found")?;
-        if !matches!(edit, Edit::List(_)) && cached_revision != Some(current.tracker_revision) {
-            let ids = tracker_ids.sync(id, current.tracker_revision, &current.trackers);
-            editor = TrackerEditor::new(&current.trackers, ids);
-        }
-        editor.apply(edit, &mut tracker_ids.next)?;
-        let (tiers, rows) = editor.snapshot();
-        let revision = if tiers == current.trackers {
-            current.tracker_revision
-        } else {
-            current.tracker_revision.next()
-        };
-        engine
-            .command(Command::ReplaceTrackers {
-                id,
-                tiers,
-                if_current: Some(current.tracker_revision),
-            })
-            .await
-            .map_err(|error| {
-                if error.code == CommandErrorCode::InvalidInput {
-                    if matches!(edit, Edit::List(_)) {
-                        LIST_ERROR.into()
-                    } else {
-                        EDIT_ERROR.into()
-                    }
-                } else {
-                    error.message
-                }
-            })?;
-        tracker_ids
-            .torrents
-            .insert(id, TrackerListIds { revision, rows });
-        cached_revision = Some(revision);
-    }
-    Ok(())
-}
-
 #[derive(Default)]
-struct TrackerEditor {
+pub(super) struct TrackerEditor {
     tiers: Vec<EditTier>,
     rows: HashMap<u64, TrackerRow>,
     lookup: Option<UrlLookup>,
+    cached_revision: Option<TrackerRevision>,
 }
 
 #[derive(Default)]
@@ -241,6 +239,39 @@ fn sibling_key(url: &Url) -> SiblingKey {
 }
 
 impl TrackerEditor {
+    pub fn prepare(
+        &mut self,
+        current: &TorrentDetail,
+        edit: Edit<'_>,
+        tracker_ids: &mut TrackerIds,
+    ) -> Result<Command, String> {
+        let id = current.id;
+        if !matches!(edit, Edit::List(_)) && self.cached_revision != Some(current.tracker_revision)
+        {
+            let ids = tracker_ids.sync(id, current.tracker_revision, &current.trackers);
+            *self = Self::new(&current.trackers, ids);
+        }
+        self.apply(edit, &mut tracker_ids.next)?;
+        let (tiers, rows) = self.snapshot();
+        let revision = if tiers == current.trackers {
+            current.tracker_revision
+        } else {
+            current.tracker_revision.next()
+        };
+        self.cached_revision = Some(revision);
+        tracker_ids.pending = Some(PendingEdit {
+            id,
+            previous_revision: current.tracker_revision,
+            tiers: tiers.clone(),
+            list: TrackerListIds { revision, rows },
+        });
+        Ok(Command::ReplaceTrackers {
+            id,
+            tiers,
+            if_current: Some(current.tracker_revision),
+        })
+    }
+
     fn new(tiers: &[Vec<String>], ids: &[Vec<u64>]) -> Self {
         let rows = tiers
             .iter()
@@ -269,6 +300,7 @@ impl TrackerEditor {
                 .collect(),
             rows,
             lookup: None,
+            cached_revision: None,
         }
     }
 

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
-  NO_FILTER, addLabels, allLabels, applyFilter, compareRows, labelUnion, labelsSortKey, labelsText,
+  NO_FILTER, addLabels, allLabels, applyFilter, compareRows, filterBarState, labelUnion, labelsSortKey, labelsText,
   stateCounts, visibleSelection,
 } from '../filter.js';
+import { listViewMenuItems } from '../layout.js';
 
 const row = (id, name, state, labels = []) => ({ id, name, state, labels });
 const rows = [
@@ -41,6 +42,49 @@ test('allLabels is unique ignoring case (first spelling) and sorted ignoring cas
   assert.deepEqual(allLabels(rows), ['ISO', 'linux', 'zeta']);
   assert.deepEqual(allLabels([row('1', 'a', 'paused', ['b', 'A', 'a', 'C'])]), ['A', 'b', 'C']);
   assert.deepEqual(allLabels([]), []);
+});
+
+function pickLabelAfterSnapshot(nextRows) {
+  let currentRows = [
+    row('1', 'Debian ISO', 'downloading', ['Linux']),
+    row('2', 'Ubuntu ISO', 'downloading'),
+    row('3', 'Fedora', 'downloading'),
+    row('4', 'Arch ISO', 'paused'),
+  ];
+  const filter = { state: 'downloading', label: '', query: 'iso' };
+  let firstRender;
+  const [, labelMenu] = listViewMenuItems({
+    columns: [], ...filterBarState(currentRows, filter), setLabelFilter: (value) => {
+      filter.label = value;
+      const { label, counts } = filterBarState(currentRows, filter);
+      filter.label = label;
+      firstRender = { filter, counts, visible: ids(applyFilter(currentRows, filter)) };
+    },
+  });
+  const pickLinux = labelMenu.sub.find((item) => item.label === 'Linux').run;
+  currentRows = nextRows(currentRows);
+  pickLinux();
+  return firstRender;
+}
+
+test('an open menu choice resolves to the current spelling after a snapshot changes case', () => {
+  const render = pickLabelAfterSnapshot(([debian, ...rest]) => [{ ...debian, labels: ['LINUX'] }, ...rest]);
+  assert.deepEqual(render, {
+    filter: { state: 'downloading', label: 'LINUX', query: 'iso' },
+    counts: { all: 1, downloading: 1, seeding: 0, paused: 0, error: 0 },
+    visible: ['1'],
+  });
+});
+
+test('a vanished menu choice restores rows and state counts on the first render', () => {
+  const render = pickLabelAfterSnapshot(([, ...rest]) => [
+    { id: '1', name: 'Debian ISO', state: 'downloading' }, ...rest,
+  ]);
+  assert.deepEqual(render, {
+    filter: { state: 'downloading', label: '', query: 'iso' },
+    counts: { all: 3, downloading: 2, seeding: 0, paused: 1, error: 0 },
+    visible: ['1', '2'],
+  });
 });
 
 test('labelUnion keeps first-seen order and drops case-insensitive duplicates', () => {

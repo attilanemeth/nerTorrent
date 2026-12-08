@@ -6,7 +6,7 @@ use nt_core::Id32;
 
 use super::{
     MagnetError, MagnetLimits, PUBLIC_KEY_URN, append_parameter, hex_pair, hex_to_bytes,
-    magnet_query, parameters, percent_decode_bytes, push_capped, strip_urn,
+    magnet_query, parameters, percent_decode_bytes, push_capped, strip_urn, tracker_url_fits,
 };
 
 /// Maximum length of the decoded BEP 44 salt in bytes.
@@ -80,7 +80,8 @@ impl MutableMagnet {
     ///
     /// BEP 46 uses the `xs` public-key source in place of `xt`. A link containing both
     /// is rejected, since the two parameters identify torrents by different means.
-    /// The first display name and the first 256 trackers are retained.
+    /// Retains the first display name and up to 256 trackers within the decoded and
+    /// serialised URL byte limits (see [`MagnetLimits::max_trackers`]).
     pub fn parse(uri: &str) -> Result<Self, MutableMagnetError> {
         Self::parse_with_limits(uri, MagnetLimits::default())
     }
@@ -120,7 +121,9 @@ impl MutableMagnet {
                 "dn" => {
                     display_name.get_or_insert(value);
                 }
-                "tr" => push_capped(&mut trackers, value, limits.max_trackers),
+                "tr" if tracker_url_fits(&value) => {
+                    push_capped(&mut trackers, value, limits.max_trackers);
+                }
                 _ => {}
             }
         }

@@ -62,6 +62,79 @@ fn state_directory_is_exclusive_until_shutdown() {
     rt.block_on(next.shutdown());
 }
 
+#[cfg(feature = "test-util")]
+#[test]
+fn shutdown_waits_for_a_pending_removal_save_before_unlocking() {
+    use nt_engine::{ProxyKind, ProxySettings, RemovalSavePhase};
+
+    const WATCHDOG: Duration = Duration::from_secs(5);
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let runtime = rt();
+    let mut setup = config(&state);
+    setup.settings.proxy = ProxySettings {
+        kind: ProxyKind::Socks5,
+        host: "127.0.0.1".into(),
+        port: 1,
+        force_proxy: true,
+        ..ProxySettings::default()
+    };
+    let engine = Engine::start(setup.clone()).unwrap();
+    runtime.block_on(async {
+        let CommandOutcome::Added { id } = engine
+            .command(Command::AddMagnet {
+                uri: format!("magnet:?xt=urn:btih:{:040x}", 1),
+                save_path: work.path().into(),
+                paused: true,
+                preallocation: None,
+                select_files_before_download: false,
+                file_priorities: vec![],
+                labels: vec![],
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Added");
+        };
+        let (entered, release) = engine.gate_removal_save(id, RemovalSavePhase::Publish);
+        let remove = engine.command(Command::Remove {
+            id,
+            delete_files: false,
+        });
+        tokio::pin!(remove);
+        tokio::select! {
+            result = &mut remove => panic!("remove replied before publication: {result:?}"),
+            result = tokio::time::timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+        }
+        let shutdown = engine.shutdown();
+        tokio::pin!(shutdown);
+        tokio::select! {
+            biased;
+            () = &mut shutdown => panic!("shutdown finished while publication was held"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(matches!(
+            Engine::start(setup.clone()),
+            Err(StartError::StateDirInUse { .. })
+        ));
+        let detail = tokio::time::timeout(WATCHDOG, engine.detail_summary(id))
+            .await
+            .expect("detail remains readable with shutdown queued")
+            .unwrap();
+        assert_eq!(detail.id, id);
+        release.send(Ok(())).unwrap();
+        let (removed, ()) =
+            tokio::time::timeout(WATCHDOG, async { tokio::join!(remove, shutdown) })
+                .await
+                .unwrap();
+        assert_eq!(removed.unwrap(), CommandOutcome::Accepted);
+    });
+
+    let reopened = Engine::start(setup).unwrap();
+    assert!(reopened.snapshot().torrents.is_empty());
+    runtime.block_on(reopened.shutdown());
+}
+
 #[test]
 fn stale_state_lock_file_does_not_prevent_startup() {
     let state = tempfile::tempdir().unwrap();

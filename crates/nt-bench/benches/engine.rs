@@ -10,6 +10,8 @@ mod detail_files;
 mod file_priorities;
 #[path = "engine/partial_resume.rs"]
 mod partial_resume;
+#[path = "engine/removal.rs"]
+mod removal;
 
 use std::hint::black_box;
 
@@ -285,6 +287,7 @@ criterion_group!(
     partial_resume::bench,
     detail_files::bench,
     file_priorities::bench,
+    removal::bench,
     wire
 );
 criterion_main!(benches);

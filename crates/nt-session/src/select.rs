@@ -166,10 +166,19 @@ pub(crate) struct Selection {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ApplyError {
-    #[error("{0}")]
-    Payload(io::Error),
+    #[error("{1}")]
+    Payload(Option<usize>, io::Error),
     #[error("{0}")]
     Parts(io::Error),
+}
+
+/// Preserves parts-store provenance through the generic disk job callbacks.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct PartsIoError(#[source] pub(crate) io::Error);
+
+fn parts_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), PartsIoError(error))
 }
 
 impl std::fmt::Debug for Selection {
@@ -302,7 +311,7 @@ impl Selection {
                 if was && !now {
                     self.inner
                         .create_empty_file(i)
-                        .map_err(ApplyError::Payload)?;
+                        .map_err(|e| ApplyError::Payload(Some(i), e))?;
                 }
             } else if now && !was {
                 #[cfg(test)]
@@ -312,12 +321,12 @@ impl Selection {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
                 {
-                    return Err(ApplyError::Payload(error));
+                    return Err(ApplyError::Payload(Some(i), error));
                 }
                 if self
                     .inner
                     .file_stat(i)
-                    .map_err(ApplyError::Payload)?
+                    .map_err(|e| ApplyError::Payload(Some(i), e))?
                     .is_none()
                 {
                     st.diverted[i] = true;
@@ -328,7 +337,8 @@ impl Selection {
             }
             st.skipped[i] = now;
         }
-        self.finish_merges(&mut st).map_err(ApplyError::Payload)
+        self.finish_merges(&mut st)
+            .map_err(|e| ApplyError::Payload(None, e))
     }
 
     #[cfg(test)]
@@ -422,7 +432,7 @@ impl Selection {
             if found {
                 self.inner
                     .write(PieceIndex(piece as u32), off, &[Bytes::from(buf)])
-                    .map_err(ApplyError::Payload)?;
+                    .map_err(|e| ApplyError::Payload(Some(file), e))?;
                 copied = true;
             }
             if first == last {
@@ -446,7 +456,8 @@ impl Selection {
     fn materialize(&self, file: usize) -> io::Result<()> {
         let mut st = self.write();
         self.merge(&mut st, file).map_err(|error| match error {
-            ApplyError::Payload(e) | ApplyError::Parts(e) => e,
+            ApplyError::Payload(_, e) => e,
+            ApplyError::Parts(e) => parts_error(e),
         })?;
         self.finish_merges(&mut st)
     }
@@ -576,13 +587,15 @@ impl Storage for SelectiveStorage {
                     }
                     let mut at = offset + pos;
                     let part = cut(blocks, pos as usize, s.len as usize);
-                    self.sel.with_parts(|p| {
-                        for b in &part {
-                            p.write(piece.0, at, b)?;
-                            at += b.len() as u32;
-                        }
-                        Ok(())
-                    })?;
+                    self.sel
+                        .with_parts(|p| {
+                            for b in &part {
+                                p.write(piece.0, at, b)?;
+                                at += b.len() as u32;
+                            }
+                            Ok(())
+                        })
+                        .map_err(parts_error)?;
                     run = pos + s.len;
                 }
                 pos += s.len;
@@ -619,7 +632,8 @@ impl Storage for SelectiveStorage {
                 copy_run(&mut out, run, pos)?;
                 let (a, b) = (pos as usize, (pos + s.len) as usize);
                 self.sel
-                    .with_parts(|p| p.read(piece.0, offset + pos, &mut out[a..b]))?;
+                    .with_parts(|p| p.read(piece.0, offset + pos, &mut out[a..b]))
+                    .map_err(parts_error)?;
                 run = pos + s.len;
             }
             pos += s.len;
@@ -659,7 +673,7 @@ impl Storage for SelectiveStorage {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(p) = guard.as_mut() {
-            p.sync()?;
+            p.sync().map_err(parts_error)?;
         }
         Ok(())
     }

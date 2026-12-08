@@ -71,15 +71,21 @@ test('invoke posts JSON with the CSRF header and same-origin credentials', async
   assert.equal(e.calls[2].init.body, '{}');
 });
 
-test('preview uploads the original blob and add submits sparse priorities in JSON', async () => {
-  const info = { name: 'Pack', total_size: 1, files: [{ index: '2', path: ['Pack', 'text'], size: 1 }] };
-  const e = env((url) => url === '/api/v1/info' ? json(INFO) : json(url.endsWith('/preview') ? info : { id: '3' }));
+test('preview uploads the original blob and sends folder summaries and priorities in JSON', async () => {
+  const info = { name: 'Pack', files_total: 121, info_hash: 'hash', single_file: false, next_cursor: '121', total_size: 1, files: [{ index: '2', path: ['text'], size: 1 }] };
+  const summary = { selected: 0, size: 0, folder: { selected: 0, count: 1 } };
+  const e = env((url) => {
+    if (url === '/api/v1/info') return json(INFO);
+    if (url.includes('/preview?')) return json(info);
+    if (url.endsWith('/preview/selection')) return json(summary);
+    return json({ id: '3' });
+  });
   const transport = await createHttpTransport(e.deps);
   const file = new Blob(['abc']);
   const signal = new AbortController().signal;
-  assert.deepEqual(await transport.previewTorrent(file, signal), info);
+  assert.deepEqual(await transport.previewTorrent(file, { cursor: '121', infoHash: 'hash', filter: 'sub/a b' }, signal), info);
   assert.deepEqual(e.calls[1], {
-    url: '/api/v1/torrents/preview',
+    url: '/api/v1/torrents/preview?paged=1&cursor=121&info_hash=hash&filter=sub%2Fa+b',
     init: { credentials: 'same-origin', method: 'POST',
       headers: { 'Content-Type': 'application/x-bittorrent', 'X-NT-Request': '1' }, body: file, signal },
   });
@@ -96,6 +102,51 @@ test('preview uploads the original blob and add submits sparse priorities in JSO
     assert.deepEqual(JSON.parse(e.calls[2].init.body), {
       metainfo: 'YWJj', savePath: '/downloads', paused: true, filePriorities: [['2', 'skip']],
     });
+    await transport.uploadTorrent(file, { savePath: '/downloads', filePriorities: [['2', 'skip']] });
+    assert.deepEqual(JSON.parse(e.calls.at(-1).init.body), {
+      metainfo: 'YWJj', savePath: '/downloads', filePriorities: [['2', 'skip']],
+    });
+    const skipDefault = { infoHash: 'hash', exceptions: [['121', 'normal']] };
+    await transport.uploadTorrent(file, { savePath: '/downloads', skipDefault });
+    assert.deepEqual(JSON.parse(e.calls.at(-1).init.body), {
+      metainfo: 'YWJj', savePath: '/downloads', skipDefault,
+    });
+    await transport.invoke('get_magnet_files', { id: '3', page: {} }, signal);
+    assert.equal(e.calls.at(-1).init.signal, signal);
+    const rules = { infoHash: 'hash', defaultWanted: true, edits: [{ index: '2', folderDepth: 1, wanted: false }] };
+    const folder = { index: '2', folderDepth: 1 };
+    assert.deepEqual(await transport.torrentSelectionSummary(file, { rules, folder }, signal), summary);
+    assert.deepEqual(e.calls.at(-1), {
+      url: '/api/v1/torrents/preview/selection',
+      init: { credentials: 'same-origin', method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-NT-Request': '1' },
+        body: JSON.stringify({ metainfo: 'YWJj', rules, folder }), signal },
+    });
+  } finally { delete globalThis.FileReader; }
+});
+
+test('Add sends the preview hash for an upload with no priority overrides', async () => {
+  const changed = 'The torrent metadata changed. Reopen it to review the file list.';
+  const e = env((url, init) => {
+    if (url === '/api/v1/info') return json(INFO);
+    if (init.headers['Content-Type'] !== 'application/json') return json({ id: '3' });
+    const upload = JSON.parse(init.body);
+    assert.equal(upload.previewInfoHash, 'hash-of-preview');
+    assert.deepEqual(upload.filePriorities, []);
+    assert.equal(upload.metainfo, 'bmV3');
+    return json({ error: changed }, 422);
+  });
+  const transport = await createHttpTransport(e.deps);
+  globalThis.FileReader = class {
+    async readAsDataURL(blob) {
+      this.result = `data:application/octet-stream;base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`;
+      this.onload();
+    }
+  };
+  try {
+    await assert.rejects(transport.uploadTorrent(new Blob(['new']), {
+      savePath: '/downloads', filePriorities: [], previewInfoHash: 'hash-of-preview',
+    }), { message: changed });
   } finally { delete globalThis.FileReader; }
 });
 
@@ -300,6 +351,8 @@ test('uploadTorrent posts the bytes with the query and headers', async () => {
   assert.equal(c.init.headers['X-NT-Request'], '1');
   assert.equal(c.init.body, blob);
   assert.equal(t.torrentUrl('7'), '/api/v1/torrents/7/torrent');
+  await t.uploadTorrent(blob, { savePath: '/data/a b' });
+  assert.equal(e.calls[2].url, '/api/v1/torrents?save_path=%2Fdata%2Fa+b');
 });
 
 test('logout posts and goes to /login', async () => {

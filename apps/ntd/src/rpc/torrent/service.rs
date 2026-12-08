@@ -1,21 +1,23 @@
 //! Single owner for the daemon's torrent cache, hash visibility and row activity.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use nt_api::TorrentId;
-use nt_api::command::{Command, CommandError, CommandErrorCode, CommandOutcome};
+use nt_api::command::{Command, CommandError, CommandErrorCode, CommandOutcome, Limits};
 use nt_api::snapshot::{SeedingGoalsSource, Snapshot, TorrentRow, TorrentState};
 use nt_engine::Engine;
 use serde_json::{Map, Value, json};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::time::Interval;
 
 use super::super::{Context, fields, files, ids};
 use super::{
     Identity, Reply, Set, add_command, add_download_dir, identity_reply, seeding, trackers,
 };
 use crate::cache::Cache;
+use crate::state::LiveSettings;
 
 type Args = Map<String, Value>;
 const STOPPED: &str = "torrent RPC service has stopped";
@@ -31,57 +33,138 @@ async fn file_count(engine: &Engine, id: TorrentId) -> Result<Option<usize>, Com
 enum Work {
     Ready(oneshot::Sender<()>),
     Add(Args, oneshot::Sender<Reply>),
-    Get(Args, oneshot::Sender<Reply>),
-    Set(Args, oneshot::Sender<Reply>),
-    Resolve(ids::Ids, oneshot::Sender<Vec<TorrentId>>),
+    Set(Args, oneshot::Sender<Reply>, OwnedSemaphorePermit),
     Removed(TorrentId, Instant, oneshot::Sender<()>),
+}
+
+enum Turn {
+    Work(Work),
+    Get(Get),
+    Sample,
+}
+
+struct Get {
+    selector: ids::Ids,
+    projection: fields::Projection,
+    reply: oneshot::Sender<Reply>,
+}
+
+enum Read {
+    Get(Get),
+    Resolve(ids::Ids, oneshot::Sender<Vec<TorrentId>>),
+}
+
+struct ReadInbox<'a, S> {
+    requests: &'a mut mpsc::Receiver<Read>,
+    snapshot: S,
+}
+
+impl<S: Fn() -> Arc<Snapshot>> ReadInbox<'_, S> {
+    async fn during<T>(&mut self, state: &mut ReadState, wait: impl Future<Output = T>) -> T {
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                // A stream of reads must not delay the next edit once this work completes.
+                biased;
+                result = &mut wait => return result,
+                Some(read) = self.requests.recv() => state.handle((self.snapshot)(), read),
+            }
+        }
+    }
+}
+
+struct EditInbox<'a, 'b, S> {
+    reads: &'a mut ReadInbox<'b, S>,
+    details: &'a mut mpsc::Receiver<Get>,
+    tick: &'a mut Interval,
+    refresh_due: bool,
+}
+
+struct PendingLimits {
+    id: TorrentId,
+    previous: Arc<OnceLock<Limits>>,
+}
+
+struct SetJob {
+    ctx: Arc<Context>,
+    args: Args,
+    update: Set,
+    ids: std::vec::IntoIter<TorrentId>,
+    live: LiveSettings,
+    reply: oneshot::Sender<Reply>,
+    _permit: OwnedSemaphorePermit,
 }
 
 #[derive(Clone, Debug)]
 pub(in crate::rpc) struct Service {
     tx: mpsc::Sender<Work>,
+    read_tx: mpsc::Sender<Read>,
+    detail_tx: mpsc::Sender<Get>,
+    set_slot: Arc<Semaphore>,
     removal_slots: Arc<Semaphore>,
 }
 
 impl Service {
     pub fn start(ctx: Weak<Context>) -> Self {
-        // One waiting request, bounded by the HTTP body limit. Further requests wait
+        // One waiting request per inbox, bounded by the HTTP body limit. Further requests wait
         // on their existing HTTP connection and cannot build up an internal backlog.
         let (tx, rx) = mpsc::channel(1);
-        tokio::spawn(State::default().run(ctx, rx));
+        let (read_tx, reads) = mpsc::channel(1);
+        let (detail_tx, details) = mpsc::channel(1);
+        tokio::spawn(State::default().run(ctx, rx, reads, details));
         Self {
             tx,
+            read_tx,
+            detail_tx,
+            set_slot: Arc::new(Semaphore::new(1)),
             removal_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REMOVALS)),
         }
     }
 
-    async fn call<T>(&self, make: impl FnOnce(oneshot::Sender<T>) -> Work) -> Result<T, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(make(tx))
-            .await
-            .map_err(|_| STOPPED.to_owned())?;
-        rx.await.map_err(|_| STOPPED.to_owned())
+    async fn call<T, W>(
+        tx: &mpsc::Sender<W>,
+        make: impl FnOnce(oneshot::Sender<T>) -> W,
+    ) -> Result<T, String> {
+        let (reply, result) = oneshot::channel();
+        tx.send(make(reply)).await.map_err(|_| STOPPED.to_owned())?;
+        result.await.map_err(|_| STOPPED.to_owned())
     }
 
     pub async fn ready(&self) {
-        let _ = self.call(Work::Ready).await;
+        let _ = Self::call(&self.tx, Work::Ready).await;
     }
 
     pub async fn add(&self, args: Args) -> Reply {
-        self.call(|reply| Work::Add(args, reply)).await?
+        Self::call(&self.tx, |reply| Work::Add(args, reply)).await?
     }
 
     pub async fn get(&self, args: Args) -> Reply {
-        self.call(|reply| Work::Get(args, reply)).await?
+        let selector = ids::parse_args(&args)?;
+        let projection = fields::Projection::parse(&args)?;
+        let snapshot_only = projection.is_snapshot_only();
+        let make = |reply| Get {
+            selector,
+            projection,
+            reply,
+        };
+        if snapshot_only {
+            Self::call(&self.read_tx, |reply| Read::Get(make(reply))).await?
+        } else {
+            Self::call(&self.detail_tx, make).await?
+        }
     }
 
     pub async fn set(&self, args: Args) -> Reply {
-        self.call(|reply| Work::Set(args, reply)).await?
+        // The accepted job owns the permit through its last edit, even if the caller goes away.
+        let permit = Arc::clone(&self.set_slot)
+            .acquire_owned()
+            .await
+            .map_err(|_| STOPPED.to_owned())?;
+        Self::call(&self.tx, |reply| Work::Set(args, reply, permit)).await?
     }
 
     pub async fn resolve(&self, ids: ids::Ids) -> Result<Vec<TorrentId>, String> {
-        self.call(|reply| Work::Resolve(ids, reply)).await
+        Self::call(&self.read_tx, |reply| Read::Resolve(ids, reply)).await
     }
 
     pub async fn remove(
@@ -105,9 +188,7 @@ impl Service {
                 .await
                 .map_err(|error| error.message)?;
             let removed_at = Instant::now();
-            service
-                .call(|reply| Work::Removed(id, removed_at, reply))
-                .await
+            Self::call(&service.tx, |reply| Work::Removed(id, removed_at, reply)).await
         })
         .await
         .map_err(|_| STOPPED.to_owned())?
@@ -115,70 +196,335 @@ impl Service {
 }
 
 #[derive(Default)]
-struct State {
-    cache: Cache,
-    tracker_ids: trackers::TrackerIds,
+struct ReadState {
     pending: HashMap<TorrentId, Identity>,
     activity: ids::Activity,
 }
 
+impl ReadState {
+    fn handle(&mut self, snapshot: Arc<Snapshot>, work: Read) {
+        let now = Instant::now();
+        self.activity.observe(&snapshot, now);
+        let index = ids::HashIndex::rebuild(&snapshot, &mut self.pending);
+        let resolve = |selector| {
+            ids::resolve(
+                selector,
+                &snapshot,
+                &index,
+                &self.pending,
+                &self.activity,
+                now,
+            )
+        };
+        match work {
+            Read::Resolve(selector, reply) => {
+                let _ = reply.send(resolve(&selector));
+            }
+            Read::Get(Get {
+                selector,
+                projection,
+                reply,
+            }) => {
+                let selected = resolve(&selector);
+                let rows = selected.into_iter().filter_map(|id| {
+                    let torrent = snapshot.torrents.get(&id)?;
+                    Some((
+                        &torrent.row,
+                        fields::Values::new(None, Default::default(), Default::default()),
+                    ))
+                });
+                let _ = reply.send(Ok(self.render_get(&projection, &selector, rows)));
+            }
+        }
+    }
+
+    fn render_get<'a>(
+        &self,
+        projection: &fields::Projection,
+        selector: &ids::Ids,
+        rows: impl Iterator<Item = (&'a TorrentRow, fields::Values)>,
+    ) -> Value {
+        let mut reply = projection.render(rows);
+        if let (ids::Ids::RecentlyActive, Value::Object(arguments)) = (selector, &mut reply) {
+            let removed = self.activity.removed_ids().map(Value::from).collect();
+            arguments.insert("removed".into(), Value::Array(removed));
+        }
+        reply
+    }
+}
+
+#[derive(Default)]
+struct State {
+    cache: Cache,
+    tracker_ids: trackers::TrackerIds,
+    read: ReadState,
+    pending_limits: Option<PendingLimits>,
+}
+
 impl State {
-    async fn run(mut self, ctx: Weak<Context>, mut rx: mpsc::Receiver<Work>) {
+    async fn run(
+        mut self,
+        ctx: Weak<Context>,
+        mut rx: mpsc::Receiver<Work>,
+        mut reads: mpsc::Receiver<Read>,
+        mut details: mpsc::Receiver<Get>,
+    ) {
         let period = Duration::from_secs(1);
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut active: Option<SetJob> = None;
         loop {
-            let work = tokio::select! {
-                work = rx.recv() => match work {
-                    Some(work) => Some(work),
-                    None => break,
-                },
-                _ = tick.tick() => None,
+            let turn = if active.is_some() {
+                // Serve at most one queued ordinary request before the next edit.
+                rx.try_recv().map_or(Turn::Sample, Turn::Work)
+            } else {
+                tokio::select! {
+                    work = rx.recv() => match work {
+                        Some(work) => Turn::Work(work),
+                        None => break,
+                    },
+                    Some(get) = details.recv() => Turn::Get(get),
+                    Some(read) = reads.recv() => {
+                        let Some(ctx) = ctx.upgrade() else { break };
+                        self.read.handle(ctx.engine.snapshot(), read);
+                        continue;
+                    }
+                    _ = tick.tick() => Turn::Sample,
+                }
             };
-            let Some(ctx) = ctx.upgrade() else { break };
-            let snapshot = ctx.engine.snapshot();
-            let now = Instant::now();
-            if !matches!(work, Some(Work::Removed(..))) {
-                self.sample(&snapshot, now, work.is_some(), |id| {
-                    file_count(&ctx.engine, id)
-                })
-                .await;
+            let Some(ctx) = active
+                .as_ref()
+                .map(|job| Arc::clone(&job.ctx))
+                .or_else(|| ctx.upgrade())
+            else {
+                break;
+            };
+            let mut reads = ReadInbox {
+                requests: &mut reads,
+                snapshot: || ctx.engine.snapshot(),
+            };
+            let mut inbox = EditInbox {
+                reads: &mut reads,
+                details: &mut details,
+                tick: &mut tick,
+                refresh_due: false,
+            };
+            match turn {
+                Turn::Work(work) => {
+                    self.handle_work(&ctx, work, &mut active, &mut inbox).await;
+                }
+                Turn::Get(get) => self.handle_get(&ctx, inbox.reads, get).await,
+                Turn::Sample if active.is_none() => {
+                    let snapshot = ctx.engine.snapshot();
+                    self.sample(&snapshot, Instant::now(), false, inbox.reads, |id| {
+                        file_count(&ctx.engine, id)
+                    })
+                    .await;
+                }
+                Turn::Sample => {}
             }
-            let Some(work) = work else { continue };
-            let index = ids::HashIndex::rebuild(&snapshot, &mut self.pending);
-            let resolve = |ids: &ids::Ids| {
-                ids::resolve(ids, &snapshot, &index, &self.pending, &self.activity, now)
+
+            let Some(mut job) = active.take() else {
+                continue;
             };
-            match work {
-                Work::Ready(reply) => {
-                    let _ = reply.send(());
+            // Even a step that completes without yielding leaves a turn for a queued read.
+            if let Ok(read) = inbox.reads.requests.try_recv() {
+                self.read.handle(ctx.engine.snapshot(), read);
+            }
+            if let Ok(get) = inbox.details.try_recv() {
+                self.handle_get(&ctx, inbox.reads, get).await;
+            }
+            let result = if let Some(id) = job.ids.next() {
+                let result = self.apply_set(&job, id, &mut inbox).await;
+                self.refresh_if_due(&ctx.engine, &mut inbox).await;
+                result
+            } else {
+                Ok(())
+            };
+            if result.is_err() || job.ids.len() == 0 {
+                let _ = job.reply.send(result.map(|()| json!({})));
+            } else {
+                active = Some(job);
+                // Empty edits can complete without touching the engine mailbox.
+                tokio::task::consume_budget().await;
+            }
+        }
+    }
+
+    async fn handle_work(
+        &mut self,
+        ctx: &Arc<Context>,
+        work: Work,
+        active: &mut Option<SetJob>,
+        inbox: &mut EditInbox<'_, '_, impl Fn() -> Arc<Snapshot>>,
+    ) {
+        let snapshot = ctx.engine.snapshot();
+        let now = Instant::now();
+        if !matches!(work, Work::Removed(..)) {
+            self.sample(&snapshot, now, true, inbox.reads, |id| {
+                file_count(&ctx.engine, id)
+            })
+            .await;
+        }
+        match work {
+            Work::Ready(reply) => {
+                let _ = reply.send(());
+            }
+            Work::Add(args, reply) => {
+                self.read
+                    .pending
+                    .retain(|id, _| !snapshot.torrents.contains_key(id));
+                let _ = reply.send(self.add(ctx, &args, inbox).await);
+                self.refresh_if_due(&ctx.engine, inbox).await;
+            }
+            Work::Set(args, reply, permit) => {
+                match self.prepare_set(ctx, &args, &snapshot, now).await {
+                    Ok((update, ids)) => {
+                        *active = Some(SetJob {
+                            ctx: Arc::clone(ctx),
+                            args,
+                            update,
+                            ids: ids.into_iter(),
+                            live: ctx.live(),
+                            reply,
+                            _permit: permit,
+                        });
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
                 }
-                Work::Add(args, reply) => {
-                    let _ = reply.send(self.add(&ctx, &args).await);
+            }
+            Work::Removed(id, removed_at, reply) => {
+                self.read.activity.record_removal(id, removed_at);
+                self.cache.remove(id);
+                self.read.pending.remove(&id);
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    async fn handle_get(
+        &mut self,
+        ctx: &Context,
+        inbox: &mut ReadInbox<'_, impl Fn() -> Arc<Snapshot>>,
+        Get {
+            selector,
+            projection,
+            reply,
+        }: Get,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        let snapshot = ctx.engine.snapshot();
+        let now = Instant::now();
+        self.sample(&snapshot, now, true, inbox, |id| {
+            file_count(&ctx.engine, id)
+        })
+        .await;
+        let index = ids::HashIndex::rebuild(&snapshot, &mut self.read.pending);
+        let ids = ids::resolve(
+            &selector,
+            &snapshot,
+            &index,
+            &self.read.pending,
+            &self.read.activity,
+            now,
+        );
+        let rows = inbox
+            .during(
+                &mut self.read,
+                Self::get_rows(
+                    ctx,
+                    &projection,
+                    &snapshot,
+                    ids,
+                    &self.cache,
+                    &mut self.tracker_ids,
+                    self.pending_limits.as_ref(),
+                ),
+            )
+            .await;
+        let _ = reply.send(rows.map(|rows| {
+            self.read
+                .render_get(&projection, &selector, rows.into_iter())
+        }));
+    }
+
+    async fn apply_set(
+        &mut self,
+        job: &SetJob,
+        id: TorrentId,
+        inbox: &mut EditInbox<'_, '_, impl Fn() -> Arc<Snapshot>>,
+    ) -> Result<(), String> {
+        let ctx = &job.ctx;
+        let engine = &ctx.engine;
+        let cached = self.cache.get(id).copied();
+        self.pending_limits = job.update.changes_limits().then(|| PendingLimits {
+            id,
+            previous: Arc::new(OnceLock::new()),
+        });
+        let previous = self
+            .pending_limits
+            .as_ref()
+            .map(|pending| Arc::clone(&pending.previous));
+        let update = job.update.apply(engine, id, cached, &job.live, previous);
+        let updated = self.during_edit(ctx, inbox, update).await;
+        self.pending_limits = None;
+        if let Some(updated) = updated?
+            && let Some(entry) = self.cache.get_mut(id)
+        {
+            entry.download = updated.download;
+            entry.upload = updated.upload;
+        }
+        let mut editor = trackers::TrackerEditor::default();
+        for edit in trackers::edits(&job.args) {
+            let current = self
+                .during_edit(ctx, inbox, engine.detail_summary(id))
+                .await
+                .ok_or("torrent not found")?;
+            let command = editor.prepare(&current, edit, &mut self.tracker_ids)?;
+            let result = self.during_edit(ctx, inbox, engine.command(command)).await;
+            self.tracker_ids.finish_edit(edit, result)?;
+        }
+        Ok(())
+    }
+
+    async fn refresh_if_due(
+        &mut self,
+        engine: &Engine,
+        inbox: &mut EditInbox<'_, '_, impl Fn() -> Arc<Snapshot>>,
+    ) {
+        if std::mem::take(&mut inbox.refresh_due) {
+            let snapshot = engine.snapshot();
+            self.refresh_cache(&snapshot, false, inbox.reads, |id| file_count(engine, id))
+                .await;
+        }
+    }
+
+    async fn during_edit<T>(
+        &mut self,
+        ctx: &Context,
+        inbox: &mut EditInbox<'_, '_, impl Fn() -> Arc<Snapshot>>,
+        wait: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                biased;
+                _ = inbox.tick.tick() => {
+                    self.read.activity.observe(&ctx.engine.snapshot(), Instant::now());
+                    inbox.refresh_due = true;
                 }
-                Work::Get(args, reply) => {
-                    let result = match ids::parse_args(&args) {
-                        Ok(ids) => self.get(&ctx, &args, &snapshot, &ids, resolve(&ids)).await,
-                        Err(err) => Err(err),
-                    };
-                    let _ = reply.send(result);
+                result = &mut wait => return result,
+                Some(get) = inbox.details.recv() => {
+                    if let Ok(read) = inbox.reads.requests.try_recv() {
+                        self.read.handle(ctx.engine.snapshot(), read);
+                    }
+                    self.handle_get(ctx, inbox.reads, get).await;
                 }
-                Work::Set(args, reply) => {
-                    let result = match ids::parse_args(&args) {
-                        Ok(ids) => self.set(&ctx, &args, resolve(&ids)).await,
-                        Err(err) => Err(err),
-                    };
-                    let _ = reply.send(result);
-                }
-                Work::Resolve(ids, reply) => {
-                    let _ = reply.send(resolve(&ids));
-                }
-                Work::Removed(id, removed_at, reply) => {
-                    self.activity.record_removal(id, removed_at);
-                    self.cache.remove(id);
-                    self.pending.remove(&id);
-                    let _ = reply.send(());
-                }
+                Some(read) = inbox.reads.requests.recv() => self.read.handle(ctx.engine.snapshot(), read),
             }
         }
     }
@@ -188,24 +534,53 @@ impl State {
         snapshot: &Arc<Snapshot>,
         now: Instant,
         request: bool,
+        inbox: &mut ReadInbox<'_, impl Fn() -> Arc<Snapshot>>,
         file_count: impl FnMut(TorrentId) -> F,
     ) {
-        self.activity.observe(snapshot, now);
+        self.read.activity.observe(snapshot, now);
+        self.refresh_cache(snapshot, request, inbox, file_count)
+            .await;
+    }
+
+    async fn refresh_cache<F: Future<Output = Result<Option<usize>, CommandError>>>(
+        &mut self,
+        snapshot: &Snapshot,
+        request: bool,
+        inbox: &mut ReadInbox<'_, impl Fn() -> Arc<Snapshot>>,
+        file_count: impl FnMut(TorrentId) -> F,
+    ) {
         if request || !self.cache.is_warm_for(snapshot.version) {
             self.tracker_ids.retain(snapshot);
-            self.cache
-                .refresh(snapshot, |id| self.pending.contains_key(&id), file_count)
+            // End the pending-identity borrow before handling reads during file counts.
+            let unresolved = self
+                .cache
+                .retain(snapshot, |id| self.read.pending.contains_key(&id));
+            inbox
+                .during(
+                    &mut self.read,
+                    self.cache.refresh(snapshot, unresolved, file_count),
+                )
                 .await;
         }
     }
 
-    async fn add(&mut self, ctx: &Context, args: &Args) -> Reply {
+    async fn add(
+        &mut self,
+        ctx: &Context,
+        args: &Args,
+        inbox: &mut EditInbox<'_, '_, impl Fn() -> Arc<Snapshot>>,
+    ) -> Reply {
         let dir = add_download_dir(args, ctx.download_dir())?;
-        let save_path = ctx.checked_save_path(dir, "download-dir").await?;
+        let save_path = self
+            .during_edit(ctx, inbox, ctx.checked_save_path(dir, "download-dir"))
+            .await?;
         let command = add_command(args, save_path.path)?;
-        let id = match ctx
-            .engine
-            .command_with_save_scope(command, save_path.scope)
+        let id = match self
+            .during_edit(
+                ctx,
+                inbox,
+                ctx.engine.command_with_save_scope(command, save_path.scope),
+            )
             .await
         {
             Ok(CommandOutcome::Added { id }) => id,
@@ -221,16 +596,18 @@ impl State {
             }
             Err(e) => return Err(e.message),
         };
-        let detail = ctx
-            .engine
-            .detail_summary(id)
+        let detail = self
+            .during_edit(ctx, inbox, ctx.engine.detail_summary(id))
             .await
             .ok_or("added torrent detail is unavailable")?;
         let identity = Identity::from_detail(&detail).ok_or("added torrent has no info hash")?;
         let reply = json!({"torrent-added": identity_reply(&identity)});
-        self.pending.insert(id, identity);
+        self.read.pending.insert(id, identity);
         let count = if detail.has_metadata {
-            file_count(&ctx.engine, id).await.ok().flatten()
+            self.during_edit(ctx, inbox, file_count(&ctx.engine, id))
+                .await
+                .ok()
+                .flatten()
         } else {
             None
         };
@@ -238,7 +615,24 @@ impl State {
         Ok(reply)
     }
 
-    async fn set(&mut self, ctx: &Context, args: &Args, ids: Vec<TorrentId>) -> Reply {
+    async fn prepare_set(
+        &mut self,
+        ctx: &Context,
+        args: &Args,
+        snapshot: &Snapshot,
+        now: Instant,
+    ) -> Result<(Set, Vec<TorrentId>), String> {
+        let selector = ids::parse_args(args)?;
+        let index = ids::HashIndex::rebuild(snapshot, &mut self.read.pending);
+        let selected = ids::resolve_set(
+            &selector,
+            snapshot,
+            &index,
+            &self.read.pending,
+            &self.read.activity,
+            now,
+            ids::MAX_IDS,
+        )?;
         let update = Set::parse(args)?;
         let peer_limit = if update.peer_limit.is_some() {
             Some(
@@ -252,25 +646,18 @@ impl State {
             None
         };
         update.validate_read_only(peer_limit)?;
-        let live = ctx.live();
-        for id in ids {
-            update
-                .apply(&ctx.engine, id, self.cache.get_mut(id), &live)
-                .await?;
-            trackers::apply(&ctx.engine, id, args, &mut self.tracker_ids).await?;
-        }
-        Ok(json!({}))
+        Ok((update, selected))
     }
 
-    async fn get(
-        &mut self,
+    async fn get_rows<'a>(
         ctx: &Context,
-        args: &Args,
-        snapshot: &Snapshot,
-        selector: &ids::Ids,
+        projection: &fields::Projection,
+        snapshot: &'a Snapshot,
         ids: Vec<TorrentId>,
-    ) -> Reply {
-        let projection = fields::Projection::parse(args)?;
+        cache: &Cache,
+        tracker_ids: &mut trackers::TrackerIds,
+        pending_limits: Option<&PendingLimits>,
+    ) -> Result<Vec<(&'a TorrentRow, fields::Values)>, String> {
         let session_goals =
             seeding::view(ctx.live().seeding_goals(), SeedingGoalsSource::Inherited);
         let needs_tracker_list = projection.includes(&["trackerList"]);
@@ -330,8 +717,14 @@ impl State {
                 None if needs_limits => continue,
                 None => (Default::default(), session_goals),
             };
+            // The engine query may see the applied edit while this read still
+            // holds up the daemon's update to the remembered speeds.
+            let limits = pending_limits
+                .filter(|pending| pending.id == id)
+                .and_then(|pending| pending.previous.get().copied())
+                .unwrap_or(limits);
             let row = &torrent.row;
-            let mut values = fields::Values::new(self.cache.get(id), goals, limits);
+            let mut values = fields::Values::new(cache.get(id), goals, limits);
             values.peer_limit = peer_limit;
             if (needs_tracker_list || needs_tracker_ids)
                 && let Some(detail) = ctx.engine.detail_summary(id).await
@@ -341,8 +734,7 @@ impl State {
                 }
                 if needs_tracker_ids {
                     values.trackers =
-                        self.tracker_ids
-                            .rows(id, detail.tracker_revision, &detail.trackers);
+                        tracker_ids.rows(id, detail.tracker_revision, &detail.trackers);
                 }
             }
             if needs_files {
@@ -352,7 +744,14 @@ impl State {
                     .await
                 {
                     Ok(table) => table,
-                    Err(error) if error.code == CommandErrorCode::NotFound => continue,
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            CommandErrorCode::NotFound | CommandErrorCode::Busy
+                        ) =>
+                    {
+                        continue;
+                    }
                     Err(error) => return Err(error.message),
                 };
                 file_budget.charge(&table)?;
@@ -369,21 +768,7 @@ impl State {
             }
             rows.push((row, values));
         }
-        Ok(self.render_get(&projection, selector, rows.into_iter()))
-    }
-
-    fn render_get<'a>(
-        &self,
-        projection: &fields::Projection<'_>,
-        selector: &ids::Ids,
-        rows: impl Iterator<Item = (&'a TorrentRow, fields::Values)>,
-    ) -> Value {
-        let mut reply = projection.render(rows);
-        if let (ids::Ids::RecentlyActive, Value::Object(arguments)) = (selector, &mut reply) {
-            let removed = self.activity.removed_ids().map(Value::from).collect();
-            arguments.insert("removed".into(), Value::Array(removed));
-        }
-        reply
+        Ok(rows)
     }
 }
 
@@ -393,9 +778,521 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::testutil::TestDaemon;
+    use base64::Engine as _;
     use nt_api::snapshot::{TorrentSnapshot, TorrentState};
+    use nt_engine::create::{CancelToken, CreateFormat, CreateOptions, create_torrent};
+    use nt_engine::{EngineConfig, RemovalSavePhase};
+    use tokio::time::timeout;
 
     const ID: TorrentId = TorrentId(1);
+    const WATCHDOG: Duration = Duration::from_secs(5);
+
+    fn args(value: Value) -> Args {
+        value.as_object().unwrap().clone()
+    }
+
+    async fn three_paused_torrents(service: &Service) -> [TorrentId; 3] {
+        let mut ids = [TorrentId(0); 3];
+        for (index, id) in ids.iter_mut().enumerate() {
+            let reply = service
+                .add(args(json!({
+                    "filename": format!("magnet:?xt=urn:btih:{:040x}", index + 1),
+                    "paused": true
+                })))
+                .await
+                .unwrap();
+            *id = TorrentId(reply["torrent-added"]["id"].as_u64().unwrap());
+        }
+        ids
+    }
+
+    async fn add_payload(daemon: &TestDaemon, name: &str, paused: bool) -> TorrentId {
+        let ctx = daemon.context();
+        let service = ctx.torrent_service();
+        let payload = daemon.download_dir().join(name);
+        std::fs::write(&payload, b"payload").unwrap();
+        let torrent = create_torrent(
+            &CreateOptions {
+                source: payload,
+                output: daemon.state_dir().join(format!("{name}.torrent")),
+                format: CreateFormat::V1,
+                piece_size: None,
+                trackers: vec![],
+                web_seeds: vec![],
+                comment: None,
+                private: false,
+                overwrite: false,
+            },
+            &CancelToken::default(),
+            |_| {},
+        )
+        .unwrap();
+        let metainfo = base64::engine::general_purpose::STANDARD
+            .encode(std::fs::read(torrent.output).unwrap());
+        let added = service
+            .add(args(json!({"metainfo": metainfo, "paused": paused})))
+            .await
+            .unwrap();
+        TorrentId(added["torrent-added"]["id"].as_u64().unwrap())
+    }
+
+    async fn assert_reads_during_removal(delete_files: bool) {
+        let daemon = TestDaemon::start_without_sockets();
+        let ctx = daemon.context();
+        let service = ctx.torrent_service();
+        let rpc = daemon.rpc();
+        let payload = daemon.download_dir().join("payload.bin");
+        let removed = add_payload(&daemon, "payload.bin", true).await;
+        let [other, ..] = three_paused_torrents(service).await;
+
+        let (entered, release) = ctx
+            .engine
+            .gate_removal_save(removed, RemovalSavePhase::Publish);
+        let remove = rpc.handle(json!({"method": "torrent-remove", "arguments": {
+            "ids": [removed.0], "delete-local-data": delete_files
+        }}));
+        tokio::pin!(remove);
+        tokio::select! {
+            result = &mut remove => panic!("remove replied before publication: {result}"),
+            result = timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+        }
+        assert!(ctx.engine.snapshot().torrents.contains_key(&removed));
+        assert_eq!(std::fs::read(&payload).unwrap(), b"payload");
+
+        assert_eq!(ctx.engine.queued_commands(), 0);
+        let edit = rpc.handle(json!({"method": "torrent-set", "arguments": {
+            "ids": [other.0], "labels": ["retained edit"]
+        }}));
+        tokio::pin!(edit);
+        tokio::select! {
+            result = &mut edit => panic!("label edit replied before the held save: {result:?}"),
+            result = timeout(WATCHDOG, async {
+                while ctx.engine.queued_commands() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }) => result.expect("daemon must submit the label edit to the engine"),
+        }
+
+        let get = rpc.handle(json!({"method": "torrent-get", "arguments": {
+            "ids": [other.0], "fields": ["id", "peer-limit"]
+        }}));
+        tokio::select! {
+            result = &mut remove => panic!("remove replied while publication was held: {result}"),
+            result = timeout(WATCHDOG, get) => assert_eq!(
+                result.expect("actor-backed get during removal save"),
+                json!({"result": "success", "arguments": {"torrents": [
+                    {"id": other.0, "peer-limit": ctx.engine_settings.max_peers_per_torrent}
+                ]}}),
+            ),
+        }
+        release.send(Ok(())).unwrap();
+        let (removed_reply, edited_reply) = timeout(WATCHDOG, async { tokio::join!(remove, edit) })
+            .await
+            .unwrap();
+        assert_eq!(removed_reply, json!({"result": "success", "arguments": {}}));
+        assert_eq!(edited_reply, json!({"result": "success", "arguments": {}}));
+
+        timeout(WATCHDOG, ctx.engine.shutdown()).await.unwrap();
+        let restored = Engine::start(EngineConfig {
+            state_dir: daemon.state_dir(),
+            settings: ctx.engine_settings.clone(),
+        })
+        .unwrap();
+        let saved = restored.snapshot();
+        assert!(!saved.torrents.contains_key(&removed));
+        assert_eq!(saved.torrents[&other].row.labels, ["retained edit"]);
+        assert_eq!(payload.exists(), !delete_files);
+        timeout(WATCHDOG, restored.shutdown()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn keep_files_save_allows_actor_backed_rpc_reads() {
+        assert_reads_during_removal(false).await;
+    }
+
+    #[tokio::test]
+    async fn delete_files_save_allows_actor_backed_rpc_reads() {
+        assert_reads_during_removal(true).await;
+    }
+
+    #[tokio::test]
+    async fn add_queued_during_removal_save_allows_actor_backed_rpc_reads() {
+        let daemon = TestDaemon::start_without_sockets();
+        let ctx = daemon.context();
+        let rpc = daemon.rpc();
+        let [removed, other, ..] = three_paused_torrents(ctx.torrent_service()).await;
+        let (entered, release) = ctx
+            .engine
+            .gate_removal_save(removed, RemovalSavePhase::Publish);
+        let remove = rpc.handle(json!({"method": "torrent-remove", "arguments": {
+            "ids": [removed.0]
+        }}));
+        tokio::pin!(remove);
+        tokio::select! {
+            result = &mut remove => panic!("remove replied before publication: {result}"),
+            result = timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+        }
+
+        assert_eq!(ctx.engine.queued_commands(), 0);
+        let add = rpc.handle(json!({"method": "torrent-add", "arguments": {
+            "filename": format!("magnet:?xt=urn:btih:{:040x}", 4),
+            "paused": true
+        }}));
+        tokio::pin!(add);
+        tokio::select! {
+            result = &mut add => panic!("add replied while the removal save was held: {result}"),
+            result = timeout(WATCHDOG, async {
+                while ctx.engine.queued_commands() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }) => result.expect("daemon must submit the add to the engine"),
+        }
+
+        let get = rpc.handle(json!({"method": "torrent-get", "arguments": {
+            "ids": [other.0], "fields": ["id", "peer-limit"]
+        }}));
+        assert_eq!(
+            timeout(WATCHDOG, get)
+                .await
+                .expect("actor-backed get while the add waits for removal"),
+            json!({"result": "success", "arguments": {"torrents": [
+                {"id": other.0, "peer-limit": ctx.engine_settings.max_peers_per_torrent}
+            ]}}),
+        );
+
+        release.send(Ok(())).unwrap();
+        let (removed_reply, added_reply) = timeout(WATCHDOG, async { tokio::join!(remove, add) })
+            .await
+            .unwrap();
+        assert_eq!(removed_reply["result"], "success", "{removed_reply}");
+        assert_eq!(added_reply["result"], "success", "{added_reply}");
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn get_during_limit_save_keeps_the_previous_rate_and_flag_together() {
+        let daemon = TestDaemon::start_without_sockets();
+        let ctx = daemon.context();
+        let service = ctx.torrent_service();
+        let rpc = daemon.rpc();
+        let [id, ..] = three_paused_torrents(service).await;
+        let set = |rate, enabled| {
+            rpc.handle(json!({"method": "torrent-set", "arguments": {
+                "ids": [id.0], "downloadLimit": rate, "downloadLimited": enabled
+            }}))
+        };
+        let get = || {
+            rpc.handle(json!({"method": "torrent-get", "arguments": {
+                "ids": [id.0], "fields": ["id", "downloadLimit", "downloadLimited"]
+            }}))
+        };
+        let expected = |rate, enabled| {
+            json!({"result": "success", "arguments": {"torrents": [
+                {"id": id.0, "downloadLimit": rate, "downloadLimited": enabled}
+            ]}})
+        };
+        assert_eq!(set(250, true).await["result"], "success");
+        assert_eq!(get().await, expected(250, true));
+
+        // The proposed settings save retains this paused torrent's empty labels.
+        let (entered, release) = ctx.engine.gate_label_save(id, vec![]);
+        let set = set(500, false);
+        tokio::pin!(set);
+        tokio::select! {
+            result = &mut set => panic!("set replied before its settings save: {result}"),
+            result = timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+        }
+
+        let during_save = get();
+        tokio::pin!(during_save);
+        tokio::select! {
+            biased;
+            result = &mut during_save => panic!("get replied before reaching the detail inbox: {result}"),
+            () = ready(()) => {}
+        }
+        assert_eq!(service.detail_tx.capacity(), 0);
+        timeout(WATCHDOG, async {
+            while service.detail_tx.capacity() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("daemon must take the detail request before the save completes");
+
+        // The ordered settings save delays the engine query until it has applied the
+        // new cap. The daemon is already serving the get when the set reply arrives.
+        release.send(Ok(())).unwrap();
+        assert_eq!(
+            timeout(WATCHDOG, during_save).await.unwrap(),
+            expected(250, true)
+        );
+        let reply = timeout(WATCHDOG, set).await.unwrap();
+        assert_eq!(reply["result"], "success", "{reply}");
+        assert_eq!(
+            timeout(WATCHDOG, get()).await.unwrap(),
+            expected(500, false)
+        );
+        daemon.stop().await;
+    }
+
+    async fn assert_file_rows_during_removal(delete_files: bool) {
+        let daemon = TestDaemon::start_without_sockets();
+        let ctx = daemon.context();
+        let rpc = daemon.rpc();
+        // Keep-files exercises the offline table. Delete-files holds a running actor.
+        let removed = add_payload(&daemon, "removed.bin", !delete_files).await;
+        let other = add_payload(&daemon, "other.bin", true).await;
+        let get = || {
+            rpc.handle(json!({"method": "torrent-get", "arguments": {
+                "ids": [removed.0, other.0], "fields": ["id", "files", "fileStats"]
+            }}))
+        };
+        let expected = get().await;
+        assert_eq!(expected["result"], "success", "{expected}");
+        let mut rows = expected["arguments"]["torrents"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["id"], other.0);
+        assert_eq!(rows[1]["files"][0]["name"], "other.bin");
+        assert_eq!(rows[1]["fileStats"][0]["wanted"], true);
+        if delete_files {
+            rows.remove(0);
+        }
+
+        let (entered, release) = ctx
+            .engine
+            .gate_removal_save(removed, RemovalSavePhase::Publish);
+        let remove = rpc.handle(json!({"method": "torrent-remove", "arguments": {
+            "ids": [removed.0], "delete-local-data": delete_files
+        }}));
+        tokio::pin!(remove);
+        tokio::select! {
+            result = &mut remove => panic!("remove replied before publication: {result}"),
+            result = timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+        }
+        assert!(ctx.engine.snapshot().torrents.contains_key(&removed));
+        let actual = timeout(WATCHDOG, get())
+            .await
+            .expect("file query during removal save");
+        assert_eq!(
+            actual,
+            json!({"result": "success", "arguments": {"torrents": rows}})
+        );
+        release.send(Ok(())).unwrap();
+        assert_eq!(
+            timeout(WATCHDOG, remove).await.unwrap()["result"],
+            "success"
+        );
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn keep_files_save_keeps_both_file_rows_readable() {
+        assert_file_rows_during_removal(false).await;
+    }
+
+    #[tokio::test]
+    async fn delete_files_save_omits_only_the_busy_file_row() {
+        assert_file_rows_during_removal(true).await;
+    }
+
+    #[tokio::test]
+    async fn queued_detail_get_runs_between_set_steps() {
+        let daemon = TestDaemon::start_without_sockets();
+        let ctx = Arc::clone(daemon.context());
+        let service = ctx.torrent_service();
+        let [first, second, third] = three_paused_torrents(service).await;
+        let label = "three steps";
+        let (second_entered, release_second) =
+            ctx.engine.gate_label_save(second, vec![label.into()]);
+        let set = service.set(args(
+            json!({"ids": [first.0, second.0, third.0], "labels": [label]}),
+        ));
+        tokio::pin!(set);
+        tokio::select! {
+            result = &mut set => panic!("set replied before its second save: {result:?}"),
+            result = timeout(WATCHDOG, second_entered) => result.unwrap().unwrap(),
+        }
+
+        let (third_entered, release_third) = ctx.engine.gate_label_save(third, vec![label.into()]);
+        let (reply, mut get) = oneshot::channel();
+        service
+            .detail_tx
+            .try_send(Get {
+                selector: ids::Ids::List(vec![ids::IdRef::Id(third)]),
+                projection: fields::Projection::parse(&args(json!({
+                    "fields": ["id", "labels", "peer-limit"]
+                })))
+                .unwrap(),
+                reply,
+            })
+            .unwrap();
+        release_second.send(Ok(())).unwrap();
+        timeout(WATCHDOG, third_entered).await.unwrap().unwrap();
+        assert_eq!(
+            get.try_recv()
+                .expect("queued detail get should finish before the third save")
+                .unwrap(),
+            json!({"torrents": [{"id": third.0, "labels": [], "peer-limit": ctx.engine_settings.max_peers_per_torrent}]}),
+        );
+        // Dropping the release handle also unblocks the actual save.
+        drop(release_third);
+        assert_eq!(timeout(WATCHDOG, set).await.unwrap().unwrap(), json!({}));
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn queued_add_keeps_snapshot_get_and_resolution_responsive_between_set_steps() {
+        let daemon = TestDaemon::start_without_sockets();
+        let rpc = daemon.rpc();
+        let ctx = Arc::clone(daemon.context());
+        let service = ctx.torrent_service();
+        let [first, second, third] = three_paused_torrents(service).await;
+        let label = "bulk edit";
+        let (first_entered, release_first) = ctx.engine.gate_label_save(first, vec![label.into()]);
+        let set = service.set(args(json!({"ids": [first.0, second.0], "labels": [label]})));
+        tokio::pin!(set);
+        tokio::select! {
+            result = &mut set => panic!("set replied before its first save: {result:?}"),
+            result = timeout(WATCHDOG, first_entered) => result.unwrap().unwrap(),
+        }
+
+        // The isolated engine allocates IDs in order. Match the new row so an
+        // incorrectly reordered second edit cannot satisfy this gate.
+        let added = TorrentId(third.0 + 1);
+        let (add_entered, release_add) = ctx.engine.gate_label_save(added, vec![]);
+        let add = rpc.handle(json!({"method": "torrent-add", "arguments": {
+            "filename": format!("magnet:?xt=urn:btih:{:040x}", 4),
+            "paused": true
+        }}));
+        tokio::pin!(add);
+        tokio::select! {
+            biased;
+            result = &mut add => panic!("add replied while the first save was held: {result}"),
+            () = ready(()) => {}
+        }
+        assert_eq!(
+            service.tx.capacity(),
+            0,
+            "add must be queued before release"
+        );
+        release_first.send(Ok(())).unwrap();
+        timeout(WATCHDOG, add_entered)
+            .await
+            .expect("queued add must reach its save between edits")
+            .unwrap();
+
+        let hash = format!("{:040x}", 1);
+        let get = rpc.handle(json!({"method": "torrent-get", "arguments": {
+            "ids": [hash, second.0], "fields": ["id", "labels"]
+        }}));
+        assert_eq!(
+            timeout(WATCHDOG, get)
+                .await
+                .expect("snapshot get during add save"),
+            json!({"result": "success", "arguments": {"torrents": [
+                {"id": first.0, "labels": [label]}, {"id": second.0, "labels": []}
+            ]}}),
+        );
+        let selector = ids::parse(&json!({"ids": hash})).unwrap();
+        assert_eq!(
+            timeout(WATCHDOG, service.resolve(selector))
+                .await
+                .expect("ID resolution during add save")
+                .unwrap(),
+            vec![first],
+        );
+
+        let (second_entered, release_second) =
+            ctx.engine.gate_label_save(second, vec![label.into()]);
+        release_add.send(Ok(())).unwrap();
+        timeout(WATCHDOG, second_entered).await.unwrap().unwrap();
+        let reply = timeout(WATCHDOG, add).await.unwrap();
+        assert_eq!(reply["result"], "success", "{reply}");
+        assert_eq!(reply["arguments"]["torrent-added"]["id"], added.0);
+        release_second.send(Ok(())).unwrap();
+        assert_eq!(timeout(WATCHDOG, set).await.unwrap().unwrap(), json!({}));
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn failed_set_keeps_its_prefix_and_releases_admission() {
+        let daemon = TestDaemon::start_without_sockets();
+        let ctx = Arc::clone(daemon.context());
+        let service = ctx.torrent_service();
+        let [first, second, third] = three_paused_torrents(service).await;
+        let label = "partial success";
+        let (entered, release) = ctx.engine.gate_label_save(second, vec![label.into()]);
+        let set = service.set(args(
+            json!({"ids": [first.0, second.0, third.0], "labels": [label]}),
+        ));
+        tokio::pin!(set);
+        tokio::select! {
+            result = &mut set => panic!("set replied before its second save: {result:?}"),
+            result = timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+        }
+        // A second set is still waiting for admission, leaving the ordinary mailbox free.
+        let next = service.set(args(json!({"ids": [third.0], "labels": ["next set"]})));
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            result = &mut next => panic!("second set replied early: {result:?}"),
+            () = ready(()) => {}
+        }
+        assert_eq!(service.tx.capacity(), 1);
+        release
+            .send(Err(std::io::Error::other("injected library save error")))
+            .unwrap();
+        assert_eq!(
+            timeout(WATCHDOG, set).await.unwrap().unwrap_err(),
+            "cannot save the torrent list: injected library save error"
+        );
+        let snapshot = ctx.engine.snapshot();
+        assert_eq!(snapshot.torrents[&first].row.labels, [label]);
+        assert!(snapshot.torrents[&second].row.labels.is_empty());
+        assert!(snapshot.torrents[&third].row.labels.is_empty());
+        assert_eq!(timeout(WATCHDOG, next).await.unwrap().unwrap(), json!({}));
+        assert_eq!(
+            ctx.engine.snapshot().torrents[&third].row.labels,
+            ["next set"]
+        );
+        daemon.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dropped_set_caller_leaves_the_job_and_its_permit_active() {
+        let daemon = TestDaemon::start_without_sockets();
+        let ctx = Arc::clone(daemon.context());
+        let service = ctx.torrent_service();
+        let [first, second, third] = three_paused_torrents(service).await;
+        let label = "detached set";
+        let (entered, release) = ctx.engine.gate_label_save(second, vec![label.into()]);
+        {
+            let set = service.set(args(
+                json!({"ids": [first.0, second.0, third.0], "labels": [label]}),
+            ));
+            tokio::pin!(set);
+            tokio::select! {
+                result = &mut set => panic!("set replied before its second save: {result:?}"),
+                result = timeout(WATCHDOG, entered) => result.unwrap().unwrap(),
+            }
+        }
+        let next = service.set(args(json!({"ids": [], "labels": ["next set"]})));
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            result = &mut next => panic!("next set replied while the save was held: {result:?}"),
+            () = ready(()) => {}
+        }
+        assert_eq!(service.tx.capacity(), 1);
+        release.send(Ok(())).unwrap();
+        timeout(WATCHDOG, next).await.unwrap().unwrap();
+        assert_eq!(ctx.engine.snapshot().torrents[&third].row.labels, [label]);
+        daemon.stop().await;
+    }
 
     fn snapshot() -> Snapshot {
         let mut row = TorrentRow::new(
@@ -414,13 +1311,80 @@ mod tests {
         panic!("unexpected file count lookup for {id:?}");
     }
 
+    fn no_reads(requests: &mut mpsc::Receiver<Read>) -> ReadInbox<'_, impl Fn() -> Arc<Snapshot>> {
+        ReadInbox {
+            requests,
+            snapshot: || panic!("unexpected snapshot request"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_cache_refresh_keeps_snapshot_get_and_resolution_responsive() {
+        let mut state = State::default();
+        let snapshot = Arc::new(snapshot());
+        let (read_tx, mut requests) = mpsc::channel(1);
+        let mut inbox = ReadInbox {
+            requests: &mut requests,
+            snapshot: || Arc::clone(&snapshot),
+        };
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let mut file_count_gate = Some((entered, proceed));
+        let refresh = state.refresh_cache(&snapshot, false, &mut inbox, |id| {
+            assert_eq!(id, ID);
+            let (entered, proceed) = file_count_gate.take().expect("one cold file count lookup");
+            async move {
+                entered.send(()).unwrap();
+                proceed.await.unwrap();
+                Ok(Some(1))
+            }
+        });
+        let read = async {
+            timeout(WATCHDOG, waiting)
+                .await
+                .expect("cache refresh must reach the file count lookup")
+                .unwrap();
+            let selector = ids::Ids::List(vec![ids::IdRef::Id(ID)]);
+            let get = Service::call(&read_tx, |reply| {
+                Read::Get(Get {
+                    selector: selector.clone(),
+                    projection: fields::Projection::parse(&args(json!({"fields": ["id", "name"]})))
+                        .unwrap(),
+                    reply,
+                })
+            });
+            assert_eq!(
+                timeout(WATCHDOG, get)
+                    .await
+                    .expect("snapshot get during a file count lookup")
+                    .unwrap()
+                    .unwrap(),
+                json!({"torrents": [{"id": ID.0, "name": "seed"}]}),
+            );
+            let resolve = Service::call(&read_tx, |reply| Read::Resolve(selector, reply));
+            assert_eq!(
+                timeout(WATCHDOG, resolve)
+                    .await
+                    .expect("ID resolution during a file count lookup")
+                    .unwrap(),
+                [ID],
+            );
+            release.send(()).unwrap();
+        };
+        tokio::join!(refresh, read);
+        assert_eq!(state.cache.get(ID).unwrap().file_count(), 1);
+        assert!(state.cache.is_warm_for(snapshot.version));
+    }
+
     #[tokio::test]
     async fn recently_active_get_reports_removed_ids_until_the_window_expires() {
         let mut state = State::default();
+        let (_, mut requests) = mpsc::channel(1);
+        let mut inbox = no_reads(&mut requests);
         let now = Instant::now();
         let snapshot = Arc::new(snapshot());
         state
-            .sample(&snapshot, now, false, |_| ready(Ok(Some(1))))
+            .sample(&snapshot, now, false, &mut inbox, |_| ready(Ok(Some(1))))
             .await;
 
         let empty = Arc::new(Snapshot {
@@ -428,13 +1392,14 @@ mod tests {
             ..Snapshot::default()
         });
         let removed_at = now + Duration::from_secs(3);
-        state.activity.record_removal(ID, removed_at);
+        state.read.activity.record_removal(ID, removed_at);
         for (elapsed, removed) in [(0, json!([ID.0])), (59, json!([ID.0])), (60, json!([]))] {
             state
                 .sample(
                     &empty,
                     removed_at + Duration::from_secs(elapsed),
                     true,
+                    &mut inbox,
                     unexpected_count,
                 )
                 .await;
@@ -453,7 +1418,9 @@ mod tests {
                 let selector = ids::parse_args(args).expect("selector");
                 let projection = fields::Projection::parse(args).expect("fields");
                 assert_eq!(
-                    state.render_get(&projection, &selector, std::iter::empty()),
+                    state
+                        .read
+                        .render_get(&projection, &selector, std::iter::empty()),
                     expected
                 );
             }
@@ -463,29 +1430,31 @@ mod tests {
     #[tokio::test]
     async fn idle_ticks_skip_a_warmed_cache_until_the_version_changes() {
         let mut state = State::default();
+        let (_, mut requests) = mpsc::channel(1);
+        let mut inbox = no_reads(&mut requests);
         let mut snapshot = Arc::new(snapshot());
         let now = Instant::now();
         let at = |secs| now + Duration::from_secs(secs);
         state
-            .sample(&snapshot, now, false, |_| ready(Ok(Some(1))))
+            .sample(&snapshot, now, false, &mut inbox, |_| ready(Ok(Some(1))))
             .await;
         assert_eq!(state.cache.refresh_count, 1);
         assert_eq!(state.cache.get(ID).expect("cached detail").file_count(), 1);
 
         for secs in 1..=3 {
             state
-                .sample(&snapshot, at(secs), false, unexpected_count)
+                .sample(&snapshot, at(secs), false, &mut inbox, unexpected_count)
                 .await;
         }
         assert_eq!(state.cache.refresh_count, 1);
 
         Arc::make_mut(&mut snapshot).version += 1;
         state
-            .sample(&snapshot, at(4), false, unexpected_count)
+            .sample(&snapshot, at(4), false, &mut inbox, unexpected_count)
             .await;
         assert_eq!(state.cache.refresh_count, 2);
         state
-            .sample(&snapshot, at(5), false, unexpected_count)
+            .sample(&snapshot, at(5), false, &mut inbox, unexpected_count)
             .await;
         assert_eq!(state.cache.refresh_count, 2);
     }
@@ -493,28 +1462,36 @@ mod tests {
     #[tokio::test]
     async fn requests_always_refresh_a_warmed_cache() {
         let mut state = State::default();
+        let (_, mut requests) = mpsc::channel(1);
+        let mut inbox = no_reads(&mut requests);
         let snapshot = Arc::new(snapshot());
         let now = Instant::now();
         state
-            .sample(&snapshot, now, true, |_| ready(Ok(Some(1))))
+            .sample(&snapshot, now, true, &mut inbox, |_| ready(Ok(Some(1))))
             .await;
 
         for expected in 2..=3 {
-            state.sample(&snapshot, now, true, unexpected_count).await;
+            state
+                .sample(&snapshot, now, true, &mut inbox, unexpected_count)
+                .await;
             assert_eq!(state.cache.refresh_count, expected);
         }
-        state.sample(&snapshot, now, false, unexpected_count).await;
+        state
+            .sample(&snapshot, now, false, &mut inbox, unexpected_count)
+            .await;
         assert_eq!(state.cache.refresh_count, 3);
     }
 
     #[tokio::test]
     async fn idle_ticks_retry_missing_file_count_at_the_same_version() {
         let mut state = State::default();
+        let (_, mut requests) = mpsc::channel(1);
+        let mut inbox = no_reads(&mut requests);
         let snapshot = Arc::new(snapshot());
         let now = Instant::now();
         let at = |secs| now + Duration::from_secs(secs);
         state
-            .sample(&snapshot, now, false, |_| {
+            .sample(&snapshot, now, false, &mut inbox, |_| {
                 ready(Err(CommandError {
                     code: CommandErrorCode::InvalidState,
                     message: "file count is unavailable".into(),
@@ -525,7 +1502,7 @@ mod tests {
         assert!(state.cache.get(ID).is_none());
 
         state
-            .sample(&snapshot, at(1), false, |id| {
+            .sample(&snapshot, at(1), false, &mut inbox, |id| {
                 assert_eq!(id, ID);
                 ready(Ok(Some(1)))
             })
@@ -533,7 +1510,7 @@ mod tests {
         assert_eq!(state.cache.get(ID).expect("retried detail").file_count(), 1);
 
         state
-            .sample(&snapshot, at(2), false, unexpected_count)
+            .sample(&snapshot, at(2), false, &mut inbox, unexpected_count)
             .await;
         assert_eq!(state.cache.refresh_count, 2);
     }
@@ -541,6 +1518,8 @@ mod tests {
     #[tokio::test]
     async fn idle_ticks_retry_missing_magnet_file_count_at_the_same_version() {
         let mut state = State::default();
+        let (_, mut requests) = mpsc::channel(1);
+        let mut inbox = no_reads(&mut requests);
         let mut snapshot = snapshot();
         let row = &mut snapshot.torrents.get_mut(&ID).expect("row").row;
         row.state = TorrentState::FetchingMetadata;
@@ -549,10 +1528,10 @@ mod tests {
         let now = Instant::now();
         let at = |secs| now + Duration::from_secs(secs);
         state
-            .sample(&snapshot, now, false, |_| ready(Ok(None)))
+            .sample(&snapshot, now, false, &mut inbox, |_| ready(Ok(None)))
             .await;
         state
-            .sample(&snapshot, at(1), false, unexpected_count)
+            .sample(&snapshot, at(1), false, &mut inbox, unexpected_count)
             .await;
         assert_eq!(state.cache.refresh_count, 2);
         assert_eq!(state.cache.get(ID).expect("magnet detail").file_count(), 0);
@@ -561,10 +1540,10 @@ mod tests {
         changed.version += 1;
         changed.torrents.get_mut(&ID).expect("row").row.pieces_total = 1;
         state
-            .sample(&snapshot, at(2), false, |_| ready(Ok(None)))
+            .sample(&snapshot, at(2), false, &mut inbox, |_| ready(Ok(None)))
             .await;
         state
-            .sample(&snapshot, at(3), false, |id| {
+            .sample(&snapshot, at(3), false, &mut inbox, |id| {
                 assert_eq!(id, ID);
                 ready(Ok(Some(1)))
             })
@@ -572,7 +1551,7 @@ mod tests {
         assert_eq!(state.cache.get(ID).expect("magnet detail").file_count(), 1);
 
         state
-            .sample(&snapshot, at(4), false, unexpected_count)
+            .sample(&snapshot, at(4), false, &mut inbox, unexpected_count)
             .await;
         assert_eq!(state.cache.refresh_count, 4);
     }
@@ -580,11 +1559,13 @@ mod tests {
     #[tokio::test]
     async fn recently_active_ages_from_timer_observations_and_counts_minute_rollover() {
         let mut state = State::default();
+        let (_, mut requests) = mpsc::channel(1);
+        let mut inbox = no_reads(&mut requests);
         let mut snapshot = Arc::new(snapshot());
         let start = Instant::now();
         let at = |secs| start + Duration::from_secs(secs);
         state
-            .sample(&snapshot, start, false, |_| ready(Ok(Some(1))))
+            .sample(&snapshot, start, false, &mut inbox, |_| ready(Ok(Some(1))))
             .await;
 
         for (rollover, observed_at) in [(false, 0), (true, 61)] {
@@ -593,26 +1574,40 @@ mod tests {
                 changed.version += 1;
                 changed.torrents.get_mut(&ID).expect("row").row.seeding_secs = 60;
                 state
-                    .sample(&snapshot, at(observed_at), false, unexpected_count)
+                    .sample(
+                        &snapshot,
+                        at(observed_at),
+                        false,
+                        &mut inbox,
+                        unexpected_count,
+                    )
                     .await;
             }
 
             // A status-only version immediately before expiry leaves the timestamp alone.
             Arc::make_mut(&mut snapshot).version += 1;
             state
-                .sample(&snapshot, at(observed_at + 58), false, unexpected_count)
+                .sample(
+                    &snapshot,
+                    at(observed_at + 58),
+                    false,
+                    &mut inbox,
+                    unexpected_count,
+                )
                 .await;
             for (secs, expected) in [(59, vec![ID]), (60, vec![])] {
                 let now = at(observed_at + secs);
-                state.sample(&snapshot, now, true, unexpected_count).await;
-                let index = ids::HashIndex::rebuild(&snapshot, &mut state.pending);
+                state
+                    .sample(&snapshot, now, true, &mut inbox, unexpected_count)
+                    .await;
+                let index = ids::HashIndex::rebuild(&snapshot, &mut state.read.pending);
                 assert_eq!(
                     ids::resolve(
                         &ids::Ids::RecentlyActive,
                         &snapshot,
                         &index,
-                        &state.pending,
-                        &state.activity,
+                        &state.read.pending,
+                        &state.read.activity,
                         now
                     ),
                     expected,

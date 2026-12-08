@@ -94,7 +94,9 @@ impl Actor {
             .shared
             .memory
             .charge(Gauge::Hash, self.ctx.piece_len(piece) as usize);
+        let payload = self.ctx.disk_payload();
         let io = self.ctx.io.clone();
+        let len = self.ctx.piece_len(piece);
         self.submit_disk(DiskJob::VerifyWrite {
             storage: Arc::clone(&self.ctx.storage),
             piece: PieceIndex(piece),
@@ -109,7 +111,16 @@ impl Actor {
                 let outcome = match result {
                     VerifyWriteResult::Written(result) => {
                         drop(buffered);
-                        Outcome::Written(result.map_err(DiskErr::from))
+                        Outcome::Written(result.map_err(|e| {
+                            payload.range_error(
+                                "verify and write piece",
+                                PieceIndex(piece),
+                                0,
+                                len,
+                                &e,
+                                false,
+                            )
+                        }))
                     }
                     VerifyWriteResult::HashFailed(blocks) => Outcome::HashFailed {
                         blocks,
@@ -144,6 +155,12 @@ impl Actor {
         if matches!(&outcome, Outcome::Written(_)) {
             self.write_jobs += 1;
             self.write_bytes += u64::from(self.ctx.piece_len(piece));
+        }
+        if let Outcome::Written(Err(error)) = &outcome
+            && error.unavailable()
+        {
+            self.apply_storage_decision(error);
+            return;
         }
         if self.recheck_drain || self.state == TorrentState::Error {
             return;

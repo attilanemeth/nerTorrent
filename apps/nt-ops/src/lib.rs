@@ -17,8 +17,11 @@ pub use args::*;
 pub use disk_space::{FilesystemSpace, download_disk_space, filesystem_space};
 pub use export::save_torrent_bytes;
 pub use preview::{
-    MAX_TORRENT_BYTES, PreviewFile, TorrentPreview, preview_torrent_bytes, preview_torrent_path,
-    verified_torrent_bytes,
+    MAX_PREVIEW_BYTES, MAX_PREVIEW_ROWS, MAX_TORRENT_BYTES, MagnetFilesReply, PreviewFile,
+    PreviewFolderSummary, PreviewSelectionSummary, TorrentPreview, TorrentPreviewPage,
+    TorrentPreviewReply, get_magnet_files, magnet_selection_summary, prepare_local_torrent,
+    prepare_torrent_upload, preview_torrent_bytes, preview_torrent_path,
+    torrent_selection_summary_bytes, torrent_selection_summary_path,
 };
 pub use toasts::RemovalToasts;
 
@@ -32,8 +35,7 @@ use nt_api::command::{
 };
 use nt_api::labels::normalize_labels;
 use nt_api::snapshot::{
-    FileSnapshot, RateHistory, SeedingGoalsSource, SeedingGoalsView, Snapshot,
-    TorrentDetail as PartsDetail,
+    RateHistory, SeedingGoalsSource, SeedingGoalsView, Snapshot, TorrentDetail as PartsDetail,
 };
 use nt_engine::{Engine, EngineStatus, SavePathScope, TorrentDetail, TorrentSettingsUpdate};
 use serde::Serialize;
@@ -258,20 +260,6 @@ async fn add_magnet_inner(
         CommandOutcome::Added { id } => Ok(AddedTorrent { id }),
         _ => Err(Error::new("unexpected engine reply")),
     }
-}
-
-/// Reads the complete verified file table for a magnet, once metadata is available.
-pub async fn get_magnet_files(engine: &Engine, args: TorrentArgs) -> Result<Vec<FileSnapshot>> {
-    let detail = api_detail(
-        engine,
-        args.id,
-        DetailParts {
-            files: true,
-            ..Default::default()
-        },
-    )
-    .await?;
-    Ok(detail.files)
 }
 
 async fn run_with_scope(
@@ -562,11 +550,21 @@ pub async fn set_file_priorities(engine: &Engine, args: SetFilePrioritiesArgs) -
 
 /// Installs the selected priorities and releases a held magnet.
 pub async fn confirm_file_selection(engine: &Engine, args: ConfirmFileSelectionArgs) -> Result<()> {
+    let selection = preview::CompactSelection::from_options(
+        args.skip_default,
+        args.selection_rules,
+        &args.files,
+    )?;
+    let files = if let Some(selection) = selection {
+        preview::magnet_priorities(engine, args.id, selection).await?
+    } else {
+        args.files
+    };
     run(
         engine,
         Command::ConfirmFileSelection {
             id: args.id,
-            files: args.files,
+            files,
             paused: args.paused,
         },
     )

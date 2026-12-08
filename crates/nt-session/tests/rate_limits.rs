@@ -225,14 +225,23 @@ async fn limits_change_at_runtime() {
 #[ignore = "timing: wall-clock rate on loopback, flaky under load; run with scripts/timing-tests.sh"]
 async fn torrents_share_a_global_limit() {
     // Two active torrents can sustain this aggregate cap with room for seeder stalls.
-    const LIMIT: u64 = 512 * KIB;
+    assert_shared_download_rate(512 * KIB).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "timing: wall-clock rate on loopback, flaky under load; run with scripts/timing-tests.sh"]
+async fn torrents_share_a_two_mib_global_limit() {
+    assert_shared_download_rate(2 * MIB).await;
+}
+
+async fn assert_shared_download_rate(limit: u64) {
     // Either torrent can draw the whole cap while the other connects.
     let a = data(24 * MIB as usize, 4);
     let b = data(24 * MIB as usize, 5);
     let (_s, _d, addr, _h) = seeder(&[("a.bin", &a), ("b.bin", &b)], listen()).await;
     let dir = tempfile::tempdir().unwrap();
     let cfg = SessionConfig {
-        download_limit: Some(LIMIT),
+        download_limit: Some(limit),
         ..config(None)
     };
     let session = Session::new(cfg).await.unwrap();
@@ -248,7 +257,10 @@ async fn torrents_share_a_global_limit() {
     })
     .await;
     let total = ra + rb;
-    assert_near(total, LIMIT);
+    eprintln!(
+        "cap {limit} B/s: torrent A {ra:.0} B/s, torrent B {rb:.0} B/s, total {total:.0} B/s"
+    );
+    assert_near(total, limit);
     // Equal weights: each gets a substantial share of the actual aggregate throughput.
     assert!(
         ra.min(rb) >= total * 0.30,

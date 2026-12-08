@@ -46,9 +46,9 @@ fn swarm(limited: bool) -> (Bandwidth, Vec<PeerId>) {
     (bw, peers)
 }
 
-fn queued_round(bw: &mut Bandwidth, peers: &[PeerId], now: &mut Instant) -> u64 {
+fn queued_round(bw: &mut Bandwidth, peers: &[PeerId], now: &mut Instant, dir: Direction) -> u64 {
     for &peer in peers {
-        let _ = black_box(bw.request(peer, UP, BLOCK_GRANT, *now));
+        let _ = black_box(bw.request(peer, dir, BLOCK_GRANT, *now));
     }
     *now += REFILL_INTERVAL;
     bw.refill(*now);
@@ -56,6 +56,18 @@ fn queued_round(bw: &mut Bandwidth, peers: &[PeerId], now: &mut Instant) -> u64 
     let mut bytes = 0;
     while let Some(grant) = bw.poll_grant() {
         bytes += u64::from(black_box(grant).2);
+    }
+    bytes
+}
+
+fn download_round(bw: &mut Bandwidth, peers: &[PeerId], now: &mut Instant) -> u64 {
+    let mut bytes = queued_round(bw, peers, now, Direction::Download);
+    for &peer in peers {
+        if let Grant::Granted(grant) =
+            black_box(bw.request(peer, Direction::Download, BLOCK_GRANT, *now))
+        {
+            bytes += u64::from(grant);
+        }
     }
     bytes
 }
@@ -75,13 +87,30 @@ fn bandwidth(c: &mut Criterion) {
         );
     }
     assert_eq!(
-        queued_round(&mut limited, &peers, &mut now),
+        queued_round(&mut limited, &peers, &mut now, UP),
         PEERS as u64 * u64::from(BLOCK_GRANT)
     );
     group.bench_function("queued_request_refill_poll", |b| {
-        b.iter(|| black_box(queued_round(&mut limited, &peers, &mut now)));
+        b.iter(|| black_box(queued_round(&mut limited, &peers, &mut now, UP)));
     });
 
+    let (mut downloads, peers) = swarm(false);
+    let download_bytes = 2 * PEERS as u64 * u64::from(BLOCK_GRANT);
+    downloads.set_limits(
+        LimitTarget::Global,
+        Limits::new(None, Some(download_bytes * 10)),
+    );
+    downloads.refill(now);
+    assert_eq!(
+        download_round(&mut downloads, &peers, &mut now),
+        download_bytes
+    );
+    group.throughput(Throughput::Elements(2 * PEERS as u64));
+    group.bench_function("contended_download_handoff", |b| {
+        b.iter(|| black_box(download_round(&mut downloads, &peers, &mut now)));
+    });
+
+    group.throughput(Throughput::Elements(PEERS as u64));
     let (mut unlimited, peers) = swarm(false);
     group.bench_function("unlimited_request_poll", |b| {
         b.iter(|| {

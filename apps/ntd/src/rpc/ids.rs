@@ -67,8 +67,8 @@ fn parse_ref(value: &Value) -> Result<IdRef, String> {
     }
 }
 
-/// Upper bound on one `ids` list, far above any real client, to bound allocation.
-const MAX_IDS: usize = 100_000;
+/// Bound on explicit selector lists and resolved mutations, matching the engine library limit.
+pub(super) const MAX_IDS: usize = 100_000;
 const RECENT_WINDOW: Duration = Duration::from_secs(60);
 const MAX_RECENT_REMOVALS: usize = 1024;
 
@@ -211,33 +211,71 @@ pub(super) fn resolve(
     activity: &Activity,
     now: Instant,
 ) -> Vec<TorrentId> {
-    match ids {
-        Ids::All => snapshot
-            .torrents
-            .keys()
-            .chain(pending.keys())
-            .copied()
-            .collect(),
-        Ids::RecentlyActive => snapshot
-            .torrents
-            .keys()
-            .copied()
-            .filter(|&id| activity.recent(id, now))
-            .chain(pending.keys().copied())
-            .collect(),
-        Ids::List(refs) => {
-            let mut seen = HashSet::new();
-            refs.iter()
-                .filter_map(|r| match r {
-                    IdRef::Id(id) => (snapshot.torrents.contains_key(id)
-                        || pending.contains_key(id))
-                    .then_some(*id),
-                    IdRef::Hash(hash) => index.get(hash),
-                })
-                .filter(|id| seen.insert(*id))
-                .collect()
-        }
+    let matching = matching(ids, snapshot, index, pending, activity, now);
+    if matches!(ids, Ids::All) {
+        let mut selected = Vec::with_capacity(snapshot.torrents.len() + pending.len());
+        selected.extend(matching);
+        selected
+    } else {
+        matching.collect()
     }
+}
+
+pub(super) fn resolve_set(
+    ids: &Ids,
+    snapshot: &Snapshot,
+    index: &HashIndex,
+    pending: &HashMap<TorrentId, Identity>,
+    activity: &Activity,
+    now: Instant,
+    limit: usize,
+) -> Result<Vec<TorrentId>, String> {
+    let candidates = match ids {
+        Ids::List(refs) => refs.len(),
+        Ids::All | Ids::RecentlyActive => snapshot.torrents.len() + pending.len(),
+    };
+    let mut selected = Vec::with_capacity(candidates.min(limit));
+    for id in matching(ids, snapshot, index, pending, activity, now) {
+        if selected.len() == limit {
+            return Err(invalid());
+        }
+        selected.push(id);
+    }
+    Ok(selected)
+}
+
+fn matching<'a>(
+    ids: &'a Ids,
+    snapshot: &'a Snapshot,
+    index: &'a HashIndex,
+    pending: &'a HashMap<TorrentId, Identity>,
+    activity: &'a Activity,
+    now: Instant,
+) -> impl Iterator<Item = TorrentId> + 'a {
+    let (library, refs) = match ids {
+        Ids::List(refs) => (None, refs.as_slice()),
+        Ids::All | Ids::RecentlyActive => {
+            let recent_only = matches!(ids, Ids::RecentlyActive);
+            let library = snapshot
+                .torrents
+                .keys()
+                .copied()
+                .filter(move |&id| !recent_only || activity.recent(id, now))
+                .chain(pending.keys().copied());
+            (Some(library), &[][..])
+        }
+    };
+    let mut seen = HashSet::new();
+    library.into_iter().flatten().chain(
+        refs.iter()
+            .filter_map(move |r| match r {
+                IdRef::Id(id) => {
+                    (snapshot.torrents.contains_key(id) || pending.contains_key(id)).then_some(*id)
+                }
+                IdRef::Hash(hash) => index.get(hash),
+            })
+            .filter(move |id| seen.insert(*id)),
+    )
 }
 
 #[cfg(test)]
@@ -354,6 +392,38 @@ mod tests {
     }
 
     const H2: &str = "ffffffffffffffffffffffffffffffffffffffff";
+
+    #[test]
+    fn mutation_limit_counts_only_distinct_resolved_ids() {
+        let snapshot = Arc::new(snapshot_with(&[1, 2]));
+        let mut pending = HashMap::from([(
+            TorrentId(3),
+            Identity {
+                id: TorrentId(3),
+                name: "pending".into(),
+                hash: H2.into(),
+            },
+        )]);
+        let index = HashIndex::rebuild(&snapshot, &mut pending);
+        let mut activity = Activity::default();
+        let now = Instant::now();
+        activity.observe(&snapshot, now);
+        let resolve = |selector: &Ids, limit| {
+            resolve_set(selector, &snapshot, &index, &pending, &activity, now, limit)
+        };
+        let list = parse(&args(json!([H2, 42, 3, 1, 1, H1]))).unwrap();
+        let selected = resolve(&list, 2).unwrap();
+        assert_eq!(selected, [TorrentId(3), TorrentId(1)]);
+        assert_eq!(selected.capacity(), 2);
+        assert_eq!(resolve(&list, 1), Err(invalid()));
+        for selector in [Ids::All, Ids::RecentlyActive] {
+            assert_eq!(resolve(&selector, 2), Err(invalid()));
+            assert_eq!(
+                resolve(&selector, 3).unwrap(),
+                [TorrentId(1), TorrentId(2), TorrentId(3)],
+            );
+        }
+    }
 
     #[test]
     fn rebuild_merges_pending_and_resolution_skips_unknown_and_deduplicates() {

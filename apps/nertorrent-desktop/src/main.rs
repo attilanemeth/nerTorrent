@@ -219,8 +219,22 @@ async fn get_session_rate_history(
 }
 
 #[tauri::command]
-async fn preview_torrent(path: PathBuf) -> Res<ntops::TorrentPreview> {
-    ntops::preview_torrent_path(path)
+async fn preview_torrent(
+    path: PathBuf,
+    page: Option<ntops::PreviewPageArgs>,
+) -> Res<ntops::TorrentPreviewReply> {
+    ntops::preview_torrent_path(path, page)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn torrent_selection_summary(
+    path: PathBuf,
+    rules: ntops::PreviewSelectionRules,
+    folder: Option<ntops::PreviewFolder>,
+) -> Res<ntops::PreviewSelectionSummary> {
+    ntops::torrent_selection_summary_path(path, rules, folder)
         .await
         .map_err(|e| e.message)
 }
@@ -234,6 +248,10 @@ async fn download_disk_space(path: PathBuf) -> Option<u64> {
 }
 
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keep the existing flat Tauri arguments compatible"
+)]
 async fn add_torrent_file(
     state: State<'_, AppState>,
     path: String,
@@ -242,24 +260,25 @@ async fn add_torrent_file(
     preallocation: Option<Preallocation>,
     file_priorities: Option<Vec<(nt_api::FileIndex, nt_api::command::FilePriority)>>,
     preview_info_hash: Option<String>,
+    skip_default: Option<ntops::SkipDefaultSelection>,
+    selection_rules: Option<ntops::PreviewSelectionRules>,
 ) -> Res<()> {
     let preallocation = preallocation.or_else(|| Some(state.settings.preallocation()));
     let path = PathBuf::from(path);
-    let source = if let Some(info_hash) = preview_info_hash {
-        MetainfoSource::Bytes(
-            ntops::verified_torrent_bytes(path, info_hash)
-                .await
-                .map_err(|e| e.message)?,
-        )
-    } else {
-        MetainfoSource::Path(path)
-    };
+    let (source, file_priorities) = local_torrent_source(
+        path,
+        preview_info_hash,
+        file_priorities.unwrap_or_default(),
+        skip_default,
+        selection_rules,
+    )
+    .await?;
     let cmd = Command::AddTorrent {
         source,
         save_path: PathBuf::from(save_path),
         paused,
         preallocation,
-        file_priorities: file_priorities.unwrap_or_default(),
+        file_priorities,
         labels: Vec::new(),
     };
     state
@@ -268,6 +287,23 @@ async fn add_torrent_file(
         .await
         .map(|_| ())
         .map_err(|e| e.message)
+}
+
+async fn local_torrent_source(
+    path: PathBuf,
+    info_hash: Option<String>,
+    priorities: Vec<(FileIndex, FilePriority)>,
+    skip_default: Option<ntops::SkipDefaultSelection>,
+    selection_rules: Option<ntops::PreviewSelectionRules>,
+) -> Res<(MetainfoSource, Vec<(FileIndex, FilePriority)>)> {
+    if info_hash.is_none() && skip_default.is_none() && selection_rules.is_none() {
+        return Ok((MetainfoSource::Path(path), priorities));
+    }
+    let (bytes, files) =
+        ntops::prepare_local_torrent(path, info_hash, priorities, skip_default, selection_rules)
+            .await
+            .map_err(|error| error.message)?;
+    Ok((MetainfoSource::Bytes(bytes), files))
 }
 
 #[tauri::command]
@@ -320,10 +356,26 @@ async fn add_magnet_for_selection(
 async fn get_magnet_files(
     state: State<'_, AppState>,
     id: TorrentId,
-) -> Res<Vec<nt_api::snapshot::FileSnapshot>> {
-    ntops::get_magnet_files(&*state.engine()?, ntops::TorrentArgs { id })
+    page: Option<ntops::PreviewPageArgs>,
+) -> Res<ntops::MagnetFilesReply> {
+    ntops::get_magnet_files(&*state.engine()?, ntops::MagnetFilesArgs { id, page })
         .await
         .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn magnet_selection_summary(
+    state: State<'_, AppState>,
+    id: TorrentId,
+    rules: ntops::PreviewSelectionRules,
+    folder: Option<ntops::PreviewFolder>,
+) -> Res<ntops::PreviewSelectionSummary> {
+    ntops::magnet_selection_summary(
+        &*state.engine()?,
+        ntops::MagnetSelectionSummaryArgs { id, rules, folder },
+    )
+    .await
+    .map_err(|e| e.message)
 }
 
 #[tauri::command]
@@ -332,10 +384,18 @@ async fn confirm_file_selection(
     id: TorrentId,
     files: Vec<(FileIndex, FilePriority)>,
     paused: bool,
+    skip_default: Option<ntops::SkipDefaultSelection>,
+    selection_rules: Option<ntops::PreviewSelectionRules>,
 ) -> Res<()> {
     ntops::confirm_file_selection(
         &*state.engine()?,
-        ntops::ConfirmFileSelectionArgs { id, files, paused },
+        ntops::ConfirmFileSelectionArgs {
+            id,
+            files,
+            paused,
+            skip_default,
+            selection_rules,
+        },
     )
     .await
     .map_err(|e| e.message)
@@ -1000,11 +1060,13 @@ fn main() {
             clear_seeding_goals,
             set_file_priorities,
             preview_torrent,
+            torrent_selection_summary,
             download_disk_space,
             add_torrent_file,
             add_magnet,
             add_magnet_for_selection,
             get_magnet_files,
+            magnet_selection_summary,
             confirm_file_selection,
             cancel_file_selection,
             pause,
@@ -1036,7 +1098,7 @@ fn main() {
             let log_dir = app.path().app_log_dir();
             let log_file = logging::init(log_dir.as_ref().ok().cloned());
             if let Err(error) = log_dir {
-                tracing::warn!(%error, "could not locate the tracker log directory");
+                tracing::warn!(%error, "could not locate the desktop log directory");
             }
             #[cfg(target_os = "macos")]
             if let Err(error) = malloc_reexec {
@@ -1166,9 +1228,12 @@ mod tests {
         let path = dir.path().join("test.torrent");
         let torrent = b"d4:infod6:lengthi1e4:name8:tiny.txt12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
         std::fs::write(&path, torrent).expect("write torrent");
-        let preview = preview_torrent(path.clone())
+        let ntops::TorrentPreviewReply::Legacy(preview) = preview_torrent(path.clone(), None)
             .await
-            .expect("preview valid torrent");
+            .expect("preview valid torrent")
+        else {
+            panic!("expected legacy preview");
+        };
         assert_eq!(preview.name, "tiny.txt");
         assert_eq!(preview.total_size, 1);
         assert_eq!(preview.files[0].index, FileIndex(0));
@@ -1177,7 +1242,7 @@ mod tests {
 
         std::fs::write(&path, b"invalid").expect("write invalid torrent");
         assert!(
-            preview_torrent(path.clone())
+            preview_torrent(path.clone(), None)
                 .await
                 .expect_err("reject invalid torrent")
                 .contains("not a valid torrent")
@@ -1188,11 +1253,128 @@ mod tests {
             .set_len(ntops::MAX_TORRENT_BYTES as u64 + 1)
             .expect("extend sparse file");
         assert_eq!(
-            preview_torrent(path)
+            preview_torrent(path, None)
                 .await
                 .expect_err("reject oversized torrent"),
             "Torrent file exceeds 32 MiB."
         );
+    }
+
+    mod preview_fixture {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../nt-ops/tests/fixtures/preview.rs"
+        ));
+    }
+
+    #[tokio::test]
+    async fn preview_command_and_add_reject_changed_local_metainfo_between_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.torrent");
+        std::fs::write(
+            &path,
+            preview_fixture::files_with_directories("torrent-a", 121, "", true, |index| {
+                (index == 120).then_some("extras")
+            }),
+        )
+        .unwrap();
+        let legacy = preview_torrent(path.clone(), None).await.unwrap_err();
+        assert!(legacy.contains("Paged preview required"));
+        let page: ntops::PreviewPageArgs = serde_json::from_value(serde_json::json!({})).unwrap();
+        let first = preview_torrent(path.clone(), Some(page)).await.unwrap();
+        let first = serde_json::to_value(first).unwrap();
+        assert_eq!(first["files_total"], 121);
+        assert_eq!(first["files"].as_array().unwrap().len(), 120);
+        assert_eq!(first["files"][0]["path"], serde_json::json!(["file-0"]));
+        let next = serde_json::json!({
+            "cursor": first["next_cursor"], "infoHash": first["info_hash"],
+        });
+        let hash = first["info_hash"].as_str().unwrap();
+        let wanted = serde_json::from_value(first["next_cursor"].clone()).unwrap();
+        let rules = || ntops::PreviewSelectionRules {
+            info_hash: hash.into(),
+            default_wanted: false,
+            edits: vec![ntops::PreviewSelectionEdit {
+                index: wanted,
+                folder_depth: None,
+                wanted: Some(true),
+                priority: None,
+            }],
+        };
+        assert_eq!(
+            torrent_selection_summary(path.clone(), rules(), None)
+                .await
+                .unwrap(),
+            ntops::PreviewSelectionSummary {
+                selected: 1,
+                size: 1,
+                folder: None,
+            }
+        );
+        let folder = || ntops::PreviewFolder {
+            index: wanted,
+            folder_depth: 1,
+        };
+        assert_eq!(
+            torrent_selection_summary(path.clone(), rules(), Some(folder()))
+                .await
+                .unwrap()
+                .folder,
+            Some(ntops::PreviewFolderSummary {
+                selected: 1,
+                count: 1,
+            })
+        );
+        let invalid = preview_torrent(
+            path.clone(),
+            Some(ntops::PreviewPageArgs {
+                cursor: Some("invalid".into()),
+                info_hash: Some(hash.into()),
+                filter: None,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(invalid.contains("Invalid preview cursor"));
+        std::fs::write(
+            &path,
+            preview_fixture::many_files("torrent-b", 121, "", true),
+        )
+        .unwrap();
+        let page = Some(serde_json::from_value(next).unwrap());
+        assert!(
+            torrent_selection_summary(path.clone(), rules(), Some(folder()))
+                .await
+                .unwrap_err()
+                .contains("metadata changed")
+        );
+        assert!(
+            preview_torrent(path.clone(), page)
+                .await
+                .unwrap_err()
+                .contains("metadata changed")
+        );
+        let submit = local_torrent_source(
+            path.clone(),
+            Some(hash.into()),
+            vec![(FileIndex(1), FilePriority::High)],
+            None,
+            None,
+        )
+        .await;
+        assert!(matches!(submit, Err(message) if message.contains("metadata changed")));
+        let submit = local_torrent_source(
+            path,
+            None,
+            Vec::new(),
+            Some(ntops::SkipDefaultSelection {
+                info_hash: hash.into(),
+                exceptions: vec![(FileIndex(1), FilePriority::High)],
+            }),
+            None,
+        )
+        .await;
+        assert!(matches!(submit, Err(message) if message.contains("metadata changed")));
     }
 
     #[test]

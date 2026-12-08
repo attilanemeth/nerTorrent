@@ -251,19 +251,25 @@ impl Rpc {
 
 #[cfg(test)]
 mod tests {
+    use std::future::{poll_fn, ready};
+    use std::task::Poll;
     use std::time::Duration;
 
     use base64::Engine as _;
-    use nt_api::command::{Command, FilePriority, LimitScope, Limits};
+    use nt_api::command::{Command, CommandOutcome, FilePriority, LimitScope, Limits};
     use nt_api::{FileIndex, TorrentId};
     use nt_engine::create::{CancelToken, CreateFormat, CreateOptions, create_torrent};
     use serde_json::{Value, json};
+    use tokio::runtime::{Builder, Handle};
+    use tokio::sync::oneshot;
+    use tokio::time::{Timeout, timeout};
 
     use super::Rpc;
     use crate::testutil::TestDaemon;
 
     const FIRST_HASH: &str = "1111111111111111111111111111111111111111";
     const SECOND_HASH: &str = "2222222222222222222222222222222222222222";
+    const WATCHDOG: Duration = Duration::from_secs(5);
 
     async fn add_magnet(rpc: &Rpc, hash: &str, paused: bool) -> u64 {
         let response = rpc
@@ -276,6 +282,167 @@ mod tests {
         response["arguments"]["torrent-added"]["id"]
             .as_u64()
             .expect("numeric torrent id")
+    }
+
+    fn watchdog<F: Future>(clock: &Handle, operation: F) -> Timeout<F> {
+        let _clock = clock.enter();
+        timeout(WATCHDOG, operation)
+    }
+
+    async fn assert_bulk_set_snapshot_visibility(explicit_ids: bool, clock: &Handle) {
+        let daemon = TestDaemon::start_without_sockets();
+        let rpc = daemon.rpc();
+        let first = watchdog(clock, add_magnet(&rpc, FIRST_HASH, true))
+            .await
+            .expect("add first torrent");
+        let second = watchdog(clock, add_magnet(&rpc, SECOND_HASH, true))
+            .await
+            .expect("add second torrent");
+        let ctx = daemon.context();
+        let engine = &ctx.engine;
+        let label = "bulk-edit";
+        assert_eq!(engine.snapshot().torrents.len(), 2);
+
+        let mut args = json!({"labels": [label]});
+        if explicit_ids {
+            args["ids"] = json!([first, second]);
+        }
+        let batch = rpc.handle(json!({"method": "torrent-set", "arguments": args, "tag": 465}));
+        tokio::pin!(batch);
+
+        let ((second_entered, release_second), cold_id) = if explicit_ids {
+            // Admit an engine-only add after set preparation so this unrelated row is
+            // published with no daemon cache entry by the time the second edit starts.
+            let (entered, release_first) =
+                engine.gate_label_save(TorrentId(first), vec![label.into()]);
+            tokio::select! {
+                reply = &mut batch => panic!("set replied before its first save: {reply}"),
+                result = watchdog(clock, entered) => result.expect("first label save").unwrap(),
+            }
+            let cold = engine.command(Command::AddMagnet {
+                uri: format!("magnet:?xt=urn:btih:{}", "3".repeat(40)),
+                save_path: daemon.download_dir(),
+                paused: true,
+                preallocation: None,
+                select_files_before_download: false,
+                file_priorities: vec![],
+                labels: vec![],
+            });
+            tokio::pin!(cold);
+            poll_fn(|cx| {
+                assert!(cold.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            let gate = engine.gate_label_save(TorrentId(second), vec![label.into()]);
+            release_first.send(Ok(())).unwrap();
+            let CommandOutcome::Added { id } =
+                watchdog(clock, cold).await.expect("add cold row").unwrap()
+            else {
+                panic!("expected an added cold row")
+            };
+            assert!(engine.snapshot().torrents[&id].row.labels.is_empty());
+            (gate, Some(id))
+        } else {
+            (
+                engine.gate_label_save(TorrentId(second), vec![label.into()]),
+                None,
+            )
+        };
+        tokio::select! {
+            reply = &mut batch => panic!("set replied before its second save: {reply}"),
+            result = watchdog(clock, second_entered) => result.expect("second label save").unwrap(),
+        }
+        if explicit_ids {
+            // Exercise a daemon tick while the cold row is present and the engine is busy.
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+
+        let get = |hash: &str, format: &str| {
+            let request = json!({"method": "torrent-get", "arguments": {
+                "ids": hash, "fields": ["id", "labels"], "format": format
+            }});
+            watchdog(clock, rpc.handle(request))
+        };
+        let first_reply = get(FIRST_HASH, "objects")
+            .await
+            .expect("snapshot read during a save");
+        assert_eq!(
+            first_reply,
+            json!({"result": "success", "arguments": {
+                "torrents": [{"id": first, "labels": [label]}]
+            }})
+        );
+        let selector = super::ids::parse(&json!({"ids": FIRST_HASH})).unwrap();
+        assert_eq!(
+            watchdog(clock, ctx.torrent_service().resolve(selector))
+                .await
+                .expect("ID resolution during a save")
+                .unwrap(),
+            vec![TorrentId(first)]
+        );
+        assert_eq!(
+            get(SECOND_HASH, "table")
+                .await
+                .expect("table read during a save"),
+            json!({
+                "result": "success", "arguments": {"torrents": [["id", "labels"], [second, []]]}
+            })
+        );
+        tokio::select! {
+            biased;
+            reply = &mut batch => panic!("set replied while the save was held: {reply}"),
+            () = ready(()) => {}
+        }
+        release_second.send(Ok(())).unwrap();
+        assert_eq!(
+            watchdog(clock, batch)
+                .await
+                .expect("bulk set after releasing the save"),
+            json!({"result": "success", "arguments": {}, "tag": 465})
+        );
+        for (hash, id) in [(FIRST_HASH, first), (SECOND_HASH, second)] {
+            assert_eq!(
+                get(hash, "objects")
+                    .await
+                    .expect("snapshot read after bulk set"),
+                json!({
+                    "result": "success", "arguments": {"torrents": [{"id": id, "labels": [label]}]}
+                })
+            );
+        }
+        if let Some(id) = cold_id {
+            assert!(engine.snapshot().torrents[&id].row.labels.is_empty());
+        }
+        watchdog(clock, daemon.stop()).await.expect("stop daemon");
+    }
+
+    #[tokio::test]
+    async fn explicit_bulk_set_keeps_snapshot_get_and_resolution_responsive_with_a_cold_row() {
+        let wall_clock = Handle::current();
+        tokio::task::spawn_blocking(move || {
+            Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(async {
+                    // A blocking task prevents auto-advance while the engine is on its
+                    // separate runtime. Operation watchdogs use the outer, real clock.
+                    let (release, wait) = oneshot::channel();
+                    let hold_clock = tokio::task::spawn_blocking(move || wait.blocking_recv());
+                    assert_bulk_set_snapshot_visibility(true, &wall_clock).await;
+                    release.send(()).unwrap();
+                    hold_clock.await.unwrap().unwrap();
+                });
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn all_torrents_bulk_set_exposes_the_committed_prefix() {
+        assert_bulk_set_snapshot_visibility(false, &Handle::current()).await;
     }
 
     #[tokio::test]

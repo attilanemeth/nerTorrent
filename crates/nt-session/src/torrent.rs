@@ -31,7 +31,7 @@ use tracing::{debug, info, warn};
 use crate::admission::ConnPermit;
 use crate::choker;
 use crate::detail::{DetailInclude, TorrentDetailData};
-use crate::fdlimit::DiskErr;
+use crate::fdlimit::{DiskErr, StorageCheck};
 use crate::interest::{FlapGuard, Need};
 use crate::memory::{ByteCharge, Gauge};
 use crate::peer::{self, Conn, PeerCmd, PeerCounters, plan_transports};
@@ -291,10 +291,9 @@ pub(crate) enum PeerEvent {
     /// The peer's `lt_donthave` (BEP 54): it lost a piece it announced.
     DontHave(u32),
     /// An upload read found the piece's data gone from disk (file deleted or truncated).
-    StorageLost(u32),
-    /// An upload read failed because the save location is gone (volume unmounted or
-    /// unplugged); the error text.
-    StorageUnavailable(String),
+    StorageLost(u64, u32),
+    /// An upload read failed and the disk worker checked the save location.
+    PayloadReadError(u64, DiskErr),
     /// A piece of the `info` dictionary we requested (BEP 9).
     MetaData {
         piece: u32,
@@ -363,7 +362,7 @@ pub(crate) enum IoEvent {
     },
     CheckRead {
         read: CheckRead,
-        result: io::Result<Bytes>,
+        result: Result<Bytes, DiskErr>,
         permit: RangePermit,
     },
     CheckHashed {
@@ -409,7 +408,7 @@ pub(crate) enum IoEvent {
     /// The storage side of a file priority change is done (see `selection.rs`).
     SelectionApplied {
         job: SelectJob,
-        result: Result<(), crate::select::ApplyError>,
+        result: Result<(), DiskErr>,
     },
     /// The `info` dictionary saved by an earlier run of a magnet torrent, with its digests.
     SavedMetadata(Option<(Bytes, Id20, Id32)>),
@@ -420,6 +419,8 @@ pub(crate) enum IoEvent {
         private: bool,
         unknown: bool,
     },
+    /// The drained storage was rebound for a full recheck after a writeback failure.
+    RecheckStorage(Result<Arc<BoundFileStorage>, DiskErr>),
     /// A recheck's attempt to replace the resume record finished.
     RecordInvalidated,
     /// A deferred move's attempt to replace the resume record finished.
@@ -430,7 +431,10 @@ pub(crate) enum IoEvent {
     /// A checkpoint finished syncing the payload and writing the record, or failed.
     Checkpointed(Result<(), resume::CheckpointError>),
     /// One disk read of a `read_range` call finished (whatever its result).
-    RangeReadDone,
+    RangeReadDone {
+        generation: u64,
+        error: Option<DiskErr>,
+    },
     /// The flush started at completion finished for this storage binding.
     CompleteSynced {
         storage_generation: u64,
@@ -449,13 +453,13 @@ pub(crate) enum IoEvent {
     FilesPrepared {
         storage_generation: u64,
         selection_generation: u64,
-        result: io::Result<()>,
+        result: Result<(), DiskErr>,
     },
     /// The exact payload length check finished for this binding and selection.
     LengthsVerified {
         storage_generation: u64,
         selection_generation: u64,
-        result: io::Result<()>,
+        result: Result<(), DiskErr>,
     },
     /// The target of a storage move was opened and its layout prepared.
     MovePrepared(Box<relocate::Prepared>),
@@ -468,9 +472,6 @@ pub(crate) enum IoEvent {
         seq: u64,
         result: io::Result<()>,
     },
-    /// A read that does not go through a peer or a check (a `read_range` call) found the
-    /// save location gone.
-    StorageUnavailable(String),
 }
 
 #[derive(Debug)]
@@ -515,6 +516,8 @@ pub(crate) struct TorrentCtx {
     pub(crate) storage: Arc<dyn Storage>,
     /// File stats through the storage's own bound handles (resume checkpoint and load).
     pub(crate) stat: resume::StatFn,
+    pub(crate) storage_check: Option<Arc<StorageCheck>>,
+    pub(crate) storage_generation: u64,
     /// The bencoded `info` dictionary, served to peers (BEP 9). `None` until a magnet
     /// torrent has fetched it; peer tasks use that to tell "metadata unknown" apart.
     pub(crate) info: Option<Bytes>,
@@ -534,7 +537,53 @@ pub(crate) struct TorrentCtx {
     pub(crate) webseed_downloaded: AtomicU64,
 }
 
+/// Storage retained by disk callbacks. Capturing TorrentCtx would retain Shared
+/// and could drop its disk pool on one of the pool's own workers.
+pub(crate) struct DiskPayload {
+    storage: Arc<dyn Storage>,
+    check: Option<Arc<StorageCheck>>,
+}
+
+impl DiskPayload {
+    pub(crate) fn error(
+        &self,
+        operation: &'static str,
+        path: Option<&Path>,
+        error: &io::Error,
+        required: bool,
+    ) -> DiskErr {
+        DiskErr::payload(self.check.as_deref(), operation, path, error, required)
+    }
+
+    pub(crate) fn range_error(
+        &self,
+        operation: &'static str,
+        piece: PieceIndex,
+        offset: u32,
+        len: u32,
+        error: &io::Error,
+        required: bool,
+    ) -> DiskErr {
+        let layout = self.storage.layout();
+        let path = layout.slices(piece, offset, len).and_then(|slices| {
+            let mut files = slices.filter(|s| !s.pad);
+            let file = files.next()?.file;
+            files
+                .all(|s| s.file == file)
+                .then(|| layout.files()[file].path.as_path())
+        });
+        self.error(operation, path, error, required)
+    }
+}
+
 impl TorrentCtx {
+    pub(crate) fn disk_payload(&self) -> DiskPayload {
+        DiskPayload {
+            storage: Arc::clone(&self.storage),
+            check: self.storage_check.clone(),
+        }
+    }
+
     pub(crate) fn is_private(&self) -> bool {
         self.private.load(Ordering::Relaxed)
     }
@@ -1072,7 +1121,7 @@ struct Actor {
     upload_only_sent: bool,
     /// What the session registry holds for this torrent's "downloading" flag.
     counted_downloading: bool,
-    /// The recheck drained and its record is being replaced by an empty one.
+    /// The recheck drained and is reopening storage or invalidating the resume record.
     recheck_invalidating: bool,
     /// When a waiting recheck last warned that in-flight work has not drained.
     recheck_warned: Instant,
@@ -1289,6 +1338,8 @@ pub(super) fn make_ctx(
         short: meta.map_or_else(|| Arc::from([]), crate::v2::short_pieces),
         storage,
         stat,
+        storage_check: None,
+        storage_generation: 0,
         info: meta.map(Metainfo::raw_info_bytes),
         private: AtomicBool::new(meta.is_some_and(|m| m.private)),
         shared: Arc::clone(shared),
@@ -1530,7 +1581,18 @@ fn make_actor(
             }
         };
     let ih = swarm_hash.wire_id();
-    let ctx = make_ctx(&shared, ih, meta.as_deref(), storage, stat, tx, io_tx);
+    let mut ctx = make_ctx(&shared, ih, meta.as_deref(), storage, stat, tx, io_tx);
+    if let (Some(bound), Some(volume)) =
+        (&bound, start_binding.as_ref().and_then(SaveBinding::volume))
+    {
+        Arc::get_mut(&mut ctx).expect("new context").storage_check =
+            Some(Arc::new(StorageCheck::new(
+                bound.storage.save_directory(),
+                &save_dir,
+                allowed_save_root.as_deref(),
+                volume,
+            )));
+    }
     let picker = make_picker(&ctx);
     let private = ctx.is_private();
     let (ctl_tx, _) = watch::channel(Control {
@@ -1800,9 +1862,12 @@ impl Actor {
         self.meta.as_ref().map_or("", |m| m.name.as_str())
     }
 
-    fn install_storage_context(&mut self, ctx: Arc<TorrentCtx>) {
-        self.ctx = ctx;
+    fn install_storage_context(&mut self, mut ctx: Arc<TorrentCtx>) {
         self.storage_generation += 1;
+        Arc::get_mut(&mut ctx)
+            .expect("new context")
+            .storage_generation = self.storage_generation;
+        self.ctx = ctx;
         self.flush_pending = None;
         self.flush_retry = false;
     }
@@ -2239,8 +2304,14 @@ impl Actor {
                 bytes,
             } => self.on_meta_data(key, piece, total_size, bytes),
             PeerEvent::MetaReject { piece } => self.on_meta_reject(key, piece),
-            PeerEvent::StorageLost(i) => self.on_storage_lost(i),
-            PeerEvent::StorageUnavailable(error) => self.on_storage_unavailable(&error),
+            PeerEvent::StorageLost(generation, piece) => {
+                if generation == self.storage_generation {
+                    self.on_storage_lost(piece);
+                }
+            }
+            PeerEvent::PayloadReadError(generation, error) => {
+                self.on_payload_read_error(generation, &error)
+            }
             PeerEvent::UploadOnly(on) => self.peer_upload_only(key, on),
             PeerEvent::Pex(addrs, queued) => {
                 drop(queued);
@@ -2534,8 +2605,8 @@ impl Actor {
             } => self.on_blocks(key, blocks, permit, received),
             PeerEvent::Ext { .. }
             | PeerEvent::UploadOnly(_)
-            | PeerEvent::StorageLost(_)
-            | PeerEvent::StorageUnavailable(_)
+            | PeerEvent::StorageLost(..)
+            | PeerEvent::PayloadReadError(..)
             | PeerEvent::MetaData { .. }
             | PeerEvent::MetaReject { .. }
             | PeerEvent::Hashes(_)
@@ -2869,8 +2940,12 @@ impl Actor {
             }
         }
         for run in spill {
-            let io = self.ctx.io.clone();
             let refs = run.refs;
+            let piece = run.piece;
+            let offset = run.offset;
+            let len = run.next_offset - offset;
+            let payload = self.ctx.disk_payload();
+            let io = self.ctx.io.clone();
             let spill = self
                 .shared
                 .memory
@@ -2885,7 +2960,9 @@ impl Actor {
                     drop(spill);
                     let _ = io.send(IoEvent::BlocksWritten {
                         blocks: refs,
-                        result: r.map_err(DiskErr::from),
+                        result: r.map_err(|e| {
+                            payload.range_error("write spill", piece, offset, len, &e, false)
+                        }),
                     });
                 }),
             };
@@ -2917,7 +2994,6 @@ impl Actor {
                     Ok(()) => self.disk_errors = 0,
                     Err(e) => {
                         warn!(error = %e, "disk write failed");
-                        self.disk_error(e);
                     }
                 }
                 let Some(piece) = blocks.first().map(|b| b.piece.0) else {
@@ -2937,6 +3013,9 @@ impl Actor {
                     }
                     _ => return, // the attempt was dropped meanwhile
                 };
+                if let Err(error) = &result {
+                    self.disk_error(error);
+                }
                 match step {
                     SpillStep::Wait => {}
                     SpillStep::Read => self.queue_spill_read(piece),
@@ -3009,7 +3088,6 @@ impl Actor {
             IoEvent::StorageLossRecorded { seq, result } => {
                 self.on_storage_loss_recorded(seq, result);
             }
-            IoEvent::StorageUnavailable(error) => self.on_storage_unavailable(&error),
             IoEvent::SelectionApplied { job, result } => self.on_selection_applied(job, result),
             IoEvent::SavedPrivacy { private, unknown } => {
                 if self.fetch.is_some() {
@@ -3046,9 +3124,8 @@ impl Actor {
                     return;
                 }
                 if let Err(e) = &result
-                    && crate::fdlimit::storage_unavailable(e)
+                    && self.apply_storage_decision(e)
                 {
-                    self.fail_storage_unavailable(&e.to_string());
                     return;
                 }
                 if self.recheck_drain || self.state != TorrentState::Checking {
@@ -3062,9 +3139,15 @@ impl Actor {
                 self.log_preallocation_fallback();
                 match result {
                     Ok(()) => self.pump_check(),
+                    Err(e) if e.transient => {
+                        self.fd_backoff();
+                        self.file_preparation = FilePreparation::Needed;
+                    }
                     Err(e) if self.preallocation == Preallocation::Full => {
-                        self.file_error = true;
-                        self.fail(format!("cannot preallocate payload files: {e}"));
+                        self.fail_payload_file(format!("cannot preallocate payload files: {e}"));
+                    }
+                    Err(e) if e.checked_root() => {
+                        self.fail_payload_file(format!("cannot create the empty files: {e}"));
                     }
                     Err(e) => self.fail(format!("cannot create the empty files: {e}")),
                 }
@@ -3084,37 +3167,18 @@ impl Actor {
                 storage_generation,
                 error,
             } => {
-                if storage_generation != self.storage_generation {
-                    return;
-                }
-                let Some(completion) = self.flush_pending.take() else {
-                    return;
-                };
-                if self.storage_lost.is_some() {
-                    return;
-                }
-                match error {
-                    None if self.is_finished() && completion == self.completion_generation => {
-                        self.durable = true;
-                        self.publish();
-                    }
-                    None if self.is_finished() && !self.durable => self.submit_complete_flush(),
-                    None => {}
-                    Some(e) if e.transient => {
-                        self.fd_backoff();
-                        self.flush_retry = self.is_finished();
-                    }
-                    Some(e) if e.unavailable => self.fail_storage_unavailable(&e.msg),
-                    // Data that may not be on disk must not be reported as complete.
-                    Some(e) => self.fail(format!("syncing the completed download failed: {e}")),
-                }
+                self.on_complete_synced(storage_generation, error, false);
             }
+            IoEvent::RecheckStorage(result) => self.on_recheck_storage(result),
             IoEvent::RecordInvalidated => self.on_record_invalidated(),
             IoEvent::MoveResumeInvalidated { result, sequential } => {
                 self.on_move_resume_invalidated(result, sequential);
             }
-            IoEvent::RangeReadDone => {
+            IoEvent::RangeReadDone { generation, error } => {
                 self.range_reads = self.range_reads.saturating_sub(1);
+                if let Some(error) = error {
+                    self.on_payload_read_error(generation, &error);
+                }
                 self.advance_move();
             }
             IoEvent::Checkpointed(result) => self.on_checkpointed(result),
@@ -3313,10 +3377,22 @@ impl Actor {
     }
 
     fn retry_pending(&mut self, now: Instant) {
-        if !self.fd_starved(now) && std::mem::take(&mut self.flush_retry) {
+        if !self.recheck_drain && !self.fd_starved(now) && std::mem::take(&mut self.flush_retry) {
             self.submit_complete_flush();
         }
+        let descriptors_available = self.fd_backoff_until.is_some() && !self.fd_starved(now);
         self.retry_check_reads(now);
+        if descriptors_available {
+            self.pump_select();
+            if self.state == TorrentState::Checking && self.check_scanning() {
+                self.pump_check();
+            } else if self.state == TorrentState::Downloading
+                && self.picker.is_complete()
+                && !self.lengths_ok
+            {
+                self.verify_lengths();
+            }
+        }
         self.retry_disk_jobs();
         while let Some(job) = self.pending_checks.pop_front() {
             if let Err(job) = self.shared.disk.try_submit_file_check(job) {
@@ -3571,7 +3647,9 @@ impl Actor {
     }
 
     fn write_piece(&mut self, piece: u32, blocks: Vec<Bytes>, permit: Permit) {
+        let payload = self.ctx.disk_payload();
         let io = self.ctx.io.clone();
+        let len = self.ctx.piece_len(piece);
         let job = DiskJob::Write {
             storage: Arc::clone(&self.ctx.storage),
             piece: PieceIndex(piece),
@@ -3581,7 +3659,9 @@ impl Actor {
             on_done: Box::new(move |r| {
                 let _ = io.send(IoEvent::PieceWritten {
                     piece,
-                    result: r.map_err(DiskErr::from),
+                    result: r.map_err(|e| {
+                        payload.range_error("write piece", PieceIndex(piece), 0, len, &e, false)
+                    }),
                 });
             }),
         };
@@ -3606,17 +3686,21 @@ impl Actor {
     /// A disk write failed. Running out of descriptors is not the disk's fault: back off and
     /// let the work be redone, without counting toward `MAX_DISK_ERRORS`.
     fn disk_error(&mut self, e: &DiskErr) {
+        if self.apply_storage_decision(e) {
+            return;
+        }
         if e.transient {
             self.fd_backoff();
             return;
         }
-        if e.unavailable {
-            self.fail_storage_unavailable(&e.msg);
-            return;
-        }
         self.disk_errors += 1;
         if self.disk_errors >= MAX_DISK_ERRORS {
-            self.fail(format!("disk write failed: {e}"));
+            let reason = format!("disk write failed: {e}");
+            if e.checked_root() {
+                self.fail_payload_file(reason);
+            } else {
+                self.fail(reason);
+            }
         }
     }
 
@@ -3791,13 +3875,14 @@ impl Actor {
 
     /// Starts the `VerifyLengths` gate in front of Seeding (once at a time).
     fn verify_lengths(&mut self) {
-        if self.lengths_pending {
+        if self.lengths_pending || self.fd_starved(maintenance::now()) {
             return;
         }
         self.lengths_pending = true;
         let selection_generation = self.select.generation;
         let storage_generation = self.storage_generation;
         let io = self.ctx.io.clone();
+        let payload = self.ctx.disk_payload();
         #[cfg(test)]
         let ih = self.ctx.info_hash;
         self.submit_file_check(
@@ -3808,22 +3893,21 @@ impl Actor {
                 let _ = io.send(IoEvent::LengthsVerified {
                     storage_generation,
                     selection_generation,
-                    result: r,
+                    result: r.map_err(|e| payload.error("verify lengths", None, &e, true)),
                 });
             }),
         );
     }
 
-    fn on_lengths_verified(&mut self, selection_generation: u64, result: io::Result<()>) {
+    fn on_lengths_verified(&mut self, selection_generation: u64, result: Result<(), DiskErr>) {
         self.lengths_pending = false;
         if self.storage_lost.is_some() {
             return;
         }
         // A missing binding still matters if the wanted set changed while the job ran.
         if let Err(e) = &result
-            && crate::fdlimit::storage_unavailable(e)
+            && self.apply_storage_decision(e)
         {
-            self.fail_storage_unavailable(&e.to_string());
             return;
         }
         if self.recheck_drain {
@@ -3854,6 +3938,10 @@ impl Actor {
                     self.on_complete();
                 }
             }
+            Err(e) if e.transient => self.fd_backoff(),
+            Err(e) if e.checked_root() => {
+                self.fail_payload_file(format!("the downloaded files are not intact: {e}"));
+            }
             Err(e) => self.fail(format!("the downloaded files are not intact: {e}")),
         }
     }
@@ -3865,16 +3953,66 @@ impl Actor {
         self.flush_pending = Some(self.completion_generation);
         let storage_generation = self.storage_generation;
         let io = self.ctx.io.clone();
+        let payload = self.ctx.disk_payload();
         let job = DiskJob::Flush {
             storage: Arc::clone(&self.ctx.storage),
             on_done: Box::new(move |r| {
                 let _ = io.send(IoEvent::CompleteSynced {
                     storage_generation,
-                    error: r.err().map(DiskErr::from),
+                    error: r
+                        .err()
+                        .map(|e| payload.error("sync completion", None, &e, true)),
                 });
             }),
         };
         self.submit_disk(job);
+    }
+
+    fn on_complete_synced(
+        &mut self,
+        storage_generation: u64,
+        error: Option<DiskErr>,
+        stopping: bool,
+    ) {
+        if storage_generation != self.storage_generation {
+            return;
+        }
+        let Some(completion) = self.flush_pending.take() else {
+            return;
+        };
+        if self.storage_lost.is_some()
+            || error
+                .as_ref()
+                .is_some_and(|e| self.apply_storage_decision(e))
+            || self.recheck_drain
+        {
+            return;
+        }
+        match error {
+            None if self.is_finished() && completion == self.completion_generation => {
+                self.durable = true;
+                self.publish();
+            }
+            None if !stopping && self.is_finished() && !self.durable => {
+                self.submit_complete_flush()
+            }
+            None => {}
+            Some(e) if e.transient => {
+                self.fd_backoff();
+                self.flush_retry = self.is_finished();
+            }
+            Some(e) if e.checked_root() || self.writeback_failed() => {
+                self.fail_payload_file(format!("syncing the completed download failed: {e}"));
+            }
+            // Data that may not be on disk must not be reported as complete.
+            Some(e) => self.fail(format!("syncing the completed download failed: {e}")),
+        }
+    }
+
+    fn writeback_failed(&self) -> bool {
+        self.bound
+            .as_ref()
+            .is_some_and(|bound| bound.storage.has_writeback_error())
     }
 
     fn fail(&mut self, msg: String) {
@@ -3885,6 +4023,7 @@ impl Actor {
         self.revalidate_resume = false;
         self.pending_incoming.clear();
         self.cancel_metadata_handoff();
+        self.recheck_drain = false;
         self.set_state(TorrentState::Error);
         self.cancel_checks();
         self.error = Some(msg);
@@ -4103,18 +4242,21 @@ impl Actor {
         match self.file_preparation {
             FilePreparation::Ready => true,
             FilePreparation::Pending => false,
+            FilePreparation::Needed if self.fd_starved(maintenance::now()) => false,
             FilePreparation::Needed => {
                 self.file_preparation = FilePreparation::Pending;
                 let io = self.ctx.io.clone();
                 let selection_generation = self.select.generation;
                 let storage_generation = self.storage_generation;
+                let payload = self.ctx.disk_payload();
                 self.submit_file_check(
                     FileCheck::PrepareFiles,
                     Box::new(move |result| {
                         let _ = io.send(IoEvent::FilesPrepared {
                             storage_generation,
                             selection_generation,
-                            result,
+                            result: result
+                                .map_err(|e| payload.error("prepare files", None, &e, false)),
                         });
                     }),
                 );
@@ -4755,10 +4897,18 @@ impl Actor {
 
     fn checkpoint_storage_loss(&mut self, error: resume::CheckpointError) {
         if let resume::CheckpointError::Payload(e) = error
-            && e.unavailable
+            && !self.apply_storage_decision(&e)
         {
-            self.fail_storage_unavailable(&e.msg);
+            if e.transient {
+                self.fd_backoff();
+            } else if !e.parts_store && !self.recheck_drain {
+                self.fail_payload_file(format!("cannot checkpoint payload: {e}"));
+            }
         }
+    }
+
+    fn reopening_for_recheck(&self) -> bool {
+        self.recheck_invalidating && self.writeback_failed()
     }
 
     async fn stop_checkpoint(
@@ -4768,21 +4918,32 @@ impl Actor {
         io_rx: &mut mpsc::UnboundedReceiver<IoEvent>,
     ) {
         let had_checkpoint = self.ckpt.in_flight;
-        if had_checkpoint && self.storage_lost.is_none() {
-            // A checkpoint reply may have already detected the loss. Observe it before a
-            // later checkpoint could replace the record and before we stop reading replies.
+        if (had_checkpoint || self.flush_pending.is_some() || self.reopening_for_recheck())
+            && self.storage_lost.is_none()
+        {
+            // A worker may have detected a lost binding even if a later flush would succeed.
+            // Observe replies for this storage before deciding whether to write the record.
             let pending = async {
                 let mut retry = tokio::time::interval(Duration::from_millis(20));
-                loop {
+                while self.storage_lost.is_none()
+                    && (self.ckpt.in_flight
+                        || self.flush_pending.is_some()
+                        || self.reopening_for_recheck())
+                {
                     tokio::select! {
                         event = io_rx.recv() => match event {
-                            Some(IoEvent::Checkpointed(result)) => {
-                                self.on_checkpointed(result);
-                                break;
-                            }
+                            Some(IoEvent::Checkpointed(result)) => self.on_checkpointed(result),
                             Some(IoEvent::MoveResumeInvalidated { result, sequential }) => {
                                 self.on_move_resume_invalidated(result, sequential);
-                                break;
+                            }
+                            Some(IoEvent::CompleteSynced { storage_generation, error }) => {
+                                self.on_complete_synced(storage_generation, error, true);
+                            }
+                            Some(IoEvent::RecheckStorage(result)) => {
+                                self.recheck_invalidating = false;
+                                if let Err(error) = result {
+                                    self.apply_storage_decision(&error);
+                                }
                             }
                             None => break,
                             _ => {}
@@ -4795,7 +4956,8 @@ impl Actor {
                 .await
                 .is_err()
             {
-                warn!("the pending checkpoint did not finish in time at shutdown");
+                warn!("pending durability work did not finish in time at shutdown");
+                return;
             }
         }
         if self.storage_lost.is_some() {
@@ -4817,12 +4979,19 @@ impl Actor {
         };
         let (mut job, result) = record_job.unwrap_or_else(|| {
             let (tx, rx) = oneshot::channel();
+            let payload = self.ctx.disk_payload();
             (
                 DiskJob::Flush {
                     storage: Arc::clone(&self.ctx.storage),
                     on_done: Box::new(move |result| {
-                        let _ =
-                            tx.send(result.map_err(|e| resume::CheckpointError::Payload(e.into())));
+                        let _ = tx.send(result.map_err(|e| {
+                            resume::CheckpointError::Payload(payload.error(
+                                "sync at shutdown",
+                                None,
+                                &e,
+                                true,
+                            ))
+                        }));
                     }),
                 },
                 rx,
@@ -4853,6 +5022,7 @@ impl Actor {
         !self.ckpt.in_flight
             && !self.move_io_busy()
             && self.removal.is_none()
+            && !self.fd_starved(maintenance::now())
             && self.can_write_checkpoint()
     }
 
@@ -4922,7 +5092,7 @@ impl Actor {
             sequential: self.sequential,
         };
         let storage = Arc::clone(&self.ctx.storage);
-        let layout_owner = Arc::clone(&storage);
+        let payload = self.ctx.disk_payload();
         let warned = Arc::clone(&self.ckpt.unreadable_warned);
         let stat = Arc::clone(&self.ctx.stat);
         let selection = self.select.selection.clone();
@@ -4944,16 +5114,27 @@ impl Actor {
                             }),
                             None => stat,
                         };
-                        resume::prepare_checkpoint(&stat, layout_owner.layout(), snapshot, &warned)
-                            .and_then(|record| {
-                                write
-                                    .commit(|| record.write(&dir, &warned))
-                                    .map_err(resume::CheckpointError::Record)
-                            })
+                        resume::prepare_checkpoint(
+                            &stat,
+                            payload.storage.layout(),
+                            snapshot,
+                            &warned,
+                            payload.check.as_deref(),
+                        )
+                        .and_then(|record| {
+                            write
+                                .commit(|| record.write(&dir, &warned))
+                                .map_err(resume::CheckpointError::Record)
+                        })
                     }
                     Err(e) => {
                         warn!(error = %e, "syncing data failed; no resume record written");
-                        Err(resume::CheckpointError::Payload(e.into()))
+                        Err(resume::CheckpointError::Payload(payload.error(
+                            "checkpoint flush",
+                            None,
+                            &e,
+                            true,
+                        )))
                     }
                 };
                 if let Err(resume::CheckpointError::Record(e)) = &result
@@ -5393,6 +5574,7 @@ pub(crate) mod write_gate {
         Links,
         Invalidate,
         BoundRoot,
+        LegacyPayload,
         RecordBinding,
     }
 

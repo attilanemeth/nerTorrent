@@ -23,11 +23,24 @@ fuzz_target!(|input: &[u8]| {
     let mut config = WebConfig::default();
     let mut request = Request::builder().header("x-nt-request", "1");
     let mut body = Bytes::new();
-    match selector % 6 {
+    match selector % 7 {
         0 => {
             config.credentials = Some(Credentials::new("user", "pass"));
             request = request.method(Method::POST).uri("/api/v1/login");
             body = Bytes::copy_from_slice(data);
+        }
+        6 => {
+            let Ok(query) = std::str::from_utf8(data) else {
+                return;
+            };
+            let Ok(uri) = format!("/api/v1/torrents/preview?{query}").parse::<hyper::Uri>() else {
+                return;
+            };
+            request = request
+                .method(Method::POST)
+                .uri(uri)
+                .header(header::HOST, "localhost")
+                .header(header::CONTENT_TYPE, "application/x-bittorrent");
         }
         mode => {
             let Ok(value) = HeaderValue::from_bytes(data) else {

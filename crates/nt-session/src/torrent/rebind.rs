@@ -1,13 +1,9 @@
 //! A save location that disappears and comes back (an external drive that is unplugged and
 //! plugged in again, a network share that goes stale).
 //!
-//! Every operation through the descriptors the torrent holds fails for good once its
-//! volume is gone, and a remount at the same path is a different directory. The torrent
-//! therefore does not retry: the first operation that fails with a "storage unavailable"
-//! error ([`crate::fdlimit::storage_unavailable`]: a check or upload read, a disk write, a
-//! startup whose save volume cannot be bound) puts it in
-//! [`TorrentState::Error`] with a message that says so, and marks its last resume record
-//! for revalidation in the state directory.
+//! When a payload error prompts a failed check of the bound save root, the torrent
+//! stops in [`TorrentState::Error`] and marks its last resume record for revalidation.
+//! Startup enters the same recovery when it cannot bind the expected save location.
 //!
 //! # Recovery
 //!
@@ -48,8 +44,9 @@ use nt_storage::bound::{BoundFileStorage, OutputPathKey};
 use tracing::{debug, info, warn};
 
 use super::{Actor, IoEvent, maintenance};
+use crate::fdlimit::DiskErr;
 use crate::resume::{self, StatFn};
-use crate::session::{SaveBinding, wants_links};
+use crate::session::{SaveBinding, SaveBindingFailure, wants_links};
 use crate::stats::TorrentState;
 
 /// The first probe, counted from the loss.
@@ -128,7 +125,12 @@ impl Actor {
                 reason,
             } => {
                 self.save_volume = expected;
-                self.fail_storage_unavailable(&reason);
+                match reason {
+                    SaveBindingFailure::Bind(error) => self.fail_storage_unavailable(&error),
+                    SaveBindingFailure::LegacyStat(error) => {
+                        self.wait_for_save_location(&error, &resume::NO_LEGACY_PAYLOAD);
+                    }
+                }
                 if let Some(lost) = &mut self.storage_lost {
                     lost.create_missing = create_missing;
                     lost.record_binding = record_binding;
@@ -184,7 +186,6 @@ impl Actor {
             self.fail(reason);
             return;
         }
-        self.pump_select();
         if std::mem::take(&mut self.recheck_drain) {
             if matches!(start, BindingStart::Recovery) {
                 self.full_recheck = true;
@@ -193,6 +194,7 @@ impl Actor {
                 return;
             }
         }
+        self.pump_select();
         match start {
             BindingStart::File if self.queued && !self.user_paused => {
                 info!(name = %self.name(), info_hash = %self.ctx.info_hash, pieces = self.ctx.num_pieces, "torrent added; waiting for a queue slot");
@@ -227,20 +229,24 @@ impl Actor {
     /// or counting pieces as bad would only make things worse: stop with an error that
     /// says what is wrong, keep the old resume record and wait for the location (see the
     /// module documentation). Later reports of the same loss change nothing.
-    pub(super) fn fail_storage_unavailable(&mut self, error: &str) {
+    pub(super) fn fail_storage_unavailable(&mut self, error: &DiskErr) {
+        self.wait_for_save_location(error, error);
+    }
+
+    fn wait_for_save_location(&mut self, error: &DiskErr, reason: &impl std::fmt::Display) {
         if self.storage_lost.is_some() {
             return;
         }
         let path = self.save_dir.display().to_string();
         let msg =
-            format!("Save location unavailable: {path} ({error}). Waiting for it to come back.");
+            format!("Save location unavailable: {path} ({reason}). Waiting for it to come back.");
         let resume = match (self.rebind_known.take(), self.state) {
             (Some(known), _) => Resume::Revalidate(known),
             (None, TorrentState::Checking) => Resume::Check,
             (None, _) => Resume::Revalidate(self.picker.we_have().clone()),
         };
         let full_recheck = std::mem::take(&mut self.recheck_drain) || self.full_recheck;
-        info!(name = %self.name(), path = %path, error, "the save location is unavailable");
+        error.log_storage_loss(self.name(), &path);
         self.fail_queued_selection(&msg);
         self.durable = false;
         self.flush_retry = false;
@@ -384,10 +390,33 @@ impl Actor {
         }
     }
 
-    /// An upload or a range read reported a lost save location.
-    pub(super) fn on_storage_unavailable(&mut self, error: &str) {
-        if self.state != TorrentState::Error && self.meta.is_some() {
+    /// Applies a verdict produced by the worker, after the caller retires the job.
+    pub(super) fn apply_storage_decision(&mut self, error: &super::DiskErr) -> bool {
+        if self.storage_lost.is_some() {
+            return true;
+        }
+        if error.unavailable() {
             self.fail_storage_unavailable(error);
+            return true;
+        }
+        error.log_decision(self.name());
+        false
+    }
+
+    pub(super) fn fail_payload_file(&mut self, msg: String) {
+        self.file_error = true;
+        self.fail(msg);
+    }
+
+    pub(super) fn on_payload_read_error(&mut self, generation: u64, error: &super::DiskErr) {
+        if generation == self.storage_generation
+            && self.state != TorrentState::Error
+            && self.meta.is_some()
+            && !self.apply_storage_decision(error)
+            && !error.transient
+            && !self.recheck_drain
+        {
+            self.fail_payload_file(format!("cannot read verified payload: {error}"));
         }
     }
 
@@ -523,6 +552,7 @@ impl Actor {
             return;
         };
         let dir = self.save_dir.clone();
+        self.save_volume = Some(probed.volume.clone());
         self.swap_storage(&old, probed.storage, dir);
         self.stage_merge_replay();
         self.reset_check_state();
@@ -621,24 +651,22 @@ impl ProbeJob {
                 .state_dir
                 .as_deref()
                 .ok_or_else(|| io::Error::other("cannot determine the expected save volume"))?;
-            let record = nt_resume::load_record(&resume::dir(state), self.meta.info_hash)
-                .map_err(io::Error::other)?;
             let path = resume::absolute(&self.dir);
-            if !record.is_some_and(|record| {
-                record.data.save_path == path
-                    && match record
-                        .data
-                        .save_volume
-                        .as_ref()
-                        .filter(|pin| pin.is_durable())
-                    {
-                        Some(expected) => *expected == volume,
-                        None => resume::legacy_payload_matches(&record.data, &layout, &stat),
-                    }
-            }) {
-                return Err(io::Error::other(
-                    "the checkpoint has no matching payload evidence on this volume",
-                ));
+            let record = nt_resume::load_record(&resume::dir(state), self.meta.info_hash)
+                .map_err(io::Error::other)?
+                .filter(|record| record.data.save_path == path)
+                .ok_or_else(|| io::Error::other(resume::NO_LEGACY_PAYLOAD))?;
+            let matches = match record
+                .data
+                .save_volume
+                .as_ref()
+                .filter(|pin| pin.is_durable())
+            {
+                Some(expected) => *expected == volume,
+                None => resume::legacy_payload_matches(&record.data, &layout, &stat)?,
+            };
+            if !matches {
+                return Err(io::Error::other(resume::NO_LEGACY_PAYLOAD));
             }
         } else if self.lenient {
             // Every file must be readable (or absent); which ones exist does not matter.

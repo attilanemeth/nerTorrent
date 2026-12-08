@@ -112,9 +112,11 @@ export function setText(el, text) {
   if (el._t !== t) { el._t = t; el.textContent = t; }
 }
 
-export function toast(message, error = false) {
+export function toast(message, error = false, { persistent = false } = {}) {
   const root = document.getElementById('toasts');
   const el = h('div', { class: `toast${error ? ' error' : ''}` }, message);
   root.append(el);
-  setTimeout(() => el.remove(), error ? 6000 : 3500);
+  const dismiss = () => el.remove();
+  if (!persistent) setTimeout(dismiss, error ? 6000 : 3500);
+  return dismiss;
 }

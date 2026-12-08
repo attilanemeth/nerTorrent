@@ -15,6 +15,7 @@ use hyper::header::{
     ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, HeaderValue,
     REFERRER_POLICY, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
 };
+use hyper::http::Extensions;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use nt_engine::Engine;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,12 @@ mod request;
 mod sessions;
 
 pub use api::{ApiHost, SessionSettings};
-pub use listener::{HEADER_READ_TIMEOUT, MAX_CONNECTIONS, SHUTDOWN_GRACE, serve, serve_http};
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub use listener::test_util;
+pub use listener::{
+    HEADER_READ_TIMEOUT, MAX_CONNECTIONS, SHUTDOWN_GRACE, mark_authenticated, serve, serve_http,
+};
 pub use request::{collect_body, csrf_allowed};
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -184,12 +190,22 @@ impl Web {
         let is_api = !matches!(route, Route::Asset(_));
         let method = route.method();
         let headers = req.headers();
-        let mut reply = if self.config.credentials.is_none()
-            && !unique_header(headers, HOST)
-                .is_ok_and(|host| host_allowed(host, &self.config.host_whitelist))
-        {
+        let extensions = req.extensions();
+        let auth_disabled = self.config.credentials.is_none();
+        let allowed_host = !auth_disabled
+            || unique_header(headers, HOST)
+                .is_ok_and(|host| host_allowed(host, &self.config.host_whitelist));
+        if auth_disabled && allowed_host {
+            mark_authenticated(extensions);
+        }
+        let mut reply = if !allowed_host {
             error(StatusCode::MISDIRECTED_REQUEST, "Host not allowed.")
-        } else if matches!(route, Route::Api(_)) && !self.is_authenticated(peer, headers).await {
+        } else if matches!(route, Route::Api(_))
+            && self
+                .authenticate_request(peer, headers, extensions)
+                .await
+                .is_none()
+        {
             error(StatusCode::UNAUTHORIZED, "Authentication required.")
         } else if is_api && !csrf_allowed(req.method(), headers) {
             error(StatusCode::FORBIDDEN, "Invalid request origin or header.")
@@ -201,11 +217,20 @@ impl Web {
             );
             reply
         } else {
+            if matches!(route, Route::Asset(_) | Route::Login | Route::Logout) {
+                self.release_pre_login_quota(headers, extensions);
+            }
             match route {
-                Route::Info => self.info(peer, headers).await,
+                Route::Info => {
+                    let logged_in = self
+                        .authenticate_request(peer, headers, extensions)
+                        .await
+                        .is_some();
+                    self.info(logged_in)
+                }
                 Route::Login => self.login(peer, req).await,
                 Route::Logout => self.logout(headers),
-                Route::Events => self.events(peer, headers).await,
+                Route::Events => self.events(peer, headers, extensions).await,
                 Route::Api(route) => route.handle(self.api.as_ref(), req).await,
                 Route::Asset(asset) => asset.serve(headers),
             }
@@ -227,6 +252,36 @@ impl Web {
         self.authenticate(peer, headers).await.is_some()
     }
 
+    async fn authenticate_request<'a>(
+        &self,
+        peer: IpAddr,
+        headers: &'a HeaderMap,
+        extensions: &Extensions,
+    ) -> Option<Authentication<'a>> {
+        let auth = self.authenticate(peer, headers).await?;
+        mark_authenticated(extensions);
+        Some(auth)
+    }
+
+    fn release_pre_login_quota(&self, headers: &HeaderMap, extensions: &Extensions) {
+        if self.config.credentials.is_none() || !listener::has_pre_login_quota(extensions) {
+            return;
+        }
+        // Public requests release the slot only for a valid session cookie. Basic credentials
+        // are checked on protected routes, where failures count toward the login throttle;
+        // checking them here would let a client test passwords through the connection limit
+        // without the throttle seeing it.
+        if self.refresh_session_cookie(headers).is_some() {
+            mark_authenticated(extensions);
+        }
+    }
+
+    fn refresh_session_cookie<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        let id = session_cookie(headers)?;
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        sessions.refresh(id, Instant::now()).then_some(id)
+    }
+
     async fn authenticate<'a>(
         &self,
         peer: IpAddr,
@@ -235,11 +290,8 @@ impl Web {
         let Some(credentials) = &self.config.credentials else {
             return Some(Authentication::BasicOrDisabled);
         };
-        if let Some(id) = session_cookie(headers) {
-            let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-            if sessions.refresh(id, Instant::now()) {
-                return Some(Authentication::Cookie(id));
-            }
+        if let Some(id) = self.refresh_session_cookie(headers) {
+            return Some(Authentication::Cookie(id));
         }
         let Ok(Some(value)) = unique_header(headers, AUTHORIZATION) else {
             return None;
@@ -257,8 +309,7 @@ impl Web {
             .map(|()| Authentication::BasicOrDisabled)
     }
 
-    async fn info(&self, peer: IpAddr, headers: &HeaderMap) -> Reply {
-        let logged_in = self.is_authenticated(peer, headers).await;
+    fn info(&self, logged_in: bool) -> Reply {
         let update = if logged_in {
             self.release_updates
                 .as_ref()
@@ -326,9 +377,16 @@ impl Web {
             return error(status, message);
         }
 
-        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        match sessions.start(session_cookie(&parts.headers), Instant::now()) {
-            Ok(id) => self.cookie_reply(&id, false),
+        let session = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .start(session_cookie(&parts.headers), Instant::now());
+        match session {
+            Ok(id) => {
+                mark_authenticated(&parts.extensions);
+                self.cookie_reply(&id, false)
+            }
             Err(err) => {
                 tracing::error!(%err, "could not generate web session token");
                 error(

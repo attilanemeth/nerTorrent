@@ -177,7 +177,9 @@ The non-modal notice offers **Install and restart** and **Later**. Later dismiss
 for the running UI and a manual check can show it again. Linux installations without `APPIMAGE`
 show the package-manager instruction. The macOS app, Linux AppImage, and Windows NSIS and MSI
 installations can self-update.
-Rust keeps the selected release and verifies its minisign signature through the Tauri updater.
+The desktop app reads update manifests over HTTPS up to 256 KiB and downloads installers
+over HTTPS up to 256 MiB. Tauri selects the release and verifies that the installer has a
+valid minisign signature for the offered version before the app can cache or install it.
 The UI starts the download on request and displays received bytes. Active downloads or magnet
 metadata transfers require confirmation, including activity that starts during the update
 download. On macOS and Linux, Tauri requests a restart after installation and runs the same
@@ -190,10 +192,13 @@ nerTorrent and the process exits with an error.
 The bundled stable endpoint is GitHub Releases' `releases/latest/download/latest.json`. RC builds
 override `plugins.updater.endpoints` with
 `https://attilanemeth.github.io/nerTorrent/updates/beta.json` via `cargo tauri build --config`.
+Custom packages can use HTTPS endpoints with Tauri's `{{target}}`, `{{arch}}`,
+`{{current_version}}`, and `{{bundle_type}}` placeholders in the path or query. The app
+reads the merged configuration and expands the placeholders before requesting the manifest.
 Replace `REPLACE_WITH_UPDATER_PUBLIC_KEY` with the generated Tauri minisign public key to enable
 checks. Local updater bundles use `bundle.createUpdaterArtifacts` and
-`TAURI_SIGNING_PRIVATE_KEY`. The release pipeline sets `createUpdaterArtifacts` to false and
-signs its updater artifacts separately.
+`TAURI_SIGNING_PRIVATE_KEY`. The release pipeline sets `createUpdaterArtifacts` to false,
+signs its updater artifacts separately with `--app-version`, and verifies them before publication.
 
 ## Name
 

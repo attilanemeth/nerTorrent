@@ -7,9 +7,10 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use nt_bencode::{DecodeLimits, Dict, Value, encode_bytes, encode_int};
-use nt_core::{BLOCK_SIZE, Id20, Id32, InfoHash, PieceIndex};
+use nt_core::{BLOCK_SIZE, Id20, Id32, InfoHash, MAX_TRACKER_URL_BYTES, PieceIndex};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::decode;
 use crate::error::{MetainfoError, PathError, ReadMetainfoError};
@@ -175,6 +176,12 @@ pub struct Metainfo {
     /// BEP 27 private flag.
     pub private: bool,
     /// Announce tiers (`announce-list`, falling back to `announce`).
+    ///
+    /// Imports retain up to 1024 nonempty URLs in tier order and skip empty tiers.
+    /// The raw and decoded strings must fit within [`MAX_TRACKER_URL_BYTES`]. If
+    /// URL parsing succeeds, the serialized URL must also fit. `announce-list` is
+    /// decoded lossily. If no tier survives, `announce` is used if it meets the
+    /// same limits and is valid, nonempty UTF-8.
     pub trackers: Vec<Vec<String>>,
     /// BEP 19 web seed URLs (`url-list`).
     pub url_list: Vec<String>,
@@ -348,23 +355,37 @@ fn int_u64(v: Option<i64>, field: &'static str) -> Result<u64, MetainfoError> {
     u64::try_from(v).map_err(|_| MetainfoError::FileLength)
 }
 
-fn string_list(v: Option<&Value<'_>>, max: usize, skip_empty: bool) -> Vec<String> {
+fn string_list(
+    v: Option<&Value<'_>>,
+    max: usize,
+    decode: impl Fn(&[u8]) -> Option<String>,
+) -> Vec<String> {
     match v {
-        Some(Value::Bytes(b)) if max > 0 && (!skip_empty || !b.is_empty()) => {
-            vec![String::from_utf8_lossy(b).into_owned()]
-        }
+        Some(Value::Bytes(b)) if max > 0 => decode(b).into_iter().collect(),
         Some(Value::List(l)) => l
             .iter()
             .filter_map(Value::as_bytes)
-            .filter(|b| !skip_empty || !b.is_empty())
+            .filter_map(decode)
             .take(max)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect(),
         _ => Vec::new(),
     }
 }
 
+pub(super) fn tracker_url_fits(url: &str) -> bool {
+    // Keep the original text, but also check the serialization measured by the scheduler.
+    url.len() <= MAX_TRACKER_URL_BYTES
+        && !Url::parse(url).is_ok_and(|parsed| parsed.as_str().len() > MAX_TRACKER_URL_BYTES)
+}
+
 fn parse_trackers(root: &Dict<'_>) -> Vec<Vec<String>> {
+    let decode_url = |bytes: &[u8]| {
+        if !(1..=MAX_TRACKER_URL_BYTES).contains(&bytes.len()) {
+            return None;
+        }
+        let url = String::from_utf8_lossy(bytes);
+        tracker_url_fits(&url).then(|| url.into_owned())
+    };
     let mut left = MAX_TRACKERS;
     let mut tiers = Vec::new();
     if let Some(list) = root.get_list(b"announce-list") {
@@ -372,7 +393,7 @@ fn parse_trackers(root: &Dict<'_>) -> Vec<Vec<String>> {
             if left == 0 {
                 break;
             }
-            let t = string_list(Some(tier), left, true);
+            let t = string_list(Some(tier), left, decode_url);
             left -= t.len();
             if !t.is_empty() {
                 tiers.push(t);
@@ -380,8 +401,10 @@ fn parse_trackers(root: &Dict<'_>) -> Vec<Vec<String>> {
         }
     }
     if tiers.is_empty()
-        && let Some(a) = root.get_str(b"announce")
-        && !a.is_empty()
+        && let Some(bytes) = root.get_bytes(b"announce")
+        && (1..=MAX_TRACKER_URL_BYTES).contains(&bytes.len())
+        && let Ok(a) = std::str::from_utf8(bytes)
+        && tracker_url_fits(a)
     {
         tiers.push(vec![a.to_owned()]);
     }
@@ -427,7 +450,9 @@ impl Metainfo {
         let layers = root.get_dict(b"piece layers");
         let mut m = Self::from_info(info, layers, limits, None, Bytes::copy_from_slice)?;
         m.trackers = parse_trackers(root);
-        m.url_list = string_list(root.get(b"url-list"), MAX_WEB_SEEDS, false);
+        m.url_list = string_list(root.get(b"url-list"), MAX_WEB_SEEDS, |bytes| {
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        });
         m.http_seeds = root.get_list(b"httpseeds").map(|list| {
             list.iter()
                 .filter_map(Value::as_bytes)

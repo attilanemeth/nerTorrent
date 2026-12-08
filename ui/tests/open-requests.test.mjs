@@ -26,7 +26,7 @@ globalThis.__TAURI__ = {
     }
     if (cmd === 'get_detail') return { detail: { awaiting_file_selection: true, has_metadata: false } };
     if (cmd === 'confirm_file_selection' || cmd === 'cancel_file_selection') return;
-    if (cmd === 'preview_torrent') return { files: [{ index: '0', path: ['example'], size: 1024 }], total_size: 1024 };
+    if (cmd === 'preview_torrent') return { name: args.path.split('/').at(-1), single_file: true, files_total: 1, next_cursor: null, files: [{ index: '0', path: [], size: 1024 }], total_size: 1024 };
     if (cmd === 'download_disk_space') return null;
     assert.fail(`unexpected command ${cmd}`);
   } },

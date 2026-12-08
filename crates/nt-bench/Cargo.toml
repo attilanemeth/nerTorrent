@@ -25,8 +25,8 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 nt-session = { workspace = true, features = ["mse-bench"] }
 nt-api.workspace = true
-# Compare batched and sequential settings reads through the real engine mailbox.
-nt-engine.workspace = true
+# Exercise the real engine and hold a removal save when measuring concurrent reads.
+nt-engine = { workspace = true, features = ["test-util"] }
 nt-storage.workspace = true
 nt-resume.workspace = true
 nt-tracker.workspace = true
@@ -34,6 +34,9 @@ nt-webseed.workspace = true
 nt-dht.workspace = true
 bytes.workspace = true
 criterion.workspace = true
+# Measure app preview projection and serialized response bytes alongside metainfo parsing.
+nt-ops.workspace = true
+serde_json.workspace = true
 nt-core.workspace = true
 nt-net.workspace = true
 nt-picker.workspace = true
@@ -217,4 +220,9 @@ harness = false
 
 [[bench]]
 name = "v1_metainfo"
+harness = false
+
+
+[[bench]]
+name = "preview"
 harness = false

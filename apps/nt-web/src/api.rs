@@ -13,8 +13,10 @@ use hyper::{Method, Request, StatusCode};
 use nt_api::command::{Command, FilePriority, Preallocation};
 use nt_api::{FileIndex, TorrentId};
 use nt_engine::Engine;
-use ntops::{AddMagnetArgs, AddTorrentFileArgs, MoveStorageArgs, SnapshotArgs, TorrentArgs};
-use serde::{Deserialize, Serialize};
+use ntops::{
+    AddMagnetArgs, AddTorrentFileArgs, MoveStorageArgs, PreviewPageArgs, SnapshotArgs, TorrentArgs,
+};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::Semaphore;
 use url::form_urlencoded;
 
@@ -40,6 +42,10 @@ const SELECTION_SIZE_ERROR: &str = "File selection body exceeds 24 MiB.";
 pub struct SessionSettings {
     /// Default directory for new downloads.
     pub download_dir: Option<PathBuf>,
+    /// Host default for whether new torrents start paused. Read-only.
+    pub start_paused: Option<bool>,
+    /// Host allocation policy for new torrents. Read-only; absent uses the engine default.
+    pub preallocation: Option<Preallocation>,
     /// Global download limit in kB/s (1000 bytes per second).
     pub speed_limit_down: Option<u64>,
     /// Whether the global download limit applies.
@@ -129,6 +135,7 @@ pub(crate) enum Route {
     Command,
     Upload,
     Preview,
+    PreviewSelection,
     Download(TorrentId),
 }
 
@@ -140,6 +147,9 @@ impl Route {
         }
         if path == "/api/v1/torrents/preview" {
             return Some(Self::Preview);
+        }
+        if path == "/api/v1/torrents/preview/selection" {
+            return Some(Self::PreviewSelection);
         }
         if let Some(name) = path.strip_prefix(COMMAND_PREFIX)
             && !name.is_empty()
@@ -162,7 +172,7 @@ impl Route {
 
     pub(crate) fn method(&self) -> Method {
         match self {
-            Self::Command | Self::Upload | Self::Preview => Method::POST,
+            Self::Command | Self::Upload | Self::Preview | Self::PreviewSelection => Method::POST,
             Self::Download(_) => Method::GET,
         }
     }
@@ -174,6 +184,7 @@ impl Route {
     {
         let result = match (self, api) {
             (Self::Preview, _) => preview(request).await,
+            (Self::PreviewSelection, _) => preview_selection(request).await,
             (Self::Command, Some(api)) => api.command(request).await,
             (Self::Upload, Some(api)) => api.upload(request).await,
             (Self::Download(id), Some(api)) => api.download(id).await,
@@ -244,14 +255,98 @@ where
             "Expected application/x-bittorrent.".into(),
         ));
     }
-    let _permit = PREVIEW_UPLOADS.try_acquire().map_err(|_| {
+    let page = preview_query(parts.uri.query().unwrap_or_default())?;
+    let permit = admit_preview_upload()?;
+    let bytes = torrent_body(&parts.headers, body).await?;
+    let result = tokio::spawn(async move {
+        let _permit = permit;
+        ntops::preview_torrent_bytes(bytes, page).await
+    })
+    .await
+    .map_err(task_failed)?;
+    op_reply(result)
+}
+
+fn admit_preview_upload() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    PREVIEW_UPLOADS.try_acquire().map_err(|_| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "Torrent preview is busy. Try again.".into(),
         )
-    })?;
-    let bytes = torrent_body(&parts.headers, body).await?;
-    op_reply(ntops::preview_torrent_bytes(bytes).await)
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewSelectionJson {
+    metainfo: String,
+    rules: ntops::PreviewSelectionRules,
+    folder: Option<ntops::PreviewFolder>,
+}
+
+async fn preview_selection<B>(request: Request<B>) -> Result<Reply, ApiError>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, body) = request.into_parts();
+    if !content_type(&parts.headers).is_some_and(|ty| ty.eq_ignore_ascii_case("application/json")) {
+        return Err(ApiError(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json.".into(),
+        ));
+    }
+    let permit = admit_preview_upload()?;
+    let args: PreviewSelectionJson = read_json_object(
+        &parts.headers,
+        body,
+        MAX_TORRENT_BASE64_BYTES + MAX_SELECTION_BYTES,
+        "JSON torrent selection preview is too large.",
+        BODY_READ_TIMEOUT,
+    )
+    .await?;
+    let bytes = decode_metainfo(&args.metainfo)?;
+    let result = tokio::spawn(async move {
+        let _permit = permit;
+        ntops::torrent_selection_summary_bytes(bytes, args.rules, args.folder).await
+    })
+    .await
+    .map_err(task_failed)?;
+    op_reply(result)
+}
+
+fn preview_query(query: &str) -> Result<Option<PreviewPageArgs>, ApiError> {
+    if query.is_empty() {
+        return Ok(None);
+    }
+    let invalid = || {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "Expected paged=1 with optional cursor, info_hash and filter.".into(),
+        )
+    };
+    let mut args = PreviewPageArgs::default();
+    let mut paged = false;
+    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
+        let field = match key.as_ref() {
+            "paged" if value == "1" && !paged => {
+                paged = true;
+                continue;
+            }
+            "cursor" => &mut args.cursor,
+            "info_hash" => &mut args.info_hash,
+            "filter" => &mut args.filter,
+            _ => return Err(invalid()),
+        };
+        if field.is_some() {
+            return Err(invalid());
+        }
+        *field = Some(value.into_owned());
+    }
+    if !paged {
+        return Err(invalid());
+    }
+    Ok(Some(args))
 }
 
 impl Api {
@@ -286,7 +381,7 @@ impl Api {
             .unwrap_or_default();
         let engine = &self.engine;
         let (limit, size_error) = match name {
-            "confirm_file_selection" | "set_file_priorities" => {
+            "confirm_file_selection" | "magnet_selection_summary" | "set_file_priorities" => {
                 (MAX_SELECTION_BYTES, SELECTION_SIZE_ERROR)
             }
             _ => (MAX_JSON_BYTES, "JSON body exceeds 1 MiB."),
@@ -313,6 +408,9 @@ impl Api {
                 let mut args: AddMagnetArgs = args!();
                 let checked = self.checked_path(args.save_path).await?;
                 args.save_path = checked.path;
+                args.preallocation = args
+                    .preallocation
+                    .or_else(|| self.host.get_session_settings().preallocation);
                 if name == "add_magnet_for_selection" {
                     op_reply(
                         ntops::add_magnet_for_selection(engine, args, Some(checked.scope)).await,
@@ -326,6 +424,7 @@ impl Api {
                 }
             }
             "get_magnet_files" => run!(get_magnet_files),
+            "magnet_selection_summary" => run!(magnet_selection_summary),
             "confirm_file_selection" => run!(confirm_file_selection),
             "cancel_file_selection" => run!(cancel_file_selection),
             "pause" => run!(pause),
@@ -374,6 +473,8 @@ impl Api {
             "set_session_settings" => {
                 let mut settings: SessionSettings = args!();
                 settings.allowed_dirs = None;
+                settings.start_paused = None;
+                settings.preallocation = None;
                 settings.network_interface_supported = None;
                 settings.network_interface_editable = None;
                 if let Some(selection) = &settings.network_interface {
@@ -408,22 +509,12 @@ impl Api {
     {
         let (parts, body) = request.into_parts();
         let content_type = content_type(&parts.headers);
-        let (args, scope) =
+        let (bytes, checked, paused, preallocation, file_priorities, labels) =
             if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case(TORRENT_CONTENT_TYPE)) {
                 let args = UploadQuery::parse(parts.uri.query().unwrap_or_default())?;
-                let save_path = self.checked_path(args.save_path).await?;
+                let checked = self.checked_path(args.save_path).await?;
                 let bytes = torrent_body(&parts.headers, body).await?;
-                (
-                    AddTorrentFileArgs {
-                        bytes,
-                        save_path: save_path.path,
-                        paused: args.paused,
-                        preallocation: None,
-                        file_priorities: Vec::new(),
-                        labels: args.labels,
-                    },
-                    save_path.scope,
-                )
+                (bytes, checked, args.paused, None, Vec::new(), args.labels)
             } else if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case("application/json")) {
                 if parts.uri.query().is_some_and(|query| !query.is_empty()) {
                     return Err(ApiError(
@@ -439,17 +530,22 @@ impl Api {
                     BODY_READ_TIMEOUT,
                 )
                 .await?;
-                let save_path = self.checked_path(args.save_path).await?;
+                let checked = self.checked_path(args.save_path).await?;
+                let (bytes, file_priorities) = ntops::prepare_torrent_upload(
+                    decode_metainfo(&args.metainfo)?,
+                    args.preview_info_hash,
+                    args.file_priorities,
+                    args.skip_default,
+                    args.selection_rules,
+                )
+                .await?;
                 (
-                    AddTorrentFileArgs {
-                        bytes: decode_metainfo(&args.metainfo)?,
-                        save_path: save_path.path,
-                        paused: args.paused,
-                        preallocation: args.preallocation,
-                        file_priorities: args.file_priorities,
-                        labels: args.labels,
-                    },
-                    save_path.scope,
+                    bytes,
+                    checked,
+                    args.paused,
+                    args.preallocation,
+                    file_priorities,
+                    args.labels,
                 )
             } else {
                 return Err(ApiError(
@@ -457,7 +553,17 @@ impl Api {
                     "Expected application/x-bittorrent or application/json.".into(),
                 ));
             };
-        let added = ntops::add_torrent_file_with_scope(&self.engine, args, Some(scope)).await?;
+        let host = self.host.get_session_settings();
+        let args = AddTorrentFileArgs {
+            bytes,
+            save_path: checked.path,
+            paused: paused.or(host.start_paused).unwrap_or(false),
+            preallocation: preallocation.or(host.preallocation),
+            file_priorities,
+            labels,
+        };
+        let added =
+            ntops::add_torrent_file_with_scope(&self.engine, args, Some(checked.scope)).await?;
         Ok(json_reply(StatusCode::OK, added))
     }
 
@@ -503,13 +609,23 @@ impl Api {
 struct UploadJson {
     metainfo: String,
     save_path: PathBuf,
-    #[serde(default)]
-    paused: bool,
+    #[serde(default, deserialize_with = "deserialize_paused")]
+    paused: Option<bool>,
     preallocation: Option<Preallocation>,
     #[serde(default)]
     file_priorities: Vec<(FileIndex, FilePriority)>,
+    preview_info_hash: Option<String>,
+    skip_default: Option<ntops::SkipDefaultSelection>,
+    selection_rules: Option<ntops::PreviewSelectionRules>,
     #[serde(default)]
     labels: Vec<String>,
+}
+
+// Omission inherits the host default; a supplied value must still be a boolean.
+fn deserialize_paused<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(deserializer).map(Some)
 }
 
 fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
@@ -528,7 +644,7 @@ fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
 
 struct UploadQuery {
     save_path: PathBuf,
-    paused: bool,
+    paused: Option<bool>,
     labels: Vec<String>,
 }
 
@@ -568,7 +684,7 @@ impl UploadQuery {
         Ok(Self {
             save_path: save_path
                 .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "Missing save_path.".into()))?,
-            paused: paused.unwrap_or_default(),
+            paused,
             labels: labels.unwrap_or_default(),
         })
     }

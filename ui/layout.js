@@ -43,6 +43,40 @@ export function tidyMenu(items) {
   return out;
 }
 
+/** Dispatches a shortcut only when the toolbar registered an enabled action. */
+export function dispatchToolbarShortcut(event, buttons, isMac) {
+  if (!(isMac ? event.metaKey : event.ctrlKey)) return false;
+  let action;
+  switch (event.key.toLowerCase()) {
+    case 'n': action = 'create'; break;
+    case 'o': action = event.shiftKey ? 'add-magnet' : 'add-file'; break;
+    case 'u': action = 'add-magnet'; break;
+    case 'i': action = 'detail'; break;
+    case ',': action = 'settings'; break;
+    default: return false;
+  }
+  const button = buttons[action];
+  if (!button || button.disabled) return false;
+  event.preventDefault();
+  button.click();
+  return true;
+}
+
+/** The phone list controls stay enabled regardless of which rows are visible or selected. */
+export function listViewMenuItems({ columns, labels, sortKey, sortDir, label, sortBy, setLabelFilter }) {
+  const direction = sortDir > 0 ? 'ascending' : 'descending';
+  return [
+    { label: 'Sort by', on: true, sub: columns.map(({ key, label: name }) => ({
+      label: key === sortKey ? `${name} (${direction})` : name,
+      on: true, check: key === sortKey, run: () => sortBy(key),
+    })) },
+    { label: 'Filter by label', on: true, sub: ['', ...labels].map((value) => ({
+      label: value || 'All labels',
+      on: true, check: value === label, run: () => setLabelFilter(value),
+    })) },
+  ];
+}
+
 /** The text shown in the list's empty state; phones cannot drop files. */
 export function emptyText(phone, hasRows) {
   if (hasRows) return 'No matching torrents';

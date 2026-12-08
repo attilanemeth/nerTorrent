@@ -156,10 +156,13 @@ async fn torrent_settings_batches_selected_torrents_without_publishing() {
 
     let (reply, result) = oneshot::channel();
     actor
-        .handle(Msg::TorrentSettings(
-            Box::new([paused, active, active, TorrentId(u64::MAX)]),
-            reply,
-        ))
+        .handle_query(
+            Query::TorrentSettings(
+                Box::new([paused, active, active, TorrentId(u64::MAX)]),
+                reply,
+            )
+            .into(),
+        )
         .await;
     let result = result.await.unwrap();
     assert_eq!(
@@ -193,13 +196,15 @@ async fn session_rate_history_reads_skip_snapshot_publication() {
     let expected = actor.rate_history.snapshot();
     let before = snapshot(&actor);
 
-    let (tx, mut rx) = mpsc::channel::<QueuedMsg>(1);
+    let (tx, _) = mpsc::channel(1);
+    let (queries, mut rx) = mpsc::channel(1);
     let (_stop_on_drop, _) = oneshot::channel();
     let (_stopped, stopped) = tokio::sync::watch::channel(());
     let engine = crate::Engine {
         _stop_on_drop,
         stopped,
         tx,
+        queries,
         mailbox_payload: Arc::new(tokio::sync::Semaphore::new(crate::MAILBOX_PAYLOAD_BYTES)),
         shared: Arc::clone(&actor.shared),
         state_dir: actor.state_dir.clone(),
@@ -210,7 +215,7 @@ async fn session_rate_history_reads_skip_snapshot_publication() {
         let mut row_rebuilds = [false; 2];
         for rebuilt in &mut row_rebuilds {
             let queued = rx.recv().await.unwrap();
-            actor.handle(queued.msg).await;
+            actor.handle_query(queued).await;
             *rebuilt = actor.entries[i].cached_row.is_some();
         }
         actor.stop().await;
@@ -642,22 +647,19 @@ async fn real_tick_retries_a_failed_list_write_without_stats_updates() {
     fs::remove_file(&list).unwrap();
     fs::create_dir(&list).unwrap();
     actor.list_dirty = true;
-    assert!(actor.try_persist().await.is_err());
+    assert!(actor.try_persist(ListSaveMode::Ordered).await.is_err());
     let shared = Arc::clone(&actor.shared);
-    let (tx, rx) = mpsc::channel(1);
-    let task = tokio::spawn(actor.run(rx));
+    let (engine, task) = run_actor(actor);
     wait_for_tick(|| shared.snapshot().version > 0).await;
     let before_retry = shared.snapshot();
     assert_eq!(before_retry.session.memory.alert_queue_len, 2);
     assert!(list.is_dir());
     fs::remove_dir(&list).unwrap();
     wait_for_tick(|| list.is_file()).await;
-    let (reply, detail) = oneshot::channel();
-    tx.send(Msg::Detail(id, false, reply).into()).await.unwrap();
-    assert!(detail.await.unwrap().is_some());
+    assert!(engine.detail_summary(id).await.is_some());
     assert!(Arc::ptr_eq(&before_retry, &shared.snapshot()));
     assert_eq!(load_state(&state).unwrap().torrents[0].id, id);
-    drop(tx);
+    engine.shutdown().await;
     task.await.unwrap();
 }
 

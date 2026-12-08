@@ -33,6 +33,12 @@ pub struct PrepareFileError {
 }
 
 impl PrepareFileError {
+    /// The failing path relative to the save directory.
+    #[must_use]
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// The original error, including any OS error code.
     #[must_use]
     pub fn io_error(&self) -> &io::Error {
@@ -50,6 +56,12 @@ impl std::error::Error for PrepareFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
     }
+}
+
+#[derive(Debug)]
+struct WritebackFailure {
+    error: io::Error,
+    files: Mutex<BTreeSet<usize>>,
 }
 
 /// Plain-file backend with a bound root and lazily created payloads.
@@ -73,7 +85,9 @@ pub struct BoundFileStorage {
     pub(super) read_calls: AtomicU64,
     // Synced payloads whose names still need verification at an explicit flush.
     sync: Mutex<BTreeSet<usize>>,
-    writeback_error: OnceLock<io::Error>,
+    writeback_error: OnceLock<WritebackFailure>,
+    #[cfg(any(test, feature = "test-writeback"))]
+    fail_sync_data: Mutex<Option<io::Error>>,
     dirty_bytes: AtomicU64,
     write_calls: AtomicU64,
     write_call_bytes: AtomicU64,
@@ -92,13 +106,17 @@ impl BoundFileStorage {
     /// Share the pool across storages to apply a common handle and upload cache budget.
     #[must_use]
     pub fn new(prepared: PreparedLayout, pool: Arc<BoundFilePool>) -> Self {
+        Self::from_prepared(Arc::new(prepared), pool)
+    }
+
+    fn from_prepared(prepared: Arc<PreparedLayout>, pool: Arc<BoundFilePool>) -> Self {
         let id = pool.uploads.register();
         #[cfg(unix)]
         let sparse_fs = platform::sparse_files_supported(&prepared.root.handle);
         #[cfg(windows)]
         let sparse_fs = prepared.root.sparse_fs;
         Self {
-            prepared: Arc::new(prepared),
+            prepared,
             pool,
             id,
             read_generation: AtomicU64::new(0),
@@ -110,6 +128,8 @@ impl BoundFileStorage {
             read_calls: AtomicU64::new(0),
             sync: Mutex::default(),
             writeback_error: OnceLock::new(),
+            #[cfg(any(test, feature = "test-writeback"))]
+            fail_sync_data: Mutex::new(None),
             dirty_bytes: AtomicU64::new(0),
             write_calls: AtomicU64::new(0),
             write_call_bytes: AtomicU64::new(0),
@@ -121,6 +141,59 @@ impl BoundFileStorage {
             #[cfg(any(test, feature = "test-preallocation"))]
             allocate_full,
         }
+    }
+
+    /// Whether a data sync has failed on this binding.
+    #[must_use]
+    pub fn has_writeback_error(&self) -> bool {
+        self.writeback_error.get().is_some()
+    }
+
+    /// Starts fresh I/O state for a full recheck, preserving the verified root, path
+    /// reservations and file ownership. Call on a blocking worker once old I/O is drained
+    /// and the caller has verified that the save path still names this mount.
+    ///
+    /// # Errors
+    /// A retry on a dirty handle fails, or a previously failed payload cannot be
+    /// reopened or synced.
+    pub fn reopen_for_recheck(&self) -> io::Result<Self> {
+        self.sync_dirty(
+            &mut self.sync.lock().unwrap_or_else(PoisonError::into_inner),
+            File::sync_data,
+        )?;
+        if let Some(failure) = self.writeback_error.get() {
+            let files = failure.files.lock().unwrap_or_else(PoisonError::into_inner);
+            for &index in files.iter() {
+                // A failed sync can have used a temporary descriptor. Open the reserved
+                // file to require a successful data sync before clearing the writeback error.
+                match self.prepared.open_file(index, Access::Write) {
+                    Ok((file, _)) => file.sync_data()?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let storage = Self::from_prepared(Arc::clone(&self.prepared), Arc::clone(&self.pool))
+            .with_sync_threshold(self.sync_threshold)
+            .with_sparse_support(self.sparse_fs)
+            .with_preallocation(self.preallocation);
+        #[cfg(any(test, feature = "test-preallocation"))]
+        let storage = {
+            let mut storage = storage;
+            storage.allocate_full = self.allocate_full;
+            storage
+        };
+        Ok(storage)
+    }
+
+    /// Injects an error at the next data sync in tests of the real writeback path.
+    #[cfg(any(test, feature = "test-writeback"))]
+    #[doc(hidden)]
+    pub fn fail_next_sync_data(&self, error: io::Error) {
+        *self
+            .fail_sync_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(error);
     }
 
     /// The save root this storage's payloads are bound to.
@@ -463,12 +536,35 @@ impl BoundFileStorage {
         }
     }
 
-    fn sync_file(&self, file: &File, sync: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
-        sync(file).inspect_err(|error| {
-            // Some systems report a writeback error only once per descriptor.
-            // A successful retry cannot establish that the failed data was written.
-            self.writeback_error.get_or_init(|| copy_error(error));
-        })
+    fn sync_file(
+        &self,
+        index: usize,
+        file: &File,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-writeback"))]
+        let injected = self
+            .fail_sync_data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        #[cfg(not(any(test, feature = "test-writeback")))]
+        let injected: Option<io::Error> = None;
+        injected
+            .map_or_else(|| sync(file), Err)
+            .inspect_err(|error| {
+                // Some systems report a writeback error only once per descriptor.
+                // A successful retry cannot establish that the failed data was written.
+                let failure = self.writeback_error.get_or_init(|| WritebackFailure {
+                    error: copy_error(error),
+                    files: Mutex::default(),
+                });
+                failure
+                    .files
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(index);
+            })
     }
 
     fn finish_write(&self, index: usize, handle: &BorrowedHandle<'_>) -> io::Result<()> {
@@ -482,7 +578,7 @@ impl BoundFileStorage {
     }
 
     fn sync_temporary(&self, index: usize, file: &File) -> io::Result<()> {
-        self.sync_file(file, File::sync_data)?;
+        self.sync_file(index, file, File::sync_data)?;
         self.sync
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -492,17 +588,26 @@ impl BoundFileStorage {
 
     // Sync passes are serialized. A concurrent write which finishes during a
     // pass marks its descriptor dirty again for the next pass.
-    fn sync_dirty(&self, synced: &mut BTreeSet<usize>, sync: impl Fn(&File) -> io::Result<()>) {
+    fn sync_dirty(
+        &self,
+        synced: &mut BTreeSet<usize>,
+        sync: impl Fn(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.dirty_bytes.store(0, Ordering::Relaxed);
-        let dirty = self.pool.dirty(self.id);
-        for (index, handle) in dirty {
+        let mut first_error = None;
+        for (index, handle) in self.pool.dirty(self.id) {
             handle.dirty.store(false, Ordering::Release);
-            if self.sync_file(&handle.file, &sync).is_ok() {
-                synced.insert(index);
-            } else {
-                handle.dirty.store(true, Ordering::Release);
+            match self.sync_file(index, &handle.file, &sync) {
+                Ok(()) => {
+                    synced.insert(index);
+                }
+                Err(error) => {
+                    handle.dirty.store(true, Ordering::Release);
+                    first_error.get_or_insert(error);
+                }
             }
         }
+        first_error.map_or(Ok(()), Err)
     }
 
     fn note_written(&self, bytes: u32) {
@@ -517,7 +622,8 @@ impl BoundFileStorage {
         if total >= threshold
             && let Ok(mut synced) = self.sync.try_lock()
         {
-            self.sync_dirty(&mut synced, File::sync_data);
+            // Explicit flushes report the sticky writeback error.
+            let _ = self.sync_dirty(&mut synced, File::sync_data);
         }
     }
 
@@ -571,8 +677,7 @@ impl BoundFileStorage {
                 &handle.file,
                 &mut buffer.as_mut()[start..end],
                 slice.file_offset,
-            )
-            .map_err(|e| self.save_directory().explain_io_error(e))?;
+            )?;
             #[cfg(test)]
             self.read_bytes
                 .fetch_add(u64::from(slice.len), Ordering::Relaxed);
@@ -683,9 +788,7 @@ impl BoundFileStorage {
             }
             // Failed writes can still have changed the file.
             let durability = self.finish_write(slice.file, &handle);
-            result
-                .and(durability)
-                .map_err(|e| self.save_directory().explain_io_error(e))?;
+            result.and(durability)?;
         }
         self.note_written(total);
         Ok(())
@@ -805,12 +908,12 @@ impl Storage for BoundFileStorage {
 
     fn flush(&self) -> io::Result<()> {
         let mut synced = self.sync.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sync_dirty(&mut synced, File::sync_data);
+        self.sync_dirty(&mut synced, File::sync_data)?;
 
         // A fresh open checks the reserved path and length, while sync_data
         // above always uses the descriptor which accepted the write.
-        if let Some(error) = self.writeback_error.get() {
-            return Err(copy_error(error));
+        if let Some(failure) = self.writeback_error.get() {
+            return Err(copy_error(&failure.error));
         }
         // Without preallocation, checkpoints can sync a partial payload
         // before later writes reach its declared end.

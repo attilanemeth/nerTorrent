@@ -98,35 +98,43 @@ pub(super) fn idle_mode(goals: SeedingGoalsView) -> u8 {
     )
 }
 
-type Field = fn(&TorrentRow, &Values) -> Value;
+type RenderDetail = fn(&TorrentRow, &Values) -> Value;
+
+enum Field {
+    Snapshot(fn(&TorrentRow) -> Value),
+    Detail(RenderDetail),
+}
+
+impl Field {
+    fn render(&self, row: &TorrentRow, values: &Values) -> Value {
+        match self {
+            Self::Snapshot(render) => render(row),
+            Self::Detail(render) => render(row, values),
+        }
+    }
+}
 
 fn lookup(name: &str) -> Option<Field> {
-    Some(match name {
-        "id" => |row, _| json!(row.id.0),
-        "hashString" => |row, _| json!(row.info_hash.to_ascii_lowercase()),
-        "name" => |row, _| json!(row.name),
-        "downloadDir" => |row, _| json!(row.save_path.to_string_lossy()),
-        "totalSize" => |row, _| json!(row.total_bytes),
-        "sizeWhenDone" => |row, _| json!(size_when_done(row)),
-        "leftUntilDone" => |row, _| json!(left_until_done(row)),
-        "desiredAvailable" => |row, v| json!(v.desired_available.min(left_until_done(row))),
-        "haveValid" => |row, _| json!(row.verified_bytes),
-        "percentComplete" => |row, _| json!(fraction(row.verified_bytes, row.total_bytes)),
-        "percentDone" => |row, _| json!(fraction(row.verified_bytes, size_when_done(row))),
-        "status" => |row, _| json!(status(row)),
-        "isFinished" => |row, _| json!(row.seeding_goal_reached && left_until_done(row) == 0),
-        "eta" => |row, _| row.eta_secs.map_or_else(|| json!(-1), |eta| json!(eta)),
-        "rateDownload" => |row, _| json!(row.download_rate),
-        "rateUpload" => |row, _| json!(row.upload_rate),
-        "downloadLimit" => |_, v| json!(v.download_limit.bytes_per_second / 1000),
-        "downloadLimited" => |_, v| json!(v.download_limit.enabled),
-        "uploadLimit" => |_, v| json!(v.upload_limit.bytes_per_second / 1000),
-        "uploadLimited" => |_, v| json!(v.upload_limit.enabled),
-        "honorsSessionLimits" => |_, _| json!(true),
-        "peer-limit" | "maxConnectedPeers" => |_, v| json!(v.peer_limit),
-        "uploadedEver" => |row, _| json!(row.total_uploaded),
-        "downloadedEver" => |row, _| json!(row.total_downloaded),
-        "uploadRatio" => |row, _| {
+    let render: fn(&TorrentRow) -> Value = match name {
+        "id" => |row| json!(row.id.0),
+        "hashString" => |row| json!(row.info_hash.to_ascii_lowercase()),
+        "name" => |row| json!(row.name),
+        "downloadDir" => |row| json!(row.save_path.to_string_lossy()),
+        "totalSize" => |row| json!(row.total_bytes),
+        "sizeWhenDone" => |row| json!(size_when_done(row)),
+        "leftUntilDone" => |row| json!(left_until_done(row)),
+        "haveValid" => |row| json!(row.verified_bytes),
+        "percentComplete" => |row| json!(fraction(row.verified_bytes, row.total_bytes)),
+        "percentDone" => |row| json!(fraction(row.verified_bytes, size_when_done(row))),
+        "status" => |row| json!(status(row)),
+        "isFinished" => |row| json!(row.seeding_goal_reached && left_until_done(row) == 0),
+        "eta" => |row| row.eta_secs.map_or_else(|| json!(-1), |eta| json!(eta)),
+        "rateDownload" => |row| json!(row.download_rate),
+        "rateUpload" => |row| json!(row.upload_rate),
+        "honorsSessionLimits" => |_| json!(true),
+        "uploadedEver" => |row| json!(row.total_uploaded),
+        "downloadedEver" => |row| json!(row.total_downloaded),
+        "uploadRatio" => |row| {
             // Transmission 4.0.6 uses the completed size even for pre-existing data.
             json!(match (size_when_done(row), row.total_uploaded) {
                 (0, 0) => -1.0, // TR_RATIO_NA
@@ -134,6 +142,35 @@ fn lookup(name: &str) -> Option<Field> {
                 (size, uploaded) => uploaded as f64 / size as f64,
             })
         },
+        "addedDate" => |row| json!(row.added_at.unwrap_or_default()),
+        "doneDate" => |row| json!(row.completed_at.unwrap_or_default()),
+        "error" => |row| json!(if row.error.is_some() { 3 } else { 0 }),
+        "errorString" => |row| json!(row.error.as_deref().unwrap_or_default()),
+        "labels" => |row| json!(row.labels),
+        "queuePosition" => |row| json!(row.queue_position.map_or(-1, i64::from)),
+        "peersConnected" => |row| json!(row.peers),
+        "peersSendingToUs" => |row| json!(row.peers_sending),
+        "peersGettingFromUs" => |row| json!(row.peers_receiving),
+        "metadataPercentComplete" => |row| {
+            json!(if row.state == TorrentState::FetchingMetadata {
+                0.0
+            } else {
+                1.0
+            })
+        },
+        _ => return lookup_detail(name).map(Field::Detail),
+    };
+    Some(Field::Snapshot(render))
+}
+
+fn lookup_detail(name: &str) -> Option<RenderDetail> {
+    Some(match name {
+        "desiredAvailable" => |row, v| json!(v.desired_available.min(left_until_done(row))),
+        "downloadLimit" => |_, v| json!(v.download_limit.bytes_per_second / 1000),
+        "downloadLimited" => |_, v| json!(v.download_limit.enabled),
+        "uploadLimit" => |_, v| json!(v.upload_limit.bytes_per_second / 1000),
+        "uploadLimited" => |_, v| json!(v.upload_limit.enabled),
+        "peer-limit" | "maxConnectedPeers" => |_, v| json!(v.peer_limit),
         "secondsSeeding" => |row, v| {
             json!(
                 v.transfer_seconds
@@ -146,10 +183,6 @@ fn lookup(name: &str) -> Option<Field> {
                 |(download, _)| download,
             ))
         },
-        "addedDate" => |row, _| json!(row.added_at.unwrap_or_default()),
-        "doneDate" => |row, _| json!(row.completed_at.unwrap_or_default()),
-        "error" => |row, _| json!(if row.error.is_some() { 3 } else { 0 }),
-        "errorString" => |row, _| json!(row.error.as_deref().unwrap_or_default()),
         "seedRatioLimit" => |_, v| json!(v.goals.ratio_milli.unwrap_or_default() as f64 / 1000.0),
         "seedRatioMode" => |_, v| json!(ratio_mode(v.goals)),
         "seedIdleLimit" => |_, v| json!(v.goals.seed_time_secs.unwrap_or_default() / 60),
@@ -198,29 +231,17 @@ fn lookup(name: &str) -> Option<Field> {
         },
         "trackerList" => |_, v| json!(v.tracker_list),
         "trackers" => |_, v| json!(v.trackers),
-        "labels" => |row, _| json!(row.labels),
-        "queuePosition" => |row, _| json!(row.queue_position.map_or(-1, i64::from)),
-        "peersConnected" => |row, _| json!(row.peers),
-        "peersSendingToUs" => |row, _| json!(row.peers_sending),
-        "peersGettingFromUs" => |row, _| json!(row.peers_receiving),
-        "metadataPercentComplete" => |row, _| {
-            json!(if row.state == TorrentState::FetchingMetadata {
-                0.0
-            } else {
-                1.0
-            })
-        },
         _ => return None,
     })
 }
 
-pub(super) struct Projection<'a> {
-    fields: Vec<(&'a str, Field)>,
+pub(super) struct Projection {
+    fields: Vec<(String, Field)>,
     table: bool,
 }
 
-impl<'a> Projection<'a> {
-    pub fn parse(args: &'a Map<String, Value>) -> Result<Self, String> {
+impl Projection {
+    pub fn parse(args: &Map<String, Value>) -> Result<Self, String> {
         let requested = args
             .get("fields")
             .and_then(Value::as_array)
@@ -229,10 +250,10 @@ impl<'a> Projection<'a> {
         for name in requested {
             let name = name.as_str().ok_or_else(|| invalid("fields"))?;
             // Repeated names would multiply the reply (rows x requested names) for no benefit.
-            if !fields.iter().any(|(seen, _)| *seen == name)
+            if !fields.iter().any(|(seen, _)| seen == name)
                 && let Some(field) = lookup(name)
             {
-                fields.push((name, field));
+                fields.push((name.to_owned(), field));
             }
         }
 
@@ -245,7 +266,15 @@ impl<'a> Projection<'a> {
     }
 
     pub fn includes(&self, names: &[&str]) -> bool {
-        self.fields.iter().any(|(name, _)| names.contains(name))
+        self.fields
+            .iter()
+            .any(|(name, _)| names.contains(&name.as_str()))
+    }
+
+    pub fn is_snapshot_only(&self) -> bool {
+        self.fields
+            .iter()
+            .all(|(_, field)| matches!(field, Field::Snapshot(_)))
     }
 
     pub fn render<'row>(&self, rows: impl Iterator<Item = (&'row TorrentRow, Values)>) -> Value {
@@ -257,13 +286,13 @@ impl<'a> Projection<'a> {
             if self.table {
                 self.fields
                     .iter()
-                    .map(|(_, field)| field(row, &values))
+                    .map(|(_, field)| field.render(row, &values))
                     .collect()
             } else {
                 Value::Object(
                     self.fields
                         .iter()
-                        .map(|(name, field)| ((*name).to_owned(), field(row, &values)))
+                        .map(|(name, field)| (name.clone(), field.render(row, &values)))
                         .collect(),
                 )
             }
@@ -300,9 +329,9 @@ mod tests {
             let finished = lookup("isFinished").expect("field");
             let metadata = lookup("metadataPercentComplete").expect("field");
             assert_eq!(status(&row), incomplete, "{state:?}");
-            assert_eq!(finished(&row, &values), false);
+            assert_eq!(finished.render(&row, &values), false);
             assert_eq!(
-                metadata(&row, &values),
+                metadata.render(&row, &values),
                 if state == TorrentState::FetchingMetadata {
                     0.0
                 } else {
@@ -312,7 +341,7 @@ mod tests {
             row.progress = Progress::COMPLETE;
             row.wanted_verified_bytes = 16;
             assert_eq!(status(&row), complete, "{state:?}");
-            assert_eq!(finished(&row, &values), false);
+            assert_eq!(finished.render(&row, &values), false);
         }
     }
 
@@ -429,7 +458,7 @@ mod tests {
         .expect("object")
         {
             assert_eq!(
-                lookup(name).expect("supported field")(&row, &values),
+                lookup(name).expect("supported field").render(&row, &values),
                 *expected,
                 "{name}"
             );
@@ -451,7 +480,9 @@ mod tests {
         .expect("object")
         {
             assert_eq!(
-                lookup(name).expect("supported field")(&empty, &values),
+                lookup(name)
+                    .expect("supported field")
+                    .render(&empty, &values),
                 *expected,
                 "{name}"
             );

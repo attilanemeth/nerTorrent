@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Runs the timing-sensitive tests that are left out of the required gate.
 #
-# These tests measure rates or durations against the wall clock on loopback. They are correct,
-# but a busy machine (a full `cargo test --workspace`, a shared CI runner) can make them miss
-# their tolerance now and then, so they carry `#[ignore = "timing: ..."]` and only run here:
+# These loopback tests measure wall-clock performance or depend on timely socket delivery.
+# A busy machine (a full `cargo test --workspace`, a shared CI runner) can make them miss
+# their deadlines, so they carry `#[ignore = "timing: ..."]` and only run here:
 # by hand, or in the opt-in `timing` job of the CI workflow, where a failure is a warning.
-# The logic behind them is covered by deterministic tests with a paused clock in the gate.
+# The logic behind them is covered by deterministic tests in the gate.
 #
 # A failure here is worth a look: run the failing test alone on an idle machine before
 # treating it as noise. A real regression fails every time.
@@ -25,6 +25,8 @@ esac
 # package:test-target pairs whose `timing:` tests are ignored in the gate.
 targets=(
     "nt-session:rate_limits"
+    "nt-session:utp"
+    "nt-session:dht"
 )
 
 status=0
@@ -32,7 +34,7 @@ for t in "${targets[@]}"; do
     pkg="${t%%:*}"
     target="${t#*:}"
     printf '==> %s --test %s (ignored timing tests)\n' "$pkg" "$target"
-    # One test at a time: each test owns a 4-worker runtime and measures wall-clock rates.
+    # One test at a time to reduce contention between runtimes.
     if ! cargo test -p "$pkg" --test "$target" "$@" -- --ignored --test-threads=1; then
         status=1
     fi

@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -59,7 +60,8 @@ fn assert_allocation(read: CheckRead, real: u64, pad: u64, budget: usize, expect
             storage,
             RangePermit::new(permit, None, Arc::default()),
             None,
-            tx
+            tx,
+            None,
         ))
         .is_ok()
     );
@@ -1220,6 +1222,13 @@ async fn a_check_read_on_a_gone_volume_fails_the_torrent_instead_of_finishing_pa
     std::fs::write(dir.path().join("payload"), &data).unwrap();
     let (mut actor, _, mut io, _) =
         actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, &data));
+    actor
+        .ctx
+        .storage_check
+        .as_ref()
+        .unwrap()
+        .fault
+        .store(6, Ordering::Relaxed);
     observe_storage(&mut actor, vec![(0, gone_error())]);
     actor.start_check();
     while actor.state == TorrentState::Checking {
@@ -1248,7 +1257,18 @@ async fn a_write_on_a_gone_volume_fails_at_once_but_other_faults_are_counted() {
     ));
     assert_eq!(actor.state, TorrentState::Downloading);
     assert!(actor.error.is_none());
-    actor.disk_error(&crate::fdlimit::DiskErr::from(gone_error()));
+    actor
+        .ctx
+        .storage_check
+        .as_ref()
+        .unwrap()
+        .fault
+        .store(6, Ordering::Relaxed);
+    let error = actor
+        .ctx
+        .disk_payload()
+        .error("write spill", None, &gone_error(), false);
+    actor.disk_error(&error);
     assert_eq!(actor.state, TorrentState::Error);
     let error = actor.error.clone().unwrap();
     assert!(error.starts_with("Save location unavailable: "), "{error}");

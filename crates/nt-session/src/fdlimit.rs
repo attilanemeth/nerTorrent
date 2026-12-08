@@ -2,6 +2,10 @@
 //! sockets and the file-handle pool, and the classification of "out of descriptors" errors.
 
 use std::io;
+use std::path::{Path, PathBuf};
+
+use nt_resume::SaveVolume;
+use nt_storage::bound::{PrepareFileError, SaveDirectory};
 
 /// Descriptors kept for everything that is neither a peer socket nor a cached data file:
 /// the listener, the UDP socket, tracker and portmap sockets, resume and state files, logs.
@@ -77,47 +81,216 @@ pub(crate) fn is_fd_exhaustion(e: &io::Error) -> bool {
     e.raw_os_error().is_some_and(|c| CODES.contains(&c))
 }
 
-/// The storage the torrent writes through is gone, not merely failing one operation: the
-/// save volume was unmounted or remounted under the running process, the device was
-/// unplugged, or a network share went stale. Every later operation through the bound
-/// directory fails the same way, so a check or a write that hits one of these must not be
-/// counted as "this piece is bad" or retried: the torrent stops with an error instead and
-/// keeps its last resume record. `NotFound` is not here: a missing file is an ordinary
-/// state of a torrent that has not downloaded it yet.
-pub(crate) fn storage_unavailable(e: &io::Error) -> bool {
+/// A native error that can occur when a bound save location goes away.
+pub(crate) fn storage_loss_candidate(e: &io::Error, required: bool) -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const CODES: &[i32] = &[6, 9, 19, 20, 116]; // ENXIO, EBADF, ENODEV, ENOTDIR, ESTALE
+    const CODES: &[i32] = &[5, 6, 9, 19, 20, 116]; // EIO, ENXIO, EBADF, ENODEV, ENOTDIR, ESTALE
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    const CODES: &[i32] = &[6, 9, 19, 20, 70]; // same; ESTALE is 70 on macOS and the BSDs
+    const CODES: &[i32] = &[5, 6, 9, 19, 20, 70]; // ESTALE is 70 on macOS and the BSDs
     // ERROR_NOT_READY, ERROR_INVALID_HANDLE, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED
     #[cfg(windows)]
     const CODES: &[i32] = &[21, 6, 55, 1167];
     #[cfg(not(any(unix, windows)))]
     const CODES: &[i32] = &[];
-    let cause = e
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<nt_storage::bound::PrepareFileError>())
-        .map_or(e, nt_storage::bound::PrepareFileError::io_error);
-    cause.raw_os_error().is_some_and(|c| CODES.contains(&c))
+    e.raw_os_error().is_some_and(|c| CODES.contains(&c))
+        || e.kind() == io::ErrorKind::NotADirectory
+        || (required && e.kind() == io::ErrorKind::NotFound)
 }
 
-/// A failed disk job, classified where the `io::Error` is still available.
-#[derive(Debug, Clone)]
+/// The root and volume of the storage that issued a disk job.
+pub(crate) struct StorageCheck {
+    root: SaveDirectory,
+    path: PathBuf,
+    allowed: Option<PathBuf>,
+    volume: SaveVolume,
+    #[cfg(test)]
+    pub(crate) fault: std::sync::atomic::AtomicI32,
+}
+
+impl StorageCheck {
+    pub(crate) fn new(
+        root: &SaveDirectory,
+        path: &Path,
+        allowed: Option<&Path>,
+        volume: &SaveVolume,
+    ) -> Self {
+        Self {
+            root: root.clone(),
+            path: crate::resume::absolute(path),
+            allowed: allowed.map(Path::to_path_buf),
+            volume: volume.clone(),
+            #[cfg(test)]
+            fault: std::sync::atomic::AtomicI32::new(0),
+        }
+    }
+
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            let code = self.fault.load(std::sync::atomic::Ordering::Relaxed);
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+        }
+        self.root.verify_root(&self.path, self.allowed.as_deref())?;
+        if crate::resume::save_volume(&self.root, &self.path)? != self.volume {
+            return Err(io::Error::other("save volume changed"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct StorageDecision {
+    operation: &'static str,
+    path: Option<PathBuf>,
+    os_error: Option<i32>,
+    root: io::Result<()>,
+}
+
+/// A failed disk job. The root verdict is computed on the issuing worker.
+#[derive(Debug)]
 pub(crate) struct DiskErr {
     pub(crate) msg: String,
+    pub(crate) kind: io::ErrorKind,
+    pub(crate) parts_store: bool,
     /// Out of file descriptors: back off and retry, do not count as a disk fault.
     pub(crate) transient: bool,
-    /// The save location is gone ([`storage_unavailable`]): fail the torrent at once.
-    pub(crate) unavailable: bool,
+    decision: Option<Box<StorageDecision>>,
+}
+
+impl DiskErr {
+    pub(crate) fn payload(
+        check: Option<&StorageCheck>,
+        operation: &'static str,
+        path: Option<&Path>,
+        error: &io::Error,
+        required: bool,
+    ) -> Self {
+        let prepared = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<PrepareFileError>());
+        let parts = error
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<crate::select::PartsIoError>());
+        let cause = prepared.map_or(error, PrepareFileError::io_error);
+        let cause = parts.map_or(cause, |e| &e.0);
+        let relative = prepared.map(PrepareFileError::path).or(path);
+        let mut result = Self::new(error, cause);
+        result.parts_store = parts.is_some();
+        if prepared.is_none()
+            && let Some(path) = path
+        {
+            result.msg = format!("output {path:?}: {error}");
+        }
+        if let Some(check) = check
+            && parts.is_none()
+            && storage_loss_candidate(cause, required)
+        {
+            result =
+                result.with_root_verdict(operation, relative, cause.raw_os_error(), check.verify());
+        }
+        result
+    }
+
+    pub(crate) fn inspect_payload(
+        check: &StorageCheck,
+        operation: &'static str,
+        path: &Path,
+        error: &io::Error,
+    ) -> Self {
+        Self::payload(None, operation, Some(path), error, true).with_root_verdict(
+            operation,
+            Some(path),
+            error.raw_os_error(),
+            check.verify(),
+        )
+    }
+
+    pub(crate) fn root_error(operation: &'static str, error: io::Error) -> Self {
+        let verdict = Self::new(&error, &error);
+        verdict.with_root_verdict(operation, None, error.raw_os_error(), Err(error))
+    }
+
+    fn with_root_verdict(
+        mut self,
+        operation: &'static str,
+        path: Option<&Path>,
+        os_error: Option<i32>,
+        root: io::Result<()>,
+    ) -> Self {
+        self.transient |= root.as_ref().is_err_and(is_fd_exhaustion);
+        self.decision = Some(Box::new(StorageDecision {
+            operation,
+            path: path.map(Path::to_path_buf),
+            os_error,
+            root,
+        }));
+        self
+    }
+
+    fn new(error: &io::Error, cause: &io::Error) -> Self {
+        Self {
+            msg: error.to_string(),
+            kind: cause.kind(),
+            parts_store: false,
+            transient: is_fd_exhaustion(cause),
+            decision: None,
+        }
+    }
+
+    pub(crate) fn unavailable(&self) -> bool {
+        !self.transient && self.decision.as_ref().is_some_and(|d| d.root.is_err())
+    }
+
+    pub(crate) fn checked_root(&self) -> bool {
+        self.decision.is_some()
+    }
+
+    /// Called only when the torrent accepts the loss of its save location.
+    pub(crate) fn log_storage_loss(&self, name: &str, path: &str) {
+        let Some(decision) = &self.decision else {
+            return;
+        };
+        tracing::warn!(
+            target: "nt_session::storage_loss",
+            name = %name,
+            operation = decision.operation,
+            error = %self.msg,
+            raw_os_error = decision.os_error,
+            relative_path = ?decision.path,
+            root_error = ?decision.root.as_ref().err(),
+            path = %path,
+            "the save location is unavailable"
+        );
+    }
+
+    pub(crate) fn log_decision(&self, name: &str) {
+        let Some(decision) = &self.decision else {
+            return;
+        };
+        let outcome = match &decision.root {
+            Ok(()) => "root_verified",
+            Err(_) if self.transient => "root_check_deferred",
+            Err(_) => "root_unavailable",
+        };
+        tracing::warn!(
+            name,
+            operation = decision.operation,
+            relative_path = ?decision.path,
+            error = %self.msg,
+            error_kind = ?self.kind,
+            os_error = ?decision.os_error,
+            root_error = ?decision.root.as_ref().err(),
+            outcome,
+            "payload storage error"
+        );
+    }
 }
 
 impl From<io::Error> for DiskErr {
-    fn from(e: io::Error) -> Self {
-        Self {
-            transient: is_fd_exhaustion(&e),
-            unavailable: storage_unavailable(&e),
-            msg: e.to_string(),
-        }
+    fn from(error: io::Error) -> Self {
+        Self::new(&error, &error)
     }
 }
 
@@ -145,40 +318,80 @@ mod tests {
         assert!(!DiskErr::from(io::Error::from(io::ErrorKind::NotFound)).transient);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
-    fn gone_storage_is_unavailable_but_ordinary_faults_are_not() {
-        // ENXIO, EBADF, ENODEV, ENOTDIR
-        for code in [6, 9, 19, 20] {
-            let e = io::Error::from_raw_os_error(code);
-            assert!(storage_unavailable(&e), "{code}");
-            assert!(DiskErr::from(e).unavailable, "{code}");
-        }
+    fn candidate_errors_require_a_failed_binding_check() {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        assert!(storage_unavailable(&io::Error::from_raw_os_error(116)));
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        assert!(storage_unavailable(&io::Error::from_raw_os_error(70)));
-        // EIO (a bad sector fails one piece), ENOSPC, EACCES, EMFILE: real faults or
-        // transient, handled elsewhere.
-        for code in [5, 28, 13, 24] {
-            assert!(
-                !storage_unavailable(&io::Error::from_raw_os_error(code)),
-                "{code}"
-            );
-        }
-        assert!(!storage_unavailable(&io::Error::from(
-            io::ErrorKind::NotFound
-        )));
-        assert!(!storage_unavailable(&io::Error::other("no os code")));
-    }
+        let candidates = [5, 6, 9, 19, 20, 116];
+        #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+        let candidates = [5, 6, 9, 19, 20, 70];
+        #[cfg(windows)]
+        let candidates = [21, 6, 55, 1167];
+        let exhausted = if cfg!(unix) { 24 } else { 4 };
+        let dir = tempfile::tempdir().unwrap();
+        let root = SaveDirectory::open(dir.path()).unwrap();
+        let volume = crate::resume::save_volume(&root, dir.path()).unwrap();
+        let check = StorageCheck::new(&root, dir.path(), None, &volume);
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_device_gone_codes_are_unavailable() {
-        for code in [21, 1167] {
-            assert!(storage_unavailable(&io::Error::from_raw_os_error(code)));
+        for code in candidates {
+            let classify = || {
+                DiskErr::payload(
+                    Some(&check),
+                    "stat checkpoint payload",
+                    Some(Path::new("pay/a")),
+                    &io::Error::from_raw_os_error(code),
+                    true,
+                )
+            };
+            check.fault.store(0, std::sync::atomic::Ordering::Relaxed);
+            let healthy = classify();
+            assert!(healthy.checked_root());
+            assert!(!healthy.unavailable());
+            assert_eq!(healthy.decision.unwrap().os_error, Some(code));
+
+            check
+                .fault
+                .store(exhausted, std::sync::atomic::Ordering::Relaxed);
+            let deferred = classify();
+            assert!(deferred.transient);
+            assert!(!deferred.unavailable());
+
+            check
+                .fault
+                .store(candidates[0], std::sync::atomic::Ordering::Relaxed);
+            assert!(classify().unavailable());
+            let state_error = DiskErr::from(io::Error::from_raw_os_error(code));
+            assert!(!state_error.checked_root());
+            let parts = io::Error::other(crate::select::PartsIoError(
+                io::Error::from_raw_os_error(code),
+            ));
+            let parts = DiskErr::payload(Some(&check), "sync checkpoint", None, &parts, true);
+            assert!(parts.parts_store);
+            assert!(!parts.checked_root());
         }
-        assert!(!storage_unavailable(&io::Error::from_raw_os_error(5)));
+        let missing = io::Error::from(io::ErrorKind::NotFound);
+        assert!(DiskErr::payload(Some(&check), "read upload", None, &missing, true).unavailable());
+        assert!(
+            !DiskErr::payload(Some(&check), "check read", None, &missing, false).checked_root()
+        );
+        let ordinary = io::Error::from(io::ErrorKind::StorageFull);
+        assert!(
+            !DiskErr::payload(Some(&check), "write piece", None, &ordinary, true).checked_root()
+        );
+        #[cfg(unix)]
+        for code in [13, 28] {
+            let ordinary = io::Error::from_raw_os_error(code);
+            assert!(!storage_loss_candidate(&ordinary, true), "{code}");
+        }
+        #[cfg(windows)]
+        assert!(!storage_loss_candidate(
+            &io::Error::from_raw_os_error(5),
+            true
+        ));
+        let exhausted = io::Error::from_raw_os_error(exhausted);
+        let exhausted = DiskErr::payload(Some(&check), "write piece", None, &exhausted, true);
+        assert!(exhausted.transient);
+        assert!(!exhausted.checked_root());
     }
 
     #[test]

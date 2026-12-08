@@ -31,11 +31,13 @@
 //!   configured floor) is still respected, like libtorrent's `force_reannounce`. A paused or
 //!   still-checking torrent ignores it (nothing is registered to announce).
 
-use tracing::{info, warn};
-
+use std::sync::Arc;
 use std::{io, time::Duration};
 
-use super::{Actor, AvailabilityWithdrawal, IoEvent, PieceState, make_picker};
+use nt_storage::bound::BoundFileStorage;
+use tracing::{info, warn};
+
+use super::{Actor, AvailabilityWithdrawal, DiskErr, IoEvent, PieceState, make_picker};
 use crate::resume;
 use crate::stats::TorrentState;
 
@@ -271,6 +273,7 @@ impl Actor {
         info!(name = %self.name(), "recheck requested");
         self.cancel_metadata_handoff();
         self.recheck_drain = true;
+        self.flush_retry = false;
         self.cancel_checks();
         self.recheck_warned = super::maintenance::now();
         self.set_state(TorrentState::Checking);
@@ -292,7 +295,9 @@ impl Actor {
             && !self.binding_pending
             && self.file_preparation != super::FilePreparation::Pending
             && !self.lengths_pending
-            && !self.selecting()
+            && !self.select.busy
+            && self.range_reads == 0
+            && !self.links.busy()
             && !self.ckpt.in_flight
             && self.flush_pending.is_none()
             && self.reads.idle()
@@ -342,12 +347,74 @@ impl Actor {
             }
             return;
         }
+        if self.writeback_failed() {
+            if !self.fd_starved(super::maintenance::now()) {
+                self.reopen_recheck_storage();
+            }
+            return;
+        }
+        if self.selecting() {
+            self.start_select();
+            return;
+        }
         let io = self.ctx.io.clone();
         self.recheck_invalidating = self.invalidate_resume(self.user_paused, false, move |_, _| {
             let _ = io.send(IoEvent::RecordInvalidated);
         });
         if !self.recheck_invalidating {
             self.begin_recheck();
+        }
+    }
+
+    fn reopen_recheck_storage(&mut self) {
+        let Some(bound) = self.bound.as_ref() else {
+            return;
+        };
+        let Some(check) = self.ctx.storage_check.clone() else {
+            self.fail_payload_file("cannot verify the save root for recheck".into());
+            return;
+        };
+        let storage = Arc::clone(&bound.storage);
+        let io = self.ctx.io.clone();
+        let payload = self.ctx.disk_payload();
+        self.recheck_invalidating = true;
+        self.state_writes.retain(|job| !job.is_finished());
+        self.state_writes.push(tokio::task::spawn_blocking(move || {
+            let result = check
+                .verify()
+                .map_err(|error| DiskErr::root_error("reopen storage for recheck", error))
+                .and_then(|()| {
+                    storage
+                        .reopen_for_recheck()
+                        .map(Arc::new)
+                        .inspect(|_| storage.close_handles())
+                        .map_err(|error| payload.error("resync before recheck", None, &error, true))
+                });
+            let _ = io.send(IoEvent::RecheckStorage(result));
+        }));
+    }
+
+    pub(super) fn on_recheck_storage(&mut self, result: Result<Arc<BoundFileStorage>, DiskErr>) {
+        self.recheck_invalidating = false;
+        if !self.recheck_drain || self.removal.is_some() {
+            return;
+        }
+        match result {
+            Ok(storage) => {
+                if let Some(old) = self.bound.clone() {
+                    self.swap_storage(&old, storage, self.save_dir.clone());
+                    self.stage_merge_replay();
+                    self.restart_check();
+                }
+            }
+            Err(error) if self.apply_storage_decision(&error) => {}
+            Err(error) if error.transient => self.fd_backoff(),
+            Err(error) => {
+                let reason = format!("cannot reopen storage for recheck: {error}");
+                self.fail_queued_selection(&reason);
+                self.fail_queued_reads(&reason);
+                self.fail_payload_file(reason);
+            }
         }
     }
 
@@ -416,6 +483,7 @@ impl Actor {
         self.recheck_drain = false;
         self.reset_check_state();
         self.full_recheck = true;
+        self.pump_select();
         self.start_check();
         self.publish();
     }

@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { magnetAdd } from '../add-magnet.js';
-import { fileSelection } from '../file-selection.js';
+import { previewSelection } from '../file-selection.js';
 
 const uri = 'magnet:?xt=urn:btih:0000000000000000000000000000000000000001';
-const file = { index: '2', path: 'Folder/a.txt', size: 2, priority: 'normal' };
+const file = { index: '2', path: ['a.txt'], size: 2 };
+const page = (files, next_cursor = null) => ({
+  name: 'Folder', files, files_total: next_cursor ? 10_000 : files.length,
+  total_size: next_cursor ? 20_000 : 2, info_hash: 'magnet-hash', single_file: false, next_cursor,
+});
 const detail = (peers, ready = false) => ({
   detail: { name: 'Folder', awaiting_file_selection: true, has_metadata: ready, stats: { peers } },
 });
@@ -13,7 +17,7 @@ function fake({ existingId, files = [], overrides = {} } = {}) {
   const calls = [];
   const defaults = {
     add_magnet_for_selection: () => ({ id: '7' }),
-    get_magnet_files: () => files,
+    get_magnet_files: () => page(files),
     get_detail: () => detail(0),
   };
   const flow = magnetAdd(async (cmd, args) => {
@@ -30,7 +34,7 @@ test('polls an uncached magnet until its verified file list becomes available', 
   assert.equal(flow.phase, 'fetching');
   assert.deepEqual(await flow.poll(), { peers: 0 });
   assert.deepEqual(await flow.poll(), { peers: 3 });
-  assert.deepEqual(await flow.poll(), { peers: 2, name: 'Folder', files: [{ ...file, path: ['Folder', 'a.txt'] }] });
+  assert.deepEqual(await flow.poll(), { peers: 2, preview: page([file]) });
   assert.equal(flow.phase, 'ready');
   assert.equal(await flow.poll(), undefined);
   assert.deepEqual(calls.map(({ cmd }) => cmd), [
@@ -47,19 +51,26 @@ test('Add without choosing confirms all files before metadata arrives', async ()
   assert.equal(flow.phase, 'closed');
 });
 
-test('a reopened selection submits even 9999 skipped files in one batch, with no recheck or resume', async () => {
-  const files = Array.from({ length: 10_000 }, (_, i) => ({ ...file, index: String(i * 2), path: `Folder/${i}.txt` }));
-  const { flow, calls } = fake({ existingId: '7', files, overrides: { get_detail: () => detail(1, true) } });
+test('a reopened selection fetches one page at a time and sends only the wanted exception', async () => {
+  const later = { index: '242', path: ['later.txt'], size: 5 };
+  const { flow, calls } = fake({ existingId: '7', overrides: {
+    get_detail: () => detail(1, true),
+    get_magnet_files: ({ page: { cursor } }) => cursor ? page([later]) : page([file], '242'),
+  } });
   const result = await flow.poll();
-  const selection = fileSelection(result.files);
+  const selection = previewSelection(result.preview);
+  assert.deepEqual(calls.at(-1).args, { id: '7', page: {} });
   selection.setAll(false);
   assert.equal(await flow.confirm({ paused: true, selection }), false);
-  selection.setChecked(selection.roots[0].children[1], true);
-  selection.setPriority(selection.roots[0].children[1], 'high');
+  const next = await flow.page({ cursor: '242', infoHash: 'magnet-hash' });
+  selection.setChecked(next.files[0], true);
+  selection.setPriority(next.files[0], 'high');
+  assert.deepEqual(selection.summary, { selected: 1, count: 10_000, size: 5, total: 20_000 });
   assert.equal(await flow.confirm({ paused: true, selection }), true);
-  assert.deepEqual(calls.map(({ cmd }) => cmd), ['get_detail', 'get_magnet_files', 'confirm_file_selection']);
-  assert.deepEqual(calls[2].args, {
-    id: '7', paused: true, files: files.map(({ index }) => [index, index === '2' ? 'high' : 'skip']),
+  assert.deepEqual(calls.map(({ cmd }) => cmd), ['get_detail', 'get_magnet_files', 'get_magnet_files', 'confirm_file_selection']);
+  assert.deepEqual(calls.at(-1).args, {
+    id: '7', paused: true, files: [],
+    skipDefault: { infoHash: 'magnet-hash', exceptions: [['242', 'high']] },
   });
 });
 
@@ -81,14 +92,14 @@ test('a failed file-list read can be retried without adding a duplicate', async 
     get_detail: () => detail(1, true),
     get_magnet_files: () => {
       if (++attempts === 1) throw new Error('disconnected');
-      return [file];
+      return page([file]);
     },
   } });
   await flow.start(uri, '/downloads', false);
   await assert.rejects(flow.poll(), /disconnected/);
   assert.equal(flow.phase, 'retry');
   flow.retry();
-  assert.equal((await flow.poll()).files.length, 1);
+  assert.equal((await flow.poll()).preview.files.length, 1);
   assert.equal(flow.phase, 'ready');
   assert.equal(calls.filter(({ cmd }) => cmd === 'add_magnet_for_selection').length, 1);
 });
@@ -101,7 +112,7 @@ test('a failed confirmation retains the selection and allows another batch', asy
       if (++attempts === 1) throw new Error('disconnected');
     },
   } });
-  const selection = fileSelection((await flow.poll()).files);
+  const selection = previewSelection((await flow.poll()).preview);
   selection.setPriority(selection.roots[0].children[0], 'high');
   await assert.rejects(flow.confirm({ paused: false, selection }), /disconnected/);
   assert.equal(flow.phase, 'ready');
