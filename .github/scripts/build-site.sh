@@ -67,6 +67,23 @@ install_debs() {
   done
 }
 
+install_site_pages() {
+  local site=$1 version=${2#v}
+  local pages
+  pages="$(dirname -- "${BASH_SOURCE[0]}")/../site"
+  [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-z]+\.[0-9]+)?$ ]] || {
+    printf '::error::Unexpected site version %s\n' "$version" >&2
+    return 1
+  }
+  cp -R -- "$pages/." "$site/"
+  sed -i.bak "s/@VERSION@/$version/g" "$site/index.html"
+  rm -- "$site/index.html.bak"
+  if grep -q '@VERSION@' "$site/index.html"; then
+    echo '::error::The site still contains a version placeholder.' >&2
+    return 1
+  fi
+}
+
 build_site() {
   local site=$1 downloads=$2 newest_stable beta_tag beta_asset release_json
   local tag version pkg arch stable_tags prerelease_tags
@@ -124,22 +141,7 @@ build_site() {
   done
   write_apt_suite "$site/apt" testing
   cp -- "$downloads/$beta_tag/$beta_asset" "$site/updates/beta.json"
-  cat > "$site/index.html" <<'HTML'
-<!doctype html>
-<html lang="en">
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>nerTorrent downloads</title>
-<h1>nerTorrent downloads</h1>
-<ul>
-  <li><a href="https://github.com/attilanemeth/nerTorrent/releases">GitHub releases</a></li>
-  <li><a href="apt/dists/stable/Release">APT stable</a> and <a href="apt/dists/testing/Release">APT testing</a></li>
-  <li>APT keyring <a href="apt/nertorrent-archive-keyring.gpg">binary</a>,
-      <a href="apt/nertorrent-archive-keyring.asc">armored</a>, <a href="apt/FINGERPRINT">fingerprint</a></li>
-  <li><a href="updates/beta.json">Beta updater manifest</a></li>
-</ul>
-</html>
-HTML
+  install_site_pages "$site" "${newest_stable:-$beta_tag}"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then

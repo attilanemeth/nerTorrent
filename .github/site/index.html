@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nerTorrent: a fast, simple BitTorrent client</title>
+<meta name="description" content="nerTorrent is a fast, simple BitTorrent client for macOS, Windows and Linux, with its own engine written in Rust, a headless daemon with a web UI, and a command-line client.">
+<meta name="theme-color" content="#000511">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://attilanemeth.github.io/nerTorrent/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="nerTorrent">
+<meta property="og:description" content="A fast, simple BitTorrent client for macOS, Windows and Linux, with its own engine written in Rust.">
+<meta property="og:url" content="https://attilanemeth.github.io/nerTorrent/">
+<meta property="og:image" content="https://attilanemeth.github.io/nerTorrent/og.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+<script src="copy.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap top-inner">
+    <a class="brand" href="./" translate="no">nerTorrent</a>
+    <nav aria-label="Main">
+      <a href="#download">Download</a>
+      <a href="#features">Features</a>
+      <a href="#apt">APT</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/wiki">Docs</a>
+      <a href="https://github.com/attilanemeth/nerTorrent">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <div class="wrap hero-inner">
+      <div class="hero-copy">
+        <p class="eyebrow">Open source · macOS, Windows, Linux</p>
+        <h1>A fast, simple BitTorrent client.</h1>
+        <p class="lede">nerTorrent runs on its own engine, written from scratch in Rust. Use the desktop app, run the <code translate="no">ntd</code> daemon with its web UI on a server, or script it with the <code translate="no">nt</code> command-line client.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="#download">Download @VERSION@</a>
+          <a class="btn" href="https://github.com/attilanemeth/nerTorrent">Source on GitHub</a>
+        </div>
+        <p class="fine">Free and open source, under MIT or Apache-2.0.</p>
+      </div>
+      <div class="hero-art">
+        <img src="hero.webp" width="720" height="520" alt="" fetchpriority="high">
+      </div>
+    </div>
+  </section>
+
+  <section id="download" class="section">
+    <div class="wrap">
+      <h2>Download</h2>
+      <p class="section-lede">Version @VERSION@. All files are on the <a href="https://github.com/attilanemeth/nerTorrent/releases/tag/v@VERSION@">release page</a>, with <a href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/SHA256SUMS">SHA-256 checksums</a>.</p>
+      <div class="grid platforms">
+        <article class="card">
+          <h3>macOS</h3>
+          <p class="meta">macOS 15 or later · Apple silicon and Intel</p>
+          <div class="cmd" data-label="Terminal"><pre translate="no"><code>brew tap attilanemeth/tap
+brew trust attilanemeth/tap
+brew install --cask nertorrent</code></pre><button type="button" class="copy" aria-label="Copy the Homebrew commands">Copy</button></div>
+          <p class="links"><a class="btn btn-small" href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/nertorrent_@VERSION@_universal.dmg">Download .dmg</a><span class="meta">or install with Homebrew above</span></p>
+          <p class="note">Not notarized yet: on first launch, allow it in System Settings → Privacy &amp; Security. <a href="https://github.com/attilanemeth/nerTorrent/wiki/Installation#macos">How</a></p>
+        </article>
+        <article class="card">
+          <h3>Windows</h3>
+          <p class="meta">64-bit (x64)</p>
+          <p class="links"><a class="btn btn-small" href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/nertorrent_@VERSION@_x64-setup.exe">Download installer</a><a href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/nertorrent_@VERSION@_x64.msi">.msi package</a><a href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/nt_@VERSION@_windows_x64.zip">nt CLI (.zip)</a></p>
+          <p class="note">Not code-signed yet: if SmartScreen stops it, choose More info, then Run anyway.</p>
+        </article>
+        <article class="card">
+          <h3>Linux</h3>
+          <p class="meta">amd64 and arm64</p>
+          <p class="links"><a class="btn btn-small" href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/nertorrent_@VERSION@_amd64.AppImage">AppImage (amd64)</a><a href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/nertorrent_@VERSION@_arm64.AppImage">AppImage (arm64)</a></p>
+          <p>Debian and Ubuntu: install from the <a href="#apt">APT repository</a> to get updates with the rest of your system.</p>
+          <p class="note">On Ubuntu 24.04 the AppImage needs <code translate="no">libfuse2t64</code>.</p>
+        </article>
+        <article class="card">
+          <h3>Server</h3>
+          <p class="meta"><code translate="no">ntd</code> daemon · web UI · Transmission RPC</p>
+          <div class="cmd" data-label="Terminal"><pre translate="no"><code>docker run -d --name ntd \
+  -p 127.0.0.1:9091:9091 \
+  -p 6881:6881 -p 6881:6881/udp \
+  -v ntd-config:/config \
+  -v /path/to/downloads:/downloads \
+  -v /path/to/rpc_password.txt:/run/secrets/ntd_rpc_password:ro \
+  ghcr.io/attilanemeth/ntd</code></pre><button type="button" class="copy" aria-label="Copy the Docker command">Copy</button></div>
+          <p>Or <code translate="no">sudo apt install ntd</code>, or the <a href="https://github.com/attilanemeth/nerTorrent/releases/download/v@VERSION@/ntd_@VERSION@_linux_amd64.tar.gz">.tar.gz</a>. <a href="https://github.com/attilanemeth/nerTorrent/wiki/ntd-Daemon">Setup guide</a></p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section id="features" class="section">
+    <div class="wrap">
+      <h2>What It Does</h2>
+      <div class="grid features">
+        <div class="feature">
+          <h3>Its own engine</h3>
+          <p>Written from scratch in Rust. BitTorrent v1, v2 and hybrid torrents, magnet links, DHT, peer exchange, uTP, web seeds and protocol encryption, over IPv4 and IPv6.</p>
+        </div>
+        <div class="feature">
+          <h3>Many torrents at once</h3>
+          <p>Designed for thousands of peer connections and dozens of active torrents without one starving the others, with memory kept within fixed bounds.</p>
+        </div>
+        <div class="feature">
+          <h3>Control it from anywhere</h3>
+          <p>The desktop app and the daemon both serve the same interface in a browser, phones included. Password protected, and easy to put behind your own HTTPS proxy.</p>
+        </div>
+        <div class="feature">
+          <h3>Works with Sonarr and Radarr</h3>
+          <p>The daemon speaks the Transmission RPC, so Sonarr, Radarr and Transmission remote apps connect to it as they are.</p>
+        </div>
+        <div class="feature">
+          <h3>VPN binding</h3>
+          <p>On macOS and Linux, tie torrent traffic to a VPN interface or address. If the VPN drops, traffic stops instead of leaking.</p>
+        </div>
+        <div class="feature">
+          <h3>Safe with external drives</h3>
+          <p>Unplug the drive and its torrents wait. Plug it back in and they check their data and carry on.</p>
+        </div>
+        <div class="feature">
+          <h3>Pick files, see progress</h3>
+          <p>Choose files and priorities before a download starts, and follow it with a piece map and live speed graphs.</p>
+        </div>
+        <div class="feature">
+          <h3>Create torrents</h3>
+          <p>Make v1, v2 or hybrid torrents from the app or with <code translate="no">nt create</code>, with trackers, web seeds and the private flag.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="apt" class="section">
+    <div class="wrap narrow">
+      <h2>APT Repository</h2>
+      <p class="section-lede">Signed packages of the desktop app (<code translate="no">nertorrent</code>) and the daemon with the CLI (<code translate="no">ntd</code>) for amd64 and arm64.</p>
+      <ol class="steps">
+        <li>
+          <p>Download the signing key and check its fingerprint against the <a href="apt/FINGERPRINT">published one</a> and the release notes.</p>
+          <div class="cmd" data-label="Terminal"><pre translate="no"><code>sudo curl -fsSL https://attilanemeth.github.io/nerTorrent/apt/nertorrent-archive-keyring.gpg \
+  -o /usr/share/keyrings/nertorrent-archive-keyring.gpg
+gpg --show-keys --with-fingerprint /usr/share/keyrings/nertorrent-archive-keyring.gpg</code></pre><button type="button" class="copy" aria-label="Copy the key download commands">Copy</button></div>
+        </li>
+        <li>
+          <p>Create <code translate="no">/etc/apt/sources.list.d/nertorrent.sources</code>:</p>
+          <div class="cmd" data-label="nertorrent.sources"><pre translate="no"><code>Types: deb
+URIs: https://attilanemeth.github.io/nerTorrent/apt
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/nertorrent-archive-keyring.gpg</code></pre><button type="button" class="copy" aria-label="Copy the sources file">Copy</button></div>
+        </li>
+        <li>
+          <p>Install:</p>
+          <div class="cmd" data-label="Terminal"><pre translate="no"><code>sudo apt update
+sudo apt install nertorrent   # desktop app
+sudo apt install ntd          # daemon and the nt CLI</code></pre><button type="button" class="copy" aria-label="Copy the install commands">Copy</button></div>
+        </li>
+      </ol>
+      <p class="note">Use <code translate="no">Suites: testing</code> to get prereleases. Keyring: <a href="apt/nertorrent-archive-keyring.gpg">binary</a> · <a href="apt/nertorrent-archive-keyring.asc">armored</a>. Release files: <a href="apt/dists/stable/Release">stable</a> · <a href="apt/dists/testing/Release">testing</a>.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-inner">
+    <p class="brand-small" translate="no">nerTorrent</p>
+    <nav aria-label="Project">
+      <a href="https://github.com/attilanemeth/nerTorrent/wiki">Documentation</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/releases">All releases</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/issues">Report a bug</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/blob/main/SECURITY.md">Security</a>
+      <a href="updates/beta.json">Beta update feed</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>
