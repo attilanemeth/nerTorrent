@@ -14,8 +14,14 @@ if [[ ! -f "$repo_root/Cargo.toml" ]]; then
 fi
 cd -- "$repo_root"
 
+# Reports a fatal error. The self-test sets NT_APPIMAGE_SELFTEST=1 to trigger expected failures
+# without creating red `::error::` annotations in CI. Real builds leave it unset.
 die() {
-    printf '::error::%s\n' "$*" >&2
+    if [[ "${NT_APPIMAGE_SELFTEST:-}" == 1 ]]; then
+        printf 'selftest (expected failure): %s\n' "$*" >&2
+    else
+        printf '::error::%s\n' "$*" >&2
+    fi
     exit 1
 }
 
@@ -128,8 +134,7 @@ bin_dir="target/$target/dist"
 glibc="$(objdump -T "$bin_dir/nertorrent" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -V | tail -1)"
 printf 'nertorrent requires up to %s\n' "$glibc"
 if dpkg --compare-versions "${glibc#GLIBC_}" gt 2.35; then
-    echo "::error::nertorrent requires a newer GLIBC than 2.35"
-    exit 1
+    die "nertorrent requires a newer GLIBC than 2.35"
 fi
 
 mkdir -p -- "$out"
@@ -140,7 +145,7 @@ cp "$bin_dir"/bundle/deb/*.deb "$out/$deb"
 deb_version="$(dpkg-deb -f "$out/$deb" Version)"
 deb_package="$(dpkg-deb -f "$out/$deb" Package)"
 printf 'Desktop deb: %s %s\n' "$deb_package" "$deb_version"
-[[ "$deb_package" == nertorrent ]] || { echo "::error::desktop deb is named $deb_package"; exit 1; }
+[[ "$deb_package" == nertorrent ]] || die "desktop deb is named $deb_package"
 # The APT publication drops prerelease desktop debs that would sort after the final release.
 if [[ "$prerelease" == true ]] && ! dpkg --compare-versions "$deb_version" lt "${version%%-*}"; then
     echo "::warning::Desktop deb version $deb_version does not sort before ${version%%-*}"
@@ -150,8 +155,7 @@ status=0
 (cd -- "$out" && WEBKIT_DISABLE_DMABUF_RENDERER=1 xvfb-run -a \
     timeout --kill-after=5s 20s "./$appimage") || status=$?
 if [[ "$status" != 124 ]]; then
-    echo "::error::AppImage smoke test expected timeout (124), got $status"
-    exit 1
+    die "AppImage smoke test expected timeout (124), got $status"
 fi
 (cd -- "$out" && sha256sum "$appimage" "$deb" > "SHA256SUMS.part-linux-desktop-$arch")
 printf 'Built %s and %s\n' "$appimage" "$deb"

@@ -275,6 +275,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: windows-dist
+      # The windows-2025 runner image of 2026-12-07 no longer ships unzip, which install-action
+      # needs to unpack cargo-binstall. Chocolatey is part of the image.
+      - name: Install unzip if the runner image lacks it
+        shell: pwsh
+        run: if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) { choco install unzip --no-progress -y }
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-binstall

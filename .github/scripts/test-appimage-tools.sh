@@ -8,6 +8,8 @@ fixture="$(CDPATH='' cd -- "$fixture" && pwd -P)"
 trap 'rm -rf -- "$fixture"' EXIT
 export FIXTURE="$fixture" XDG_CACHE_HOME="$fixture/ambient-cache"
 unset CARGO_NET_OFFLINE
+# The negative cases below fail on purpose. Keep them out of GitHub's red error annotations.
+export NT_APPIMAGE_SELFTEST=1
 mkdir -p "$fixture/bin" "$fixture/responses" "$XDG_CACHE_HOME/tauri"
 
 make_checkout() {
@@ -162,6 +164,14 @@ expect_rejected() {
     grep -F -- "$error" "$fixture/log" > /dev/null
     [[ ! -e "$fixture/package-started" && ! -e "$fixture/fetched" && ! -e "$out" ]]
 }
+
+# Real builds (variable unset) must still emit ::error:: annotations. Capture, don't print.
+arm_target_probe=aarch64-unknown-linux-gnu
+reset_run
+real_log="$(env -u NT_APPIMAGE_SELFTEST bash "$public_build" "$arm_target_probe" amd64 0.2.1 false "$out" 2>&1 || true)"
+[[ "$real_log" == '::error::Unsupported AppImage target/architecture pair'* ]]
+selftest_log="$(bash "$public_build" "$arm_target_probe" amd64 0.2.1 false "$out" 2>&1 || true)"
+[[ "$selftest_log" != *'::error::'* && "$selftest_log" == 'selftest (expected failure): '* ]]
 
 x86_target=x86_64-unknown-linux-gnu
 arm_target=aarch64-unknown-linux-gnu
