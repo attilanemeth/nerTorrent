@@ -5,7 +5,8 @@ use nt_net::http_client::Response;
 use reqwest::header;
 
 use super::{
-    FetchError, Fetcher, GetState, ReadBody, RedirectCache, RedirectTarget, single_header,
+    FetchError, Fetcher, GetHeaders, GetState, ReadBody, RedirectCache, RedirectTarget,
+    single_header,
 };
 use crate::httpseed::{MAX_RETRY_BODY_BYTES, Outcome, Request, parse_retry_body};
 use crate::response::{BodyValidator, ResponseError, validate_content_encoding};
@@ -163,7 +164,9 @@ impl Fetcher {
             expected_len: request.expected_len(),
             retry_limit,
         };
-        let (outcome, redirect) = self.get(target, None, state, cached, &mut body).await?;
+        let (outcome, redirect) = self
+            .get(target, GetHeaders::default(), state, cached, &mut body)
+            .await?;
         let redirect = redirect.filter(|_| matches!(outcome, Outcome::Data(_)));
         Ok((outcome, redirect))
     }

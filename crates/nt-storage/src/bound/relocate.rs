@@ -1,7 +1,7 @@
 mod rollback;
 mod symlinks;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
@@ -19,6 +19,70 @@ use super::{
 
 const TEMP_PREFIX: &str = ".nt-relocate-";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// Relocation evidence for files with a different length from the metainfo, indexed by file.
+pub type OffLengthCopies = BTreeMap<usize, (FileIdentity, u64)>;
+
+type PersistCopy = dyn FnMut(usize, FileIdentity, u64) -> io::Result<()> + Send;
+
+/// Evidence for retrying a move and a callback to persist off-length file identities.
+/// Bind this evidence to the same torrent and destination as the original move.
+pub struct RelocateRecovery {
+    copies: OffLengthCopies,
+    persist: Box<PersistCopy>,
+    journal_renames: bool,
+}
+
+impl std::fmt::Debug for RelocateRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelocateRecovery")
+            .field("copies", &self.copies)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RelocateRecovery {
+    /// The callback runs on the relocation worker and must save the evidence durably
+    /// before returning success. For a copy it runs after syncing the destination
+    /// and before removing the source.
+    pub fn new(
+        copies: OffLengthCopies,
+        persist: impl FnMut(usize, FileIdentity, u64) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        Self {
+            copies,
+            persist: Box::new(persist),
+            journal_renames: false,
+        }
+    }
+
+    /// Also records the stable identity of an off-length file before renaming it.
+    /// Use when the caller can replay a move after any payload rename.
+    #[must_use]
+    pub fn with_rename_evidence(mut self) -> Self {
+        self.journal_renames = true;
+        self
+    }
+
+    /// Whether this move is resuming with previously published copies.
+    #[must_use]
+    pub fn is_retry(&self) -> bool {
+        !self.copies.is_empty()
+    }
+
+    fn persist_evidence(
+        &mut self,
+        index: usize,
+        identity: FileIdentity,
+        len: u64,
+    ) -> io::Result<()> {
+        if self.copies.get(&index) != Some(&(identity, len)) {
+            (self.persist)(index, identity, len)?;
+            self.copies.insert(index, (identity, len));
+        }
+        Ok(())
+    }
+}
 
 /// A failed relocation and the changes made before it stopped.
 #[derive(Debug, thiserror::Error)]
@@ -167,14 +231,61 @@ struct PayloadProgress {
     counted: bool,
 }
 
+struct CopyEvidence<'a> {
+    in_memory: &'a mut OffLengthCopies,
+    recovery: Option<&'a mut RelocateRecovery>,
+}
+
+impl CopyEvidence<'_> {
+    fn recorded(&self, index: usize) -> Option<(FileIdentity, u64)> {
+        self.recovery.as_ref()?.copies.get(&index).copied()
+    }
+
+    fn before_remove(
+        &mut self,
+        index: usize,
+        source_entry: Entry<'_>,
+        source: &FileInfo,
+        target: Entry<'_>,
+        copy_id: FileIdentity,
+    ) -> io::Result<()> {
+        self.in_memory.insert(index, (copy_id, source.len));
+        if let Some(recovery) = &mut self.recovery {
+            copy_id.for_claim()?;
+            let (_, current) = target.open(Access::Inspect)?;
+            if (current.identity, current.len) != (copy_id, source.len) {
+                return Err(collision());
+            }
+            recovery.persist_evidence(index, copy_id, source.len)?;
+            let (_, current) = target.open(Access::Inspect)?;
+            if (current.identity, current.len) != (copy_id, source.len) {
+                return Err(collision());
+            }
+            let (_, current) = source_entry.open(Access::Inspect)?;
+            if (current.identity, current.len) != (source.identity, source.len) {
+                return Err(reservation_changed());
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn relocate(
     source: &Arc<PreparedLayout>,
     new_root: &SaveDirectory,
     destination: &PreparedLayout,
     prepare_source: impl FnOnce() -> io::Result<()>,
+    recovery: Option<&mut RelocateRecovery>,
 ) -> Result<(PreparedLayout, RelocateJournal), RelocateError> {
     let mut actions = Vec::new();
-    let result = relocate_inner(source, new_root, destination, prepare_source, &mut actions);
+    let result = relocate_inner(
+        source,
+        new_root,
+        destination,
+        prepare_source,
+        recovery,
+        &mut actions,
+    );
     let journal = RelocateJournal {
         source: Arc::clone(source),
         destination: new_root.clone(),
@@ -195,6 +306,7 @@ fn relocate_inner(
     new_root: &SaveDirectory,
     destination: &PreparedLayout,
     prepare_source: impl FnOnce() -> io::Result<()>,
+    mut recovery: Option<&mut RelocateRecovery>,
     actions: &mut Vec<RelocateAction>,
 ) -> io::Result<PreparedLayout> {
     if new_root.identity != destination.root.identity {
@@ -212,6 +324,20 @@ fn relocate_inner(
     {
         return Err(move_error(0, None, io::ErrorKind::InvalidInput.into()));
     }
+    if let Some(record) = &recovery
+        && record.copies.iter().any(|(&index, &(identity, len))| {
+            identity.for_claim().is_err()
+                || files
+                    .get(index)
+                    .is_none_or(|file| file.pad || file.length == len)
+        })
+    {
+        return Err(move_error(0, None, io::ErrorKind::InvalidData.into()));
+    }
+    #[cfg(windows)]
+    if new_root.refs && recovery.as_ref().is_some_and(|record| record.is_retry()) {
+        return Err(move_error(0, None, unstable_identity()));
+    }
 
     let mut moved = 0;
     let mut creation = destination
@@ -220,6 +346,9 @@ fn relocate_inner(
         .unwrap_or_else(PoisonError::into_inner);
     let same_root = source.root.identity == new_root.identity;
     if same_root {
+        if recovery.as_ref().is_some_and(|record| record.is_retry()) {
+            return Err(move_error(0, None, collision()));
+        }
         if !std::ptr::eq(source, destination) {
             let created = source
                 .creation
@@ -248,7 +377,10 @@ fn relocate_inner(
                 new_root,
                 destination,
                 index,
-                &mut creation,
+                CopyEvidence {
+                    in_memory: &mut creation.off_length_copies,
+                    recovery: recovery.as_deref_mut(),
+                },
                 &temp_conflicts,
                 &mut progress,
             );
@@ -299,7 +431,7 @@ fn relocate_payload(
     new_root: &SaveDirectory,
     destination: &PreparedLayout,
     index: usize,
-    creation: &mut CreationState,
+    mut evidence: CopyEvidence<'_>,
     temp_conflicts: &HashSet<String>,
     progress: &mut PayloadProgress,
 ) -> io::Result<()> {
@@ -334,6 +466,7 @@ fn relocate_payload(
     };
 
     let Some((source_file, source_info)) = existing_source else {
+        let recorded = evidence.recorded(index);
         if let Some(directory) = missing_ok(new_root.open_parent(path))? {
             let directory = Directory::new(
                 directory.as_ref().unwrap_or(&new_root.handle),
@@ -341,8 +474,11 @@ fn relocate_payload(
                 parent,
             );
             let Some((_, info)) = missing_ok(directory.entry(name).open(Access::Inspect))? else {
-                return Ok(());
+                return recorded.map_or(Ok(()), |_| Err(collision()));
             };
+            if recorded.is_some_and(|copy| copy != (info.identity, info.len)) {
+                return Err(collision());
+            }
             if destination_key
                 .file_identity()
                 .is_some_and(|id| id != info.identity)
@@ -351,7 +487,8 @@ fn relocate_payload(
             }
             if info.len != payload.length
                 && source_key.file_identity() != Some(info.identity)
-                && creation.off_length_copies.get(&index) != Some(&(info.identity, info.len))
+                && recorded.or_else(|| evidence.in_memory.get(&index).copied())
+                    != Some((info.identity, info.len))
             {
                 return Err(collision());
             }
@@ -359,6 +496,8 @@ fn relocate_payload(
             *action = Some(RelocateAction::AdoptedExisting { index });
             *counted = true;
             directory.sync()?;
+        } else if recorded.is_some() {
+            return Err(collision());
         }
         return Ok(());
     };
@@ -367,7 +506,6 @@ fn relocate_payload(
     }
     let source_entry = source_entry.ok_or(io::ErrorKind::NotFound)?;
 
-    let off_length_copies = &mut creation.off_length_copies;
     let copied_action = |destination_identity, destination_owned| RelocateAction::Copied {
         file: PayloadMove {
             index,
@@ -379,6 +517,26 @@ fn relocate_payload(
     new_root.with_created_parent(path, directories, |chain, name| {
         let target = Directory::new(chain.last(), new_root, parent).entry(name);
         let occupied = missing_ok(target.open(Access::Read))?;
+        if let Some((_, info)) = &occupied
+            && evidence.recorded(index).is_some_and(|record| {
+                let rename_intent = evidence
+                    .recovery
+                    .as_ref()
+                    .is_some_and(|r| r.journal_renames)
+                    && record == (source_info.identity, source_info.len);
+                record != (info.identity, info.len) && !rename_intent
+            })
+        {
+            return Err(collision());
+        }
+        #[cfg(windows)]
+        if new_root.refs
+            && occupied.is_some()
+            && evidence.recovery.is_some()
+            && source_info.len != payload.length
+        {
+            return Err(unstable_identity());
+        }
         if let Some(expected) = destination_key.file_identity()
             && occupied
                 .as_ref()
@@ -413,11 +571,28 @@ fn relocate_payload(
         if let Some((_, info)) = occupied {
             destination_key.identity.get_or_init(|| info.identity);
             if source_info.len != payload.length {
-                off_length_copies.insert(index, (info.identity, source_info.len));
+                evidence.before_remove(index, source_entry, &source_info, target, info.identity)?;
             }
             source_entry.remove()?;
             *action = Some(copied_action(info.identity, false));
         } else {
+            if source_info.len != payload.length
+                && let Some(recovery) = evidence.recovery.as_mut().filter(|r| r.journal_renames)
+                && source_info.identity.volume == target.directory.identity()?.volume
+            {
+                // A restart may find only the renamed file. The source identity survives
+                // rename, so record it before changing either name. If rename falls back
+                // to copying, before_remove replaces this record with the copy's identity.
+                recovery.persist_evidence(
+                    index,
+                    source_info.identity.for_claim()?,
+                    source_info.len,
+                )?;
+                let (_, current) = source_entry.open(Access::Inspect)?;
+                if (current.identity, current.len) != (source_info.identity, source_info.len) {
+                    return Err(reservation_changed());
+                }
+            }
             match rename_payload(source_entry, target, || {
                 *action = Some(RelocateAction::Renamed {
                     file: PayloadMove {
@@ -442,6 +617,20 @@ fn relocate_payload(
                     return source_entry.directory.sync();
                 }
                 Err(error) if error.kind() == io::ErrorKind::CrossesDevices && action.is_none() => {
+                    #[cfg(windows)]
+                    if new_root.refs
+                        && evidence.recovery.is_some()
+                        && source_info.len != payload.length
+                    {
+                        return Err(unstable_identity());
+                    }
+                    // This is the actual copy filesystem, including a mount nested below
+                    // the target root. Previously moved files and existing copies already
+                    // count in its available space. Copy can still fail if space changes.
+                    if source_info.len > target.directory.available_space()? {
+                        return Err(io::ErrorKind::StorageFull.into());
+                    }
+                    let mut published = None;
                     copy_then_publish(
                         target,
                         &source_file,
@@ -450,11 +639,19 @@ fn relocate_payload(
                         |identity| {
                             *action = Some(copied_action(identity, true));
                             destination_key.identity.get_or_init(|| identity);
-                            if source_info.len != payload.length {
-                                off_length_copies.insert(index, (identity, source_info.len));
-                            }
+                            published = Some(identity);
                         },
                     )?;
+                    if source_info.len != payload.length {
+                        let identity = published.ok_or_else(reservation_changed)?;
+                        evidence.before_remove(
+                            index,
+                            source_entry,
+                            &source_info,
+                            target,
+                            identity,
+                        )?;
+                    }
                     source_entry.remove()?;
                 }
                 Err(error) => return Err(error),
@@ -620,6 +817,14 @@ fn collision() -> io::Error {
     )
 }
 
+#[cfg(windows)]
+fn unstable_identity() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        "off-length move recovery requires a stable destination file identity",
+    )
+}
+
 fn move_error(moved: usize, path: Option<&Path>, error: io::Error) -> io::Error {
     let path = path.map_or_else(String::new, |path| format!(" at {path:?}"));
     io::Error::new(
@@ -629,7 +834,7 @@ fn move_error(moved: usize, path: Option<&Path>, error: io::Error) -> io::Error 
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
+pub enum Step {
     RenamePayload,
     FileSynced,
     StagingSynced,
@@ -647,22 +852,41 @@ fn rename_payload(
     source.rename_to(target, on_publish)
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-relocate")))]
 fn step(_: Step) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-relocate"))]
 fn step(phase: Step) -> io::Result<()> {
     HOOK.with_borrow_mut(|hook| hook.as_mut().map_or(Ok(()), |hook| hook(phase)))
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-relocate"))]
 type Hook = Box<dyn FnMut(Step) -> io::Result<()>>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-relocate"))]
 thread_local! {
     static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "test-relocate")]
+pub fn with_relocate_hook<T>(
+    hook: impl FnMut(Step) -> io::Result<()> + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HOOK.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+    HOOK.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Box::new(hook));
+    });
+    let _reset = Reset;
+    run()
 }
 
 #[cfg(test)]

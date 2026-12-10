@@ -11,7 +11,7 @@ use nt_net::bandwidth::BLOCK_GRANT;
 use nt_net::http_client::{BodyError, BoundClient, BoundError, Response};
 use reqwest::Client;
 use reqwest::dns::Resolve;
-use reqwest::header::{self, HeaderMap, HeaderName};
+use reqwest::header::{self, HeaderMap, HeaderName, HeaderValue};
 use thiserror::Error;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
@@ -23,6 +23,7 @@ use crate::url::{SeedUrl, TorrentPaths, UrlError};
 
 mod address;
 mod body;
+mod document;
 mod httpseed;
 mod rate;
 mod redirect_cache;
@@ -30,6 +31,7 @@ mod redirect_cache;
 use nt_net::binding::Binding;
 
 pub use address::AddressFilter;
+pub use document::{Document, DocumentRequest};
 pub use rate::RangeThrottle;
 
 use address::{FilteredResolver, NoPermittedAddress};
@@ -50,7 +52,7 @@ pub struct FetchConfig {
     pub max_redirects: usize,
     /// Addresses eligible for direct connections, including at the first request.
     pub address_filter: AddressFilter,
-    /// Deadline for one HTTP range or piece, including redirects and the response body.
+    /// Deadline for one HTTP range, piece or document, including redirects and the body.
     /// Downloads under quota exclude the time spent waiting for bandwidth.
     pub request_timeout: Duration,
     /// How long an idle connection remains eligible for reuse. Defaults to 30 seconds.
@@ -181,7 +183,7 @@ pub struct BlockChunk {
     pub bytes: Bytes,
 }
 
-/// A range could not be downloaded.
+/// An HTTP fetch could not be completed.
 #[derive(Debug, Error)]
 pub enum FetchError {
     #[error("invalid fetcher configuration")]
@@ -192,6 +194,10 @@ pub enum FetchError {
     Url(#[from] UrlError),
     #[error(transparent)]
     Response(#[from] ResponseError),
+    #[error("invalid HTTP(S) document URL")]
+    InvalidDocumentUrl,
+    #[error("invalid document Cookie header")]
+    InvalidCookie,
     #[error("web seed request timed out")]
     Timeout,
     #[error("web seed HTTP transport failed")]
@@ -262,6 +268,12 @@ enum Clients {
     Bound(BoundClient, Arc<dyn Resolve>),
 }
 
+#[derive(Default)]
+struct GetHeaders<'a> {
+    range: Option<&'a str>,
+    cookie: Option<HeaderValue>,
+}
+
 impl fmt::Debug for Clients {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -275,7 +287,7 @@ impl Clients {
     async fn get(
         &self,
         url: &Url,
-        range: Option<&str>,
+        headers: &GetHeaders<'_>,
         fresh: bool,
     ) -> Result<Response, FetchError> {
         match self {
@@ -283,8 +295,11 @@ impl Clients {
                 let mut request = clients[usize::from(fresh)]
                     .get(url.clone())
                     .header(header::ACCEPT_ENCODING, "identity");
-                if let Some(value) = range {
+                if let Some(value) = headers.range {
                     request = request.header(header::RANGE, value);
+                }
+                if let Some(value) = &headers.cookie {
+                    request = request.header(header::COOKIE, value.clone());
                 }
                 request
                     .send()
@@ -293,21 +308,24 @@ impl Clients {
                     .map_err(transport)
             }
             Self::Bound(client, resolver) => {
-                let mut headers = HeaderMap::new();
-                headers.insert(
+                let mut request_headers = HeaderMap::new();
+                request_headers.insert(
                     header::ACCEPT_ENCODING,
                     header::HeaderValue::from_static("identity"),
                 );
-                if let Some(value) = range {
-                    headers.insert(
+                if let Some(value) = headers.range {
+                    request_headers.insert(
                         header::RANGE,
                         value
                             .parse()
                             .map_err(|_| bound_error(BoundError::Request))?,
                     );
                 }
+                if let Some(value) = &headers.cookie {
+                    request_headers.insert(header::COOKIE, value.clone());
+                }
                 client
-                    .get(url, headers, resolver.as_ref(), None)
+                    .get(url, request_headers, resolver.as_ref(), None)
                     .await
                     .map(Response::Bound)
                     .map_err(bound_error)
@@ -390,6 +408,14 @@ impl GetState {
 
 trait ReadBody {
     type Output;
+
+    fn redirect_limit(&self, configured: usize) -> usize {
+        configured
+    }
+
+    fn redirect_output(&self, _location: &[u8]) -> Result<Option<Self::Output>, ResponseError> {
+        Ok(None)
+    }
 
     fn read_body(
         &mut self,
@@ -735,18 +761,23 @@ impl Fetcher {
         cached: bool,
     ) -> Result<(Bytes, Option<RedirectTarget>), FetchError> {
         let range = body.range.header_value();
-        self.get(target, Some(&range), state, cached, body).await
+        let headers = GetHeaders {
+            range: Some(&range),
+            ..GetHeaders::default()
+        };
+        self.get(target, headers, state, cached, body).await
     }
 
     async fn get<B: ReadBody + Send>(
         &self,
         mut target: RedirectTarget,
-        range: Option<&str>,
+        mut headers: GetHeaders<'_>,
         state: &mut GetState,
         cached: bool,
         body_reader: &mut B,
     ) -> Result<(B::Output, Option<RedirectTarget>), FetchError> {
         let start_hops = state.followed;
+        let redirect_limit = body_reader.redirect_limit(self.config.max_redirects);
         let mut fresh_dns = cached && target.url.domain().is_some();
         let mut permanent = true;
         loop {
@@ -754,7 +785,7 @@ impl Fetcher {
             let clients = self.clients_for(target.filter);
             // A cached hostname is re-resolved on every reuse, and the single transport
             // retry must not check out another stale idle socket: both dial anew.
-            let request = clients.get(&target.url, range, fresh_dns || state.retried);
+            let request = clients.get(&target.url, &headers, fresh_dns || state.retried);
             let response = match state.network(request).await {
                 Err(error) if !cached && state.retry_transport(&error) => continue,
                 result => result?,
@@ -772,12 +803,18 @@ impl Fetcher {
             }
 
             let location = single_header(response.headers(), header::LOCATION)?.unwrap_or_default();
-            target.url = response::resolve_redirect(
-                &target.url,
-                location,
-                state.followed,
-                self.config.max_redirects,
-            )?;
+            if state.followed >= redirect_limit {
+                return Err(ResponseError::TooManyRedirects.into());
+            }
+            if let Some(result) = body_reader.redirect_output(location)? {
+                return Ok((result, None));
+            }
+            let next =
+                response::resolve_redirect(&target.url, location, state.followed, redirect_limit)?;
+            if headers.cookie.is_some() && target.url.origin() != next.origin() {
+                headers.cookie = None;
+            }
+            target.url = next;
             // Through a proxy the peer is the proxy: unknown, so the filter falls back to
             // public-only for the rest of the chain.
             target.filter = target.filter.after_redirect(if self.proxied {

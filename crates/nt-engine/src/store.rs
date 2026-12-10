@@ -9,7 +9,8 @@ use nt_api::command::{FilePriority, Limits, Preallocation, SeedingGoals};
 use nt_api::{FileIndex, TorrentId};
 use nt_metainfo::{FileEntry, MAX_FILES, Metainfo, path::is_sanitized_component};
 use nt_storage::bound::{
-    OwnedDirectory, PayloadRemoval, RemovalAttempt, RemovalEvidence, RemovalKind, SaveDirectory,
+    OffLengthCopies, OwnedDirectory, PayloadRemoval, RemovalAttempt, RemovalEvidence, RemovalKind,
+    SaveDirectory,
 };
 use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -139,9 +140,15 @@ pub(crate) struct StoredTorrent {
     pub save_scope: Option<crate::SavePathScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_root: Option<DeleteRoot>,
-    /// The other root of an unsettled move. Keep it until the entry is removed.
+    /// The other root of an unsettled move. Keep both claims until it settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_move_root: Option<DeleteRoot>,
+    /// Forward recovery is available when the engine journaled an off-length copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_move: Option<InterruptedMove>,
+    /// Final binding and write-ahead marker for an automatic completion move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion: Option<StoredCompletion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_volume: Option<nt_session::SaveVolume>,
     /// The save path was absent when the library bound its existing ancestor.
@@ -184,6 +191,24 @@ pub(crate) struct StoredTorrent {
     /// User labels.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InterruptedMove {
+    pub save_path: PathBuf,
+    pub save_scope: Option<crate::SavePathScope>,
+    pub off_length_copies: OffLengthCopies,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredCompletion {
+    pub path: PathBuf,
+    pub scope: Option<crate::SavePathScope>,
+    pub output_root: DeleteRoot,
+    pub volume: nt_session::SaveVolume,
+    pub create_missing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -798,6 +823,8 @@ mod tests {
                     save_scope: None,
                     output_root: None,
                     interrupted_move_root: None,
+                    interrupted_move: None,
+                    completion: None,
                     save_volume: None,
                     create_save_root: false,
                     paused: true,
@@ -839,6 +866,8 @@ mod tests {
                     save_scope: None,
                     output_root: None,
                     interrupted_move_root: None,
+                    interrupted_move: None,
+                    completion: None,
                     save_volume: None,
                     create_save_root: false,
                     paused: false,
@@ -969,6 +998,8 @@ mod tests {
                 save_scope: None,
                 output_root: None,
                 interrupted_move_root: None,
+                interrupted_move: None,
+                completion: None,
                 save_volume: None,
                 create_save_root: false,
                 paused: false,

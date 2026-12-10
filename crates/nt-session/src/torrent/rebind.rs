@@ -195,6 +195,11 @@ impl Actor {
             }
         }
         self.pump_select();
+        if self.defer_check_for_move {
+            self.check_deferred = true;
+            self.publish();
+            return;
+        }
         match start {
             BindingStart::File if self.queued && !self.user_paused => {
                 info!(name = %self.name(), info_hash = %self.ctx.info_hash, pieces = self.ctx.num_pieces, "torrent added; waiting for a queue slot");
@@ -524,6 +529,8 @@ impl Actor {
             | super::PieceState::VerifyWriting { .. } => true,
         });
         self.leaves.clear();
+        // Old writes can still touch the files. A permanently hung kernel call
+        // therefore prevents resumption even after the save location returns.
         if !self.rebind_drained() {
             return;
         }

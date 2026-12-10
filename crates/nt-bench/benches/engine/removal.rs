@@ -51,6 +51,7 @@ pub(super) fn bench(c: &mut Criterion) {
     let torrent = write_payload();
     let add = || Command::AddTorrent {
         source: MetainfoSource::Bytes(torrent.clone()),
+        incomplete_path: None,
         save_path: save_path.clone(),
         paused: true,
         preallocation: None,
@@ -108,6 +109,7 @@ pub(super) fn bench(c: &mut Criterion) {
     let CommandOutcome::Added { id: other } = runtime
         .block_on(engine.command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{:040x}", 1),
+            incomplete_path: None,
             save_path: save_path.clone(),
             paused: true,
             preallocation: None,

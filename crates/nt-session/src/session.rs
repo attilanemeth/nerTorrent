@@ -16,7 +16,7 @@ use nt_net::udp::{self, UdpMux};
 use nt_resume::SaveVolume;
 use nt_storage::bound::{
     BoundFilePool, BoundFileStorage, FileIdentity, OutputPathKey, OwnedDirectory, PreparedLayout,
-    RemovalEvidence, SaveDirectory,
+    RelocateRecovery, RemovalEvidence, SaveDirectory,
 };
 use nt_storage::{
     DiskPool, FilePool, FileStorage, LayoutFile, Preallocation, Storage, StorageLayout,
@@ -358,9 +358,7 @@ impl Drop for Session {
         {
             t.abort();
         }
-        if let Some(network) = self.shared.network()
-            && network.binding.is_some()
-        {
+        if let Some(network) = self.shared.network() {
             network.retire();
         }
         if self.shared.close()
@@ -1218,6 +1216,7 @@ impl Session {
             symlinks,
             initial_priorities,
             tracker_override,
+            defer_check_for_move,
             allowed_save_root,
             binding,
         } = bound;
@@ -1254,6 +1253,7 @@ impl Session {
                 symlinks,
                 initial_priorities,
                 tracker_override,
+                defer_check_for_move,
                 allowed_save_root,
                 binding,
             },
@@ -1511,6 +1511,7 @@ impl Session {
                 file_priorities: options.file_priorities,
                 select_files_before_download: options.select_files_before_download,
                 confirmed_magnet_start_paused: options.confirmed_magnet_start_paused,
+                defer_check_for_move: options.defer_check_for_move,
                 tracker_override: options.tracker_override,
             },
             save_dir.to_path_buf(),
@@ -1599,6 +1600,7 @@ pub(crate) struct BoundAdd {
     symlinks: SymlinkPolicy,
     pub(crate) initial_priorities: Option<Vec<FilePriority>>,
     tracker_override: Option<Vec<Vec<String>>>,
+    defer_check_for_move: bool,
     /// The confinement the save path was bound under (re-binding the location later keeps it).
     allowed_save_root: Option<PathBuf>,
     pub(crate) binding: SaveBinding,
@@ -1818,6 +1820,7 @@ pub(crate) fn bind_add(
     };
     Ok(BoundAdd {
         tracker_override: options.tracker_override,
+        defer_check_for_move: options.defer_check_for_move,
         initial_priorities,
         keys,
         storage,
@@ -2835,7 +2838,7 @@ impl TorrentHandle {
                 allowed_save_root,
                 destination: None,
                 before_metadata,
-                ready: None,
+                approval: None,
                 reply: tx,
             })
             .await
@@ -2854,6 +2857,70 @@ impl TorrentHandle {
         new_save_dir: &Path,
         allowed_save_root: Option<PathBuf>,
         before_metadata: bool,
+    ) -> Result<PendingStorageMove, MoveError> {
+        self.prepare_storage_move_with_recovery(
+            new_save_dir,
+            allowed_save_root,
+            before_metadata,
+            None,
+        )
+        .await
+    }
+
+    /// Like [Self::prepare_storage_move], with library-owned evidence for interrupted copies.
+    ///
+    /// # Errors
+    /// Returns a move error if the move cannot be staged.
+    pub async fn prepare_storage_move_with_recovery(
+        &self,
+        new_save_dir: &Path,
+        allowed_save_root: Option<PathBuf>,
+        before_metadata: bool,
+        recovery: Option<RelocateRecovery>,
+    ) -> Result<PendingStorageMove, MoveError> {
+        self.stage_storage_move(
+            new_save_dir,
+            allowed_save_root,
+            before_metadata,
+            recovery,
+            None,
+        )
+        .await
+    }
+
+    /// Stages a move of a torrent with metadata to a library's recorded volume.
+    /// The boolean allows creating a missing directory on that volume. The session
+    /// checks the opened directory's volume before preparing or moving any payload.
+    ///
+    /// # Errors
+    /// Returns a move error if the volume is unavailable or the move cannot be staged.
+    pub async fn prepare_storage_move_to_volume(
+        &self,
+        new_save_dir: &Path,
+        allowed_save_root: Option<PathBuf>,
+        binding: (crate::SaveVolume, bool),
+        recovery: RelocateRecovery,
+    ) -> Result<PendingStorageMove, MoveError> {
+        if self.metainfo().is_none() {
+            return Err(MoveError::BadState("the metadata is not ready"));
+        }
+        self.stage_storage_move(
+            new_save_dir,
+            allowed_save_root,
+            false,
+            Some(recovery),
+            Some(binding),
+        )
+        .await
+    }
+
+    async fn stage_storage_move(
+        &self,
+        new_save_dir: &Path,
+        allowed_save_root: Option<PathBuf>,
+        before_metadata: bool,
+        recovery: Option<RelocateRecovery>,
+        pinned: Option<torrent::DestinationBinding>,
     ) -> Result<PendingStorageMove, MoveError> {
         // The actor compares the destination with its current path before using
         // this probe. An unchanged path keeps its binding even if the probe fails.
@@ -2878,7 +2945,11 @@ impl TorrentHandle {
                 allowed_save_root,
                 destination,
                 before_metadata,
-                ready: Some(ready),
+                approval: Some(torrent::MoveApproval {
+                    ready,
+                    recovery,
+                    pinned,
+                }),
                 reply,
             })
             .await

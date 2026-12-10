@@ -10,6 +10,8 @@ use nt_api::command::{Command, LimitScope, Limits, SeedingGoals, SessionSettings
 use nt_engine::{Engine, EngineSettings};
 use serde::{Deserialize, Serialize};
 
+use crate::config::Config;
+
 /// The file name inside `state_dir`.
 pub const FILE_NAME: &str = "ntd.json";
 
@@ -23,6 +25,16 @@ const UNLIMITED_SLOTS: u32 = u32::MAX;
 pub struct LiveSettings {
     /// Overrides the config's `download_dir` for `torrent-add` without `download-dir`.
     pub download_dir: Option<PathBuf>,
+    /// Overrides the configured incomplete directory. An empty path clears it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_dir: Option<PathBuf>,
+    /// Overrides whether new RPC adds use the incomplete directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incomplete_dir_enabled: Option<bool>,
+    #[serde(skip)]
+    pub(crate) default_incomplete_dir: PathBuf,
+    #[serde(skip)]
+    pub(crate) default_incomplete_dir_enabled: bool,
     /// `speed-limit-down` in kB/s.
     pub speed_limit_down: u64,
     /// `speed-limit-down-enabled`.
@@ -59,6 +71,10 @@ impl Default for LiveSettings {
     fn default() -> Self {
         Self {
             download_dir: None,
+            incomplete_dir: None,
+            incomplete_dir_enabled: None,
+            default_incomplete_dir: PathBuf::new(),
+            default_incomplete_dir_enabled: false,
             speed_limit_down: 100,
             speed_limit_down_enabled: false,
             speed_limit_up: 100,
@@ -79,6 +95,26 @@ impl Default for LiveSettings {
 }
 
 impl LiveSettings {
+    /// Supplies the TOML defaults for settings without a saved RPC override.
+    #[must_use]
+    pub fn with_incomplete_defaults(mut self, config: &Config) -> Self {
+        self.default_incomplete_dir
+            .clone_from(&config.incomplete_dir);
+        self.default_incomplete_dir_enabled = config.incomplete_dir_enabled;
+        self
+    }
+
+    pub(crate) fn incomplete_dir(&self) -> &Path {
+        self.incomplete_dir
+            .as_deref()
+            .unwrap_or(&self.default_incomplete_dir)
+    }
+
+    pub(crate) fn incomplete_dir_enabled(&self) -> bool {
+        self.incomplete_dir_enabled
+            .unwrap_or(self.default_incomplete_dir_enabled)
+    }
+
     /// The first-run values: queue sizes and seeding limits from the config's `[engine]`
     /// table, so those keys keep working until `session-set` changes them.
     #[must_use]
@@ -262,6 +298,38 @@ mod tests {
         assert_eq!(partial.tracker_announce_policy(&engine), (true, true));
         std::fs::write(&path, "garbage").unwrap();
         assert!(load(&path).unwrap_err().contains("fix or delete"));
+    }
+
+    #[test]
+    fn incomplete_overrides_take_precedence_without_persisting_toml_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path(dir.path());
+        let config = Config {
+            incomplete_dir: dir.path().join("staging"),
+            incomplete_dir_enabled: true,
+            ..Config::default()
+        };
+        std::fs::write(&path, r#"{"speed_limit_down":500}"#).unwrap();
+        let mut live = load(&path)
+            .unwrap()
+            .unwrap()
+            .with_incomplete_defaults(&config);
+        assert_eq!(live.incomplete_dir(), config.incomplete_dir);
+        assert!(live.incomplete_dir_enabled());
+        save(&path, &live).unwrap();
+        let saved = load(&path).unwrap().unwrap();
+        assert_eq!(saved.incomplete_dir, None);
+        assert_eq!(saved.incomplete_dir_enabled, None);
+
+        live.incomplete_dir = Some(PathBuf::new());
+        live.incomplete_dir_enabled = Some(false);
+        save(&path, &live).unwrap();
+        let reloaded = load(&path)
+            .unwrap()
+            .unwrap()
+            .with_incomplete_defaults(&config);
+        assert!(reloaded.incomplete_dir().as_os_str().is_empty());
+        assert!(!reloaded.incomplete_dir_enabled());
     }
 
     #[test]

@@ -426,6 +426,7 @@ async fn host_checks_paths_and_persists_live_updates() {
     let mut initial = SavedSettings::default();
     initial.app.download_dir = root.clone();
     let download_dir = root.join("inbox");
+    let incomplete_dir = root.join("incomplete");
     let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
         engine: Arc::clone(&engine),
@@ -438,6 +439,8 @@ async fn host_checks_paths_and_persists_live_updates() {
     );
     host.set_session_settings(SessionSettings {
         download_dir: Some(download_dir.clone()),
+        incomplete_dir: Some(incomplete_dir.clone()),
+        incomplete_dir_enabled: Some(true),
         speed_limit_down_enabled: Some(true),
         speed_limit_down: Some(1024),
         idle_seeding_limit_enabled: Some(true),
@@ -449,8 +452,11 @@ async fn host_checks_paths_and_persists_live_updates() {
     .await
     .unwrap();
     assert!(download_dir.is_dir());
+    assert!(incomplete_dir.is_dir());
     let saved = settings::load(&path).unwrap();
     assert_eq!(saved.app.download_dir, download_dir);
+    assert_eq!(saved.app.incomplete_dir, Some(incomplete_dir.clone()));
+    assert!(saved.app.incomplete_dir_enabled);
     assert_eq!(saved.app.limits.download_kib, Some(1000));
     assert_eq!(saved.app.seeding.seed_time_secs, Some(420));
     assert!(!saved.app.engine.announce_to_all_tiers);
@@ -468,6 +474,12 @@ async fn host_checks_paths_and_persists_live_updates() {
     for (state, host) in [("live", host), ("reloaded", reloaded_host)] {
         let reported = host.get_session_settings();
         assert_eq!(reported.download_dir, Some(download_dir.clone()), "{state}");
+        assert_eq!(
+            reported.incomplete_dir,
+            Some(incomplete_dir.clone()),
+            "{state}"
+        );
+        assert_eq!(reported.incomplete_dir_enabled, Some(true), "{state}");
         assert_eq!(reported.allowed_dirs, Some(vec![root.clone()]), "{state}");
         assert_eq!(
             host.check_save_path(&sibling).unwrap().scope.allowed_root,
@@ -477,6 +489,36 @@ async fn host_checks_paths_and_persists_live_updates() {
         assert!(host.check_save_path(dir.path()).is_err(), "{state}");
     }
     engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_incomplete_dir_rejects_an_escaping_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("downloads");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let mut settings = SavedSettings::default();
+    settings.app.download_dir = root;
+    let baseline = settings.clone();
+    let error = update_session(
+        &mut settings,
+        SessionSettings {
+            incomplete_dir: Some(link.join("incomplete")),
+            incomplete_dir_enabled: Some(true),
+            ..SessionSettings::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        ntweb::paths::PathError::OutsideAllowedDirs.to_string()
+    );
+    assert_eq!(settings, baseline);
+    assert!(!outside.join("incomplete").exists());
 }
 
 #[cfg(unix)]
@@ -538,6 +580,7 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
     let mut initial = SavedSettings::default();
     initial.app.download_dir = root.clone();
     let download_dir = root.join("remote");
+    let incomplete_dir = root.join("partial");
     let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
         engine: Arc::clone(&engine),
@@ -552,6 +595,8 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
     draft.seeding.ratio_milli = Some(1900);
     host.set_session_settings(SessionSettings {
         download_dir: Some(download_dir.clone()),
+        incomplete_dir: Some(incomplete_dir.clone()),
+        incomplete_dir_enabled: Some(true),
         speed_limit_down: Some(1024),
         speed_limit_down_enabled: Some(true),
         download_queue_size: Some(8),
@@ -570,6 +615,8 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
         None
     );
     let saved = settings::load(&path).unwrap();
+    assert_eq!(saved.app.incomplete_dir.as_ref(), Some(&incomplete_dir));
+    assert!(saved.app.incomplete_dir_enabled);
     assert_eq!(saved.allowed_dirs(), std::slice::from_ref(&root));
     assert_eq!(host.get_session_settings().allowed_dirs, Some(vec![root]));
     let saved = saved.app;

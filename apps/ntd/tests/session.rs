@@ -56,6 +56,11 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
             json!({"download-dir": outside, "speed-limit-up": 42}),
             "download-dir",
         ),
+        (
+            "session-set",
+            json!({"incomplete-dir": outside, "incomplete-dir-enabled": true}),
+            "incomplete-dir",
+        ),
         ("free-space", json!({"path": d.download_dir}), "path"),
         ("free-space", json!({"path": outside}), "path"),
     ] {
@@ -98,6 +103,66 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
             .as_u64()
             .is_some_and(|n| n > 0)
     );
+
+    let staging = allowed.path().join("staging");
+    for (args, dir, enabled) in [
+        (
+            json!({"incomplete-dir": staging, "incomplete-dir-enabled": true}),
+            staging.to_str().unwrap(),
+            true,
+        ),
+        (
+            json!({"incomplete-dir-enabled": false}),
+            staging.to_str().unwrap(),
+            false,
+        ),
+        (json!({"incomplete-dir": ""}), "", false),
+    ] {
+        let body = json!({"method": "session-set", "arguments": args}).to_string();
+        let response = d.request("POST", path, &headers, &body).await;
+        assert_eq!(response.json()["result"], "success");
+        let response = d
+            .request("POST", path, &headers, &rpc_body("session-get"))
+            .await;
+        assert_eq!(response.json()["arguments"]["incomplete-dir"], dir);
+        assert_eq!(
+            response.json()["arguments"]["incomplete-dir-enabled"],
+            enabled
+        );
+        let saved = state::load(&state::path(&d.state_dir)).unwrap().unwrap();
+        assert_eq!(
+            saved.incomplete_dir.as_deref(),
+            Some(std::path::Path::new(dir))
+        );
+        assert_eq!(saved.incomplete_dir_enabled, Some(enabled));
+    }
+    assert!(staging.is_dir());
+
+    let state_path = state::path(&d.state_dir);
+    let blocked_write = state_path.with_extension("json.tmp");
+    std::fs::create_dir(&blocked_write).unwrap();
+    let body =
+        json!({"method": "session-set", "arguments": {"incomplete-dir-enabled": true}}).to_string();
+    let response = d.request("POST", path, &headers, &body).await;
+    assert!(
+        response.json()["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("cannot save settings:")
+    );
+    let response = d
+        .request("POST", path, &headers, &rpc_body("session-get"))
+        .await;
+    assert_eq!(
+        response.json()["arguments"]["incomplete-dir-enabled"],
+        false
+    );
+
+    std::fs::remove_dir(blocked_write).unwrap();
+    let response = d.request("POST", path, &headers, &body).await;
+    assert_eq!(response.json()["result"], "success");
+    let saved = state::load(&state_path).unwrap().unwrap();
+    assert_eq!(saved.incomplete_dir_enabled, Some(true));
     d.shutdown().await;
 }
 

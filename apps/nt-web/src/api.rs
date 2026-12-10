@@ -12,14 +12,16 @@ use hyper::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use nt_api::command::{Command, FilePriority, Preallocation};
 use nt_api::{FileIndex, TorrentId};
-use nt_engine::Engine;
+use nt_engine::{Engine, SavePathScope, SaveScopes};
 use ntops::{
-    AddMagnetArgs, AddTorrentFileArgs, MoveStorageArgs, PreviewPageArgs, SnapshotArgs, TorrentArgs,
+    AddMagnetArgs, AddTorrentFileArgs, MoveStorageArgs, PreviewPageArgs, SessionSettings,
+    SnapshotArgs, TorrentArgs,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::Semaphore;
 use url::form_urlencoded;
 
+use crate::paths::AuthorizedPath;
 use crate::request::{
     BODY_READ_TIMEOUT, MAX_JSON_BYTES, ReadError, read_body, read_json_object, unique_header,
 };
@@ -35,59 +37,6 @@ const COMMAND_PREFIX: &str = "/api/v1/cmd/";
 const MAX_SELECTION_BYTES: usize = 24 * 1024 * 1024;
 const SELECTION_SIZE_ERROR: &str = "File selection body exceeds 24 MiB.";
 
-/// Session settings. A read returns every value. On update, omitted and null
-/// fields leave the corresponding settings unchanged.
-#[derive(Debug, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionSettings {
-    /// Default directory for new downloads.
-    pub download_dir: Option<PathBuf>,
-    /// Host default for whether new torrents start paused. Read-only.
-    pub start_paused: Option<bool>,
-    /// Host allocation policy for new torrents. Read-only; absent uses the engine default.
-    pub preallocation: Option<Preallocation>,
-    /// Global download limit in kB/s (1000 bytes per second).
-    pub speed_limit_down: Option<u64>,
-    /// Whether the global download limit applies.
-    pub speed_limit_down_enabled: Option<bool>,
-    /// Global upload limit in kB/s (1000 bytes per second).
-    pub speed_limit_up: Option<u64>,
-    /// Whether the global upload limit applies.
-    pub speed_limit_up_enabled: Option<bool>,
-    /// Number of active download slots.
-    pub download_queue_size: Option<u32>,
-    /// Whether the download queue limit applies.
-    pub download_queue_enabled: Option<bool>,
-    /// Number of active seeding slots.
-    pub seed_queue_size: Option<u32>,
-    /// Whether the seeding queue limit applies.
-    pub seed_queue_enabled: Option<bool>,
-    /// Default seeding share ratio.
-    pub seed_ratio_limit: Option<f64>,
-    /// Whether the default share ratio applies.
-    pub seed_ratio_limited: Option<bool>,
-    /// Default limit for time spent seeding, in minutes.
-    pub idle_seeding_limit: Option<u64>,
-    /// Whether the default seeding time limit applies.
-    pub idle_seeding_limit_enabled: Option<bool>,
-    /// Persisted torrent network selection. Desktop applies changes on engine restart.
-    /// The daemon reads this field from its startup config.
-    pub network_interface: Option<nt_engine::NetworkInterface>,
-    /// Host support for strict interface and address binding. Read-only.
-    pub network_interface_supported: Option<bool>,
-    /// Whether this host accepts updates to the setting through the web API. Read-only.
-    pub network_interface_editable: Option<bool>,
-    /// Announce to every tracker tier for public torrents.
-    pub announce_to_all_tiers: Option<bool>,
-    /// Announce to every tracker in each selected tier for public torrents.
-    pub announce_to_all_trackers: Option<bool>,
-    /// Directories the host accepts for saving files (absolute paths). Read-only: returned
-    /// by `get_session_settings` and ignored by `set_session_settings`.
-    pub allowed_dirs: Option<Vec<PathBuf>>,
-}
-
-use crate::paths::AuthorizedPath;
-
 /// Host policy and persistence for the native HTTP API.
 pub trait ApiHost: Send + Sync {
     /// Returns the checked path to pass to the engine or the reason for rejecting it.
@@ -100,8 +49,8 @@ pub trait ApiHost: Send + Sync {
     /// Reads the current live settings.
     fn get_session_settings(&self) -> SessionSettings;
 
-    /// Applies and saves the update. Any supplied download directory has already been
-    /// checked with [`Self::check_save_path`].
+    /// Applies and saves the update. Supplied download and incomplete directories
+    /// have already been checked with [`Self::check_save_path`].
     fn set_session_settings(
         &self,
         settings: SessionSettings,
@@ -368,6 +317,21 @@ impl Api {
             .map_err(|message| ApiError(StatusCode::FORBIDDEN, message))
     }
 
+    async fn checked_incomplete_path(
+        &self,
+        settings: &SessionSettings,
+        save: &AuthorizedPath,
+    ) -> Result<(Option<PathBuf>, Option<SavePathScope>), ApiError> {
+        let Some(path) = settings.incomplete_path_for(&save.path) else {
+            return Ok((None, None));
+        };
+        let checked = self.checked_path(path).await?;
+        if checked.scope.resolved_path == save.scope.resolved_path {
+            return Ok((None, None));
+        }
+        Ok((Some(checked.path), Some(checked.scope)))
+    }
+
     async fn command<B>(&self, request: Request<B>) -> Result<Reply, ApiError>
     where
         B: Body,
@@ -404,20 +368,25 @@ impl Api {
             "get_detail" => run!(get_detail),
             "get_session_rate_history" => run!(get_session_rate_history),
             "get_torrent_settings" => run!(get_torrent_settings),
+            "fetch_torrent_url" => run!(fetch_torrent_url),
             "add_magnet" | "add_magnet_for_selection" => {
                 let mut args: AddMagnetArgs = args!();
                 let checked = self.checked_path(args.save_path).await?;
+                let settings = self.host.get_session_settings();
+                let (incomplete_path, incomplete) =
+                    self.checked_incomplete_path(&settings, &checked).await?;
                 args.save_path = checked.path;
-                args.preallocation = args
-                    .preallocation
-                    .or_else(|| self.host.get_session_settings().preallocation);
+                args.incomplete_path = incomplete_path;
+                args.preallocation = args.preallocation.or(settings.preallocation);
+                let scopes = Some(SaveScopes {
+                    save: checked.scope,
+                    incomplete,
+                });
                 if name == "add_magnet_for_selection" {
-                    op_reply(
-                        ntops::add_magnet_for_selection(engine, args, Some(checked.scope)).await,
-                    )?
+                    op_reply(ntops::add_magnet_for_selection(engine, args, scopes).await)?
                 } else {
                     op_reply(
-                        ntops::add_magnet_with_scope(engine, args, Some(checked.scope))
+                        ntops::add_magnet_with_scope(engine, args, scopes)
                             .await
                             .map(|_| ()),
                     )?
@@ -491,6 +460,9 @@ impl Api {
                 if let Some(path) = settings.download_dir.take() {
                     settings.download_dir = Some(self.checked_path(path).await?.path);
                 }
+                if let Some(path) = settings.incomplete_dir.take() {
+                    settings.incomplete_dir = Some(self.checked_path(path).await?.path);
+                }
                 self.host
                     .set_session_settings(settings)
                     .await
@@ -554,16 +526,21 @@ impl Api {
                 ));
             };
         let host = self.host.get_session_settings();
+        let (incomplete_path, incomplete) = self.checked_incomplete_path(&host, &checked).await?;
         let args = AddTorrentFileArgs {
             bytes,
             save_path: checked.path,
+            incomplete_path,
             paused: paused.or(host.start_paused).unwrap_or(false),
             preallocation: preallocation.or(host.preallocation),
             file_priorities,
             labels,
         };
-        let added =
-            ntops::add_torrent_file_with_scope(&self.engine, args, Some(checked.scope)).await?;
+        let scopes = SaveScopes {
+            save: checked.scope,
+            incomplete,
+        };
+        let added = ntops::add_torrent_file_with_scope(&self.engine, args, Some(scopes)).await?;
         Ok(json_reply(StatusCode::OK, added))
     }
 

@@ -95,6 +95,7 @@ pub(super) async fn add_paused(actor: &mut Actor, root: &Path, bytes: Vec<u8>) -
     actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(bytes),
+            incomplete_path: None,
             save_path: root.to_path_buf(),
             paused: true,
             preallocation: None,
@@ -358,6 +359,7 @@ async fn cached_restored_magnet_can_confirm_its_claim_during_queued_recovery() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{key}"),
+            incomplete_path: None,
             save_path: shared.clone(),
             paused: true,
             preallocation: None,
@@ -420,6 +422,7 @@ async fn keeping_files_for_an_unresolved_hybrid_magnet_preserves_its_shared_chec
         let CommandOutcome::Added { id } = actor
             .command(Command::AddMagnet {
                 uri,
+                incomplete_path: None,
                 save_path: root.clone(),
                 paused: true,
                 preallocation: None,
@@ -1119,6 +1122,7 @@ fn pending_delete_records_storage_created_directories_for_restart() {
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 source: MetainfoSource::Bytes(bytes),
+                incomplete_path: None,
                 save_path: root.clone(),
                 paused: false,
                 preallocation: Some(Preallocation::Full),

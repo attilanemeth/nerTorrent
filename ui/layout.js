@@ -80,5 +80,5 @@ export function listViewMenuItems({ columns, labels, sortKey, sortDir, label, so
 /** The text shown in the list's empty state; phones cannot drop files. */
 export function emptyText(phone, hasRows) {
   if (hasRows) return 'No matching torrents';
-  return phone ? 'Add a .torrent file or magnet link' : 'Drop a .torrent file or magnet link here';
+  return phone ? 'Add a .torrent file or link' : 'Drop .torrent files or links to add';
 }

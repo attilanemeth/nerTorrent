@@ -43,8 +43,17 @@ impl Values {
 
 pub(super) fn status(row: &TorrentRow) -> u8 {
     match row.state {
-        TorrentState::Paused | TorrentState::Error => 0,
         TorrentState::Moving => 1,
+        // A magnet awaiting metadata also has zero bytes left until its selection is known.
+        state
+            if row.complete_path.is_some()
+                && (state == TorrentState::Seeding
+                    || ((row.pieces_total > 0 || row.completed_at.is_some())
+                        && left_until_done(row) == 0)) =>
+        {
+            4
+        }
+        TorrentState::Paused | TorrentState::Error => 0,
         TorrentState::Checking => 2,
         TorrentState::Queued if left_until_done(row) == 0 => 5,
         TorrentState::Queued => 3,
@@ -119,7 +128,14 @@ fn lookup(name: &str) -> Option<Field> {
         "id" => |row| json!(row.id.0),
         "hashString" => |row| json!(row.info_hash.to_ascii_lowercase()),
         "name" => |row| json!(row.name),
-        "downloadDir" => |row| json!(row.save_path.to_string_lossy()),
+        "downloadDir" => |row| {
+            json!(
+                row.complete_path
+                    .as_ref()
+                    .unwrap_or(&row.save_path)
+                    .to_string_lossy()
+            )
+        },
         "totalSize" => |row| json!(row.total_bytes),
         "sizeWhenDone" => |row| json!(size_when_done(row)),
         "leftUntilDone" => |row| json!(left_until_done(row)),
@@ -127,7 +143,13 @@ fn lookup(name: &str) -> Option<Field> {
         "percentComplete" => |row| json!(fraction(row.verified_bytes, row.total_bytes)),
         "percentDone" => |row| json!(fraction(row.verified_bytes, size_when_done(row))),
         "status" => |row| json!(status(row)),
-        "isFinished" => |row| json!(row.seeding_goal_reached && left_until_done(row) == 0),
+        "isFinished" => |row| {
+            json!(
+                row.complete_path.is_none()
+                    && row.seeding_goal_reached
+                    && left_until_done(row) == 0
+            )
+        },
         "eta" => |row| row.eta_secs.map_or_else(|| json!(-1), |eta| json!(eta)),
         "rateDownload" => |row| json!(row.download_rate),
         "rateUpload" => |row| json!(row.upload_rate),
@@ -144,8 +166,21 @@ fn lookup(name: &str) -> Option<Field> {
         },
         "addedDate" => |row| json!(row.added_at.unwrap_or_default()),
         "doneDate" => |row| json!(row.completed_at.unwrap_or_default()),
-        "error" => |row| json!(if row.error.is_some() { 3 } else { 0 }),
-        "errorString" => |row| json!(row.error.as_deref().unwrap_or_default()),
+        "error" => |row| {
+            json!(if row.move_error.is_some() || row.error.is_some() {
+                3
+            } else {
+                0
+            })
+        },
+        "errorString" => |row| {
+            json!(
+                row.move_error
+                    .as_deref()
+                    .or(row.error.as_deref())
+                    .unwrap_or_default()
+            )
+        },
         "labels" => |row| json!(row.labels),
         "queuePosition" => |row| json!(row.queue_position.map_or(-1, i64::from)),
         "peersConnected" => |row| json!(row.peers),
@@ -396,6 +431,58 @@ mod tests {
         let incomplete = read(&row);
         assert_eq!(incomplete["leftUntilDone"], 8192);
         assert_eq!(incomplete["isFinished"], false);
+    }
+
+    #[test]
+    fn arr_poll_reports_completion_only_after_the_move() {
+        let mut row = TorrentRow::new(
+            TorrentId(7),
+            "example".into(),
+            "/staging".into(),
+            TorrentState::Downloading,
+        );
+        row.complete_path = Some("/target".into());
+        row.pieces_total = 1;
+        row.wanted_bytes = 16;
+        let args = json!({"fields": ["downloadDir", "status", "isFinished", "leftUntilDone", "error", "errorString"]});
+        let projection = Projection::parse(args.as_object().unwrap()).unwrap();
+        let poll = |row: &TorrentRow| {
+            let values = Values::new(None, Default::default(), Default::default());
+            projection.render(std::iter::once((row, values)))["torrents"][0].clone()
+        };
+        let mut expected = json!({"downloadDir": "/target", "status": 4, "isFinished": false, "leftUntilDone": 16, "error": 0, "errorString": ""});
+        assert_eq!(poll(&row), expected);
+
+        row.wanted_verified_bytes = 16;
+        row.state = TorrentState::Seeding;
+        expected["leftUntilDone"] = json!(0);
+        assert_eq!(poll(&row), expected);
+
+        row.move_error = Some("target unavailable".into());
+        row.seeding_goal_reached = true;
+        expected["error"] = json!(3);
+        expected["errorString"] = json!("target unavailable");
+        for state in [
+            TorrentState::Seeding,
+            TorrentState::Queued,
+            TorrentState::Paused,
+        ] {
+            row.state = state;
+            assert_eq!(poll(&row), expected);
+        }
+
+        row.state = TorrentState::Moving;
+        row.move_error = None;
+        expected["status"] = json!(1);
+        expected["error"] = json!(0);
+        expected["errorString"] = json!("");
+        assert_eq!(poll(&row), expected);
+
+        row.save_path = row.complete_path.take().unwrap();
+        row.state = TorrentState::Seeding;
+        expected["status"] = json!(6);
+        expected["isFinished"] = json!(true);
+        assert_eq!(poll(&row), expected);
     }
 
     #[test]

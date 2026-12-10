@@ -5,7 +5,7 @@ import { PieceMapView } from './detail-pieces.js';
 import { DEFAULT_SPEED_RANGE, isSpeedRange, SpeedHistory, SpeedView } from './detail-speed.js';
 import { openMenu } from './menu.js';
 import { editTrackersSheet } from './sheets.js';
-import { STATES, fmtBytes, fmtDate, fmtEta, fmtGoals, fmtInt, fmtRate, h, setText, toast } from './util.js';
+import { STATES, completionMoveText, fmtBytes, fmtDate, fmtEta, fmtGoals, fmtInt, fmtRate, h, setText, toast } from './util.js';
 
 const TABS = [['general', 'General'], ['speed', 'Speed'], ['files', 'Files'], ['trackers', 'Trackers'], ['peers', 'Peers']];
 // Trackers also shows web seeds and Peers shows a summary from the torrent stats.
@@ -264,8 +264,11 @@ class GeneralView {
       ['queue', 'Queue position', r?.queue_position != null ? `#${r.queue_position + 1}` : null],
       ['auto', 'Auto-managed', r ? yn(r.auto_managed) : null],
       ['seq', 'Sequential', r ? yn(r.sequential) : null],
-      ['path', 'Save path', d.save_path, { wide: true }],
+      ['path', 'Save path', r?.save_path ?? d.save_path, { wide: true }],
     );
+    const completion = completionMoveText(r);
+    if (completion) rows.push(['complete-path', 'Completion move', completion, { wide: true }]);
+    if (r?.move_error) rows.push(['move-error', 'Move error', r.move_error, { wide: true, err: true }]);
     // Only for torrents that have link entries (BEP 47) and a symlink pass to report.
     const l = api?.symlinks;
     if (l && l.created + l.skipped + l.errors > 0) {

@@ -4,8 +4,8 @@ use std::fmt::Debug;
 use nt_api::alert::{Alert, AlertQueue, DEFAULT_ALERT_CAPACITY};
 use nt_api::command::{
     Command, CommandError, CommandErrorCode, CommandOutcome, CommandResult, DetailParts,
-    FilePriority, LimitScope, Limits, MetainfoSource, Preallocation, QueueMove, SeedingGoalAction,
-    SeedingGoals, SessionSettings, StreamingRange,
+    FetchedMetainfo, FilePriority, LimitScope, Limits, MetainfoSource, MetainfoUrl, Preallocation,
+    QueueMove, SeedingGoalAction, SeedingGoals, SessionSettings, StreamingRange,
 };
 use nt_api::snapshot::{
     FileSnapshot, PeerFlags, PeerRow, PeerSnapshot, PeerSource, PeerTransport, PieceMap, Progress,
@@ -23,12 +23,35 @@ fn round_trip<T: Serialize + DeserializeOwned + Debug + PartialEq>(value: &T) {
 }
 
 #[test]
+fn metainfo_url_round_trips_and_redacts_debug_output() {
+    let url = "https://example.test/torrent?passkey=private-query";
+    let mut request = MetainfoUrl::new(url);
+    assert_eq!(
+        serde_json::to_value(&request).expect("serializable request"),
+        json!({"url": url})
+    );
+    round_trip(&request);
+    request.cookie = Some("session=private-cookie".into());
+    round_trip(&request);
+    let debug = format!("{request:?}");
+    assert!(!debug.contains("private-query"));
+    assert!(!debug.contains("private-cookie"));
+
+    let magnet = FetchedMetainfo::Magnet("magnet:?xt=private-query".into());
+    round_trip(&magnet);
+    assert!(!format!("{magnet:?}").contains("private-query"));
+    round_trip(&FetchedMetainfo::Torrent(vec![0, 255]));
+    round_trip(&CommandErrorCode::Network);
+}
+
+#[test]
 fn commands_and_results_round_trip() {
     let id = TorrentId(u64::MAX);
     let file = "example.torrent";
     for command in [
         Command::AddTorrent {
             source: MetainfoSource::Bytes(vec![0, 255]),
+            incomplete_path: None,
             save_path: "downloads".into(),
             paused: true,
             preallocation: None,
@@ -38,6 +61,7 @@ fn commands_and_results_round_trip() {
         Command::AddTorrent {
             source: MetainfoSource::Path(file.into()),
             save_path: "downloads".into(),
+            incomplete_path: Some("incomplete".into()),
             paused: false,
             preallocation: None,
             file_priorities: Vec::new(),
@@ -46,6 +70,7 @@ fn commands_and_results_round_trip() {
         Command::AddMagnet {
             uri: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into(),
             save_path: "downloads".into(),
+            incomplete_path: Some("incomplete".into()),
             paused: true,
             preallocation: None,
             select_files_before_download: false,
@@ -54,6 +79,7 @@ fn commands_and_results_round_trip() {
         },
         Command::AddMagnet {
             uri: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789".into(),
+            incomplete_path: None,
             save_path: "downloads".into(),
             paused: false,
             preallocation: None,
@@ -149,6 +175,7 @@ fn command_defaults_do_not_delete_data_or_start_paused() {
         magnet,
         Command::AddMagnet {
             uri: "magnet:?".into(),
+            incomplete_path: None,
             save_path: "downloads".into(),
             paused: false,
             preallocation: None,
@@ -172,6 +199,7 @@ fn add_commands_round_trip_all_preallocation_modes() {
                 "add_torrent",
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(vec![0, 255]),
+                    incomplete_path: None,
                     save_path: "downloads".into(),
                     paused: false,
                     preallocation: mode,
@@ -183,6 +211,7 @@ fn add_commands_round_trip_all_preallocation_modes() {
                 "add_magnet",
                 Command::AddMagnet {
                     uri: "magnet:?".into(),
+                    incomplete_path: None,
                     save_path: "downloads".into(),
                     paused: false,
                     preallocation: mode,
@@ -210,6 +239,7 @@ fn add_commands_round_trip_sparse_file_priorities() {
             "add_torrent",
             Command::AddTorrent {
                 source: MetainfoSource::Path("example.torrent".into()),
+                incomplete_path: None,
                 save_path: "downloads".into(),
                 paused: false,
                 preallocation: None,
@@ -221,6 +251,7 @@ fn add_commands_round_trip_sparse_file_priorities() {
             "add_magnet",
             Command::AddMagnet {
                 uri: "magnet:?".into(),
+                incomplete_path: None,
                 save_path: "downloads".into(),
                 paused: false,
                 preallocation: None,
@@ -830,6 +861,7 @@ fn alert_queue_default_capacity_and_drop_counter_saturation() {
 fn labels_are_omitted_when_empty_and_default_when_absent() {
     let add = Command::AddMagnet {
         uri: "magnet:?".into(),
+        incomplete_path: None,
         save_path: "downloads".into(),
         paused: false,
         preallocation: None,
@@ -865,6 +897,7 @@ fn held_magnet_selection_commands_round_trip() {
     let id = TorrentId(7);
     let add = Command::AddMagnet {
         uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000001".into(),
+        incomplete_path: None,
         save_path: "downloads".into(),
         paused: true,
         preallocation: None,

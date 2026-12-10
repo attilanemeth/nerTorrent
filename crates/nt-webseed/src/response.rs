@@ -1,5 +1,6 @@
-//! Pure validation of HTTP range responses and redirect targets.
+//! Pure validation of HTTP responses and redirect targets.
 
+use nt_metainfo::Magnet;
 use thiserror::Error;
 use url::Url;
 
@@ -28,6 +29,8 @@ pub enum ResponseError {
     Status(u16),
     #[error("missing or invalid Content-Range")]
     InvalidContentRange,
+    #[error("Content-Length conflicts with response framing")]
+    InvalidContentLength,
     #[error("Content-Range does not match the requested file range")]
     RangeMismatch,
     #[error("web seed responded with a full file to a partial range")]
@@ -238,6 +241,31 @@ pub fn resolve_redirect(
     if followed >= limit {
         return Err(ResponseError::TooManyRedirects);
     }
+    let mut next = current
+        .join(redirect_location(location)?)
+        .map_err(|_| ResponseError::InvalidLocation)?;
+    if !is_http_url(&next) {
+        return Err(ResponseError::InvalidLocation);
+    }
+    next.set_fragment(None);
+    Ok(next)
+}
+
+/// Classifies a document redirect as a validated BitTorrent magnet or an ordinary Location.
+/// The returned magnet excludes surrounding HTTP whitespace.
+pub fn magnet_redirect(location: &[u8]) -> Result<Option<&str>, ResponseError> {
+    let location = redirect_location(location)?;
+    if location
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("magnet"))
+    {
+        Magnet::parse(location).map_err(|_| ResponseError::InvalidLocation)?;
+        return Ok(Some(location));
+    }
+    Ok(None)
+}
+
+fn redirect_location(location: &[u8]) -> Result<&str, ResponseError> {
     let location = std::str::from_utf8(location)
         .map_err(|_| ResponseError::InvalidLocation)?
         .trim_matches([' ', '\t']);
@@ -248,14 +276,7 @@ pub fn resolve_redirect(
     {
         return Err(ResponseError::InvalidLocation);
     }
-    let mut next = current
-        .join(location)
-        .map_err(|_| ResponseError::InvalidLocation)?;
-    if !is_http_url(&next) {
-        return Err(ResponseError::InvalidLocation);
-    }
-    next.set_fragment(None);
-    Ok(next)
+    Ok(location)
 }
 
 #[cfg(test)]

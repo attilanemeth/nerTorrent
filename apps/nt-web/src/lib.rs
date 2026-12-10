@@ -36,13 +36,14 @@ pub mod paths;
 mod request;
 mod sessions;
 
-pub use api::{ApiHost, SessionSettings};
+pub use api::ApiHost;
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub use listener::test_util;
 pub use listener::{
     HEADER_READ_TIMEOUT, MAX_CONNECTIONS, SHUTDOWN_GRACE, mark_authenticated, serve, serve_http,
 };
+pub use ntops::SessionSettings;
 pub use request::{collect_body, csrf_allowed};
 
 const SECONDS_PER_DAY: u64 = 86_400;

@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use download_notifications::DownloadNotifications;
 use nt_api::command::{
     Command, DetailParts, FilePriority, MetainfoSource, Preallocation, QueueMove,
@@ -52,7 +54,6 @@ struct AppState {
     settings: Arc<SettingsStore>,
     remote: RemoteServer,
     removal_toasts: broadcast::Sender<String>,
-    state_dir: PathBuf,
     startup_error: Mutex<Option<String>>,
     pending: Mutex<Vec<OpenRequest>>,
     create_cancel: Mutex<Option<CancelToken>>,
@@ -91,6 +92,7 @@ impl AppState {
             &self.remote,
             &self.settings.edits,
             async {
+                self.settings.stop_watcher().await;
                 let engine = lock(&self.engine).engine.take();
                 if let Some(engine) = engine {
                     engine.shutdown().await;
@@ -165,7 +167,7 @@ struct AppInfo {
 #[tauri::command]
 fn get_app_info(state: State<'_, AppState>) -> AppInfo {
     AppInfo {
-        state_dir: state.state_dir.display().to_string(),
+        state_dir: state.settings.state_dir().display().to_string(),
         error: lock(&state.startup_error).clone(),
         platform: std::env::consts::OS,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -219,6 +221,20 @@ async fn get_session_rate_history(
 }
 
 #[tauri::command]
+async fn fetch_torrent_url(
+    state: State<'_, AppState>,
+    url: String,
+    cookie: Option<String>,
+) -> Res<ntops::FetchedTorrent> {
+    ntops::fetch_torrent_url(
+        &*state.engine()?,
+        ntops::FetchTorrentUrlArgs { url, cookie },
+    )
+    .await
+    .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn preview_torrent(
     path: PathBuf,
     page: Option<ntops::PreviewPageArgs>,
@@ -226,6 +242,16 @@ async fn preview_torrent(
     ntops::preview_torrent_path(path, page)
         .await
         .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn preview_torrent_bytes(
+    metainfo: String,
+    page: Option<ntops::PreviewPageArgs>,
+) -> Res<ntops::TorrentPreviewReply> {
+    ntops::preview_torrent_bytes(decode_metainfo(&metainfo)?, page)
+        .await
+        .map_err(|error| error.message)
 }
 
 #[tauri::command]
@@ -237,6 +263,32 @@ async fn torrent_selection_summary(
     ntops::torrent_selection_summary_path(path, rules, folder)
         .await
         .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn torrent_selection_summary_bytes(
+    metainfo: String,
+    rules: ntops::PreviewSelectionRules,
+    folder: Option<ntops::PreviewFolder>,
+) -> Res<ntops::PreviewSelectionSummary> {
+    ntops::torrent_selection_summary_bytes(decode_metainfo(&metainfo)?, rules, folder)
+        .await
+        .map_err(|error| error.message)
+}
+
+fn decode_metainfo(metainfo: &str) -> Res<Vec<u8>> {
+    const LIMIT: usize = ntops::MAX_TORRENT_BYTES;
+    const TOO_LARGE: &str = "Torrent file exceeds 32 MiB.";
+    if metainfo.len() > LIMIT.div_ceil(3) * 4 {
+        return Err(TOO_LARGE.into());
+    }
+    let bytes = STANDARD
+        .decode(metainfo)
+        .map_err(|_| "Invalid base64 torrent metainfo.".to_owned())?;
+    if bytes.len() > LIMIT {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(bytes)
 }
 
 #[tauri::command]
@@ -263,7 +315,8 @@ async fn add_torrent_file(
     skip_default: Option<ntops::SkipDefaultSelection>,
     selection_rules: Option<ntops::PreviewSelectionRules>,
 ) -> Res<()> {
-    let preallocation = preallocation.or_else(|| Some(state.settings.preallocation()));
+    let save_path = PathBuf::from(save_path);
+    let (default_preallocation, incomplete_path) = state.settings.add_defaults(&save_path);
     let path = PathBuf::from(path);
     let (source, file_priorities) = local_torrent_source(
         path,
@@ -275,9 +328,10 @@ async fn add_torrent_file(
     .await?;
     let cmd = Command::AddTorrent {
         source,
-        save_path: PathBuf::from(save_path),
+        incomplete_path,
+        save_path,
         paused,
-        preallocation,
+        preallocation: preallocation.or(Some(default_preallocation)),
         file_priorities,
         labels: Vec::new(),
     };
@@ -307,6 +361,51 @@ async fn local_torrent_source(
 }
 
 #[tauri::command]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "match the flat Tauri arguments of add_torrent_file"
+)]
+async fn add_torrent_bytes(
+    state: State<'_, AppState>,
+    metainfo: String,
+    save_path: String,
+    paused: bool,
+    preallocation: Option<Preallocation>,
+    file_priorities: Option<Vec<(FileIndex, FilePriority)>>,
+    preview_info_hash: Option<String>,
+    skip_default: Option<ntops::SkipDefaultSelection>,
+    selection_rules: Option<ntops::PreviewSelectionRules>,
+) -> Res<()> {
+    let save_path = PathBuf::from(save_path);
+    let (default_preallocation, incomplete_path) = state.settings.add_defaults(&save_path);
+    let preallocation = preallocation.or(Some(default_preallocation));
+    let (bytes, file_priorities) = ntops::prepare_torrent_upload(
+        decode_metainfo(&metainfo)?,
+        preview_info_hash,
+        file_priorities.unwrap_or_default(),
+        skip_default,
+        selection_rules,
+    )
+    .await
+    .map_err(|error| error.message)?;
+    ntops::add_torrent_file(
+        &*state.engine()?,
+        ntops::AddTorrentFileArgs {
+            bytes,
+            save_path,
+            incomplete_path,
+            paused,
+            preallocation,
+            file_priorities,
+            labels: Vec::new(),
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.message)
+}
+
+#[tauri::command]
 async fn add_magnet(
     state: State<'_, AppState>,
     uri: String,
@@ -315,14 +414,16 @@ async fn add_magnet(
     preallocation: Option<Preallocation>,
     file_priorities: Option<Vec<(nt_api::FileIndex, nt_api::command::FilePriority)>>,
 ) -> Res<()> {
-    let preallocation = preallocation.or_else(|| Some(state.settings.preallocation()));
+    let save_path = PathBuf::from(save_path);
+    let (default_preallocation, incomplete_path) = state.settings.add_defaults(&save_path);
     ntops::add_magnet(
         &*state.engine()?,
         ntops::AddMagnetArgs {
             uri,
-            save_path: PathBuf::from(save_path),
+            save_path,
+            incomplete_path,
             paused,
-            preallocation,
+            preallocation: preallocation.or(Some(default_preallocation)),
             file_priorities: file_priorities.unwrap_or_default(),
         },
     )
@@ -337,13 +438,15 @@ async fn add_magnet_for_selection(
     save_path: PathBuf,
     paused: bool,
 ) -> Res<ntops::AddedTorrent> {
+    let (preallocation, incomplete_path) = state.settings.add_defaults(&save_path);
     ntops::add_magnet_for_selection(
         &*state.engine()?,
         ntops::AddMagnetArgs {
             uri,
             save_path,
+            incomplete_path,
             paused,
-            preallocation: Some(state.settings.preallocation()),
+            preallocation: Some(preallocation),
             file_priorities: Vec::new(),
         },
         None,
@@ -701,17 +804,21 @@ async fn restart_engine(state: State<'_, AppState>) -> Res<()> {
         .acquire()
         .await
         .map_err(|e| e.to_string())?;
+    state.settings.stop_watcher().await;
     let old = lock(&state.engine).engine.take();
     if let Some(old) = old {
         old.shutdown().await;
     }
     let app_settings = state.settings.snapshot();
-    let result = match start_engine(&state.state_dir, &app_settings.app.engine) {
+    let result = match start_engine(state.settings.state_dir(), &app_settings.app.engine) {
         Ok(engine) => {
             let engine = Arc::new(engine);
             if let Err(e) = apply_live(&engine, &app_settings.app).await {
                 tracing::warn!("cannot apply live settings: {e}");
             }
+            state
+                .settings
+                .start_watcher(Arc::clone(&engine), &app_settings.app);
             {
                 let mut slot = lock(&state.engine);
                 slot.generation += 1;
@@ -1059,10 +1166,14 @@ fn main() {
             set_seeding_goals,
             clear_seeding_goals,
             set_file_priorities,
+            fetch_torrent_url,
             preview_torrent,
+            preview_torrent_bytes,
             torrent_selection_summary,
+            torrent_selection_summary_bytes,
             download_disk_space,
             add_torrent_file,
+            add_torrent_bytes,
             add_magnet,
             add_magnet_for_selection,
             get_magnet_files,
@@ -1111,18 +1222,18 @@ fn main() {
             });
             let store = Arc::new(SettingsStore::new(settings_path, loaded));
             let settings = store.snapshot();
-            let state_dir =
-                nt_engine::default_state_dir().unwrap_or_else(|| config_dir.join("state"));
             let mut notifications = DownloadNotifications::default();
-            let start = store.require_loaded().and_then(|()| start_engine(&state_dir, &settings.app.engine));
+            let start = store.require_loaded().and_then(|()| start_engine(store.state_dir(), &settings.app.engine));
             let (engine, error) = match start {
                 Ok(e) => {
                     notifications = DownloadNotifications::from_startup(&e.snapshot());
                     let e = Arc::new(e);
-                    if let Err(err) = tauri::async_runtime::block_on(apply_live(&e, &settings.app))
-                    {
-                        tracing::warn!("cannot apply live settings: {err}");
-                    }
+                    tauri::async_runtime::block_on(async {
+                        if let Err(err) = apply_live(&e, &settings.app).await {
+                            tracing::warn!("cannot apply live settings: {err}");
+                        }
+                        store.start_watcher(Arc::clone(&e), &settings.app);
+                    });
                     (Some(e), None)
                 }
                 Err(e) => {
@@ -1139,7 +1250,6 @@ fn main() {
                 settings: store,
                 remote: RemoteServer::default(),
                 removal_toasts: broadcast::channel(remote::TOAST_CAPACITY).0,
-                state_dir,
                 startup_error: Mutex::new(error),
                 pending: Mutex::new(Vec::new()),
                 create_cancel: Mutex::new(None),
@@ -1222,8 +1332,12 @@ fn main() {
 mod tests {
     use super::*;
 
+    // The preview pool has two slots and rejects excess work instead of queueing it.
+    static PREVIEW_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn preview_command_reads_local_metainfo_and_checks_size() {
+        let _preview = PREVIEW_TESTS.lock().await;
         let dir = tempfile::tempdir().expect("preview directory");
         let path = dir.path().join("test.torrent");
         let torrent = b"d4:infod6:lengthi1e4:name8:tiny.txt12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee";
@@ -1267,8 +1381,11 @@ mod tests {
         ));
     }
 
+    mod torrent_bytes;
+
     #[tokio::test]
     async fn preview_command_and_add_reject_changed_local_metainfo_between_pages() {
+        let _preview = PREVIEW_TESTS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.torrent");
         std::fs::write(

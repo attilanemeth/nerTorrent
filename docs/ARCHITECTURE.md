@@ -670,6 +670,17 @@ After a process exit, the OS releases the lock and the file can be reused. Cross
 exclusion requires the filesystem mount and server to propagate OS locks.
 At startup it maps `EngineSettings::tcp_recv_lowat` (default `true`) to the session's TCP
 receive threshold setting on Linux and Android.
+`Engine::fetch_metainfo` takes `nt_api::command::MetainfoUrl` and returns `FetchedMetainfo`
+for a later `Command::AddTorrent` or `Command::AddMagnet`. The actor answers a query with
+an `Arc` to the current network generation's lazy `MetainfoFetcher`. The HTTP work runs
+separately on the engine runtime, and a blocking worker validates torrent bytes. A retired
+generation cancels its fetches. The fetcher reuses the web seed transport and its address
+and redirect policies, honors the selected binding, and uses the configured proxy when
+either tracker or web seed proxying is enabled. The fetcher allows local destinations when
+`EngineSettings::metainfo_url_allow_local` is set or the underlying session is local-only.
+Each generation has a 64 MiB in-flight HTTP budget, a 32 MiB body cap, a 30-second HTTP
+deadline and at most five redirects per fetch. `CommandErrorCode::Network` covers
+blocked, timed-out and failed HTTP exchanges.
 The underlying `nt-session` torrent stats publish about once a second for active torrents.
 Settled, peerless torrents publish on change and at least every 10 s. Rates use the elapsed
 time between samples, and active and seeding times advance with the published snapshots.
@@ -713,6 +724,11 @@ during snapshot silence.
   `"full"` or `"none"`. Omitted or null values use the session default. The engine saves the
   override with the torrent entry and reuses it on resume and restart. An add with `paused: true`
   prepares payloads when the torrent first starts.
+  An optional `incomplete_path` binds initial storage there and captures the final
+  `save_path` and volume in a per-torrent `completion` record. `Engine::command_with_save_scopes`
+  requires both canonical scopes for a scoped add that supplies both paths.
+  Adds from a `.torrent` probe both folders on a blocking worker and use the final folder
+  directly if it alone contains payload. Magnets initially bind to the incomplete folder.
   Both adds accept sparse `file_priorities` pairs of zero-based metainfo indices and
   `FilePriority` values. Omission uses the default selection. Explicit entries override
   magnet `so=` at their indices and the last entry for an index wins. The library stores
@@ -748,6 +764,19 @@ during snapshot silence.
   outcome.
   Storage moves check both source and destination claims before starting a paused torrent.
   They keep both output claims and pause payload I/O while saving the new path.
+  When a copied payload has a different length from its metainfo, the engine saves the
+  destination's identity and length in the torrent list after syncing the copy and before
+  removing its source. Relocation publishes and removes one file at a time, so only copies
+  with an off-length payload need this save. On restart, the engine reclaims both roots,
+  retries the move with payload I/O paused, and verifies the recovered files at the destination.
+  An existing copy with a recorded identity or length mismatch is a collision. A committed
+  move or completed rollback clears the evidence. The optional record defaults to absent
+  in older lists and uses the existing list version.
+  File identities are device and inode on Linux and macOS, and volume serial and file index
+  on Windows. The record assumes a stable identifier on the same mounted filesystem.
+  FAT-family filesystems can change identifiers across lookups or remounts. Windows volumes
+  identified as ReFS reject off-length copies because the filesystem needs a 128-bit file ID.
+  When a saved identifier changes, recovery retains both claims and reports the collision.
   If the save fails, the session undoes the original relocation journal. If undo fails,
   the engine reports the failure and retains both claims. The library stores the other
   root with the torrent so a failed removal can retry both locations, including after restart.
@@ -760,6 +789,21 @@ during snapshot silence.
   check uses the new storage and writes its first progress checkpoint when it runs.
   Library claims cover normalized output paths and detect filesystem aliases for paused entries
   and pending moves.
+  Automatic completion moves start once the wanted selection is durable and the torrent is
+  unpaused. They check the pinned destination volume again, then durably save
+  `completion.started` before staging the move. Relocation checks available space on the
+  actual destination filesystem before staging a cross-volume copy. The ordered commit
+  publishes the new binding and clears the completion record together. `TorrentRow` updates
+  `save_path` and clears `complete_path` in the same publication.
+  After a crash, the engine claims both roots and defers the initial payload check until it has
+  replayed the move to the destination. It reuses the off-length copy journal and can also
+  record a file's stable identity before an off-length rename. Successful replay verifies
+  the destination and restores the user's pause setting. An unavailable target keeps the
+  check deferred and surfaces `move_error`. Ordinary rollback leaves the source usable and
+  retries from the engine tick after 30 seconds, doubling to ten minutes, or on `Resume`.
+  An inconsistent rollback retains both removal roots and enters the storage error state.
+  Explicit moves clear the pending completion target on commit. Removals wait for an
+  active move, and a persisted start marker makes the target eligible for deletion evidence.
   A magnet claims its paths after metadata verification and before the session binds
   payload storage. Removal replies after publishing the list and attempting the directory
   sync. It preserves payloads when legacy entries share outputs. Destructive cleanup
@@ -1200,6 +1244,16 @@ verified root leaves the last good record intact and makes the torrent eligible 
 Recheck. This also applies during shutdown. Descriptor exhaustion stays transient,
 and parts-store and resume-record errors stay on their own error paths. Storage decisions
 are logged at WARN with the failing operation, available file context and OS error.
+At a maintenance tick, a payload write or flush pending for at least 20 seconds logs a
+warning and starts a root check on a dedicated thread, independent of the disk pool.
+Each torrent keeps one stall probe in flight and ignores results from an older storage
+generation. Only a check that returns a failed binding enters the same recovery path. A
+check that has not replied after another 20 seconds only logs a warning: it can hang on a
+removed device, but it can also queue behind writeback on a slow healthy disk, so the delay
+alone never counts as a lost location. It keeps its slot until it replies, so a hung check
+never starts another thread.
+A healthy binding leaves the torrent running and allows another probe after 20 seconds.
+Writes issued for an older storage generation do not trigger probes.
 Shutdown retries an unrecorded marker. If the retry fails, it atomically moves the
 checkpoint to its recovery name. Loading a recovery checkpoint retains the binding and
 requires revalidation. A newer published checkpoint takes precedence. If neither operation

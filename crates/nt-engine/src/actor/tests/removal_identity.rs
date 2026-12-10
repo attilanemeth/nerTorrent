@@ -142,6 +142,7 @@ async fn payload_removal_preparation_keeps_other_torrent_commands_responsive() {
                 &tx,
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(torrent("payload", 2)),
+                    incomplete_path: None,
                     save_path: root.clone(),
                     paused: true,
                     preallocation: None,
@@ -415,12 +416,13 @@ async fn record_interrupted_move(actor: &mut Actor, id: TorrentId, destination: 
     actor.entries[index].moving = true;
     let (reply, result) = oneshot::channel();
     actor
-        .on_move_done(MoveDone {
+        .on_move_done(MoveEvent::Done(Box::new(MoveDone {
             id,
             save_path: destination.to_path_buf(),
             save_scope: None,
             output_root: Some(output_root),
             old_root: actor.entries[index].output_root.clone(),
+            recovering: false,
             stage: MoveStage::Finished {
                 result: Err(nt_session::MoveError::Inconsistent {
                     error: io::Error::other("injected move failure"),
@@ -428,8 +430,8 @@ async fn record_interrupted_move(actor: &mut Actor, id: TorrentId, destination: 
                 }),
                 save: None,
             },
-            reply,
-        })
+            origin: MoveOrigin::User { reply },
+        })))
         .await;
     assert!(result.await.unwrap().is_err());
 }

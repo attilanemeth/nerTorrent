@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod move_verification;
+#[cfg(any(unix, windows))]
+mod stall;
 
 use std::sync::mpsc as thread_channel;
 
@@ -41,7 +43,12 @@ fn single_file(piece_len: u32, data: &[u8]) -> Arc<Metainfo> {
             .with("name", "payload")
             .with("length", data.len() as i64)
             .with("piece length", i64::from(piece_len))
-            .with("pieces", nt_hash::sha1(data).0.to_vec()),
+            .with(
+                "pieces",
+                data.chunks(piece_len as usize)
+                    .flat_map(|piece| nt_hash::sha1(piece).0)
+                    .collect::<Vec<_>>(),
+            ),
     )
 }
 
@@ -105,8 +112,7 @@ impl Gate {
 
 struct GatedStorage {
     inner: Arc<dyn Storage>,
-    gate: Mutex<Option<Gate>>,
-    write_error: Option<io::ErrorKind>,
+    gate: Mutex<Option<(Gate, Option<io::Error>)>>,
 }
 
 impl Storage for GatedStorage {
@@ -120,11 +126,11 @@ impl Storage for GatedStorage {
 
     fn write(&self, piece: PieceIndex, offset: u32, blocks: &[Bytes]) -> io::Result<()> {
         let gate = self.gate.lock().unwrap().take();
-        if let Some(gate) = gate {
+        if let Some((gate, error)) = gate {
             gate.wait();
-        }
-        if let Some(error) = self.write_error {
-            return Err(error.into());
+            if let Some(error) = error {
+                return Err(error);
+            }
         }
         self.inner.write(piece, offset, blocks)
     }
@@ -136,14 +142,13 @@ impl Storage for GatedStorage {
 
 fn gate_next_write(
     actor: &mut Actor,
-    write_error: Option<io::ErrorKind>,
+    write_error: Option<io::Error>,
 ) -> (oneshot::Receiver<()>, thread_channel::Sender<()>) {
     let (gate, entered, release) = Gate::new();
     let ctx = Arc::get_mut(&mut actor.ctx).unwrap();
     ctx.storage = Arc::new(GatedStorage {
         inner: Arc::clone(&ctx.storage),
-        gate: Mutex::new(Some(gate)),
-        write_error,
+        gate: Mutex::new(Some((gate, write_error))),
     });
     (entered, release)
 }
@@ -472,7 +477,8 @@ async fn write_error_uses_piece_written_error_path() {
     let dir = tempfile::tempdir().unwrap();
     let (mut actor, _rx, mut io, _) = actor(&session, dir.path());
     start_downloading(&mut actor);
-    let (writing, allow_write) = gate_next_write(&mut actor, Some(io::ErrorKind::PermissionDenied));
+    let (writing, allow_write) =
+        gate_next_write(&mut actor, Some(io::ErrorKind::PermissionDenied.into()));
     let (peer, mut mailbox, _) = peer_mailbox(&mut actor, 7001);
     receive_piece(&mut actor, peer, b"x");
     entered(writing).await;

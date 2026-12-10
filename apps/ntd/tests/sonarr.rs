@@ -428,6 +428,81 @@ async fn sonarr_replays_a_complete_torrent_from_add_through_import_and_removal()
 }
 
 #[tokio::test]
+async fn sonarr_waits_for_the_completion_move_before_importing() {
+    let daemon = start(AUTH_CONFIG).await;
+    let headers = rpc_headers(&daemon).await;
+    let staging = daemon.download_dir.join("staging");
+    let target = daemon.download_dir.join("complete");
+    std::fs::create_dir(&target).unwrap();
+    rpc_call(
+        &daemon,
+        &headers,
+        "session-set",
+        json!({"incomplete-dir": staging, "incomplete-dir-enabled": true}),
+    )
+    .await;
+
+    let (payload, _, metainfo) = create_replay_payload(&daemon);
+    let staged_file = staging.join(payload.file_name().unwrap());
+    let final_file = target.join(payload.file_name().unwrap());
+    std::fs::rename(payload, &staged_file).unwrap();
+    let added = rpc_call(
+        &daemon,
+        &headers,
+        "torrent-add",
+        json!({"metainfo": metainfo, "download-dir": target, "paused": true}),
+    )
+    .await;
+    let id = added["torrent-added"]["id"].as_u64().unwrap();
+
+    // Keep the destination unavailable after add so polling observes a durable download
+    // with an outstanding move, regardless of how quickly the engine checks the data.
+    std::fs::remove_dir(&target).unwrap();
+    std::fs::write(&target, b"blocks the completion move").unwrap();
+    rpc_call(&daemon, &headers, "torrent-start", json!({"ids": [id]})).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = rpc(&daemon, &headers, GET).await;
+            let row = &reply["torrents"][0];
+            assert_eq!(row["downloadDir"], target.to_str().unwrap());
+            assert_ne!(row["status"], 6, "{row}");
+            assert_eq!(row["isFinished"], false, "{row}");
+            if row["errorString"] != "" {
+                assert_eq!(row["leftUntilDone"], 0, "{row}");
+                assert_eq!(row["status"], 4, "{row}");
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("completion move reports the unavailable target");
+    assert!(staged_file.is_file());
+    assert!(!final_file.exists());
+
+    std::fs::remove_file(&target).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    rpc_call(&daemon, &headers, "torrent-start", json!({"ids": [id]})).await;
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = rpc(&daemon, &headers, GET).await;
+            let row = &reply["torrents"][0];
+            assert_eq!(row["downloadDir"], target.to_str().unwrap());
+            if row["status"] == 6 {
+                assert_eq!(row["errorString"], "");
+                assert_eq!(std::fs::read(&final_file).unwrap(), PAYLOAD);
+                assert!(!staged_file.exists());
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the retry moves the payload before reporting seeding");
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn sonarr_replays_through_the_http_handler_without_sockets() {
     let daemon = start_in_process(AUTH_CONFIG).await;
     timeout(Duration::from_secs(20), replay(&daemon))

@@ -343,7 +343,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     {
         return Err(Error::new("Select a regular .torrent file."));
     }
-    let file = open_preview(path).map_err(|error| Error::new(error.to_string()))?;
+    let mut file = open_preview(path, true).map_err(|error| Error::new(error.to_string()))?;
     let metadata = file
         .metadata()
         .map_err(|error| Error::new(error.to_string()))?;
@@ -353,27 +353,41 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     if metadata.len() > MAX_TORRENT_BYTES as u64 {
         return Err(too_large());
     }
+    read_capped(&mut file).map_err(|error| Error::new(error.to_string()))
+}
+
+/// Reads at most the metainfo limit plus one byte to detect growth past the limit.
+pub(crate) fn read_capped(file: &mut File) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(MAX_TORRENT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| Error::new(error.to_string()))?;
+        .read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
 #[cfg(unix)]
-fn open_preview(path: &Path) -> std::io::Result<File> {
+pub(crate) fn open_preview(path: &Path, follow_links: bool) -> std::io::Result<File> {
     use rustix::fs::{Mode, OFlags, open};
     // A replacement FIFO between the metadata check and open must never hold a worker.
-    Ok(open(
-        path,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?
-    .into())
+    let mut flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    if !follow_links {
+        flags |= OFlags::NOFOLLOW;
+    }
+    Ok(open(path, flags, Mode::empty())?.into())
 }
 
-#[cfg(not(unix))]
-fn open_preview(path: &Path) -> std::io::Result<File> {
+#[cfg(windows)]
+pub(crate) fn open_preview(path: &Path, follow_links: bool) -> std::io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    // FILE_FLAG_OPEN_REPARSE_POINT opens a link itself, so the regular-file check rejects it.
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    File::options()
+        .read(true)
+        .custom_flags(if follow_links { 0 } else { OPEN_REPARSE_POINT })
+        .open(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_preview(path: &Path, _follow_links: bool) -> std::io::Result<File> {
     File::open(path)
 }
 

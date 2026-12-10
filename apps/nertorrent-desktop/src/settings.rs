@@ -1,10 +1,13 @@
 //! App settings, kept as JSON in the app config directory.
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use nt_api::command::Preallocation;
 use nt_engine::EngineSettings;
+use ntops::watch::{AfterAdd, MAX_FOLDERS, WatchFolder};
 use ntweb::auth::PasswordHash;
 use serde::{Deserialize, Serialize};
 
@@ -56,10 +59,41 @@ pub struct SeedingDefaults {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFolderSetting {
+    pub dir: PathBuf,
+    pub download_dir: Option<PathBuf>,
+    pub start_paused: Option<bool>,
+    #[serde(default, with = "AfterAddSetting")]
+    pub after_add: AfterAdd,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "AfterAdd", rename_all = "snake_case")]
+enum AfterAddSetting {
+    Rename,
+    Delete,
+}
+
+impl From<WatchFolderSetting> for WatchFolder {
+    fn from(setting: WatchFolderSetting) -> Self {
+        Self {
+            dir: setting.dir,
+            download_dir: setting.download_dir,
+            start_paused: setting.start_paused,
+            after_add: setting.after_add,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub download_dir: PathBuf,
+    pub incomplete_dir: Option<PathBuf>,
+    pub incomplete_dir_enabled: bool,
     pub start_paused: bool,
+    pub watch_folders: Vec<WatchFolderSetting>,
+    pub watch_interval_secs: u64,
     pub notify_download_finished: bool,
     pub auto_check_updates: bool,
     pub appearance: Appearance,
@@ -72,6 +106,14 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
+    pub(crate) fn active_incomplete_dir(&self) -> Option<&Path> {
+        if self.incomplete_dir_enabled {
+            self.incomplete_dir.as_deref()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn apply_edits(&mut self, baseline: &Self, draft: Self) {
         macro_rules! apply {
             ($($($field:ident).+),+ $(,)?) => {$(
@@ -82,7 +124,11 @@ impl AppSettings {
         }
         apply!(
             download_dir,
+            incomplete_dir,
+            incomplete_dir_enabled,
             start_paused,
+            watch_folders,
+            watch_interval_secs,
             notify_download_finished,
             auto_check_updates,
             appearance,
@@ -138,6 +184,37 @@ impl AppSettings {
         );
     }
 
+    pub(crate) fn validate_watch_settings(&self, state_dir: &Path) -> Result<(), String> {
+        if !(1..=3600).contains(&self.watch_interval_secs) {
+            return Err("The watch interval must be between 1 and 3600 seconds.".into());
+        }
+        if self.watch_folders.len() > MAX_FOLDERS {
+            return Err(format!("At most {MAX_FOLDERS} watch folders are allowed."));
+        }
+        if self.watch_folders.is_empty() {
+            return Ok(());
+        }
+
+        let state_dir = directory_identity(state_dir)
+            .map_err(|error| format!("Cannot resolve the app state directory: {error}"))?;
+        let mut seen = BTreeSet::new();
+        for (index, folder) in self.watch_folders.iter().enumerate() {
+            let label = format!("Watch folder {}", index + 1);
+            let dir = validate_watch_dir(&folder.dir, &state_dir, &label)?;
+            if !seen.insert(dir) {
+                return Err(format!("{label} is already in the list."));
+            }
+            if let Some(dir) = &folder.download_dir {
+                validate_watch_dir(
+                    dir,
+                    &state_dir,
+                    &format!("Download folder for watch folder {}", index + 1),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn engine_restart_needed(saved: &EngineSettings, active: &EngineSettings) -> bool {
         EngineSettings {
             announce_to_all_tiers: active.announce_to_all_tiers,
@@ -151,7 +228,11 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             download_dir: default_download_dir(),
+            incomplete_dir: None,
+            incomplete_dir_enabled: false,
             start_paused: false,
+            watch_folders: Vec::new(),
+            watch_interval_secs: 5,
             notify_download_finished: true,
             auto_check_updates: true,
             appearance: Appearance::System,
@@ -162,6 +243,45 @@ impl Default for AppSettings {
             engine: EngineSettings::default(),
         }
     }
+}
+
+fn validate_watch_dir(path: &Path, state_dir: &Path, label: &str) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("{label} must be an absolute path."));
+    }
+    let dir = directory_identity(path).map_err(|error| format!("Cannot use {label}: {error}"))?;
+    if dir.starts_with(state_dir) {
+        return Err(format!("{label} must be outside the app state directory."));
+    }
+    Ok(dir)
+}
+
+/// Resolve aliases for comparison while allowing an absent directory on a removable volume.
+fn directory_identity(path: &Path) -> io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let resolved = fs::canonicalize(ancestor)?;
+                if !fs::metadata(&resolved)?.is_dir() {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                let suffix = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+                if suffix
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "cannot resolve the missing part of the path",
+                    ));
+                }
+                return Ok(resolved.join(suffix));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
 }
 
 /// Desktop listener settings. The password field stores a verifier.
@@ -381,7 +501,16 @@ mod tests {
         assert_eq!(load(&path).unwrap(), SavedSettings::default());
         let s = SavedSettings {
             app: AppSettings {
+                incomplete_dir: Some(dir.path().join("incomplete")),
+                incomplete_dir_enabled: true,
                 start_paused: true,
+                watch_folders: vec![WatchFolderSetting {
+                    dir: dir.path().join("watch"),
+                    download_dir: Some(dir.path().join("downloads")),
+                    start_paused: Some(false),
+                    after_add: AfterAdd::Delete,
+                }],
+                watch_interval_secs: 15,
                 notify_download_finished: false,
                 auto_check_updates: false,
                 appearance: Appearance::Dark,
@@ -423,6 +552,10 @@ mod tests {
         std::fs::write(&path, partial.to_string()).unwrap();
         let legacy = load(&path).unwrap();
         assert!(legacy.app.start_paused);
+        assert_eq!(legacy.app.incomplete_dir, None);
+        assert!(!legacy.app.incomplete_dir_enabled);
+        assert!(legacy.app.watch_folders.is_empty());
+        assert_eq!(legacy.app.watch_interval_secs, 5);
         assert!(legacy.app.notify_download_finished);
         assert!(legacy.app.auto_check_updates);
         assert_eq!(legacy.allowed_dirs(), std::slice::from_ref(&download_dir));

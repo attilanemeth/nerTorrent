@@ -419,6 +419,7 @@ impl Actor {
     pub(super) fn start_select(&mut self) {
         // Stage changes while storage moves, awaits a volume, or records its first pin.
         if self.select.busy
+            || self.defer_check_for_move
             || self.move_io_busy()
             || self.removal.is_some()
             || self.storage_lost.is_some()

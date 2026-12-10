@@ -758,7 +758,8 @@ impl Actor {
         self.meta_tx.send_replace(Some(meta));
         self.upgrade_peers = true;
         self.set_state(TorrentState::Checking);
-        self.check_deferred = self.confirmed_file_selection && self.user_paused;
+        self.check_deferred =
+            self.defer_check_for_move || (self.confirmed_file_selection && self.user_paused);
         self.stage_initial_priorities(initial_priorities);
         self.start_save_binding(binding, super::rebind::BindingStart::Magnet);
     }

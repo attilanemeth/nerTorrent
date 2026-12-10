@@ -17,6 +17,8 @@ path = "src/main.rs"
 tauri-build = { version = "2.7", features = [] }
 
 [dependencies]
+# Decodes metainfo passed back through the desktop's JSON IPC.
+base64.workspace = true
 # Engine data, lifecycle and shared UI operations.
 nt-api.workspace = true
 nt-engine.workspace = true

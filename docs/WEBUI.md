@@ -61,7 +61,7 @@ with the engine's message.
 | `GET /`, `/login`, static files | | embedded `ui/` files |
 
 `<name>` is a fixed allow-list (unknown → 404). v1 list, same names as today's Tauri commands:
-`get_snapshot, get_detail, get_session_rate_history, get_torrent_settings, add_magnet, add_magnet_for_selection,
+`get_snapshot, get_detail, get_session_rate_history, get_torrent_settings, fetch_torrent_url, add_magnet, add_magnet_for_selection,
 get_magnet_files, magnet_selection_summary, confirm_file_selection, cancel_file_selection, pause, resume, remove, recheck,
 force_reannounce, replace_trackers, move_storage, set_sequential, set_auto_managed, queue_move,
 set_torrent_limits, set_seeding_goals, clear_seeding_goals, set_file_priorities, magnet_uri`,
@@ -70,7 +70,8 @@ speed limits, queue sizes, default seeding goals and public tracker announce pol
 in `ntd.json` for the daemon and `settings.json` for the desktop host. `get_session_settings` also returns the read-only effective `allowed_dirs`,
 which the UI offers first in its folder suggestions). Desktop-only and not exposed: `reveal, save_torrent, create_torrent_cmd,
 cancel_create, take_pending, restart_engine, get_settings, set_settings, add_torrent_file`
-(a server path), `get_app_info, get_remote_access, set_remote_access`.
+(a server path), `preview_torrent_bytes, torrent_selection_summary_bytes, add_torrent_bytes`,
+`get_app_info, get_remote_access, set_remote_access`.
 
 `get_detail` returns up to 2,000 rows in `parts.files` when the file table is requested.
 The reply includes `files_total` so clients can report how many additional files the torrent contains.
@@ -107,6 +108,23 @@ The responses use snake_case field names.
 `POST /api/v1/cmd/get_session_rate_history` with `{}` or the Tauri `get_session_rate_history`
 command with no arguments returns the same history object at the top level, summed across
 torrents at each tick. The snapshot and event stream contain neither piece maps nor rate histories.
+
+**Fetching a torrent link.** Send `{"url":"https://example.com/file.torrent"}` with an optional
+`cookie` string to `POST /api/v1/cmd/fetch_torrent_url` or the Tauri command of the same name.
+The web command requires the usual authentication and `X-NT-Request: 1` header. The URL must
+use HTTP or HTTPS, fit in 8 KiB and contain no embedded credentials. The cookie may contain up
+to 4 KiB of printable ASCII and is dropped if a redirect changes origin. The engine allows
+public destinations by default, applies its address policy at each hop and caps downloads
+at 32 MiB. The host admits up to two concurrent fetch commands. The web settings API cannot
+change the local-destination policy.
+
+The reply is `{"kind":"torrent","metainfo":"…","name":"…"}` with the original torrent bytes
+in standard padded base64, or `{"kind":"magnet","uri":"magnet:…"}` for a magnet redirect. The
+command fetches metainfo without adding a torrent. Decode `metainfo` for raw web previews and
+pass it as base64 to JSON selection previews or uploads. The three desktop bytes commands
+accept base64 `metainfo` in place of `path`, with the same preview and add options as the
+corresponding file commands. Network failures return HTTP 422 with an `error` message beginning
+with `Could not download the torrent:`.
 
 **Previewing a torrent.** Send the raw `.torrent` as `application/x-bittorrent`. The usual
 authentication and request header apply. With no query parameters the legacy response is
@@ -222,13 +240,24 @@ effective values, and a null threshold disables that threshold. Use `clear_seedi
 to follow the session defaults again.
 
 **Paths.** Every save path a client sends (`add_magnet`, upload `save_path`, `move_storage`,
-`set_session_settings.download_dir`) must be absolute. The normalized path must match a
+`set_session_settings.download_dir` and `set_session_settings.incomplete_dir`) must be
+absolute. The normalized path must match a
 configured allowed directory or its canonical form before the server resolves the requested
 path and checks its longest existing prefix for symlink escapes. The daemon reads
 `[web] allowed_dirs` and the desktop reads `remote_access.allowed_dirs` (default:
 the download folder chosen in desktop Settings; a web edit of the default folder does not move it). A rejected path returns 403. The same validation applies to Transmission
 RPC save paths. The web UI never lists server directories in v1. The
 folder field is a text input with a datalist of the allowed dirs and recent save paths.
+
+**Incomplete downloads.** In web Settings under Downloads, enable a separate incomplete
+download folder and choose a path inside an allowed directory. In the desktop app the
+same setting is under General. With `incomplete_dir_enabled` set and
+`incomplete_dir` configured, new uploads and magnets use that folder when it differs from
+their requested final directory. The server authorizes both paths at add time. Changes
+apply to future adds. Disabling the setting retains the folder for later use.
+While a completion move is pending, the torrent row reports the current `save_path` and
+the final `complete_path`. The row shows `moving` during the move and can report
+`move_error` if it fails. See [Completion moves](ENGINE_API.md#completion-moves).
 
 The `update` field contains `{version, url}` when the daemon has found a newer release.
 It is `null` before a check, after a check with no usable result, when checks are
@@ -299,8 +328,9 @@ DNS rebinding.
   fuzzed targets). Raw metainfo is limited to 32 MiB. Command JSON is limited to 1 MiB,
   with a 24 MiB limit for file-priority batches. Login bodies are limited to 4 KiB and must arrive within 10 seconds. Native batches accept at most 10,000
   torrent IDs per request and process each distinct ID in order of first appearance.
-- **No server paths are read for the client.** No URL fetch on the client's behalf, no file
-  listing, no "add from path".
+- **Remote metainfo.** Upload a torrent, fetch it through `fetch_torrent_url` under the
+  engine's address policy, or supply a magnet URI. The API does not expose server file paths
+  for listing or reading metainfo.
 - **Warning in the log** at start when the bind is not loopback and `secure_cookie` is off:
   "web UI on <addr> without TLS: use it only on a trusted network or behind a TLS proxy".
 
@@ -403,6 +433,7 @@ Transmission RPC phase 2 fields, and streaming.
 Differences between the design above and what shipped:
 
 - `get_session_settings` and `set_session_settings` use flat snake_case fields: `download_dir`,
+  `incomplete_dir`, `incomplete_dir_enabled`,
   `speed_limit_down`, `speed_limit_down_enabled`, `speed_limit_up`, `speed_limit_up_enabled`,
   queue sizes with `*_enabled` flags, `seed_ratio_limit`, `seed_ratio_limited`,
   `idle_seeding_limit`, `idle_seeding_limit_enabled`, `announce_to_all_tiers`,

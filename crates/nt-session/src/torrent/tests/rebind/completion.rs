@@ -34,7 +34,7 @@ async fn recheck_recovers_after_repeated_payload_directory_write_errors() {
         actor.write_piece(0, vec![block.clone()], permit);
         let event = io.recv().await.unwrap();
         assert!(
-            matches!(&event, IoEvent::PieceWritten { piece: 0, result: Err(error) }
+            matches!(&event, IoEvent::PieceWritten { piece: 0, result: Err(error), .. }
                 if error.kind == io::ErrorKind::NotADirectory && error.checked_root()
                     && !error.transient && !error.unavailable()),
             "expected a directory error on a verified save root, got {event:?}"
@@ -118,6 +118,51 @@ impl Storage for HeldFlush {
         }
         self.inner.flush()
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_checkpoint_flush_probes_storage_and_retires_on_completion() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = Session::new(SessionConfig {
+        disk_threads: 1,
+        ..config(state.path())
+    })
+    .await
+    .unwrap();
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    let (entered, running) = oneshot::channel();
+    let (release, wait) = blocking_channel::channel();
+    let ctx = Arc::get_mut(&mut actor.ctx).unwrap();
+    ctx.storage = Arc::new(HeldFlush {
+        inner: Arc::clone(&ctx.storage),
+        gate: Mutex::new(Some((entered, wait))),
+    });
+    actor.set_queued(false);
+    actor.set_state(TorrentState::Downloading);
+    actor.dispatch_checkpoint(now());
+    let interval = crate::torrent::disk_stall::DISK_STALL_PROBE_AFTER;
+    advance(interval).await;
+    let log = Log::default();
+    log.capture(|| actor.on_tick(now()));
+    let event = next_disk_event(&mut io).await;
+    assert!(matches!(
+        event,
+        IoEvent::DiskStallProbed { error: None, .. }
+    ));
+    actor.on_io(event);
+    running.await.unwrap();
+    assert!(log.output().contains("sync checkpoint"));
+    assert!(actor.ckpt.in_flight);
+
+    release.send(()).unwrap();
+    let event = next_disk_event(&mut io).await;
+    assert!(matches!(event, IoEvent::Checkpointed(Ok(()))));
+    actor.on_io(event);
+    assert!(!actor.ckpt.in_flight);
+    assert!(actor.disk_stall.checkpoint.is_none());
 }
 
 struct HeldReadFailure {

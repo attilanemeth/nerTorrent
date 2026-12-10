@@ -22,6 +22,7 @@ use nt_metainfo::{Magnet, Metainfo, replace_torrent_trackers, torrent_file_bytes
 use nt_session::{
     AddTorrentError, AddTorrentOptions, Session, TorrentHandle, TorrentObserver, TorrentStats,
 };
+use nt_storage::bound::FileIdentity;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskId, JoinError, JoinSet};
 
@@ -33,17 +34,21 @@ use crate::row::{Sample, torrent_row};
 #[cfg(test)]
 use crate::store::save_state;
 use crate::store::{
-    DeleteRoot, MAX_TORRENTS, MagnetSelection, SeedingOverride, StoredDelete, StoredSelection,
-    StoredSource, StoredState, StoredTorrent, StoredTotals, TORRENT_DIR, load_state, publish_state,
-    sync_kept_metainfo, sync_state_dir, write_atomic, write_state_file,
+    DeleteRoot, InterruptedMove, MAX_TORRENTS, MagnetSelection, SeedingOverride, StoredCompletion,
+    StoredDelete, StoredSelection, StoredSource, StoredState, StoredTorrent, StoredTotals,
+    TORRENT_DIR, load_state, publish_state, sync_kept_metainfo, sync_state_dir, write_atomic,
+    write_state_file,
 };
 use crate::{
-    EngineConfig, Msg, NetworkInterface, Query, QueuedMsg, SavePathScope, Shared, TorrentSettings,
-    TorrentSettingsSnapshot,
+    EngineConfig, Msg, NetworkInterface, Query, QueuedMsg, SavePathScope, SaveScopes, Shared,
+    TorrentSettings, TorrentSettingsSnapshot,
 };
 
 mod outputs;
 use outputs::{OutputPaths, OutputRoot, Outputs, RestoredOutput};
+mod completion;
+mod move_recovery;
+use completion::{CompletionMove, IncompletePath};
 mod removal;
 
 #[cfg(test)]
@@ -51,6 +56,9 @@ mod tests;
 
 /// Largest `.torrent` file we read.
 const MAX_TORRENT_FILE: u64 = 32 * 1024 * 1024;
+// Move workers can block on a list save. Bound their fan-out so they cannot
+// occupy the blocking pool that also runs the save and startup binding jobs.
+const MAX_ACTIVE_RELOCATIONS: usize = 8;
 
 fn push_alert(queue: &mut AlertQueue, alert: Alert) {
     // A rejected push records the overflow. Replace the oldest entry unless capacity is zero.
@@ -353,6 +361,7 @@ fn recheck_save_scope(scope: &SavePathScope) -> io::Result<()> {
 struct AddSettings {
     save_path: PathBuf,
     save_scope: Option<SavePathScope>,
+    incomplete: Option<IncompletePath>,
     paused: bool,
     preallocation: Option<Preallocation>,
     file_priorities: Vec<(FileIndex, FilePriority)>,
@@ -377,6 +386,8 @@ struct Entry {
     save_scope: Option<SavePathScope>,
     output_root: Option<DeleteRoot>,
     interrupted_move_root: Option<DeleteRoot>,
+    interrupted_move: Option<InterruptedMove>,
+    completion: Option<CompletionMove>,
     save_volume: Option<nt_session::SaveVolume>,
     create_save_root: bool,
     paused: bool,
@@ -440,7 +451,14 @@ impl Entry {
     }
 
     fn require_settled_storage(&self) -> Result<(), CommandError> {
-        if self.interrupted_move_root.is_some() {
+        if self.completion_started() && !self.moving
+            || self.interrupted_move_root.is_some()
+                && !(self.moving
+                    && self
+                        .handle
+                        .as_ref()
+                        .is_some_and(|handle| handle.stats().moving))
+        {
             return Err(cmd_err(CommandErrorCode::InvalidState, UNSETTLED_MOVE));
         }
         Ok(())
@@ -504,7 +522,7 @@ impl Entry {
             self.id,
             self.name(),
             &self.save_path,
-            self.paused,
+            self.paused || self.completion_started(),
             self.error.as_deref(),
             &self.sample(),
         );
@@ -514,6 +532,10 @@ impl Entry {
         row.queue_position = position;
         row.auto_managed = auto_managed;
         row.tracker_issues.clone_from(&self.tracker_issues);
+        if let Some(completion) = &self.completion {
+            row.complete_path = Some(completion.target.path.clone());
+            row.move_error.clone_from(&completion.error);
+        }
         TorrentSnapshot::new(row)
     }
 
@@ -559,9 +581,14 @@ impl Entry {
         {
             push_alert(alerts, Alert::TorrentFinished { id: self.id });
         }
+        // The tick also uses this durable verdict for completion moves. It must
+        // consider unchanged stats so a failed move can retry without a new alert.
 
-        let newly_paused =
-            stats.state == nt_session::TorrentState::Paused && !self.paused && !stats.moving;
+        let newly_paused = stats.state == nt_session::TorrentState::Paused
+            && !self.paused
+            && !self.moving
+            && !self.completion_started()
+            && !stats.moving;
         // A moving sample may predate the most recent pause or resume command.
         let seeding_goal_reached =
             self.seeding_goal_reached || (stats.seeding_goal_reached && !stats.moving);
@@ -600,6 +627,11 @@ impl Entry {
             save_scope: self.save_scope.clone(),
             output_root: self.output_root.clone(),
             interrupted_move_root: self.interrupted_move_root.clone(),
+            interrupted_move: self.interrupted_move.clone(),
+            completion: self
+                .completion
+                .as_ref()
+                .map(|completion| completion.target.clone()),
             save_volume: self.save_volume.clone(),
             create_save_root: self.create_save_root,
             paused: self.paused,
@@ -666,6 +698,7 @@ impl Entry {
             Preallocation::None => nt_session::Preallocation::None,
         });
         AddTorrentOptions {
+            defer_check_for_move: self.interrupted_move.is_some() || self.completion_started(),
             save_location: nt_session::SaveLocation::Library {
                 volume: self.save_volume.clone(),
                 create_missing: self.create_save_root,
@@ -952,8 +985,36 @@ struct MoveDone {
     save_scope: Option<SavePathScope>,
     output_root: Option<DeleteRoot>,
     old_root: Option<DeleteRoot>,
+    recovering: bool,
     stage: MoveStage,
-    reply: oneshot::Sender<CommandResult>,
+    origin: MoveOrigin,
+}
+
+enum MoveOrigin {
+    User {
+        reply: oneshot::Sender<CommandResult>,
+    },
+    Completion,
+}
+
+impl MoveOrigin {
+    fn reply(self, result: CommandResult) {
+        if let Self::User { reply } = self {
+            let _ = reply.send(result);
+        }
+    }
+}
+
+enum MoveEvent {
+    RelocationEvidence {
+        id: TorrentId,
+        target: Box<(DeleteRoot, PathBuf, Option<SavePathScope>)>,
+        index: usize,
+        identity: FileIdentity,
+        len: u64,
+        reply: oneshot::Sender<io::Result<()>>,
+    },
+    Done(Box<MoveDone>),
 }
 
 enum MoveStage {
@@ -983,13 +1044,14 @@ struct RemovalDone {
 #[derive(Clone, Copy)]
 enum ListSaveMode {
     Ordered,
+    MoveJournal,
     Remove(TorrentId),
     RemovalJournal,
 }
 
 impl ListSaveMode {
     fn serves_queries(self) -> bool {
-        !matches!(self, Self::Ordered)
+        matches!(self, Self::Remove(_) | Self::RemovalJournal)
     }
 }
 
@@ -1029,8 +1091,9 @@ struct SamplingCounters {
 pub(crate) struct Actor {
     queries: mpsc::Receiver<QueuedMsg<Query>>,
     tick: tokio::time::Interval,
-    moves_tx: mpsc::UnboundedSender<MoveDone>,
-    moves_rx: mpsc::UnboundedReceiver<MoveDone>,
+    moves_tx: mpsc::UnboundedSender<MoveEvent>,
+    moves_rx: mpsc::UnboundedReceiver<MoveEvent>,
+    relocation_slots: Arc<tokio::sync::Semaphore>,
     removal_preparations: JoinSet<removal::Preparation>,
     /// Published removals report here when cleanup finishes.
     removals_tx: mpsc::UnboundedSender<RemovalDone>,
@@ -1142,6 +1205,7 @@ impl Actor {
             tick: Self::sample_interval(),
             moves_tx,
             moves_rx,
+            relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
             removal_preparations: JoinSet::new(),
             removals_tx,
             removals_rx,
@@ -1269,6 +1333,8 @@ impl Actor {
             save_scope: t.save_scope,
             output_root,
             interrupted_move_root: t.interrupted_move_root,
+            interrupted_move: t.interrupted_move,
+            completion: t.completion.map(CompletionMove::from),
             save_volume: t.save_volume,
             create_save_root: t.create_save_root,
             paused: t.paused,
@@ -1328,7 +1394,7 @@ impl Actor {
             let verified = e.verified_bytes;
             let priorities = e.paused.then(|| session_priorities(&e.file_priorities));
             let magnet_selection = e.magnet_selection;
-            let other = e.interrupted_move_root.as_ref().map(OutputRoot::from);
+            let other = e.other_storage_root().map(OutputRoot::from);
             blocking(move || {
                 let root = &recorded.path;
                 let meta = meta.or_else(|| {
@@ -1410,8 +1476,7 @@ impl Actor {
                     Err(error),
                     None,
                     Ok(None),
-                    e.interrupted_move_root
-                        .as_ref()
+                    e.other_storage_root()
                         .map(OutputRoot::from)
                         .map(OutputPaths::whole_root),
                 )
@@ -1438,6 +1503,14 @@ impl Actor {
     }
 
     async fn start_restored(&mut self, i: usize) {
+        if self.entries[i].completion_started() {
+            self.begin_completion_move(i).await;
+            return;
+        }
+        if self.entries[i].interrupted_move.is_some() {
+            self.recover_interrupted_move(i).await;
+            return;
+        }
         let e = &mut self.entries[i];
         if let Err(error) = e.require_settled_storage() {
             e.error = Some(error.message);
@@ -1503,6 +1576,7 @@ impl Actor {
     }
 
     async fn on_tick(&mut self) {
+        let now = tokio::time::Instant::now();
         let second = self.history_started.elapsed().as_secs();
         self.sample_entries();
         if self.list_dirty && !self.retry_removal_save {
@@ -1511,6 +1585,11 @@ impl Actor {
         self.publish_tick(second);
         if self.list_dirty && self.retry_removal_save {
             self.persist(ListSaveMode::RemovalJournal).await;
+        }
+        for i in 0..self.entries.len() {
+            if self.entries[i].completion_due(now) {
+                self.begin_completion_move(i).await;
+            }
         }
     }
 
@@ -1524,16 +1603,29 @@ impl Actor {
             Msg::Command(Command::MoveStorage { id, save_path }, reply) => {
                 self.begin_move(id, save_path, None, reply).await;
             }
-            Msg::ScopedCommand(cmd, scope, reply) => {
-                let check = scope.clone();
-                if let Err(error) = blocking(move || recheck_save_scope(&check)).await {
+            Msg::ScopedCommand(cmd, scopes, reply) => {
+                let check = scopes.clone();
+                if let Err(error) = blocking(move || {
+                    recheck_save_scope(&check.save)?;
+                    if let Some(scope) = &check.incomplete {
+                        recheck_save_scope(scope)?;
+                    }
+                    Ok(())
+                })
+                .await
+                {
                     let _ = reply.send(Err(io_err(&error)));
                     return;
                 }
                 if let Command::MoveStorage { id, save_path } = cmd {
-                    self.begin_move(id, save_path, Some(scope), reply).await;
+                    if scopes.incomplete.is_some() {
+                        let _ = reply.send(Err(completion::mismatched_scopes()));
+                        return;
+                    }
+                    self.begin_move(id, save_path, Some(scopes.save), reply)
+                        .await;
                 } else {
-                    let result = self.command_scoped(cmd, Some(scope)).await;
+                    let result = self.command_scoped(cmd, Some(scopes)).await;
                     self.publish_command_effects();
                     let _ = reply.send(result);
                 }
@@ -1610,6 +1702,11 @@ impl Actor {
                     utp_enabled: session.utp_stats().is_some(),
                     port_forwarding_enabled: session.portmap_state().is_some(),
                 });
+            }
+            Query::MetainfoFetcher(reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.session.metainfo_fetcher());
+                }
             }
             Query::TorrentSettings(ids, reply) => {
                 if !reply.is_closed() {
@@ -1768,12 +1865,8 @@ impl Actor {
         Ok(())
     }
 
-    async fn command_scoped(
-        &mut self,
-        cmd: Command,
-        save_scope: Option<SavePathScope>,
-    ) -> CommandResult {
-        if save_scope.is_some()
+    async fn command_scoped(&mut self, cmd: Command, scopes: Option<SaveScopes>) -> CommandResult {
+        if scopes.is_some()
             && !matches!(cmd, Command::AddTorrent { .. } | Command::AddMagnet { .. })
         {
             return Err(cmd_err(
@@ -1785,16 +1878,19 @@ impl Actor {
             Command::AddTorrent {
                 source,
                 save_path,
+                incomplete_path,
                 paused,
                 preallocation,
                 file_priorities,
                 labels,
             } => {
+                let (save_scope, incomplete) = completion::split_scopes(scopes, incomplete_path)?;
                 self.add_torrent(
                     source,
                     AddSettings {
                         save_path,
                         save_scope,
+                        incomplete,
                         paused,
                         preallocation,
                         file_priorities,
@@ -1806,18 +1902,21 @@ impl Actor {
             Command::AddMagnet {
                 uri,
                 save_path,
+                incomplete_path,
                 paused,
                 preallocation,
                 select_files_before_download,
                 file_priorities,
                 labels,
             } => {
+                let (save_scope, incomplete) = completion::split_scopes(scopes, incomplete_path)?;
                 self.add_magnet(
                     uri,
                     select_files_before_download,
                     AddSettings {
                         save_path,
                         save_scope,
+                        incomplete,
                         paused,
                         preallocation,
                         file_priorities,
@@ -1859,7 +1958,7 @@ impl Actor {
             }
             Command::Resume { id } => {
                 let i = self.require(id)?;
-                self.resume(i).await?;
+                self.resume_with_completion(i).await?;
                 Ok(CommandOutcome::Accepted)
             }
             Command::SetLimits { scope, limits } => match scope {
@@ -2820,22 +2919,73 @@ impl Actor {
         save_scope: Option<SavePathScope>,
         reply: oneshot::Sender<CommandResult>,
     ) {
+        // Keep the command reply here until the move is staged or rejected.
+        let origin = MoveOrigin::User { reply };
+        if let Err((origin, error)) = self
+            .begin_move_with_recovery(id, save_path, save_scope, origin, false)
+            .await
+        {
+            self.publish_command_effects();
+            origin.reply(Err(error));
+        }
+    }
+
+    async fn begin_move_with_recovery(
+        &mut self,
+        id: TorrentId,
+        save_path: PathBuf,
+        save_scope: Option<SavePathScope>,
+        origin: MoveOrigin,
+        recovering: bool,
+    ) -> Result<(), (MoveOrigin, CommandError)> {
+        let completion_move = matches!(origin, MoveOrigin::Completion);
         let started = async {
             let i = self.require(id)?;
             self.entries[i].require_confirmed_selection()?;
             if self.entries[i].moving {
                 return Err(move_err(&nt_session::MoveError::InProgress));
             }
-            self.entries[i].require_settled_storage()?;
+            if !recovering {
+                self.entries[i].require_settled_storage()?;
+            }
             if save_path.as_os_str().is_empty() {
                 return Err(cmd_err(
                     CommandErrorCode::InvalidInput,
                     "no download folder given",
                 ));
             }
-            let output_root = capture_output_root(&save_path, save_scope.as_ref())
-                .await
-                .map_err(|error| io_err(&error))?;
+            let (output_root, pinned) = if completion_move {
+                let target = &self.entries[i]
+                    .completion
+                    .as_ref()
+                    .ok_or_else(|| cmd_err(CommandErrorCode::InvalidState, UNSETTLED_MOVE))?
+                    .target;
+                (
+                    target.output_root.clone(),
+                    Some((target.volume.clone(), target.create_missing)),
+                )
+            } else if recovering {
+                (
+                    self.entries[i]
+                        .interrupted_move_root
+                        .clone()
+                        .filter(|root| {
+                            save_scope.as_ref().is_none_or(|scope| {
+                                scope.allowed_root == root.allowed_root
+                                    && scope.resolved_path == root.path
+                            })
+                        })
+                        .ok_or_else(|| cmd_err(CommandErrorCode::InvalidState, UNSETTLED_MOVE))?,
+                    None,
+                )
+            } else {
+                (
+                    capture_output_root(&save_path, save_scope.as_ref())
+                        .await
+                        .map_err(|error| io_err(&error))?,
+                    None,
+                )
+            };
             let outputs = Arc::clone(&self.outputs);
             let target = OutputRoot::from(&output_root);
             let before_metadata = self
@@ -2845,27 +2995,29 @@ impl Actor {
                 })
                 .await
                 .map_err(|error| io_err(&error))??;
-            Ok((i, before_metadata, output_root))
+            Ok((i, before_metadata, output_root, pinned))
         }
         .await;
-        let (i, before_metadata, output_root) = match started {
+        let (i, before_metadata, output_root, pinned) = match started {
             Ok(started) => started,
-            Err(e) => {
-                self.publish_command_effects();
-                let _ = reply.send(Err(e));
-                return;
-            }
+            Err(error) => return Err((origin, error)),
         };
+        if recovering && let Err(error) = self.start_move_recovery_handle(i).await {
+            self.outputs.finish_move(id, false, false);
+            return Err((origin, error));
+        }
         if self.entries[i].handle.is_none()
             && self.entries[i].meta.is_some()
             && let Err(error) = self.started_handle(i).await
         {
             self.outputs.finish_move(id, false, false);
-            self.publish_command_effects();
-            let _ = reply.send(Err(error));
-            return;
+            return Err((origin, error));
         }
         let Some(h) = self.entries[i].handle.clone() else {
+            if completion_move {
+                self.outputs.finish_move(id, false, false);
+                return Err((origin, move_err(&nt_session::MoveError::Stopped)));
+            }
             // With no running magnet handle this only changes the path. Remember the
             // selection, but discard verification and the goal stop tied to the old root.
             let root_changed = self.entries[i].storage_path() != output_root.path;
@@ -2874,9 +3026,7 @@ impl Actor {
                     Ok(binding) => Some(binding),
                     Err(error) => {
                         self.outputs.finish_move(id, false, false);
-                        self.publish_command_effects();
-                        let _ = reply.send(Err(io_err(&error)));
-                        return;
+                        return Err((origin, io_err(&error)));
                     }
                 }
             } else {
@@ -2896,6 +3046,7 @@ impl Actor {
                     stored.save_path.clone_from(&save_path);
                     stored.save_scope.clone_from(&save_scope);
                     stored.output_root = Some(output_root.clone());
+                    stored.completion = None;
                 })
                 .await;
             self.outputs.finish_move(id, save.keeps_proposal(), false);
@@ -2915,62 +3066,119 @@ impl Actor {
                 entry.save_path = save_path;
                 entry.save_scope = save_scope;
                 entry.output_root = Some(output_root);
+                entry.completion = None;
             }
             self.publish_command_effects();
-            let _ = reply.send(save.into_result().map(|()| CommandOutcome::Accepted));
-            return;
+            origin.reply(save.into_result().map(|()| CommandOutcome::Accepted));
+            return Ok(());
         };
+        if completion_move && !recovering {
+            // The marker must reach stable storage before the session can touch payload.
+            if let Err(error) = self
+                .save_proposed_entry_in_mode(i, ListSaveMode::MoveJournal, |stored| {
+                    if let Some(target) = &mut stored.completion {
+                        target.started = true;
+                    }
+                })
+                .await
+                .into_result()
+            {
+                self.outputs.finish_move(id, false, false);
+                return Err((origin, error));
+            }
+            if let Some(completion) = &mut self.entries[i].completion {
+                completion.target.started = true;
+            }
+        }
         self.entries[i].moving = true;
         self.entries[i].cached_row = None;
         let done = self.moves_tx.clone();
+        let slots = Arc::clone(&self.relocation_slots);
         let old_root = self.entries[i].output_root.clone();
+        let recovery = self.relocation_recovery(i, &output_root, &save_path, save_scope.as_ref());
         tokio::spawn(async move {
-            let stage = match h
-                .prepare_storage_move(
-                    &output_root.path,
-                    save_scope.as_ref().map(|scope| scope.allowed_root.clone()),
-                    before_metadata,
-                )
-                .await
-            {
+            let prepared = match slots.acquire().await {
+                Ok(_slot) => {
+                    move_recovery::prepare(
+                        h,
+                        &output_root.path,
+                        save_scope.as_ref().map(|scope| scope.allowed_root.clone()),
+                        before_metadata,
+                        recovery,
+                        recovering,
+                        pinned,
+                    )
+                    .await
+                }
+                Err(_) => Err(nt_session::MoveError::Stopped),
+            };
+            let stage = match prepared {
                 Ok(pending) => MoveStage::Prepared(pending),
                 Err(error) => MoveStage::Finished {
                     result: Err(error),
                     save: None,
                 },
             };
-            let _ = done.send(MoveDone {
+            let _ = done.send(MoveEvent::Done(Box::new(MoveDone {
                 id,
                 save_path,
                 save_scope,
                 output_root: Some(output_root),
                 old_root,
+                recovering,
                 stage,
-                reply,
-            });
+                origin,
+            })));
         });
         self.publish_command_effects();
+        Ok(())
     }
 
     /// Keep both claims and defer any waiting removal until the move settles.
-    async fn on_move_done(&mut self, d: MoveDone) {
+    async fn on_move_done(&mut self, event: MoveEvent) {
+        let d = match event {
+            MoveEvent::RelocationEvidence {
+                id,
+                target,
+                index,
+                identity,
+                len,
+                reply,
+            } => {
+                let result = self
+                    .record_relocation_evidence(id, *target, index, identity, len)
+                    .await;
+                let _ = reply.send(result);
+                return;
+            }
+            MoveEvent::Done(done) => *done,
+        };
         use nt_session::MoveError as M;
         let id = d.id;
         let Some(i) = self.find(id) else {
-            let _ = d.reply.send(Err(cmd_err(
+            d.origin.reply(Err(cmd_err(
                 CommandErrorCode::NotFound,
                 format!("no torrent {}", id.0),
             )));
             return;
         };
+        let completion_move = matches!(d.origin, MoveOrigin::Completion);
         let (move_result, save) = match d.stage {
             MoveStage::Prepared(pending) => {
                 let binding = pending.destination_binding();
+                let mode = if completion_move {
+                    ListSaveMode::MoveJournal
+                } else {
+                    ListSaveMode::Ordered
+                };
                 let save = self
-                    .save_proposed_entry(i, |stored| {
+                    .save_proposed_entry_in_mode(i, mode, |stored| {
                         stored.save_path.clone_from(&d.save_path);
                         stored.save_scope.clone_from(&d.save_scope);
                         stored.output_root.clone_from(&d.output_root);
+                        stored.interrupted_move_root = None;
+                        stored.interrupted_move = None;
+                        stored.completion = None;
                         if let Some((volume, create_missing)) = binding {
                             stored.save_volume = Some(volume.clone());
                             stored.create_save_root = *create_missing;
@@ -2983,6 +3191,9 @@ impl Actor {
                     entry.save_path.clone_from(&d.save_path);
                     entry.save_scope.clone_from(&d.save_scope);
                     entry.output_root.clone_from(&d.output_root);
+                    entry.interrupted_move_root = None;
+                    entry.interrupted_move = None;
+                    entry.completion = None;
                     if let Some((volume, create_missing)) = binding {
                         entry.save_volume = Some(volume.clone());
                         entry.create_save_root = *create_missing;
@@ -2990,15 +3201,20 @@ impl Actor {
                     entry.cached_row = None;
                 }
                 let completion = pending.finish(keep_destination);
+                if keep_destination && completion_move {
+                    // Payload is at the committed path. Publish both row fields
+                    // together while the session verifies and checkpoints it.
+                    self.publish_command_effects();
+                }
                 let tx = self.moves_tx.clone();
                 tokio::spawn(async move {
-                    let _ = tx.send(MoveDone {
+                    let _ = tx.send(MoveEvent::Done(Box::new(MoveDone {
                         stage: MoveStage::Finished {
                             result: completion.await,
                             save: Some(save),
                         },
                         ..d
-                    });
+                    })));
                 });
                 return;
             }
@@ -3010,25 +3226,51 @@ impl Actor {
         let keep_destination = save.as_ref().is_some_and(ListCommit::keeps_proposal);
         self.outputs
             .finish_move(id, keep_destination && !uncertain, uncertain);
-        if uncertain && self.outputs.layout(id).is_some() {
+        if uncertain {
             let entry = &mut self.entries[i];
-            entry.interrupted_move_root = if keep_destination {
-                d.old_root
-            } else {
-                d.output_root
+            if self.outputs.layout(id).is_some() {
+                entry.interrupted_move_root = if keep_destination {
+                    d.old_root
+                } else {
+                    d.output_root
+                }
+                .filter(|root| {
+                    entry
+                        .output_root
+                        .as_ref()
+                        .is_none_or(|primary| root.path != primary.path)
+                });
             }
-            .filter(|root| {
-                entry
-                    .output_root
-                    .as_ref()
-                    .is_none_or(|primary| root.path != primary.path)
-            });
+            if completion_move && matches!(move_result, Err(M::Inconsistent { .. })) {
+                // Keep both deletion roots and enter the existing terminal move error path.
+                entry.completion = None;
+                entry.interrupted_move = None;
+            }
             if entry.interrupted_move_root.is_some() {
                 // Save even if no removal is waiting, or if its preparation fails.
                 self.persist(ListSaveMode::Ordered).await;
             }
+        } else if completion_move && !d.recovering && !keep_destination {
+            // This attempt rolled back to the original, unsplit source. Clear both the
+            // marker and any copy evidence before a removal or a later retry.
+            let entry = &mut self.entries[i];
+            if let Some(completion) = &mut entry.completion {
+                completion.target.started = false;
+            }
+            entry.interrupted_move = None;
+            entry.interrupted_move_root = None;
+            self.persist(ListSaveMode::Ordered).await;
+        } else if !d.recovering && self.entries[i].interrupted_move.take().is_some() {
+            self.entries[i].interrupted_move_root = None;
+            self.persist(ListSaveMode::Ordered).await;
         }
-        if matches!(move_result, Err(M::Stopped)) {
+        if d.recovering && (!completion_move || keep_destination && !uncertain) {
+            self.finish_move_recovery(i, keep_destination && !uncertain, &move_result)
+                .await;
+        }
+        if matches!(move_result, Err(M::Stopped))
+            || (completion_move && d.recovering && !keep_destination)
+        {
             self.entries[i].stop().await;
         }
         if let Err(error @ M::Inconsistent { .. }) = &move_result {
@@ -3081,6 +3323,12 @@ impl Actor {
                 }
             }
         };
+        if completion_move && let Err(error) = &result {
+            if uncertain && let Some(completion) = &mut self.entries[i].completion {
+                completion.recovering = true;
+            }
+            self.entries[i].completion_failed(tokio::time::Instant::now(), error.message.clone());
+        }
         if let Some(PendingRemove::AfterMove {
             delete_files,
             reply,
@@ -3090,7 +3338,7 @@ impl Actor {
         } else {
             self.publish_command_effects();
         }
-        let _ = d.reply.send(result);
+        d.origin.reply(result);
     }
 
     fn check_new(&self, key: &str, save_path: &Path, is_magnet: bool) -> Result<(), CommandError> {
@@ -3153,6 +3401,7 @@ impl Actor {
         let AddSettings {
             save_path,
             save_scope,
+            incomplete,
             paused,
             preallocation,
             file_priorities,
@@ -3164,13 +3413,16 @@ impl Actor {
         let meta = Arc::new(meta);
         let key = meta.info_hash.wire_id().to_hex();
         self.check_new(&key, &save_path, false)?;
-        let output_root = capture_output_root(&save_path, save_scope.as_ref())
-            .await
-            .map_err(|error| add_err(&AddTorrentError::Output(error)))?;
-        let (save_volume, create_save_root) =
-            capture_save_location(&output_root, save_scope.is_some())
-                .await
-                .map_err(|error| add_err(&AddTorrentError::Output(error)))?;
+        let (location, completion) =
+            completion::add_location(save_path, save_scope, incomplete, Some(&meta)).await?;
+        let StoredCompletion {
+            path: save_path,
+            scope: save_scope,
+            output_root,
+            volume: save_volume,
+            create_missing: create_save_root,
+            ..
+        } = location;
         let stopped = if paused {
             let meta = Arc::clone(&meta);
             let root = output_root.path.clone();
@@ -3212,6 +3464,8 @@ impl Actor {
             save_scope,
             output_root: Some(output_root),
             interrupted_move_root: None,
+            interrupted_move: None,
+            completion,
             save_volume: Some(save_volume),
             create_save_root,
             paused,
@@ -3253,6 +3507,7 @@ impl Actor {
         let AddSettings {
             save_path,
             save_scope,
+            incomplete,
             paused,
             preallocation,
             file_priorities,
@@ -3266,14 +3521,18 @@ impl Actor {
             )
         })?;
         let key = magnet.info_hash.wire_id().to_hex();
-        self.check_new(&key, &save_path, true)?;
-        let output_root = capture_output_root(&save_path, save_scope.as_ref())
-            .await
-            .map_err(|error| io_err(&error))?;
-        let (save_volume, create_save_root) =
-            capture_save_location(&output_root, save_scope.is_some())
-                .await
-                .map_err(|error| io_err(&error))?;
+        let initial_path = incomplete.as_ref().map_or(&save_path, |(path, _)| path);
+        self.check_new(&key, initial_path, true)?;
+        let (location, completion) =
+            completion::add_location(save_path, save_scope, incomplete, None).await?;
+        let StoredCompletion {
+            path: save_path,
+            scope: save_scope,
+            output_root,
+            volume: save_volume,
+            create_missing: create_save_root,
+            ..
+        } = location;
         let (cached, stopped, file_priorities) = if awaiting_file_selection {
             if !file_priorities.is_empty() {
                 return Err(cmd_err(
@@ -3331,6 +3590,8 @@ impl Actor {
             save_scope,
             output_root: Some(output_root),
             interrupted_move_root: None,
+            interrupted_move: None,
+            completion,
             save_volume: Some(save_volume),
             create_save_root,
             paused,
@@ -3593,18 +3854,24 @@ impl Actor {
     }
 
     async fn save_proposed_list(&mut self, edit: impl FnOnce(&mut StoredState)) -> ListCommit {
+        self.save_proposed_list_in_mode(ListSaveMode::Ordered, edit)
+            .await
+    }
+
+    async fn save_proposed_list_in_mode(
+        &mut self,
+        mode: ListSaveMode,
+        edit: impl FnOnce(&mut StoredState),
+    ) -> ListCommit {
         let mut state = self.stored_state();
         edit(&mut state);
-        let error = match self.save_list(state, None, ListSaveMode::Ordered).await {
+        let error = match self.save_list(state, None, mode).await {
             Ok(ListSave::Durable) => return ListCommit::Durable,
             Ok(ListSave::Published(error)) => {
                 // Republish the previous list immediately. A failure before rename
                 // leaves the proposed list visible, so retry once before giving up.
-                if self
-                    .try_persist_list(ListSaveMode::Ordered, None)
-                    .await
-                    .is_err()
-                    && let Err(rollback) = self.try_persist_list(ListSaveMode::Ordered, None).await
+                if self.try_persist_list(mode, None).await.is_err()
+                    && let Err(rollback) = self.try_persist_list(mode, None).await
                 {
                     return ListCommit::Published(cmd_err(
                         CommandErrorCode::Io,
@@ -3636,7 +3903,17 @@ impl Actor {
         i: usize,
         edit: impl FnOnce(&mut StoredTorrent),
     ) -> ListCommit {
-        self.save_proposed_list(|state| edit(&mut state.torrents[i]))
+        self.save_proposed_entry_in_mode(i, ListSaveMode::Ordered, edit)
+            .await
+    }
+
+    async fn save_proposed_entry_in_mode(
+        &mut self,
+        i: usize,
+        mode: ListSaveMode,
+        edit: impl FnOnce(&mut StoredTorrent),
+    ) -> ListCommit {
+        self.save_proposed_list_in_mode(mode, |state| edit(&mut state.torrents[i]))
             .await
     }
 
@@ -3681,6 +3958,13 @@ impl Actor {
             )?;
             publish(&dir, &state)?;
             if let Err(error) = sync(&dir) {
+                return Ok(ListSave::Published(error));
+            }
+            #[cfg(windows)]
+            if matches!(mode, ListSaveMode::MoveJournal)
+                && let Err(error) = nt_storage::bound::SaveDirectory::open_within(&dir, None, false)
+                    .and_then(|root| root.sync_entries())
+            {
                 return Ok(ListSave::Published(error));
             }
             for record in completed {
@@ -3933,6 +4217,9 @@ impl Actor {
     }
 
     async fn stop(&mut self) {
+        // Release any workers waiting for a list save before shutting down the session.
+        self.moves_rx.close();
+        while self.moves_rx.try_recv().is_ok() {}
         // These removals have not been published. Drop their session holds (including any
         // already returned by a worker) before asking the torrents to shut down.
         self.removal_preparations.shutdown().await;

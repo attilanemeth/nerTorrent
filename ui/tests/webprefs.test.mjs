@@ -49,3 +49,13 @@ test('loadWebSettings uses the host Start paused default', async () => {
   await w.loadWebSettings(async () => ({ start_paused: true }), ctx);
   assert.equal(ctx.settings.start_paused, true);
 });
+
+test('the configured incomplete folder is suggested even when disabled', async () => {
+  const ctx = {};
+  await w.loadWebSettings(async () => ({
+    download_dir: '/d', incomplete_dir: '/d/partial', incomplete_dir_enabled: false,
+  }), ctx);
+  assert.equal(ctx.settings.incomplete_dir, '/d/partial');
+  assert.equal(ctx.settings.incomplete_dir_enabled, false);
+  assert.deepEqual(w.pathChoices(ctx.settings).slice(0, 2), ['/d', '/d/partial']);
+});

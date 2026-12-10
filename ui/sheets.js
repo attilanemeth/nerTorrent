@@ -1,9 +1,9 @@
-// Modal sheets: add torrent, add magnet, remove, create torrent, limits, seeding goals, labels, settings.
+// Modal sheets: add torrent, add link, remove, create torrent, limits, seeding goals, labels, settings.
 
 import { formatTrackerTiers, trackerDraft } from './tracker-editor.js';
 import { addFileTree, addPagedFileTable, fileCount, textButton } from './add-file-tree.js';
 import { magnetAdd } from './add-magnet.js';
-import { applyTheme, ctx, dialog, errText, invoke, listen, previewTorrent, torrentSelectionSummary, transport, uploadTorrent } from './api.js';
+import { addTorrent, applyTheme, ctx, dialog, errText, fetchTorrentUrl, invoke, listen, previewTorrent, torrentSelectionSummary, transport } from './api.js';
 import { previewSelection, selectionSubmission } from './file-selection.js';
 import { addLabels, labelChips, planLabelEdits } from './filter.js';
 import { icon } from './icons.js';
@@ -55,7 +55,7 @@ export function openSheet({ title, subtitle, width = '', body, buttons, focus, o
   scrim.append(sheet);
   const ctl = {
     el: sheet, foot, busy: false, msg,
-    close() {
+    close(next) {
       const i = stack.indexOf(ctl);
       if (i < 0) return;
       stack.splice(i, 1);
@@ -64,6 +64,8 @@ export function openSheet({ title, subtitle, width = '', body, buttons, focus, o
       if (!stack.length) { app.inert = false; }
       if (invoker && document.contains(invoker) && !invoker.disabled) invoker.focus();
       else document.getElementById('viewport').focus();
+      // Give a replacement sheet priority over queued OS open requests.
+      next?.();
       if (!sheetOpen()) root.dispatchEvent(new Event('sheets-closed'));
     },
     setButtons(list) {
@@ -148,8 +150,8 @@ async function submitTorrent(file, folder, paused, selection, infoHash) {
   const opts = {
     savePath, paused: paused.input.checked, filePriorities: files, skipDefault, selectionRules, previewInfoHash: infoHash,
   };
-  if (typeof file === 'string') await invoke('add_torrent_file', { path: file, ...opts });
-  else { await uploadTorrent(file, opts); rememberPath(savePath); }
+  await addTorrent(file, opts);
+  if (transport.name === 'http') rememberPath(savePath);
 }
 
 function trackDiskSpace(folder, getTree) {
@@ -169,10 +171,10 @@ function trackDiskSpace(folder, getTree) {
   return refresh;
 }
 
-function addSingleTorrentSheet(file, onAdded) {
+function addSingleTorrentSheet(file, onAdded, { savePath = ctx.settings.download_dir, startPaused = ctx.settings.start_paused } = {}) {
   const name = basename(nameOf(file));
-  const folder = folderField(ctx.settings.download_dir);
-  const paused = checkbox('Start paused', ctx.settings.start_paused);
+  const folder = folderField(savePath);
+  const paused = checkbox('Start paused', startPaused);
   const preview = h('div');
   const error = h('div', { class: 'err-text add-error', role: 'alert' });
   let selection, tree, infoHash;
@@ -277,7 +279,7 @@ function addSingleTorrentSheet(file, onAdded) {
 
 /**
  * Add one or more .torrent files. An item is a local path (desktop: the engine reads it) or a
- * File (browser: it is uploaded).
+ * File (browser upload or downloaded metainfo).
  */
 export function addFilesSheet(initialPaths, onAdded) {
   if (transport.name === 'http') return openWithWebSettings(() => showAddFilesSheet(initialPaths, onAdded));
@@ -326,17 +328,19 @@ function showAddFilesSheet(initialPaths, onAdded) {
   ctl.el.querySelector('.btn.primary').focus();
 }
 
-/** Add a magnet link or reopen a held entry from the library. */
-export function addMagnetSheet(prefill = '', onChanged, held) {
-  if (!held && transport.name === 'http') return openWithWebSettings(() => showAddMagnetSheet(prefill, onChanged));
-  showAddMagnetSheet(prefill, onChanged, held);
+const isTorrentUrl = (value) => /^https?:/i.test(value);
+
+/** Add a link or reopen a held magnet from the library. A dropped or pasted URL starts loading immediately. */
+export function addLinkSheet(prefill = '', onChanged, held) {
+  if (!held && transport.name === 'http') return openWithWebSettings(() => showAddLinkSheet(prefill, onChanged));
+  showAddLinkSheet(prefill, onChanged, held);
 }
 
-function showAddMagnetSheet(prefill, onChanged, held) {
-  const input = h('input', { class: 'field', id: 'magnet-input', value: prefill, spellcheck: false, autocomplete: 'off', placeholder: 'magnet:?xt=urn:btih:…', 'aria-describedby': 'magnet-error' });
-  const linkField = h('div', { class: 'fld', hidden: !!held }, h('label', { for: 'magnet-input' }, 'Magnet link'), input);
-  const error = h('div', { class: 'err-text add-error', id: 'magnet-error', role: 'alert' });
-  const folder = folderField(held?.save_path ?? ctx.settings.download_dir);
+function showAddLinkSheet(prefill, onChanged, held) {
+  const input = h('input', { class: 'field', id: 'link-input', value: prefill, spellcheck: false, autocomplete: 'off', 'aria-describedby': 'link-error' });
+  const linkField = h('div', { class: 'fld', hidden: !!held }, h('label', { for: 'link-input' }, 'Magnet link or torrent URL'), input);
+  const error = h('div', { class: 'err-text add-error', id: 'link-error', role: 'alert' });
+  const folder = folderField(held?.complete_path ?? held?.save_path ?? ctx.settings.download_dir);
   const paused = checkbox('Start paused', held ? held.state === 'paused' : ctx.settings.start_paused);
   const flow = magnetAdd(invoke, held?.id);
   const message = h('span');
@@ -351,15 +355,16 @@ function showAddMagnetSheet(prefill, onChanged, held) {
   });
   const waiting = h('div', {}, status, retry, skip);
   const preview = h('div', { hidden: !held }, waiting);
-  let selection, tree, pollTimer;
+  let selection, tree, pollTimer, urlRequest;
   let peers = 0;
   let closed = false;
   const refreshDiskSpace = trackDiskSpace(folder, () => tree);
 
   const ctl = openSheet({
-    title: held ? 'Choose Files' : 'Add Magnet Link', subtitle: held?.name, width: 'w520',
+    title: held ? 'Choose Files' : 'Add Link', subtitle: held?.name, width: 'w520',
     body: [linkField, preview, folder.node, paused.node, error],
     onCancel: cancel,
+    onClose: () => urlRequest?.abort(),
     buttons: [
       { label: 'Cancel', action: (c) => c.cancel() },
       { label: 'Add', kind: 'primary', action: submit },
@@ -369,22 +374,25 @@ function showAddMagnetSheet(prefill, onChanged, held) {
   const cancelButton = ctl.foot.querySelector('.btn');
 
   function updateAdd() {
-    ctl.defaultBtn.disabled = ctl.busy || flow.phase === 'resolved' || (flow.phase !== 'input' && !selection?.canAdd);
+    ctl.defaultBtn.disabled = !!urlRequest || ctl.busy || flow.phase === 'resolved' || (flow.phase !== 'input' && !selection?.canAdd);
   }
 
   function render() {
     const entering = flow.phase === 'input';
     const resolved = flow.phase === 'resolved';
+    const downloading = urlRequest != null;
+    const busy = ctl.busy || downloading;
     cancelButton.textContent = resolved ? 'Close' : 'Cancel';
-    input.readOnly = !entering;
-    folder.input.disabled = folder.browse.disabled = ctl.busy || !entering;
+    input.readOnly = downloading || !entering;
+    folder.input.disabled = folder.browse.disabled = busy || !entering;
     cancelButton.disabled = ctl.busy;
-    paused.input.disabled = skip.disabled = retry.disabled = ctl.busy || resolved;
-    preview.hidden = entering || resolved;
+    paused.input.disabled = skip.disabled = retry.disabled = busy || resolved;
+    preview.hidden = (entering && !downloading) || resolved;
     status.hidden = ['retry', 'ready'].includes(flow.phase);
     retry.hidden = flow.phase !== 'retry';
-    skip.hidden = flow.phase === 'adding';
-    const text = flow.phase === 'adding' ? 'Adding magnet…' : `Fetching file list from peers… ${peers} ${peers === 1 ? 'peer' : 'peers'}`;
+    skip.hidden = entering || flow.phase === 'adding';
+    const text = downloading ? 'Downloading torrent…' : flow.phase === 'adding'
+      ? 'Adding magnet…' : `Fetching file list from peers… ${peers} ${peers === 1 ? 'peer' : 'peers'}`;
     if (message.textContent !== text) message.textContent = text;
     tree?.setBusy(ctl.busy);
     updateAdd();
@@ -482,11 +490,48 @@ function showAddMagnetSheet(prefill, onChanged, held) {
     });
   }
 
-  function submit() {
-    if (flow.phase === 'input') return perform(() => flow.start(input.value.trim(), folder.input.value, paused.input.checked), () => {
+  function startMagnet(uri) {
+    return perform(() => flow.start(uri, folder.input.value, paused.input.checked), () => {
       onChanged?.();
       cancelButton.focus();
     });
+  }
+
+  async function download(url) {
+    const request = new AbortController();
+    urlRequest = request;
+    error.textContent = '';
+    input.removeAttribute('aria-invalid');
+    render();
+    let result;
+    try {
+      result = await fetchTorrentUrl({ url }, request.signal);
+    } catch (e) {
+      if (!request.signal.aborted) {
+        error.textContent = errText(e);
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+      }
+      return;
+    } finally {
+      urlRequest = undefined;
+      if (!request.signal.aborted) render();
+    }
+    if (request.signal.aborted) return;
+    if (result.kind === 'magnet') {
+      input.value = result.uri;
+      return startMagnet(result.uri);
+    }
+    const defaults = { savePath: folder.input.value, startPaused: paused.input.checked };
+    ctl.close(() => addSingleTorrentSheet(result.file, onChanged, defaults));
+  }
+
+  function submit() {
+    if (urlRequest) return;
+    if (flow.phase === 'input') {
+      const link = input.value.trim();
+      return isTorrentUrl(link) ? download(link) : startMagnet(link);
+    }
     if (selection?.canAdd) return confirm(selection);
   }
 
@@ -498,6 +543,7 @@ function showAddMagnetSheet(prefill, onChanged, held) {
 
   render();
   if (held) schedulePoll();
+  else if (isTorrentUrl(prefill)) void download(prefill);
   else input.select();
 }
 
@@ -512,7 +558,7 @@ export async function setupOpenRequests(onAdded) {
     const { kind, value } = pending[0];
     if (kind === 'magnet') {
       pending.shift();
-      addMagnetSheet(value, onAdded);
+      addLinkSheet(value, onAdded);
       return;
     }
     // Files opened together (e.g. a multi-selection in the file manager) share one sheet.
@@ -1069,6 +1115,34 @@ function qualifySettingsToggle(row, toggle) {
   toggle.input.setAttribute('aria-labelledby', `${caption.id} ${text.id}`);
 }
 
+function incompleteFolderRows(draft, note) {
+  const toggle = checkbox('Use a separate folder', draft.incomplete_dir_enabled);
+  const folder = folderField(draft.incomplete_dir ?? '', 'Incomplete download folder');
+  folder.input.removeAttribute('aria-label');
+  const sync = () => {
+    draft.incomplete_dir_enabled = toggle.input.checked;
+    folder.input.disabled = folder.browse.disabled = !toggle.input.checked;
+  };
+  const read = () => {
+    const path = folder.input.value;
+    draft.incomplete_dir = (ctx.caps.nativeDialogs ? path : path.trim()) || null;
+  };
+  toggle.input.addEventListener('change', sync);
+  folder.input.addEventListener('change', read);
+  folder.input.addEventListener('input', read);
+  sync();
+  return [
+    settingsRow('Incomplete downloads', toggle.node, 'Applies to new downloads.', toggle.input),
+    settingsRow('Incomplete download folder', folder.node.querySelector('.hrow'), note, folder.input),
+  ];
+}
+
+function missingIncompleteFolder(draft) {
+  if (!draft.incomplete_dir_enabled || draft.incomplete_dir) return false;
+  toast('Choose a folder for incomplete downloads.', true);
+  return true;
+}
+
 function settingsLimitRow(label, kib, onChange, unitName) {
   const field = limitField(kib, false, onChange, unitName);
   const row = settingsRow(label, field.controls, null, field.input);
@@ -1077,6 +1151,78 @@ function settingsLimitRow(label, kib, onChange, unitName) {
   qualifySettingsToggle(row, field.toggle);
   row.querySelector('.l').append(field.note);
   return row;
+}
+
+function watchFoldersSection(draft, interval) {
+  const maxFolders = 16;
+  const folders = draft.watch_folders;
+  const list = h('div');
+  const error = h('div', { class: 'err-text', role: 'alert', hidden: true });
+  const message = (text) => {
+    error.textContent = text;
+    error.hidden = !text;
+  };
+  async function pickDirectory(title, defaultPath, apply) {
+    message('');
+    try {
+      const path = await dialog.open({ directory: true, title, defaultPath });
+      if (typeof path === 'string') apply(path);
+    } catch (e) { message(errText(e)); }
+  }
+  const add = h('button', {
+    class: 'btn', type: 'button',
+    onclick: async () => {
+      add.disabled = true;
+      await pickDirectory('Choose a watch folder', undefined, (dir) => {
+        if (folders.some((folder) => folder.dir === dir)) { message('This folder is already in the list.'); return; }
+        folders.push({ dir, download_dir: null, start_paused: null, after_add: 'rename' });
+        draw();
+      });
+      add.disabled = folders.length >= maxFolders;
+    },
+  }, 'Add folder…');
+
+  function folderControls(folder, index) {
+    const destination = h('input', { id: `settings-field-${++settingsFieldSeq}`, class: 'field ro', readOnly: true });
+    const clear = h('button', {
+      class: 'btn', type: 'button', 'aria-label': `Use default download folder for ${folder.dir}`,
+      onclick: () => { setDestination(null); browse.focus(); },
+    }, 'Use default');
+    const setDestination = (path) => {
+      folder.download_dir = path;
+      destination.value = path ?? 'Default download folder';
+      destination.title = destination.value;
+      clear.hidden = path === null;
+    };
+    const browse = h('button', {
+      class: 'btn', type: 'button', 'aria-label': `Browse for download folder for ${folder.dir}`,
+      onclick: () => pickDirectory('Choose a download folder', folder.download_dir ?? draft.download_dir, setDestination),
+    }, 'Browse…');
+    setDestination(folder.download_dir ?? null);
+    const afterAdd = h('select', {
+      class: 'field', onchange: (e) => { folder.after_add = e.target.value; },
+    }, h('option', { value: 'rename' }, 'Rename to .added'), h('option', { value: 'delete' }, 'Delete'));
+    afterAdd.value = folder.after_add;
+    return h('div', { class: 'rbox', role: 'group', 'aria-label': folder.dir },
+      h('ul', { class: 'dirs' }, h('li', {}, h('span', { class: 'chip-text', title: folder.dir }, folder.dir),
+        h('button', {
+          class: 'chip-x', type: 'button', 'aria-label': `Remove ${folder.dir}`, html: icon('x', 'sm'),
+          onclick: () => { folders.splice(index, 1); message(''); draw(); add.focus(); },
+        }))),
+      h('div', { class: 'fld' }, h('label', { htmlFor: destination.id }, 'Download folder'),
+        destination, h('div', { class: 'hrow' }, browse, clear)),
+      settingsRow('After adding', afterAdd));
+  }
+  function draw() {
+    list.replaceChildren(...(folders.length ? folders.map(folderControls) : [h('p', { class: 'psec-note' }, 'No watch folders added.')]));
+    add.disabled = folders.length >= maxFolders;
+  }
+  draw();
+  return [
+    h('p', { class: 'psec-note' }, 'Automatically add .torrent files from these folders.'),
+    settingsRow('Check every (seconds)', interval),
+    list, add, error,
+  ];
 }
 
 /**
@@ -1269,6 +1415,7 @@ export async function settingsSheet() {
   });
   const limitRow = (label, key) => settingsLimitRow(label, draft.limits[key], (v) => { draft.limits[key] = v; });
   const dirInput = h('input', { class: 'field ro', readOnly: true, value: draft.download_dir });
+  const incompleteRows = incompleteFolderRows(draft);
   const autoUpdates = ctx.updates && check('auto_check_updates');
   const checkUpdates = ctx.updates && h('button', {
     class: 'btn', type: 'button',
@@ -1292,6 +1439,7 @@ export async function settingsSheet() {
         class: 'btn', type: 'button', hidden: !ctx.caps.nativeDialogs,
         onclick: async () => { const p = await dialog.open({ directory: true, defaultPath: draft.download_dir }); if (typeof p === 'string') { draft.download_dir = p; dirInput.value = p; } },
       }, 'Browse…')], null, dirInput),
+      ...incompleteRows,
       settingsRow('Start torrents paused', check('start_paused')),
       ...(ctx.caps.appSettings ? [settingsRow('Notify when a download finishes', check('notify_download_finished'))] : []),
       settingsRow('Appearance', sel('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
@@ -1350,6 +1498,10 @@ export async function settingsSheet() {
     settingsRow('Largest accepted magnet metadata (KiB)', num('engine.max_metadata_kib', 16, 65536)),
   ];
   const sections = [['General', general], ['Connection', connection], ['Bandwidth', bandwidth], ['Advanced', advanced]];
+  if (ctx.caps.nativeDialogs) {
+    const watch = watchFoldersSection(draft, num('watch_interval_secs', 1, 3600));
+    sections.push(['Watch folders', () => watch]);
+  }
   if (remote) sections.push(['Remote access', () => [remote.section()]]);
   const panel = h('div', { class: 'panel' });
   const nav = h('nav', { 'aria-label': 'Settings sections' });
@@ -1377,7 +1529,7 @@ export async function settingsSheet() {
       label: 'Save', kind: 'primary',
       action: async () => {
         const binding = picker.update();
-        if (binding === null) return;
+        if (binding === null || missingIncompleteFolder(draft)) return;
         const settings = binding === undefined ? draft : { ...draft, engine: { ...draft.engine, network_interface: binding } };
         try {
           let remoteErr = '';
@@ -1456,6 +1608,8 @@ function showWebSettingsSheet() {
   });
   const draft = {
     download_dir: s.download_dir ?? '',
+    incomplete_dir: s.incomplete_dir ?? null,
+    incomplete_dir_enabled: s.incomplete_dir_enabled === true,
     speed_limit_down_enabled: !!s.speed_limit_down_enabled, speed_limit_down: s.speed_limit_down ?? 0,
     speed_limit_up_enabled: !!s.speed_limit_up_enabled, speed_limit_up: s.speed_limit_up ?? 0,
     download_queue_enabled: !!s.download_queue_enabled, download_queue_size: s.download_queue_size ?? 0,
@@ -1496,6 +1650,8 @@ function showWebSettingsSheet() {
   const body = [
     h('h3', { class: 'pgroup first' }, 'Downloads'),
     settingsRow('Default download folder', dir.node.querySelector('.hrow'), 'Must be inside an allowed folder.', dir.input),
+    ...(typeof s.incomplete_dir_enabled === 'boolean'
+      ? incompleteFolderRows(draft, 'Must be inside an allowed folder.') : []),
     h('h3', { class: 'pgroup' }, 'Speed limits'),
     speed('Download limit', 'speed_limit_down'),
     speed('Upload limit', 'speed_limit_up'),
@@ -1522,9 +1678,10 @@ function showWebSettingsSheet() {
       label: 'Save', kind: 'primary',
       action: async () => {
         const binding = picker.update();
-        if (binding === null) return;
+        if (binding === null || missingIncompleteFolder(draft)) return;
         const next = { ...draft, download_dir: draft.download_dir.trim(), ...goalsToSession(goals) };
-        const groups = [['download_dir'], ['speed_limit_down_enabled', 'speed_limit_down'],
+        const groups = [['download_dir'], ['incomplete_dir'], ['incomplete_dir_enabled'],
+          ['speed_limit_down_enabled', 'speed_limit_down'],
           ['speed_limit_up_enabled', 'speed_limit_up'], ['download_queue_enabled', 'download_queue_size'],
           ['seed_queue_enabled', 'seed_queue_size'], ['seed_ratio_limited', 'seed_ratio_limit'],
           ['idle_seeding_limit_enabled', 'idle_seeding_limit'],
@@ -1534,6 +1691,7 @@ function showWebSettingsSheet() {
           if (keys.some((k) => next[k] !== opened[k])) for (const k of keys) if (k in next) update[k] = next[k];
         }
         if (!update.download_dir) delete update.download_dir;
+        if (!update.incomplete_dir) delete update.incomplete_dir;
         if (binding !== undefined) update.network_interface = binding;
         try {
           if (Object.keys(update).length) await invoke('set_session_settings', update);

@@ -36,6 +36,18 @@ impl<'a> Directory<'a> {
         }
     }
 
+    #[cfg(unix)]
+    pub(super) fn available_space(self) -> io::Result<u64> {
+        let stats = rustix::fs::fstatvfs(self.handle)?;
+        Ok(stats.f_bavail.saturating_mul(stats.f_frsize))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn available_space(self) -> io::Result<u64> {
+        let (path, _pinned) = self.pin_path()?;
+        Ok(fs4::statvfs(path)?.available_space())
+    }
+
     /// Syncs through a descriptor of its own: the save root's handle is shared between
     /// torrents, and on Linux a writeback error is reported once per open file description.
     #[cfg(unix)]

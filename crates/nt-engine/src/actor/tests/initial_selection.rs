@@ -37,6 +37,7 @@ fn priorities() -> Vec<(FileIndex, FilePriority)> {
 fn add_torrent(torrent: Vec<u8>, root: &Path, paused: bool) -> Command {
     Command::AddTorrent {
         source: MetainfoSource::Bytes(torrent),
+        incomplete_path: None,
         save_path: root.to_path_buf(),
         paused,
         preallocation: Some(Preallocation::Full),
@@ -563,6 +564,7 @@ async fn magnet_selection_survives_restart_before_metadata_and_overrides_so() {
     actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{hash}&so=1"),
+            incomplete_path: None,
             save_path: root.clone(),
             paused: false,
             preallocation: Some(Preallocation::Full),
@@ -607,6 +609,7 @@ async fn invalid_magnet_priority_reports_invalid_input_when_metadata_becomes_kno
     let state = work.path().join("state");
     let add = Command::AddMagnet {
         uri: format!("magnet:?xt=urn:btih:{hash}"),
+        incomplete_path: None,
         save_path: root.clone(),
         paused: false,
         preallocation: Some(Preallocation::Full),
@@ -676,6 +679,7 @@ async fn initial_selection_skips_enabled_symlinks() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(torrent),
+            incomplete_path: None,
             save_path: root,
             paused: false,
             preallocation: None,

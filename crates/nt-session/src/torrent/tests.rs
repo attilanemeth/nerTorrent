@@ -13,6 +13,57 @@ mod saved_privacy;
 mod tracker_registration;
 mod verify_write;
 
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    fn capture<T>(&self, action: impl FnOnce() -> T) -> T {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(self.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, action)
+    }
+
+    fn output(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
+    type Writer = Log;
+
+    fn make_writer(&'a self) -> Log {
+        self.clone()
+    }
+}
+
+// Keep the virtual clock fixed while waiting for an OS thread to answer.
+async fn next_disk_event(io: &mut mpsc::UnboundedReceiver<IoEvent>) -> IoEvent {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match io.try_recv() {
+            Ok(event) => return event,
+            Err(mpsc::error::TryRecvError::Disconnected) => panic!("I/O channel closed"),
+            Err(mpsc::error::TryRecvError::Empty) => {
+                assert!(Instant::now() < deadline, "I/O worker did not reply");
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
 async fn assert_only_fresh_queue_grant_dials(
     actor: &mut Actor,
     transition: impl AsyncFnOnce(&mut Actor),
@@ -403,6 +454,7 @@ pub(super) fn actor_with_metainfo(
             symlinks,
             initial_priorities: None,
             tracker_override: None,
+            defer_check_for_move: false,
             allowed_save_root: None,
             binding: crate::session::SaveBinding::Ready(resume::save_volume(&root, dir).unwrap()),
         },
@@ -456,6 +508,7 @@ async fn metadata_arriving_during_a_staged_move_binds_only_the_selected_root() {
                 file_priorities: Vec::new(),
                 select_files_before_download: false,
                 confirmed_magnet_start_paused: None,
+                defer_check_for_move: false,
                 tracker_override: None,
             },
             origin.path().to_path_buf(),
@@ -472,7 +525,11 @@ async fn metadata_arriving_during_a_staged_move_binds_only_the_selected_root() {
             allowed_save_root: None,
             before_metadata: true,
             destination: Some(crate::capture_save_location(destination.path(), None)),
-            ready: Some(ready),
+            approval: Some(MoveApproval {
+                ready,
+                recovery: None,
+                pinned: None,
+            }),
             reply,
         })
         .await
@@ -591,6 +648,7 @@ async fn same_root_magnet_move_does_not_allocate_on_the_replacement_volume() {
             file_priorities: Vec::new(),
             select_files_before_download: false,
             confirmed_magnet_start_paused: None,
+            defer_check_for_move: false,
             tracker_override: None,
         },
         save_path.clone(),
@@ -610,7 +668,11 @@ async fn same_root_magnet_move_does_not_allocate_on_the_replacement_volume() {
         allowed_save_root: None,
         before_metadata: true,
         destination: Some(crate::capture_save_location(&save_path, None)),
-        ready: Some(ready),
+        approval: Some(MoveApproval {
+            ready,
+            recovery: None,
+            pinned: None,
+        }),
         reply,
     })
     .await

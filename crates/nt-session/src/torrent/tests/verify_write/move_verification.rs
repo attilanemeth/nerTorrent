@@ -47,7 +47,11 @@ async fn staged_rename_rechecks_a_same_length_overwrite() {
         None,
         None,
         false,
-        Some(ready),
+        Some(MoveApproval {
+            ready,
+            recovery: None,
+            pinned: None,
+        }),
         reply,
     );
     while !actor.awaiting_move_commit() {
@@ -121,7 +125,11 @@ async fn move_waits_for_verification(kind: Move) {
         None,
         None,
         false,
-        (!matches!(kind, Move::Direct)).then_some(ready),
+        (!matches!(kind, Move::Direct)).then_some(MoveApproval {
+            ready,
+            recovery: None,
+            pinned: None,
+        }),
         reply,
     );
     if !matches!(kind, Move::Direct) {

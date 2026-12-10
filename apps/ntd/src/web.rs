@@ -25,6 +25,7 @@ impl ApiHost for Host {
         SessionSettings {
             download_dir: Some(
                 live.download_dir
+                    .clone()
                     .unwrap_or_else(|| self.0.default_download_dir.clone()),
             ),
             start_paused: Some(false),
@@ -47,6 +48,10 @@ impl ApiHost for Host {
             network_interface: Some(self.0.engine_settings.network_interface.clone()),
             network_interface_supported: None,
             network_interface_editable: Some(false),
+            incomplete_dir: Some(live.incomplete_dir())
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_path_buf),
+            incomplete_dir_enabled: Some(live.incomplete_dir_enabled()),
         }
     }
 

@@ -12,6 +12,14 @@ The stable DMG must contain `nerTorrent.app`, matching the cask.
 
 **Refresh the APT repository (`apt-refresh.yml`)** runs Mondays at 04:17 UTC and can be dispatched from `main`. It rebuilds the same site from published releases and renews the signed APT metadata, which is valid for 30 days.
 
+**Nightly fuzz (`fuzz.yml`)** runs every night at 01:23 UTC and can be dispatched from `main` with a different number of seconds per target (default 600, at most 1200). Six shards split the cargo-fuzz targets in `fuzz/` and fuzz each one with the nightly toolchain and `cargo-fuzz`. The generated corpus is kept in the Actions cache between runs.
+
+The logs and artifacts of this repository are public, so a finding is not disclosed in them. libFuzzer output stays on the runner, and the log shows only how many targets the shard fuzzed. A target that crashes, leaks, runs out of memory or times out leaves its inputs and log tail on the runner. These are encrypted with `age` to the maintainer's public key and uploaded as `fuzz-findings-shard-N` (kept 14 days). The shard then fails with a generic error, so GitHub notifies the maintainer about the failed run. That a shard had findings is public, but not which target or what input. Build failures fail the job as usual. Configure the repository variable:
+
+- `FUZZ_AGE_RECIPIENT`: the `age1…` public key from `age-keygen -o fuzz-age.key`. Keep the key file offline. Without the variable, findings are discarded and the shard still fails.
+
+To read a finding, download the artifact, then run `age -d -i fuzz-age.key findings-shard-N.tar.gz.age | tar xzf -`. Each target directory holds the libFuzzer artifacts and `fuzz.log`, and `build.txt` records the commit and toolchain. Reproduce from `fuzz/` with `cargo +nightly fuzz run -O -a <target> <input>`, and fix it privately before the next release. GitHub disables scheduled workflows after 60 days without repository activity, and each release export counts as activity.
+
 ## Linux AppImage build tools
 
 The public release and private export gate use the same desktop build script. Its sibling `appimage-tools.lock` records the audited Tauri CLI and bundler versions and the SHA-256 of each original helper for amd64 and arm64. The script verifies the downloads into a per-build private cache, prefetches the locked Rust dependencies, and traces the packaging command in a fresh Linux network namespace. The lockfile uses tabs between columns. Each supported architecture requires one AppRun, linuxdeploy, AppImage output plugin and Type 2 runtime. An `UNREVIEWED` entry stops the build before downloads.
@@ -48,6 +56,8 @@ bash release/public/.github/scripts/test-build-site.sh
 bash release/public/.github/docker/test-entrypoint.sh
 cargo test --locked -p nt-updater-sigcheck
 ```
+
+The AppImage self-test sets `NT_APPIMAGE_SELFTEST=1`, so its expected failures print `selftest (expected failure): ...` instead of `::error::` and do not show as red annotations in the gate job. Real builds leave it unset and keep `::error::`.
 
 In the public checkout, use `.github/` in place of `release/public/.github/`. The AppImage fixture needs Linux, `util-linux`, `strace` and Python 3. The APT check needs Linux APT tools and GnuPG. Set `NTD_BIN` to a built `ntd` binary to check the Docker fixture against the live `--print-default-config` output.
 

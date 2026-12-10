@@ -11,12 +11,16 @@ use crate::export::ScratchDir;
 mod wire;
 
 // One-byte file named tiny.txt, with the SHA-1 piece hash of "a", no trackers or web seeds.
-const TORRENT: &[u8] = b"d4:infod6:lengthi1e4:name8:tiny.txt12:piece lengthi16384e6:pieces20:\x86\xf7\xe4\x37\xfa\xa5\xa7\xfc\xe1\x5d\x1d\xdc\xb9\xea\xea\xea\x37\x76\x67\xb8ee";
+pub(super) const TORRENT: &[u8] = b"d4:infod6:lengthi1e4:name8:tiny.txt12:piece lengthi16384e6:pieces20:\x86\xf7\xe4\x37\xfa\xa5\xa7\xfc\xe1\x5d\x1d\xdc\xb9\xea\xea\xea\x37\x76\x67\xb8ee";
 const MISSING: TorrentId = TorrentId(u64::MAX);
 
 fn start(dir: &ScratchDir) -> Engine {
+    start_engine(dir.path().join("state"))
+}
+
+pub(super) fn start_engine(state_dir: std::path::PathBuf) -> Engine {
     Engine::start(EngineConfig {
-        state_dir: dir.path().join("state"),
+        state_dir,
         settings: EngineSettings {
             listen_port: 0,
             enable_portmap: false,
@@ -34,6 +38,7 @@ async fn add_file(engine: &Engine, dir: &ScratchDir) -> TorrentId {
     add_torrent_file(
         engine,
         AddTorrentFileArgs {
+            incomplete_path: None,
             bytes: TORRENT.to_vec(),
             save_path: dir.path().join("downloads"),
             paused: true,
@@ -305,6 +310,7 @@ async fn magnet_and_partial_batch_updates_keep_desktop_results() {
     add_magnet(
         &engine,
         AddMagnetArgs {
+            incomplete_path: None,
             uri: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&dn=Magnet".into(),
             save_path: dir.path().join("downloads"),
             paused: true,

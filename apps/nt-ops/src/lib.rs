@@ -10,12 +10,16 @@
 mod args;
 mod disk_space;
 mod export;
+mod fetch;
 mod preview;
+mod session;
 mod toasts;
+pub mod watch;
 
 pub use args::*;
 pub use disk_space::{FilesystemSpace, download_disk_space, filesystem_space};
 pub use export::save_torrent_bytes;
+pub use fetch::{FetchTorrentUrlArgs, FetchedTorrent, fetch_torrent_url};
 pub use preview::{
     MAX_PREVIEW_BYTES, MAX_PREVIEW_ROWS, MAX_TORRENT_BYTES, MagnetFilesReply, PreviewFile,
     PreviewFolderSummary, PreviewSelectionSummary, TorrentPreview, TorrentPreviewPage,
@@ -23,7 +27,9 @@ pub use preview::{
     prepare_torrent_upload, preview_torrent_bytes, preview_torrent_path,
     torrent_selection_summary_bytes, torrent_selection_summary_path,
 };
+pub use session::{SessionSettings, incomplete_path_for};
 pub use toasts::RemovalToasts;
+pub use watch::{AfterAdd, WatchDefaults, WatchFolder};
 
 use std::collections::HashSet;
 use std::fmt;
@@ -37,7 +43,9 @@ use nt_api::labels::normalize_labels;
 use nt_api::snapshot::{
     RateHistory, SeedingGoalsSource, SeedingGoalsView, Snapshot, TorrentDetail as PartsDetail,
 };
-use nt_engine::{Engine, EngineStatus, SavePathScope, TorrentDetail, TorrentSettingsUpdate};
+use nt_engine::{
+    Engine, EngineStatus, SavePathScope, SaveScopes, TorrentDetail, TorrentSettingsUpdate,
+};
 use serde::Serialize;
 
 /// An operation failure suitable for display in the UI.
@@ -188,23 +196,24 @@ pub async fn add_torrent_file(engine: &Engine, args: AddTorrentFileArgs) -> Resu
     add_torrent_file_with_scope(engine, args, None).await
 }
 
-/// Adds metainfo subject to the remote host's save scope, when provided.
+/// Adds metainfo subject to the remote host's save scopes, when provided.
 pub async fn add_torrent_file_with_scope(
     engine: &Engine,
     args: AddTorrentFileArgs,
-    scope: Option<SavePathScope>,
+    scopes: Option<SaveScopes>,
 ) -> Result<AddedTorrent> {
     let outcome = run_with_scope(
         engine,
         Command::AddTorrent {
             source: MetainfoSource::Bytes(args.bytes),
+            incomplete_path: args.incomplete_path,
             save_path: args.save_path,
             paused: args.paused,
             preallocation: args.preallocation,
             file_priorities: args.file_priorities,
             labels: args.labels,
         },
-        scope,
+        scopes,
     )
     .await?;
     match outcome {
@@ -218,34 +227,35 @@ pub async fn add_magnet(engine: &Engine, args: AddMagnetArgs) -> Result<()> {
     add_magnet_with_scope(engine, args, None).await.map(|_| ())
 }
 
-/// Adds a magnet subject to the remote host's save scope, when provided.
+/// Adds a magnet subject to the remote host's save scopes, when provided.
 pub async fn add_magnet_with_scope(
     engine: &Engine,
     args: AddMagnetArgs,
-    scope: Option<SavePathScope>,
+    scopes: Option<SaveScopes>,
 ) -> Result<AddedTorrent> {
-    add_magnet_inner(engine, args, scope, false).await
+    add_magnet_inner(engine, args, scopes, false).await
 }
 
 /// Adds a magnet and keeps the payload on hold while acquiring its metadata.
 pub async fn add_magnet_for_selection(
     engine: &Engine,
     args: AddMagnetArgs,
-    scope: Option<SavePathScope>,
+    scopes: Option<SaveScopes>,
 ) -> Result<AddedTorrent> {
-    add_magnet_inner(engine, args, scope, true).await
+    add_magnet_inner(engine, args, scopes, true).await
 }
 
 async fn add_magnet_inner(
     engine: &Engine,
     args: AddMagnetArgs,
-    scope: Option<SavePathScope>,
+    scopes: Option<SaveScopes>,
     select_files_before_download: bool,
 ) -> Result<AddedTorrent> {
     let outcome = run_with_scope(
         engine,
         Command::AddMagnet {
             uri: args.uri,
+            incomplete_path: args.incomplete_path,
             save_path: args.save_path,
             paused: args.paused,
             preallocation: args.preallocation,
@@ -253,7 +263,7 @@ async fn add_magnet_inner(
             file_priorities: args.file_priorities,
             labels: Vec::new(),
         },
-        scope,
+        scopes,
     )
     .await?;
     match outcome {
@@ -265,10 +275,10 @@ async fn add_magnet_inner(
 async fn run_with_scope(
     engine: &Engine,
     command: Command,
-    scope: Option<SavePathScope>,
+    scopes: Option<SaveScopes>,
 ) -> nt_api::command::CommandResult {
-    match scope {
-        Some(scope) => engine.command_with_save_scope(command, scope).await,
+    match scopes {
+        Some(scopes) => engine.command_with_save_scopes(command, scopes).await,
         None => engine.command(command).await,
     }
 }
@@ -403,7 +413,10 @@ pub async fn move_storage_with_scope(
             id: args.id,
             save_path: args.save_path,
         },
-        scope,
+        scope.map(|save| SaveScopes {
+            save,
+            incomplete: None,
+        }),
     )
     .await?;
     Ok(())

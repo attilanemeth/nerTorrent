@@ -61,6 +61,30 @@ fn torrent(id: TorrentId) -> TorrentSnapshot {
 }
 
 #[test]
+fn completion_fields_clear_in_the_same_patch_as_the_save_path_changes() {
+    let id = TorrentId(1);
+    let unchanged = torrent(id);
+    let wire = serde_json::to_value(&unchanged.row).unwrap();
+    assert!(wire.get("complete_path").is_none());
+    assert!(wire.get("move_error").is_none());
+    let mut before = Snapshot {
+        torrents: BTreeMap::from([(id, unchanged)]),
+        ..Snapshot::default()
+    };
+    let row = &mut before.torrents.get_mut(&id).unwrap().row;
+    row.complete_path = Some("final".into());
+    row.move_error = Some("volume unavailable".into());
+    let mut after = before.clone();
+    after.version += 1;
+    let row = &mut after.torrents.get_mut(&id).unwrap().row;
+    row.save_path = row.complete_path.take().unwrap();
+    row.move_error = None;
+    let patch = diff(&before, &after).unwrap();
+    let patch = serde_json::from_slice(&serde_json::to_vec(&patch).unwrap()).unwrap();
+    assert_eq!(apply(&before, &patch).unwrap(), after);
+}
+
+#[test]
 fn tracker_issues_round_trip_and_can_be_cleared_by_a_patch() {
     let id = TorrentId(1);
     let previous = Snapshot {

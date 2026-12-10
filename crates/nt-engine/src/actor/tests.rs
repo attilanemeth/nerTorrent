@@ -8,8 +8,10 @@ use nt_storage::create::{BuildInput, BuildOptions, CancellationToken, TorrentFil
 use super::*;
 
 mod alerts;
+mod completion;
 mod durability;
 mod initial_selection;
+mod move_recovery;
 mod removal;
 mod removal_identity;
 mod sampling;
@@ -106,6 +108,7 @@ async fn offline_actor_session(
         tick: Actor::sample_interval(),
         moves_tx,
         moves_rx,
+        relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
         removal_preparations: JoinSet::new(),
         session: Arc::new(session),
         outputs: Arc::default(),
@@ -179,6 +182,7 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Path(source),
+            incomplete_path: None,
             save_path: work.path().join("download"),
             paused: false,
             preallocation: None,
@@ -232,6 +236,7 @@ async fn tracker_exports_use_replaced_and_cleared_lists() {
     let CommandOutcome::Added { id: file } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(torrent_file_bytes(&meta, &[vec![old.clone()]], &[])),
+            incomplete_path: None,
             save_path,
             paused: true,
             preallocation: None,
@@ -266,6 +271,7 @@ async fn tracker_exports_use_replaced_and_cleared_lists() {
     let CommandOutcome::Added { id: magnet } = actor
         .command(Command::AddMagnet {
             uri,
+            incomplete_path: None,
             save_path: work.path().join("magnet"),
             paused: true,
             preallocation: None,
@@ -343,6 +349,7 @@ async fn add_torrent_reports_save_directory_errors() {
     let err = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path,
             paused: false,
             preallocation: None,
@@ -383,6 +390,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path,
             paused: true,
             preallocation: Some(Preallocation::Full),
@@ -534,6 +542,7 @@ async fn removing_with_files_deletes_only_links_the_torrent_created() {
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 source: MetainfoSource::Bytes(link_torrent()),
+                incomplete_path: None,
                 save_path: save_path.clone(),
                 paused: false,
                 preallocation: None,
@@ -618,6 +627,7 @@ async fn detail_reports_failed_link_creation_after_completion() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(link_torrent()),
+            incomplete_path: None,
             save_path,
             paused: false,
             preallocation: None,
@@ -675,6 +685,7 @@ async fn a_plain_remove_deletes_the_torrents_state_and_keeps_the_payload_and_lin
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 source: MetainfoSource::Bytes(link_torrent()),
+                incomplete_path: None,
                 save_path: save_path.clone(),
                 paused: false,
                 preallocation: None,
@@ -768,6 +779,7 @@ async fn removing_a_torrent_without_a_handle_with_files_removes_its_recorded_lin
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 source: MetainfoSource::Bytes(link_torrent()),
+                incomplete_path: None,
                 save_path: save_path.clone(),
                 paused: false,
                 preallocation: None,
@@ -1102,6 +1114,7 @@ async fn add(actor: &mut Actor, save_path: &Path, paths: &[&[&str]]) -> TorrentI
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(created.torrent.bytes().to_vec()),
+            incomplete_path: None,
             save_path: save_path.to_path_buf(),
             paused: false,
             preallocation: None,
@@ -1136,6 +1149,7 @@ async fn add_empty(actor: &mut Actor, work: &Path, seed: u64) -> TorrentId {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path: save,
             paused: false,
             preallocation: None,
@@ -1597,6 +1611,7 @@ async fn add_seeding(actor: &mut Actor, work: &Path, seed: u64) -> (TorrentId, P
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: false,
             preallocation: None,
@@ -1764,6 +1779,7 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path: work.path().into(),
             paused: true,
             preallocation: None,
@@ -2060,6 +2076,7 @@ async fn add_two_seeded(
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 source: MetainfoSource::Bytes(built.torrent.clone()),
+                incomplete_path: None,
                 save_path: src.clone(),
                 paused: false,
                 preallocation: None,
@@ -2087,6 +2104,7 @@ async fn add_paused(actor: &mut Actor, torrent: &[u8], save_path: &Path) -> Comm
     actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(torrent.to_vec()),
+            incomplete_path: None,
             save_path: save_path.to_path_buf(),
             paused: true,
             preallocation: None,
@@ -2247,6 +2265,7 @@ fn pending_magnet_deletion_keeps_the_verified_layout_without_the_session_cache()
         let CommandOutcome::Added { id } = actor
             .command(Command::AddMagnet {
                 uri: format!("magnet:?xt=urn:btih:{}", meta.info_hash.wire_id()),
+                incomplete_path: None,
                 save_path: work.path().to_path_buf(),
                 paused: true,
                 preallocation: None,
@@ -2486,6 +2505,7 @@ async fn adds_that_clash_with_a_pending_removal_are_busy() {
     let (uri, dir) = magnet(&"ab".repeat(20), &src);
     let add = |uri: String, save_path: PathBuf| Command::AddMagnet {
         uri,
+        incomplete_path: None,
         save_path,
         paused: true,
         preallocation: None,
@@ -2595,6 +2615,7 @@ async fn actor_settings_patch_uses_the_latest_limits_and_seeding_goals() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{}", "2a".repeat(20)),
+            incomplete_path: None,
             save_path: work.path().join("downloads"),
             paused: true,
             preallocation: None,
@@ -2671,6 +2692,7 @@ async fn saved_tracker_override_still_requires_live_confirmation_on_retry() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{}", "2a".repeat(20)),
+            incomplete_path: None,
             save_path: work.path().join("downloads"),
             paused: false,
             preallocation: None,
@@ -2736,6 +2758,7 @@ async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() 
     let CommandOutcome::Added { id: file } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(torrent_file_bytes(&meta, &original, &[])),
+            incomplete_path: None,
             save_path: file_dir,
             paused: false,
             preallocation: None,
@@ -2749,6 +2772,7 @@ async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() 
     };
     let CommandOutcome::Added { id: magnet } = actor.command(Command::AddMagnet {
         uri: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&tr=https%3A%2F%2Fmagnet.example%2Fannounce".into(),
+        incomplete_path: None,
         save_path: magnet_dir,
         paused: true,
         preallocation: None,

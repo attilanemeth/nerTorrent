@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 use nt_api::TorrentId;
 use nt_api::command::{Command, CommandError, CommandErrorCode, CommandOutcome, Limits};
 use nt_api::snapshot::{SeedingGoalsSource, Snapshot, TorrentRow, TorrentState};
-use nt_engine::Engine;
+use nt_engine::{Engine, SaveScopes};
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Interval;
 
 use super::super::{Context, fields, files, ids};
 use super::{
-    Identity, Reply, Set, add_command, add_download_dir, identity_reply, seeding, trackers,
+    AddOptions, Identity, Reply, Set, add_paths, add_url, identity_reply, inline_metainfo, seeding,
+    trackers,
 };
 use crate::cache::Cache;
 use crate::state::LiveSettings;
@@ -32,9 +33,14 @@ async fn file_count(engine: &Engine, id: TorrentId) -> Result<Option<usize>, Com
 
 enum Work {
     Ready(oneshot::Sender<()>),
-    Add(Args, oneshot::Sender<Reply>),
+    Add(AddRequest, oneshot::Sender<Reply>),
     Set(Args, oneshot::Sender<Reply>, OwnedSemaphorePermit),
     Removed(TorrentId, Instant, oneshot::Sender<()>),
+}
+
+enum AddRequest {
+    Direct(Args),
+    Downloaded(Box<(Command, SaveScopes)>),
 }
 
 enum Turn {
@@ -97,6 +103,7 @@ struct SetJob {
 
 #[derive(Clone, Debug)]
 pub(in crate::rpc) struct Service {
+    ctx: Weak<Context>,
     tx: mpsc::Sender<Work>,
     read_tx: mpsc::Sender<Read>,
     detail_tx: mpsc::Sender<Get>,
@@ -106,13 +113,14 @@ pub(in crate::rpc) struct Service {
 
 impl Service {
     pub fn start(ctx: Weak<Context>) -> Self {
-        // One waiting request per inbox, bounded by the HTTP body limit. Further requests wait
-        // on their existing HTTP connection and cannot build up an internal backlog.
+        // One waiting request per inbox, with payloads bounded by the HTTP and metainfo limits.
+        // Further requests wait on their existing HTTP connection.
         let (tx, rx) = mpsc::channel(1);
         let (read_tx, reads) = mpsc::channel(1);
         let (detail_tx, details) = mpsc::channel(1);
-        tokio::spawn(State::default().run(ctx, rx, reads, details));
+        tokio::spawn(State::default().run(ctx.clone(), rx, reads, details));
         Self {
+            ctx,
             tx,
             read_tx,
             detail_tx,
@@ -135,7 +143,28 @@ impl Service {
     }
 
     pub async fn add(&self, args: Args) -> Reply {
-        Self::call(&self.tx, |reply| Work::Add(args, reply)).await?
+        let Some(url) = add_url(&args)? else {
+            return Self::call(&self.tx, |reply| Work::Add(AddRequest::Direct(args), reply))
+                .await?;
+        };
+        let ctx = self.ctx.upgrade().ok_or(STOPPED)?;
+        let paths = add_paths(&args, &ctx).await?;
+        let options = AddOptions::parse(&args)?;
+        drop(args);
+        // Resolve URL sources before admitting the add to the serial edit worker.
+        let metainfo = ctx.engine.fetch_metainfo(url).await.map_err(|error| {
+            if error.code == CommandErrorCode::Network {
+                format!("Could not download the torrent: {}", error.message)
+            } else {
+                error.message
+            }
+        })?;
+        let command = options.command(metainfo, paths.save_path, paths.incomplete_path);
+        let scopes = paths.scopes;
+        Self::call(&self.tx, |reply| {
+            Work::Add(AddRequest::Downloaded(Box::new((command, scopes))), reply)
+        })
+        .await?
     }
 
     pub async fn get(&self, args: Args) -> Reply {
@@ -370,11 +399,11 @@ impl State {
             Work::Ready(reply) => {
                 let _ = reply.send(());
             }
-            Work::Add(args, reply) => {
+            Work::Add(request, reply) => {
                 self.read
                     .pending
                     .retain(|id, _| !snapshot.torrents.contains_key(id));
-                let _ = reply.send(self.add(ctx, &args, inbox).await);
+                let _ = reply.send(self.add(ctx, request, inbox).await);
                 self.refresh_if_due(&ctx.engine, inbox).await;
             }
             Work::Set(args, reply, permit) => {
@@ -567,19 +596,24 @@ impl State {
     async fn add(
         &mut self,
         ctx: &Context,
-        args: &Args,
+        request: AddRequest,
         inbox: &mut EditInbox<'_, '_, impl Fn() -> Arc<Snapshot>>,
     ) -> Reply {
-        let dir = add_download_dir(args, ctx.download_dir())?;
-        let save_path = self
-            .during_edit(ctx, inbox, ctx.checked_save_path(dir, "download-dir"))
-            .await?;
-        let command = add_command(args, save_path.path)?;
+        let (command, scopes) = match request {
+            AddRequest::Direct(args) => {
+                let paths = self.during_edit(ctx, inbox, add_paths(&args, ctx)).await?;
+                let options = AddOptions::parse(&args)?;
+                let metainfo = inline_metainfo(&args)?;
+                let command = options.command(metainfo, paths.save_path, paths.incomplete_path);
+                (command, paths.scopes)
+            }
+            AddRequest::Downloaded(prepared) => *prepared,
+        };
         let id = match self
             .during_edit(
                 ctx,
                 inbox,
-                ctx.engine.command_with_save_scope(command, save_path.scope),
+                ctx.engine.command_with_save_scopes(command, scopes),
             )
             .await
         {
@@ -771,6 +805,9 @@ impl State {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod add_url_tests;
 
 #[cfg(test)]
 mod tests {

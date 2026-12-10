@@ -68,7 +68,7 @@ struct WritebackFailure {
 /// Every opened handle is checked against the reservation. Writes check the
 /// current link count even on a cached handle. Rechecks can read hard links.
 /// Dirty cached descriptors are retained until synced. When the cache has no
-/// usable slot, writes sync their temporary descriptor before returning.
+/// usable slot, successful writes sync their temporary descriptor before returning.
 /// Call [`Storage::flush`] on a disk worker for durability before dropping storage.
 /// A writeback error remains visible to flush for the life of the storage.
 #[derive(Debug)]
@@ -423,11 +423,31 @@ impl BoundFileStorage {
         new_root: &SaveDirectory,
         destination: &PreparedLayout,
     ) -> Result<(PreparedLayout, RelocateJournal), RelocateError> {
-        super::relocate::relocate(&self.prepared, new_root, destination, || {
-            self.flush()?;
-            self.close_handles();
-            Ok(())
-        })
+        self.relocate_reversibly_with_recovery(new_root, destination, None)
+    }
+
+    /// Like [Self::relocate_reversibly], using the supplied copy evidence and
+    /// persisting newly published off-length copies before removing their sources.
+    ///
+    /// # Errors
+    /// Returns the relocation error and journal, including on persistence failures.
+    pub fn relocate_reversibly_with_recovery(
+        &self,
+        new_root: &SaveDirectory,
+        destination: &PreparedLayout,
+        recovery: Option<&mut super::RelocateRecovery>,
+    ) -> Result<(PreparedLayout, RelocateJournal), RelocateError> {
+        super::relocate::relocate(
+            &self.prepared,
+            new_root,
+            destination,
+            || {
+                self.flush()?;
+                self.close_handles();
+                Ok(())
+            },
+            recovery,
+        )
     }
 
     /// Closes the pooled file handles of this storage that no operation is using and that
@@ -567,14 +587,20 @@ impl BoundFileStorage {
             })
     }
 
-    fn finish_write(&self, index: usize, handle: &BorrowedHandle<'_>) -> io::Result<()> {
+    fn finish_write(
+        &self,
+        index: usize,
+        handle: &BorrowedHandle<'_>,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
         if handle.is_cached() {
+            // A partial write can leave data that still needs a later flush.
             handle.dirty.store(true, Ordering::Release);
+            result
         } else {
-            // There is no slot to retain this descriptor after the job ends.
-            self.sync_temporary(index, &handle.file)?;
+            // A sync on a failing device could hang and hide the write error.
+            result.and_then(|()| self.sync_temporary(index, &handle.file))
         }
-        Ok(())
     }
 
     fn sync_temporary(&self, index: usize, file: &File) -> io::Result<()> {
@@ -786,9 +812,7 @@ impl BoundFileStorage {
                 self.write_call_bytes
                     .fetch_add(writer.offset - slice.file_offset, Ordering::Relaxed);
             }
-            // Failed writes can still have changed the file.
-            let durability = self.finish_write(slice.file, &handle);
-            result.and(durability)?;
+            self.finish_write(slice.file, &handle, result)?;
         }
         self.note_written(total);
         Ok(())

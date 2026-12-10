@@ -20,8 +20,9 @@ use ntdaemon::http::{self, HttpState};
 use ntdaemon::rpc::{Context, Rpc};
 use ntdaemon::state::{self, LiveSettings};
 use ntdaemon::update;
+use ntops::watch::WatchDefaults;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing_subscriber::EnvFilter;
 
 /// Headless nertorrent daemon with a Transmission-compatible RPC.
@@ -100,7 +101,7 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     })
     .map_err(|e| format!("cannot start the engine: {e}"))?;
 
-    // The engine has its own runtime; this one serves HTTP and checks for releases.
+    // The engine has its own runtime; this one serves HTTP, watches folders and checks for releases.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("ntd-http")
@@ -122,7 +123,8 @@ async fn serve(config: &Config, engine: &Arc<Engine>) -> Result<(), Box<dyn Erro
     let state_file = state::path(engine.state_dir());
     let live = tokio::task::spawn_blocking(move || state::load(&state_file))
         .await??
-        .unwrap_or_else(|| LiveSettings::initial(&config.engine));
+        .unwrap_or_else(|| LiveSettings::initial(&config.engine))
+        .with_incomplete_defaults(config);
     if let Err(e) = state::apply(engine, &live, &config.engine).await {
         tracing::warn!("cannot apply the saved live settings: {e}");
     }
@@ -177,11 +179,35 @@ async fn serve(config: &Config, engine: &Arc<Engine>) -> Result<(), Box<dyn Erro
             " (Transmission RPC disabled)"
         }
     );
-    let result = http::serve(listener, state, shutdown_signal()).await;
+    let (stop_watch, watch_shutdown) = oneshot::channel();
+    let watcher = (!config.watch.is_empty()).then(|| {
+        let engine = Arc::clone(engine);
+        let folders = config.watch.iter().map(Into::into).collect();
+        let defaults = WatchDefaults {
+            download_dir: config.download_dir.clone(),
+            incomplete_dir: config
+                .incomplete_dir_enabled
+                .then(|| config.incomplete_dir.clone())
+                .filter(|dir| !dir.as_os_str().is_empty()),
+            start_paused: false,
+        };
+        let interval = Duration::from_secs(config.watch_options.interval_secs);
+        tokio::spawn(async move {
+            ntops::watch::run(&engine, folders, defaults, interval, watch_shutdown).await
+        })
+    });
+    let result = http::serve(listener, state, async move {
+        shutdown_signal().await;
+        let _ = stop_watch.send(());
+    })
+    .await;
     if let Some(updates) = updates {
         updates.abort();
     }
     ctx.drain_settings_writes().await;
+    if let Some(watcher) = watcher {
+        watcher.await??;
+    }
     result?;
     Ok(())
 }

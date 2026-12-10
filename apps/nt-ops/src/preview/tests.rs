@@ -359,7 +359,13 @@ fn rejects_a_fifo_without_waiting_for_a_writer() {
     let (send, receive) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         // Exercise the nonblocking open used after the path check as well.
-        assert!(!open_preview(&path).unwrap().metadata().unwrap().is_file());
+        assert!(
+            !open_preview(&path, true)
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .is_file()
+        );
         send.send(read(&path)).unwrap();
     });
     let error = receive

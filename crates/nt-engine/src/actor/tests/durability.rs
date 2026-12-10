@@ -33,6 +33,7 @@ async fn paused_file_and_unresolved_magnet_commit_the_volume_without_a_checkpoin
     for command in [
         Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path: file_root.clone(),
             paused: true,
             preallocation: Some(Preallocation::Full),
@@ -41,6 +42,7 @@ async fn paused_file_and_unresolved_magnet_commit_the_volume_without_a_checkpoin
         },
         Command::AddMagnet {
             uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000041".into(),
+            incomplete_path: None,
             save_path: magnet_root.clone(),
             paused: false,
             preallocation: Some(Preallocation::Full),
@@ -97,6 +99,7 @@ async fn assert_same_root_magnet_move_keeps_volume(paused: bool) {
         &mut actor,
         Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{}", hash.to_hex()),
+            incomplete_path: None,
             save_path: save_path.clone(),
             paused,
             preallocation: Some(Preallocation::Full),
@@ -179,6 +182,7 @@ async fn restored_missing_volume_refuses_file_priority_without_blocking_other_co
         &mut actor,
         Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path: save_path.clone(),
             paused: true,
             preallocation: Some(Preallocation::Full),
@@ -369,6 +373,7 @@ async fn file_add_with_failed_list_publish_preserves_files_and_can_be_retried() 
     let file_priorities = vec![(FileIndex(0), FilePriority::High)];
     let add = Command::AddTorrent {
         source: MetainfoSource::Bytes(built.torrent),
+        incomplete_path: None,
         save_path: dest.clone(),
         paused: false,
         preallocation: Some(Preallocation::Full),
@@ -426,6 +431,7 @@ async fn failed_add_preserves_a_preexisting_metainfo_file() {
     fs::write(&kept, &built.torrent).unwrap();
     let add = |source| Command::AddTorrent {
         source,
+        incomplete_path: None,
         save_path: work.path().join("dest"),
         paused: false,
         preallocation: None,
@@ -471,6 +477,7 @@ async fn file_add_with_oversized_priorities_preserves_the_saved_list_and_can_be_
     let priority = (FileIndex(0), FilePriority::High);
     let add = |file_priorities| Command::AddTorrent {
         source: MetainfoSource::Bytes(built.torrent.clone()),
+        incomplete_path: None,
         save_path: dest.clone(),
         paused: false,
         preallocation: Some(Preallocation::Full),
@@ -511,6 +518,7 @@ async fn magnet_add_rolls_back_after_rename_when_the_directory_sync_fails() {
     let file_priorities = vec![(FileIndex(0), FilePriority::Skip)];
     let add = Command::AddMagnet {
         uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000001".into(),
+        incomplete_path: None,
         save_path: dest.clone(),
         paused: false,
         preallocation: Some(Preallocation::Full),
@@ -571,6 +579,7 @@ async fn magnet_add_retries_rollback_and_retains_the_entry_if_republish_fails_tw
             &mut actor,
             Command::AddMagnet {
                 uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000001".into(),
+                incomplete_path: None,
                 save_path: work.path().join("dest"),
                 paused: false,
                 preallocation: None,
@@ -813,6 +822,7 @@ async fn failed_offline_magnet_move_keeps_the_original_path() {
         &mut actor,
         Command::AddMagnet {
             uri: "magnet:?xt=urn:btih:0000000000000000000000000000000000000001".into(),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: true,
             preallocation: None,

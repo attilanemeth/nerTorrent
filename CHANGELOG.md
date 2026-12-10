@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- Add torrents from an HTTP(S) link in the desktop app, web UI and Transmission RPC (`torrent-add` `filename`, with optional `cookies`), and drop or paste magnet and torrent links onto the window. Links to private or local network addresses are refused unless allowed in the settings.
+- Downloads can go to a separate incomplete folder and move to the download folder automatically once they are complete and safely on disk. Sonarr and Radarr see a torrent as complete only after the move. If the target drive is missing or full, the torrent keeps seeding and the move is retried. Set it in Settings, the web UI, ntd.toml (incomplete_dir) or through Transmission RPC incomplete-dir.
+- Watch folders: ntd and the desktop app automatically add .torrent files placed in configured folders, each with its own download folder; files are added once fully written and renamed to .added (or deleted), duplicates are skipped and invalid files renamed to .invalid.
+- The daemon's router port mapping (UPnP, NAT-PMP, PCP) is now documented and listed in the sample config as `[engine] enable_portmap`. It stays on for native installs and is off in the Docker image's default config, where a bridge network cannot reach the router. Set it to `true` for `--network host`.
+
+### Fixed
+
+- Interrupted moves between drives can finish after restart even when a copied file is only partially downloaded.
+- On Windows, removing a USB drive during a download now reports the unavailable save location and waits for the drive to come back.
+- On Windows, a network share that goes away during a download is now treated as an unavailable save location, not as a disk error: the torrent waits for the share to come back.
+
 ## [0.2.1] - 2026-12-08
 
 ### Fixed

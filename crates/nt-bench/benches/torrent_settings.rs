@@ -34,6 +34,7 @@ fn torrent_settings(c: &mut Criterion) {
             let added = engine
                 .command(Command::AddMagnet {
                     uri: format!("magnet:?xt=urn:btih:{index:040x}"),
+                    incomplete_path: None,
                     save_path: save_path.clone(),
                     paused: true,
                     preallocation: None,

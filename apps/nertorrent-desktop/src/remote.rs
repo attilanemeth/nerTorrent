@@ -340,6 +340,8 @@ fn session_settings(settings: &SavedSettings) -> SessionSettings {
     let app = &settings.app;
     SessionSettings {
         download_dir: Some(app.download_dir.clone()),
+        incomplete_dir: app.incomplete_dir.clone(),
+        incomplete_dir_enabled: Some(app.incomplete_dir_enabled),
         start_paused: Some(app.start_paused),
         preallocation: Some(app.preallocation),
         speed_limit_down: Some(app.limits.download_kib.map_or(100, kib_to_kb)),
@@ -382,6 +384,18 @@ fn queue_size(slots: u32, default: u32) -> u32 {
 }
 
 fn update_session(settings: &mut SavedSettings, update: SessionSettings) -> Res<()> {
+    let incomplete_dir = update
+        .incomplete_dir
+        .as_ref()
+        .or_else(|| {
+            settings
+                .app
+                .incomplete_dir
+                .as_ref()
+                .filter(|_| update.incomplete_dir_enabled == Some(true))
+        })
+        .map(|dir| check_save_path(settings, dir))
+        .transpose()?;
     if let Some(dir) = update.download_dir {
         // The API checked the input before queueing the edit. Recheck against current policy.
         let dir = check_save_path(settings, &dir)?;
@@ -396,6 +410,15 @@ fn update_session(settings: &mut SavedSettings, update: SessionSettings) -> Res<
         settings.app.download_dir = dir.path;
     }
     let app = &mut settings.app;
+    if let Some(dir) = incomplete_dir {
+        dir.scope
+            .create_directory()
+            .map_err(|e| format!("Cannot create incomplete download directory: {e}"))?;
+        app.incomplete_dir = Some(dir.path);
+    }
+    if let Some(enabled) = update.incomplete_dir_enabled {
+        app.incomplete_dir_enabled = enabled;
+    }
     if let Some(network_interface) = update.network_interface {
         app.engine.network_interface = network_interface;
     }

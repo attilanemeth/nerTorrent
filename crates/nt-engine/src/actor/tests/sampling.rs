@@ -329,6 +329,7 @@ async fn command_reply_observes_the_effect_and_no_op_commands_keep_the_arc() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{:040x}", 3),
+            incomplete_path: None,
             save_path: work.path().join("downloads"),
             paused: true,
             preallocation: None,
@@ -577,6 +578,7 @@ async fn acquired_magnet_metadata_updates_the_cached_row() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{hash}&dn=unresolved"),
+            incomplete_path: None,
             save_path: src,
             paused: true,
             preallocation: None,
@@ -631,6 +633,7 @@ async fn real_tick_retries_a_failed_list_write_without_stats_updates() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{:040x}", 75),
+            incomplete_path: None,
             save_path: work.path().join("downloads"),
             paused: true,
             preallocation: None,
@@ -676,15 +679,17 @@ async fn goal_pause_sampled_by_move_completion_is_saved_by_the_real_tick() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(prepared.stage, MoveStage::Prepared(_)));
+    assert!(
+        matches!(&prepared, MoveEvent::Done(done) if matches!(done.stage, MoveStage::Prepared(_)))
+    );
     actor.on_move_done(prepared).await;
     let done = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(
-        done.stage,
-        MoveStage::Finished { result: Ok(()), .. }
+        &done,
+        MoveEvent::Done(done) if matches!(done.stage, MoveStage::Finished { result: Ok(()), .. })
     ));
     let handle = actor.entries[0].handle.as_mut().unwrap();
     handle

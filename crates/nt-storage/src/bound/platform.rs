@@ -13,8 +13,8 @@ pub(super) use unix::{
 #[cfg(windows)]
 pub(super) use windows::{
     claim_entry_identity, create_dir, directory_identity, entry_evidence, entry_identity,
-    file_info, open_claim_root, open_dir, open_dir as open_claim_dir, open_file, open_link_entry,
-    open_root, remove_dir, remove_file, sparse_files_supported, stable_file_index,
+    file_info, filesystem_name, open_claim_root, open_dir, open_dir as open_claim_dir, open_file,
+    open_link_entry, open_root, remove_dir, remove_file, stable_file_index,
 };
 
 pub(super) fn remove_payload(
@@ -88,7 +88,7 @@ fn fat_by_magic(f_type: u64) -> bool {
 
 /// Whether a Windows volume filesystem name has sparse files. Unknown names default to yes.
 #[cfg(any(windows, test))]
-fn sparse_by_windows_name(name: &str) -> bool {
+pub(super) fn sparse_by_windows_name(name: &str) -> bool {
     !["FAT", "FAT32", "exFAT"]
         .iter()
         .any(|fat| name.eq_ignore_ascii_case(fat))
@@ -780,26 +780,23 @@ mod windows {
         Ok(info)
     }
 
-    /// NTFS, ReFS and FAT file indexes are stable while the volume is mounted.
+    /// Keep the file index for live bound I/O. Persistent copy evidence also
+    /// checks the filesystem because ReFS needs the 128-bit file ID.
     pub(crate) fn stable_file_index(_file: &File) -> bool {
         true
     }
 
-    /// Look up the save directory's volume once at open time. Probe failures mean yes.
-    pub(crate) fn sparse_files_supported(path: &Path) -> bool {
-        let Ok(path) = path.canonicalize() else {
-            return true;
-        };
+    /// Look up the save directory's volume once at open time.
+    pub(crate) fn filesystem_name(path: &Path) -> Option<String> {
+        let path = path.canonicalize().ok()?;
         // Enumerate mount points and filesystem names without refreshing disk usage or capacity.
-        let Ok(disks) = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing()) else {
-            return true;
-        };
+        let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing()).ok()?;
         disks
             .iter()
             .filter_map(|disk| Some((mount_depth(&path, disk.mount_point())?, disk)))
             .max_by_key(|&(depth, _)| depth)
             .and_then(|(_, disk)| disk.file_system().to_str())
-            .is_none_or(super::sparse_by_windows_name)
+            .map(str::to_owned)
     }
 
     /// Count the matching mount components so a mounted folder wins over its drive root.

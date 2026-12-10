@@ -8,9 +8,9 @@ import { createLongPress } from './longpress.js';
 import { menuOpen, openMenu } from './menu.js';
 import { networkStatus } from './network-interface.js';
 import { createReleaseNotice } from './release-notice.js';
-import { addFilesSheet, addMagnetSheet, createSheet, labelsSheet, limitsSheet, moveSheet, removeSheet, seedingGoalsSheet, settingsSheet, setupOpenRequests, sheetOpen, webSettingsSheet } from './sheets.js';
+import { addFilesSheet, addLinkSheet, createSheet, labelsSheet, limitsSheet, moveSheet, removeSheet, seedingGoalsSheet, settingsSheet, setupOpenRequests, sheetOpen, webSettingsSheet } from './sheets.js';
 import { startUpdates } from './updates.js';
-import { STATES, fmtBytes, fmtEta, fmtRate, h, setText, toast, trackerIssueMessages } from './util.js';
+import { STATES, completionMoveText, fmtBytes, fmtEta, fmtRate, h, parseDroppedLinks, setText, toast, trackerIssueMessages } from './util.js';
 import { loadWebSettings, readAppearance } from './webprefs.js';
 
 const $ = (id) => document.getElementById(id);
@@ -86,7 +86,9 @@ const na = (el, text) => { setText(el, text ?? '—'); el.classList.toggle('na',
 function createRow(id) {
   const c = {};
   const el = h('div', { class: 'row', role: 'row', id: `row-${id}`, 'data-id': id },
-    (c.name = h('div', { class: 'cell name', role: 'gridcell' })),
+    h('div', { class: 'cell name', role: 'gridcell' },
+      (c.name = h('span', { class: 'row-name' })),
+      (c.move = h('span', { class: 'move-note', hidden: true, 'aria-hidden': 'true' }))),
     (c.labels = h('div', { class: 'cell labels', role: 'gridcell' })),
     (c.size = h('div', { class: 'cell r size', role: 'gridcell' })),
     h('div', { class: 'cell progress', role: 'gridcell' }, h('div', { class: 'bar' }, (c.fill = h('i'))), (c.pct = h('span', { class: 'pct' }))),
@@ -121,7 +123,21 @@ function updateRow(el, r) {
   na(c.up, fmtRate(r.upload_rate));
   na(c.peers, r.state === 'paused' ? null : String(r.peers));
   na(c.eta, fmtEta(r.eta_secs));
-  if (r.error) el.title = r.error; else el.removeAttribute('title');
+  const completion = completionMoveText(r);
+  const moveError = r.move_error ? `Move failed: ${r.move_error}` : null;
+  const moveNote = moveError ?? completion;
+  setText(c.move, moveNote ?? '');
+  c.move.hidden = !moveNote;
+  c.move.classList.toggle('err', !!moveError);
+  el.classList.toggle('has-move-note', !!moveNote);
+  const description = [r.error, moveError, completion].filter(Boolean).join('\n');
+  if (description) {
+    el.title = description;
+    el.setAttribute('aria-description', description);
+  } else {
+    el.removeAttribute('title');
+    el.removeAttribute('aria-description');
+  }
 }
 
 function compare(a, b) {
@@ -228,13 +244,13 @@ tbody.addEventListener('click', (e) => {
   if (swallowClick) { swallowClick = false; return; }
   if (!phone || id == null) return;
   if (selectedRows().length) toggleSelected(id);
-  else if (rows.get(id)?.awaiting_file_selection) addMagnetSheet('', pull, rows.get(id));
+  else if (rows.get(id)?.awaiting_file_selection) addLinkSheet('', pull, rows.get(id));
   else openDetailPage(id);
 });
 
 tbody.addEventListener('dblclick', (e) => {
   const row = rows.get(rowId(e));
-  if (!phone && row?.awaiting_file_selection) addMagnetSheet('', pull, row);
+  if (!phone && row?.awaiting_file_selection) addLinkSheet('', pull, row);
 });
 
 function toggleSelected(id) {
@@ -268,7 +284,7 @@ viewport.addEventListener('keydown', (e) => {
     paintSelection(); revealFocused();
   } else if (e.key === 'Enter' && rows.get(focused)?.awaiting_file_selection) {
     e.preventDefault();
-    addMagnetSheet('', pull, rows.get(focused));
+    addLinkSheet('', pull, rows.get(focused));
   } else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
     e.preventDefault();
     const el = els.get(focused);
@@ -329,7 +345,7 @@ function sheetsReady() { return !sheetOpen(); }
 const BUTTONS = [
   { id: 'add', icon: 'plus', label: 'Add', run: (e) => openAddMenu(e.currentTarget), phone: true },
   { id: 'add-file', icon: 'file-plus-2', label: 'Add Torrent File…', key: () => `${K('⌘', 'Ctrl+')}O`, run: addFiles, cap: canAddFile, desk: true },
-  { id: 'add-magnet', icon: 'magnet', label: 'Add Magnet Link…', key: () => `${K('⇧⌘', 'Ctrl+Shift+')}O`, run: () => addMagnetSheet('', pull), desk: true },
+  { id: 'add-magnet', icon: 'magnet', label: 'Add Link…', key: () => `${K('⇧⌘', 'Ctrl+Shift+')}O`, run: () => addLinkSheet('', pull), desk: true },
   { id: 'create', icon: 'file-archive', label: 'Create Torrent…', key: () => `${K('⌘', 'Ctrl+')}N`, run: () => createSheet(pull), cap: 'createTorrent', desk: true },
   'sep',
   { id: 'pause', icon: 'pause', label: 'Pause', run: doPause },
@@ -374,7 +390,7 @@ function openMenuBelow(items, button, alignRight = false) {
 function openAddMenu(button) {
   openMenuBelow([
     { label: 'Torrent File…', on: canAddFile(), run: addFiles },
-    { label: 'Magnet Link…', on: true, run: () => addMagnetSheet('', pull) },
+    { label: 'Link…', on: true, run: () => addLinkSheet('', pull) },
   ], button);
 }
 
@@ -512,7 +528,7 @@ function contextItems(sel) {
   const auto = sel.some((r) => r.auto_managed);
   const movable = sel.filter((r) => !r.awaiting_file_selection);
   const items = [
-    ...(one?.awaiting_file_selection ? [{ label: 'Choose files…', on: true, run: () => addMagnetSheet('', pull, one) }] : []),
+    ...(one?.awaiting_file_selection ? [{ label: 'Choose files…', on: true, run: () => addLinkSheet('', pull, one) }] : []),
     { label: 'Pause', on: sel.some(canPause), run: doPause },
     { label: 'Resume', on: sel.some(canResume), run: doResume },
     'hr',
@@ -735,54 +751,82 @@ function showBanner(text) {
 function hideBanner() {}
 
 // ---- Drag and drop, paste ----
-/** Browser: .torrent files dragged onto the page are uploaded. */
-function setupBrowserDrop() {
-  const zone = $('dropzone');
-  const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes('Files');
+const LINK_TYPES = ['text/uri-list', 'text/plain'];
+const isTextField = (target) => target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable;
+
+function transferredLink(data) {
+  for (const type of LINK_TYPES) {
+    const link = parseDroppedLinks(data?.getData(type));
+    if (link) return link;
+  }
+  return null;
+}
+
+/** Use DOM link drops where the webview delivers them, and DOM file drops for browser uploads. */
+function setupDomDrop(zone) {
+  const acceptsDrop = (e) => {
+    const types = [...(e.dataTransfer?.types ?? [])];
+    if (types.includes('Files')) return ctx.caps.upload;
+    return !isTextField(e.target) && types.some((type) => LINK_TYPES.includes(type));
+  };
   let depth = 0;
   document.addEventListener('dragenter', (e) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e)) return;
     e.preventDefault();
     depth += 1;
     if (sheetsReady()) zone.hidden = false;
   });
-  document.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  document.addEventListener('dragover', (e) => { if (acceptsDrop(e)) e.preventDefault(); });
   document.addEventListener('dragleave', (e) => {
-    if (!hasFiles(e)) return;
+    if (!acceptsDrop(e)) return;
     depth = Math.max(0, depth - 1);
     if (!depth) zone.hidden = true;
   });
   document.addEventListener('drop', (e) => {
-    if (!hasFiles(e)) return;
-    e.preventDefault();
     depth = 0;
     zone.hidden = true;
-    const files = [...e.dataTransfer.files].filter((f) => isTorrentName(f.name));
-    if (!files.length) { toast('Only .torrent files can be dropped', true); return; }
-    if (sheetsReady()) addFilesSheet(files, pull);
+    if (!acceptsDrop(e)) return;
+    e.preventDefault();
+    if ([...e.dataTransfer.types].includes('Files')) {
+      const files = [...e.dataTransfer.files].filter((f) => isTorrentName(f.name));
+      if (!files.length) { toast('Only .torrent files can be dropped', true); return; }
+      if (sheetsReady()) addFilesSheet(files, pull);
+      return;
+    }
+    if (!ctx.settings || !sheetsReady()) return;
+    const link = transferredLink(e.dataTransfer);
+    if (link) addLinkSheet(link.value, pull);
   });
 }
 
 function setupDrop() {
-  if (ctx.caps.upload) { setupBrowserDrop(); return; }
-  if (!ctx.caps.localPaths) return;
   const zone = $('dropzone');
-  const isTorrent = (p) => /\.torrent$/i.test(p);
+  setupDomDrop(zone);
+  if (ctx.caps.upload || !ctx.caps.localPaths) return;
+  // Some native handlers return URI-list entries as paths, without preserving URL encoding.
+  const isPath = (p) => !/^(https?:\/\/|magnet:)/i.test(p);
+  const isTorrent = (p) => isPath(p) && /\.torrent$/i.test(p);
   listen('tauri://drag-enter', (e) => { if ((e.payload.paths ?? []).some(isTorrent) && sheetsReady()) zone.hidden = false; });
   listen('tauri://drag-leave', () => { zone.hidden = true; });
   listen('tauri://drag-drop', (e) => {
     zone.hidden = true;
-    const paths = (e.payload.paths ?? []).filter(isTorrent);
-    if (!paths.length) { toast('Only .torrent files can be dropped', true); return; }
+    const dropped = e.payload.paths ?? [];
+    if (!dropped.length) return;
+    const paths = dropped.filter(isTorrent);
+    if (!paths.length) {
+      if (dropped.some(isPath)) toast('Only .torrent files can be dropped', true);
+      return;
+    }
     if (sheetsReady()) addFilesSheet(paths, pull);
   });
 }
 
 document.addEventListener('paste', (e) => {
-  const t = e.target;
-  if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) return;
-  const text = e.clipboardData?.getData('text')?.trim();
-  if (text && /^magnet:\?/i.test(text) && sheetsReady()) { e.preventDefault(); addMagnetSheet(text, pull); }
+  if (!ctx.settings || isTextField(e.target) || !sheetsReady()) return;
+  const link = transferredLink(e.clipboardData);
+  if (!link) return;
+  e.preventDefault();
+  addLinkSheet(link.value, pull);
 });
 
 // ---- Global keys ----

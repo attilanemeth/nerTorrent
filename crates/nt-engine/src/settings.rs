@@ -195,6 +195,9 @@ pub struct EngineSettings {
     pub seed_time_limit_mins: Option<u64>,
     /// Proxy for peers, trackers and web seeds.
     pub proxy: ProxySettings,
+    /// Allow HTTP(S) metainfo fetches to reach private, loopback and link-local addresses.
+    /// Defaults to false. Enable only when the caller can trust those destinations.
+    pub metainfo_url_allow_local: bool,
     /// Create the BEP 47 symlinks of multi-file torrents once their payload is complete
     /// (off by default: links stay virtual). Only links the engine created are ever
     /// removed again, with the torrent's files.
@@ -236,6 +239,7 @@ impl Default for EngineSettings {
             share_ratio_limit_percent: None,
             seed_time_limit_mins: None,
             proxy: ProxySettings::default(),
+            metainfo_url_allow_local: d.metainfo_url_allow_local,
             create_symlinks: false,
         }
     }
@@ -369,6 +373,7 @@ impl EngineSettings {
                 .max_metadata_kib
                 .clamp(16, 64 * 1024)
                 .saturating_mul(1024),
+            metainfo_url_allow_local: self.metainfo_url_allow_local,
             queue: nt_session::queue::QueueConfig {
                 active_downloads: unlimited_if_zero(self.active_downloads),
                 active_seeds: unlimited_if_zero(self.active_seeds),
@@ -407,6 +412,16 @@ impl EngineSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metainfo_url_local_destinations_require_opt_in() {
+        let legacy: EngineSettings = serde_json::from_str(r#"{"listen_port":7000}"#).unwrap();
+        assert!(!legacy.session_config(None).metainfo_url_allow_local);
+
+        let opted_in: EngineSettings =
+            serde_json::from_str(r#"{"metainfo_url_allow_local":true}"#).unwrap();
+        assert!(opted_in.session_config(None).metainfo_url_allow_local);
+    }
 
     #[test]
     fn public_tracker_announce_defaults_and_explicit_values_round_trip() {

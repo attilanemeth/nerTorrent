@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use super::arguments::{opt_bool, opt_f64, opt_str, opt_u64};
 use super::{Context, RPC_VERSION, RPC_VERSION_MINIMUM, disk_space, version_string};
+use crate::paths::AuthorizedPath;
 use crate::state;
 
 /// `session-get`. An optional `fields` array limits the keys, as in Transmission 4.
@@ -50,7 +51,7 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         Encryption::Disabled => "tolerated",
     };
     // Remote GUI uses typed lookups for these disabled features. Zero and empty
-    // values represent the absence of alternate rates, a schedule and a staging directory.
+    // values represent the absence of alternate rates and a schedule.
     let mut all = json!({
         "alt-speed-down": 0,
         "alt-speed-enabled": false,
@@ -71,8 +72,8 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         "encryption": encryption,
         "idle-seeding-limit": live.idle_seeding_limit,
         "idle-seeding-limit-enabled": live.idle_seeding_limit_enabled,
-        "incomplete-dir": "",
-        "incomplete-dir-enabled": false,
+        "incomplete-dir": live.incomplete_dir().to_string_lossy(),
+        "incomplete-dir-enabled": live.incomplete_dir_enabled(),
         "lpd-enabled": network.lsd_enabled,
         "peer-limit-global": network.peer_limit_global,
         "peer-limit-per-torrent": network.peer_limit_per_torrent,
@@ -140,8 +141,14 @@ fn opt_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>, String> 
     Ok(opt_u64(args, key)?.map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
 }
 
-/// `session-set`: the download directory, speed limits, queue sizes and seeding limits.
-/// Supported changes are applied to the engine and then saved to `ntd.json`.
+#[derive(Default)]
+struct IncompleteUpdate {
+    dir: Option<PathBuf>,
+    enabled: Option<bool>,
+}
+
+/// `session-set`: download directories, speed limits, queue sizes and seeding limits.
+/// Engine settings take effect immediately. Writable settings are saved to `ntd.json`.
 ///
 /// # Errors
 /// Changes to read-only values and unknown keys are reported after applying supported
@@ -149,12 +156,21 @@ fn opt_u32(args: &Map<String, Value>, key: &str) -> Result<Option<u32>, String> 
 /// Invalid values, a disallowed directory, or engine and persistence failures also return an error.
 pub async fn set(ctx: &Arc<Context>, args: &Map<String, Value>) -> Result<Value, String> {
     let mut update = SessionSettings::default();
+    let mut incomplete = IncompleteUpdate::default();
     let mut unsupported = Vec::new();
     let mut has_update = false;
     for (key, value) in args {
         let key = key.as_str();
         match key {
             "download-dir" => update.download_dir = opt_str(args, key)?.map(PathBuf::from),
+            "incomplete-dir" => {
+                incomplete.dir = opt_str(args, key)?.map(PathBuf::from);
+                continue;
+            }
+            "incomplete-dir-enabled" => {
+                incomplete.enabled = opt_bool(args, key)?;
+                continue;
+            }
             "speed-limit-down" => update.speed_limit_down = opt_u64(args, key)?,
             "speed-limit-down-enabled" => update.speed_limit_down_enabled = opt_bool(args, key)?,
             "speed-limit-up" => update.speed_limit_up = opt_u64(args, key)?,
@@ -182,12 +198,12 @@ pub async fn set(ctx: &Arc<Context>, args: &Map<String, Value>) -> Result<Value,
         retain_unsupported(&mut unsupported, args, &current);
     }
 
-    let applied = if has_update {
+    let applied = if has_update || incomplete.dir.is_some() || incomplete.enabled.is_some() {
         async {
             if let Some(dir) = update.download_dir.take() {
                 update.download_dir = Some(ctx.checked_save_path(dir, "download-dir").await?.path);
             }
-            apply(ctx, update).await
+            apply_settings(ctx, has_update.then_some(update), incomplete).await
         }
         .await
     } else {
@@ -223,10 +239,24 @@ fn retain_unsupported(keys: &mut Vec<&str>, submitted: &Map<String, Value>, curr
 }
 
 /// Applies settings from either transport after the supplied directory has been checked.
-pub(crate) async fn apply(ctx: &Arc<Context>, update: SessionSettings) -> Result<(), String> {
+/// Applies a web API update. Its incomplete folder fields take the same path as
+/// `session-set` `incomplete-dir` and `incomplete-dir-enabled`.
+pub(crate) async fn apply(ctx: &Arc<Context>, mut update: SessionSettings) -> Result<(), String> {
+    let incomplete = IncompleteUpdate {
+        dir: update.incomplete_dir.take(),
+        enabled: update.incomplete_dir_enabled.take(),
+    };
+    apply_settings(ctx, Some(update), incomplete).await
+}
+
+async fn apply_settings(
+    ctx: &Arc<Context>,
+    update: Option<SessionSettings>,
+    incomplete: IncompleteUpdate,
+) -> Result<(), String> {
     let context = Arc::clone(ctx);
     ctx.settings_writes()
-        .run(async move { apply_update(&context, update).await })
+        .run(async move { apply_update(&context, update, incomplete).await })
         .await
 }
 
@@ -292,17 +322,81 @@ impl SettingsWrites {
     }
 }
 
-async fn apply_update(ctx: &Context, update: SessionSettings) -> Result<(), String> {
-    let mut next = ctx.live();
-    if let Some(dir) = update.download_dir {
-        let checked = ctx.checked_save_path(dir, "download-dir").await?;
-        let dir = tokio::task::spawn_blocking(move || {
-            checked.scope.create_directory().map(|()| checked.path)
-        })
+async fn create_directory(checked: AuthorizedPath, key: &'static str) -> Result<PathBuf, String> {
+    tokio::task::spawn_blocking(move || checked.scope.create_directory().map(|()| checked.path))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| format!("cannot create download-dir: {e}"))?;
-        next.download_dir = Some(dir);
+        .map_err(|e| format!("cannot create {key}: {e}"))
+}
+
+async fn apply_update(
+    ctx: &Context,
+    update: Option<SessionSettings>,
+    incomplete: IncompleteUpdate,
+) -> Result<(), String> {
+    let previous = ctx.live();
+    let mut next = previous.clone();
+    if let Some(dir) = incomplete.dir {
+        if dir.as_os_str().is_empty() {
+            if !next.incomplete_dir().as_os_str().is_empty() {
+                next.incomplete_dir = Some(dir);
+            }
+        } else {
+            let checked = ctx.checked_save_path(dir, "incomplete-dir").await?;
+            if checked.path != next.incomplete_dir() {
+                next.incomplete_dir = Some(create_directory(checked, "incomplete-dir").await?);
+            }
+        }
+    }
+    if let Some(enabled) = incomplete.enabled
+        && enabled != next.incomplete_dir_enabled()
+    {
+        next.incomplete_dir_enabled = Some(enabled);
+    }
+    let applied = if let Some(update) = update {
+        apply_engine_update(ctx, update, &mut next, &previous).await?;
+        // Keep the published engine settings current if saving fails. The incomplete
+        // directory overrides take effect once saved, so clients can retry a failed edit.
+        let mut applied = next.clone();
+        applied.incomplete_dir = previous.incomplete_dir;
+        applied.incomplete_dir_enabled = previous.incomplete_dir_enabled;
+        Some(applied)
+    } else if next == previous {
+        return Ok(());
+    } else {
+        None
+    };
+
+    let path = ctx.state_file();
+    let saved = tokio::task::spawn_blocking(move || state::save(&path, &next).map(|()| next))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|saved| saved.map_err(|e| e.to_string()));
+    match saved {
+        Ok(saved) => {
+            *ctx.live_guard() = saved;
+            Ok(())
+        }
+        Err(e) => {
+            if let Some(applied) = applied {
+                *ctx.live_guard() = applied;
+                Err(format!("settings applied but not saved: {e}"))
+            } else {
+                Err(format!("cannot save settings: {e}"))
+            }
+        }
+    }
+}
+
+async fn apply_engine_update(
+    ctx: &Context,
+    update: SessionSettings,
+    next: &mut state::LiveSettings,
+    previous: &state::LiveSettings,
+) -> Result<(), String> {
+    if let Some(dir) = update.download_dir {
+        let checked = ctx.checked_save_path(dir, "download-dir").await?;
+        next.download_dir = Some(create_directory(checked, "download-dir").await?);
     }
     macro_rules! assign {
         ($($field:ident),* $(,)?) => {
@@ -328,23 +422,16 @@ async fn apply_update(ctx: &Context, update: SessionSettings) -> Result<(), Stri
         .announce_to_all_trackers
         .or(next.announce_to_all_trackers);
 
-    if let Err(e) = state::apply(&ctx.engine, &next, &ctx.engine_settings).await {
+    if let Err(e) = state::apply(&ctx.engine, next, &ctx.engine_settings).await {
         // `apply` is two engine commands; if the second failed the first is already in
         // effect. Put the previous values back so engine, memory and file keep agreeing.
-        let previous = ctx.live();
-        if let Err(restore) = state::apply(&ctx.engine, &previous, &ctx.engine_settings).await {
+        if let Err(restore) = state::apply(&ctx.engine, previous, &ctx.engine_settings).await {
             tracing::warn!(
                 "cannot restore the previous settings after a failed session-set: {restore}"
             );
         }
         return Err(e);
     }
-    *ctx.live_guard() = next.clone();
-    let path = ctx.state_file();
-    tokio::task::spawn_blocking(move || state::save(&path, &next))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("settings applied but not saved: {e}"))?;
     Ok(())
 }
 
@@ -591,6 +678,46 @@ mod tests {
             reply["arguments"],
             json!({"blocklist-enabled": true, "blocklist-size": 0})
         );
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn web_settings_update_the_incomplete_folder() {
+        use ntweb::ApiHost as _;
+        let d = TestDaemon::start();
+        let ctx = Arc::clone(d.context());
+        let host = crate::web::Host(Arc::clone(&ctx));
+        assert_eq!(host.get_session_settings().incomplete_dir, None);
+        assert_eq!(
+            host.get_session_settings().incomplete_dir_enabled,
+            Some(false)
+        );
+        let staging = d.download_dir().join("staging");
+        let update = ntweb::SessionSettings {
+            incomplete_dir: Some(staging.clone()),
+            incomplete_dir_enabled: Some(true),
+            ..ntweb::SessionSettings::default()
+        };
+        super::apply(&ctx, update).await.unwrap();
+        assert!(staging.is_dir(), "incomplete-dir is created");
+        let read = host.get_session_settings();
+        assert_eq!(read.incomplete_dir.as_deref(), Some(staging.as_path()));
+        assert_eq!(read.incomplete_dir_enabled, Some(true));
+        let r = d
+            .rpc()
+            .handle(json!({"method": "session-get", "arguments": {"fields": ["incomplete-dir", "incomplete-dir-enabled"]}}))
+            .await;
+        assert_eq!(
+            r["arguments"]["incomplete-dir"],
+            staging.to_string_lossy().as_ref()
+        );
+        assert_eq!(r["arguments"]["incomplete-dir-enabled"], true);
+
+        let outside = ntweb::SessionSettings {
+            incomplete_dir: Some("/definitely/not/allowed".into()),
+            ..ntweb::SessionSettings::default()
+        };
+        assert!(super::apply(&ctx, outside).await.is_err());
         d.stop().await;
     }
 

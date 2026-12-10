@@ -7,6 +7,7 @@ const root = installSheetDom();
 globalThis.window = new EventTarget();
 
 let saved = { appearance: 'system', download_dir: '/downloads',
+  watch_folders: [], watch_interval_secs: 5,
   engine: { announce_to_all_tiers: true, announce_to_all_trackers: false },
   limits: { download_kib: 1024, upload_kib: null },
   queue: { active_downloads: 8, active_seeds: 20, active_checking: 1, active_limit: 500 },
@@ -18,7 +19,10 @@ let goalView;
 let interfaceRequests = 0;
 const interfaces = [{ name: 'wg0', addresses: ['10.8.0.2'] }];
 let desktopInterfaces = interfaces;
+const directoryPicks = [];
+const directoryRequests = [];
 globalThis.__TAURI__ = {
+  dialog: { open: async (options) => { directoryRequests.push(options); return directoryPicks.shift() ?? null; } },
   core: { invoke: async (cmd, args) => {
     switch (cmd) {
       case 'get_settings': return structuredClone(saved);
@@ -201,6 +205,87 @@ test('desktop Connection Settings shows both announce settings and saves edits',
   });
 });
 
+test('desktop Watch folders stages native picker changes and saves the folders and interval', async () => {
+  const previous = saved;
+  try {
+    await settingsSheet();
+    button('Watch folders').click();
+    assert.match(root.textContent, /No watch folders added/);
+    assertSettingsAssociations();
+    const interval = fieldWithName('Check every (seconds)');
+    assert.equal(interval.value, '5');
+    interval.value = '12';
+    interval.dispatchEvent(new Event('input'));
+
+    async function pick(control, path) {
+      directoryPicks.push(path);
+      control.click();
+      await new Promise(setImmediate);
+      assert.equal(directoryRequests.at(-1).directory, true);
+    }
+    await pick(button('Add folder…'), null);
+    assert.match(root.textContent, /No watch folders added/);
+    await pick(button('Add folder…'), '/watch/old');
+    await pick(button('Add folder…'), '/watch/new');
+    await pick(button('Add folder…'), '/watch/new');
+    assert.match(root.textContent, /already in the list/);
+
+    const group = root.find((el) => el.role === 'group' && el['aria-label'] === '/watch/new');
+    const download = () => group.find((el) => el.tag === 'input');
+    assert.equal(download().value, 'Default download folder');
+    const browse = group.find((el) => el.textContent === 'Browse…' && el.tag === 'button');
+    await pick(browse, '/other-downloads');
+    assert.equal(directoryRequests.at(-1).defaultPath, '/downloads');
+    assert.equal(download().value, '/other-downloads');
+    group.find((el) => el['aria-label'] === 'Use default download folder for /watch/new').click();
+    assert.equal(download().value, 'Default download folder');
+    await pick(browse, '/other-downloads');
+    const afterAdd = group.find((el) => el.tag === 'select');
+    assert.equal(afterAdd.value, 'rename');
+    afterAdd.value = 'delete';
+    afterAdd.dispatchEvent(new Event('change'));
+    root.find((el) => el['aria-label'] === 'Remove /watch/old').click();
+    assert.doesNotMatch(root.textContent, /\/watch\/old/);
+    assertSettingsAssociations();
+
+    button('General').click();
+    button('Watch folders').click();
+    assert.equal(fieldWithName('Check every (seconds)').value, '12');
+    assert.equal(fieldWithName('After adding').value, 'delete');
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(writes.at(-1).baseline.watch_folders, []);
+    assert.equal(writes.at(-1).baseline.watch_interval_secs, 5);
+    assert.equal(writes.at(-1).settings.watch_interval_secs, 12);
+    assert.deepEqual(writes.at(-1).settings.watch_folders, [{
+      dir: '/watch/new', download_dir: '/other-downloads', start_paused: null, after_add: 'delete',
+    }]);
+  } finally {
+    button('Cancel')?.click();
+    saved = previous;
+  }
+});
+
+test('desktop Watch folders preserves the per-folder paused override when editing an existing row', async () => {
+  const previous = saved;
+  saved = { ...saved, watch_folders: [{ dir: '/watch/existing', download_dir: '/custom', start_paused: false, after_add: 'delete' }] };
+  try {
+    await settingsSheet();
+    button('Watch folders').click();
+    assert.equal(fieldWithName('Download folder').value, '/custom');
+    assert.equal(fieldWithName('After adding').value, 'delete');
+    root.find((el) => el['aria-label'] === 'Use default download folder for /watch/existing').click();
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(writes.at(-1).settings.watch_folders, [{
+      dir: '/watch/existing', download_dir: null, start_paused: false, after_add: 'delete',
+    }]);
+  } finally {
+    button('Cancel')?.click();
+    saved = previous;
+  }
+});
+
 const networkSelect = () => root.find((el) => el.tag === 'select' && el['aria-label'] === 'Network interface');
 const networkAddress = () => root.find((el) => el.tag === 'input' && el['aria-label'] === 'IP address');
 const choose = (value) => {
@@ -213,6 +298,43 @@ const inputAddress = (value) => {
   input.value = value;
   input.dispatchEvent(new Event('input'));
 };
+
+test('desktop Settings browses for an incomplete folder and retains it when disabled', async () => {
+  const previous = saved;
+  saved = { ...saved, incomplete_dir: null, incomplete_dir_enabled: false };
+  try {
+    await settingsSheet();
+    const folder = fieldWithName('Incomplete download folder');
+    const toggle = fieldWithName('Incomplete downloads');
+    assert.equal(folder.disabled, true);
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event('change'));
+    assert.equal(folder.disabled, false);
+    directoryPicks.push('/partial');
+    folder.parent.find((el) => el.tag === 'button').click();
+    await new Promise(setImmediate);
+    assert.equal(folder.value, '/partial');
+    assert.equal(directoryRequests.at(-1).title, 'Incomplete download folder');
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.equal(saved.incomplete_dir, '/partial');
+    assert.equal(saved.incomplete_dir_enabled, true);
+
+    await settingsSheet();
+    const reopened = fieldWithName('Incomplete downloads');
+    assert.equal(reopened.checked, true);
+    reopened.checked = false;
+    reopened.dispatchEvent(new Event('change'));
+    assert.equal(fieldWithName('Incomplete download folder').disabled, true);
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.equal(saved.incomplete_dir, '/partial');
+    assert.equal(saved.incomplete_dir_enabled, false);
+  } finally {
+    button('Cancel')?.click();
+    saved = previous;
+  }
+});
 
 test('desktop keeps a missing interface selected and only saves a valid replacement', async () => {
   saved.network_interface_supported = true;
@@ -278,7 +400,8 @@ test('Windows shows disabled Any and keeps the configured value in unrelated sav
 
 test('web Settings associates field captions and saves a tracker preference as a partial update', async () => {
   const { invoke, caps } = api.transport;
-  const session = { download_dir: '/downloads', announce_to_all_tiers: true, announce_to_all_trackers: false };
+  const session = { download_dir: '/downloads', incomplete_dir: null, incomplete_dir_enabled: false,
+    allowed_dirs: ['/downloads'], announce_to_all_tiers: true, announce_to_all_trackers: false };
   const updates = [];
   const web = await api.selectTransport({
     fetch: async (url, options) => {
@@ -313,11 +436,34 @@ test('web Settings associates field captions and saves a tracker preference as a
     assert.equal(trackers.checked, false);
     assert.equal(checkbox(), null);
     assert.doesNotMatch(root.textContent, new RegExp(label));
+    assert.doesNotMatch(root.textContent, /Watch folders/);
     trackers.checked = true;
     trackers.dispatchEvent(new Event('change'));
     button('Save').click();
     await new Promise(setImmediate);
     assert.deepEqual(updates, [{ announce_to_all_trackers: true }]);
+
+    await webSettingsSheet();
+    const toggle = fieldWithName('Incomplete downloads');
+    const folder = fieldWithName('Incomplete download folder');
+    assert.equal(folder.disabled, true);
+    assert.ok(folder.list);
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event('change'));
+    folder.value = ' /downloads/partial ';
+    folder.dispatchEvent(new Event('input'));
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(updates.at(-1), { incomplete_dir: '/downloads/partial', incomplete_dir_enabled: true });
+
+    await webSettingsSheet();
+    const reopened = fieldWithName('Incomplete downloads');
+    assert.equal(fieldWithName('Incomplete download folder').value, '/downloads/partial');
+    reopened.checked = false;
+    reopened.dispatchEvent(new Event('change'));
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(updates.at(-1), { incomplete_dir_enabled: false });
   } finally {
     button('Cancel')?.click();
     api.transport.invoke = invoke;

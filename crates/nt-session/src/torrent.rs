@@ -53,6 +53,7 @@ mod choking;
 mod control;
 mod detail;
 mod discovery;
+mod disk_stall;
 mod holepunch;
 pub(crate) use holepunch::holepunch_advertised;
 mod incoming;
@@ -83,9 +84,9 @@ use check::{CheckProgress, CheckRead, RangePermit, ReadKey, Reads};
 use layers::{LayerFetch, ServerBuild};
 use metadata::{MetaFetch, PeerMeta};
 use rates::TransferRates;
-pub(crate) use relocate::{Bound, MoveOutcome};
+use relocate::MoveJob;
+pub(crate) use relocate::{Bound, DestinationBinding, MoveApproval, MoveOutcome};
 pub use relocate::{MoveError, PendingStorageMove};
-use relocate::{MoveJob, MoveReady};
 pub(crate) use selection::{Change, initial_priorities, select_only, validate_initial};
 pub use selection::{FileSelectionAction, FileSelectionEdit, FileSelectionResult};
 use selection::{Reply, SelectJob, SelectState};
@@ -169,9 +170,9 @@ pub(crate) enum TorrentMsg {
     MoveStorage {
         dir: PathBuf,
         allowed_save_root: Option<PathBuf>,
-        destination: Option<io::Result<relocate::DestinationBinding>>,
+        destination: Option<io::Result<DestinationBinding>>,
         before_metadata: bool,
-        ready: Option<MoveReady>,
+        approval: Option<MoveApproval>,
         reply: oneshot::Sender<Result<(), MoveError>>,
     },
     /// Remove the symlinks this torrent created (see `links.rs`).
@@ -338,11 +339,13 @@ impl BlockPull {
 pub(crate) enum IoEvent {
     /// A write-through run of contiguous blocks was written (or failed).
     BlocksWritten {
+        job_id: u64,
         blocks: Vec<BlockRef>,
         result: Result<(), DiskErr>,
     },
     /// A verified in-memory piece was written (or failed).
     PieceWritten {
+        job_id: u64,
         piece: u32,
         result: Result<(), DiskErr>,
     },
@@ -467,6 +470,12 @@ pub(crate) enum IoEvent {
     MoveDone(Box<MoveOutcome>, Arc<relocate::Shadow>),
     /// A probe of the lost save location ended (`rebind.rs`).
     StorageProbed(Box<io::Result<rebind::Probed>>),
+    /// A root probe started by the disk stall detector ended.
+    DiskStallProbed {
+        probe: u64,
+        storage_generation: u64,
+        error: Option<DiskErr>,
+    },
     /// The last checkpoint was marked for revalidation after the binding was lost.
     StorageLossRecorded {
         seq: u64,
@@ -1014,7 +1023,7 @@ struct Actor {
     choker: choker::Choker,
     peers: HashMap<u32, PeerEntry>,
     pieces: HashMap<u32, PieceState>,
-    verify_write_attempt: u64,
+    disk_stall: disk_stall::DiskStall,
     pieces_admitted_memory: u64,
     pieces_spilled: u64,
     spill_readback_bytes: u64,
@@ -1107,6 +1116,7 @@ struct Actor {
     pending_incoming: VecDeque<PendingIncoming>,
     /// The initial check waits for its slot (`queued` at the start).
     check_deferred: bool,
+    defer_check_for_move: bool,
     /// The initial check has not ended yet: its end hands the slot back to the queue (a
     /// recheck of a running torrent keeps it).
     slot_pending: bool,
@@ -1298,6 +1308,7 @@ pub(crate) enum Origin {
         symlinks: SymlinkPolicy,
         initial_priorities: Option<Vec<Priority>>,
         tracker_override: Option<Vec<Vec<String>>>,
+        defer_check_for_move: bool,
         /// Confinement of the save path, kept for re-binding it (`rebind.rs`).
         allowed_save_root: Option<PathBuf>,
         binding: SaveBinding,
@@ -1315,6 +1326,7 @@ pub(crate) enum Origin {
         file_priorities: Vec<(usize, Priority)>,
         select_files_before_download: bool,
         confirmed_magnet_start_paused: Option<bool>,
+        defer_check_for_move: bool,
         tracker_override: Option<Vec<Vec<String>>>,
     },
 }
@@ -1475,7 +1487,17 @@ fn make_actor(
         } if !awaiting_file_selection => *confirmed_magnet_start_paused,
         _ => None,
     };
-    let start_paused = confirmed_start.unwrap_or(false);
+    let defer_check_for_move = match &origin {
+        Origin::Torrent {
+            defer_check_for_move,
+            ..
+        }
+        | Origin::Magnet {
+            defer_check_for_move,
+            ..
+        } => *defer_check_for_move,
+    };
+    let start_paused = defer_check_for_move || confirmed_start.unwrap_or(false);
     let (preallocation, symlinks) = match &origin {
         Origin::Torrent {
             preallocation,
@@ -1672,7 +1694,7 @@ fn make_actor(
         choker,
         peers: HashMap::new(),
         pieces: HashMap::new(),
-        verify_write_attempt: 0,
+        disk_stall: disk_stall::DiskStall::default(),
         pieces_admitted_memory: 0,
         pieces_spilled: 0,
         spill_readback_bytes: 0,
@@ -1727,9 +1749,10 @@ fn make_actor(
         queue_generation: 0,
         metadata_handoff: false,
         pending_incoming: VecDeque::new(),
-        check_deferred: false,
+        check_deferred: defer_check_for_move,
+        defer_check_for_move,
         slot_pending: queued,
-        pause_decided: confirmed_start.is_some(),
+        pause_decided: defer_check_for_move || confirmed_start.is_some(),
         recheck_drain: false,
         upload_only_sent: false,
         counted_downloading: true,
@@ -1869,6 +1892,7 @@ impl Actor {
             .storage_generation = self.storage_generation;
         self.ctx = ctx;
         self.flush_pending = None;
+        self.disk_stall.completion = None;
         self.flush_retry = false;
     }
 
@@ -2021,7 +2045,7 @@ impl Actor {
                 allowed_save_root,
                 destination,
                 before_metadata,
-                ready,
+                approval,
                 reply,
             } => {
                 self.start_move(
@@ -2029,7 +2053,7 @@ impl Actor {
                     allowed_save_root,
                     destination,
                     before_metadata,
-                    ready,
+                    approval,
                     reply,
                 );
             }
@@ -2950,6 +2974,9 @@ impl Actor {
                 .shared
                 .memory
                 .charge(Gauge::Spill, (run.next_offset - run.offset) as usize);
+            let job_id = self
+                .disk_stall
+                .submit_write("write spill", self.storage_generation);
             let job = DiskJob::Write {
                 storage: Arc::clone(&self.ctx.storage),
                 piece: run.piece,
@@ -2959,6 +2986,7 @@ impl Actor {
                 on_done: Box::new(move |r| {
                     drop(spill);
                     let _ = io.send(IoEvent::BlocksWritten {
+                        job_id,
                         blocks: refs,
                         result: r.map_err(|e| {
                             payload.range_error("write spill", piece, offset, len, &e, false)
@@ -2988,7 +3016,12 @@ impl Actor {
 
     fn on_io_event(&mut self, ev: IoEvent) {
         match ev {
-            IoEvent::BlocksWritten { blocks, result } => {
+            IoEvent::BlocksWritten {
+                job_id,
+                blocks,
+                result,
+            } => {
+                self.disk_stall.writes.remove(&job_id);
                 let ok = result.is_ok();
                 match &result {
                     Ok(()) => self.disk_errors = 0,
@@ -3031,7 +3064,12 @@ impl Actor {
                     }
                 }
             }
-            IoEvent::PieceWritten { piece, result } => {
+            IoEvent::PieceWritten {
+                job_id,
+                piece,
+                result,
+            } => {
+                self.disk_stall.writes.remove(&job_id);
                 self.pieces.remove(&piece);
                 self.on_piece_written(piece, result);
             }
@@ -3040,6 +3078,7 @@ impl Actor {
                 attempt,
                 outcome,
             } => {
+                self.disk_stall.writes.remove(&attempt);
                 self.on_verify_written(piece, attempt, outcome);
             }
             IoEvent::Hashed { piece, verdict } => {
@@ -3182,6 +3221,11 @@ impl Actor {
                 self.advance_move();
             }
             IoEvent::Checkpointed(result) => self.on_checkpointed(result),
+            IoEvent::DiskStallProbed {
+                probe,
+                storage_generation,
+                error,
+            } => self.on_disk_stall_probed(probe, storage_generation, error),
         }
     }
 
@@ -3650,6 +3694,9 @@ impl Actor {
         let payload = self.ctx.disk_payload();
         let io = self.ctx.io.clone();
         let len = self.ctx.piece_len(piece);
+        let job_id = self
+            .disk_stall
+            .submit_write("write piece", self.storage_generation);
         let job = DiskJob::Write {
             storage: Arc::clone(&self.ctx.storage),
             piece: PieceIndex(piece),
@@ -3658,6 +3705,7 @@ impl Actor {
             permit: Some(permit),
             on_done: Box::new(move |r| {
                 let _ = io.send(IoEvent::PieceWritten {
+                    job_id,
                     piece,
                     result: r.map_err(|e| {
                         payload.range_error("write piece", PieceIndex(piece), 0, len, &e, false)
@@ -3951,6 +3999,7 @@ impl Actor {
             return;
         }
         self.flush_pending = Some(self.completion_generation);
+        self.disk_stall.completion = Some(maintenance::now());
         let storage_generation = self.storage_generation;
         let io = self.ctx.io.clone();
         let payload = self.ctx.disk_payload();
@@ -3980,6 +4029,7 @@ impl Actor {
         let Some(completion) = self.flush_pending.take() else {
             return;
         };
+        self.disk_stall.completion = None;
         if self.storage_lost.is_some()
             || error
                 .as_ref()
@@ -4411,6 +4461,7 @@ impl Actor {
 
     fn on_tick(&mut self, now: Instant) {
         self.sync_private_tracker();
+        self.probe_stalled_disk(now);
         self.storage_tick(now);
         if self.state != TorrentState::Checking && self.file_preparation != FilePreparation::Pending
         {
@@ -4880,6 +4931,7 @@ impl Actor {
             return;
         };
         self.ckpt.in_flight = true;
+        self.disk_stall.checkpoint = Some(now);
         self.ckpt.dirty = false;
         self.ckpt.urgent = false;
         self.ckpt.last = now;
@@ -4888,6 +4940,7 @@ impl Actor {
 
     fn on_checkpointed(&mut self, result: Result<(), resume::CheckpointError>) {
         self.ckpt.in_flight = false;
+        self.disk_stall.checkpoint = None;
         if let Err(error) = result {
             self.ckpt.dirty = true;
             self.move_record_failed();
@@ -4938,6 +4991,9 @@ impl Actor {
                             }
                             Some(IoEvent::CompleteSynced { storage_generation, error }) => {
                                 self.on_complete_synced(storage_generation, error, true);
+                            }
+                            Some(IoEvent::DiskStallProbed { probe, storage_generation, error }) => {
+                                self.on_disk_stall_probed(probe, storage_generation, error);
                             }
                             Some(IoEvent::RecheckStorage(result)) => {
                                 self.recheck_invalidating = false;

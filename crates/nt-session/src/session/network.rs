@@ -1,7 +1,7 @@
 //! Owns the socket generations of a session, independent of torrent and storage state.
 
 use std::{
-    io,
+    fmt, io,
     net::SocketAddr,
     num::NonZeroU16,
     sync::{Arc, OnceLock},
@@ -9,13 +9,114 @@ use std::{
 };
 
 use nt_net::binding::Binding;
+use nt_webseed::fetch::{
+    AddressFilter, Document, DocumentRequest, FetchConfig, FetchError, Fetcher,
+};
+use nt_webseed::response::ResponseError;
+use reqwest::header::HeaderValue;
 use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use super::*;
 
 mod tasks;
 pub(crate) use tasks::{GenerationTasks, TaskGuard};
+
+const METAINFO_MAX_BODY: u64 = 32 * 1024 * 1024;
+const METAINFO_IN_FLIGHT_BYTES: usize = 64 * 1024 * 1024;
+
+/// A metainfo URL fetch failure. Error messages omit URLs, cookies and transport details.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum MetainfoFetchError {
+    /// The URL is malformed or is not an allowed HTTP(S) URL.
+    #[error("invalid HTTP(S) metainfo URL")]
+    InvalidUrl,
+    /// The cookie exceeds 4 KiB or contains characters disallowed in a Cookie header.
+    #[error("invalid metainfo Cookie header")]
+    InvalidCookie,
+    /// The destination is disallowed by the fetcher's address policy.
+    #[error("metainfo destination blocked by address policy")]
+    AddressBlocked,
+    /// The HTTP exchange exceeded its deadline, including any wait for body capacity.
+    #[error("metainfo request timed out")]
+    Timeout,
+    /// The session has no available network generation or the generation has retired.
+    #[error("metainfo network unavailable")]
+    NetworkClosed,
+    /// An HTTP 200 response exceeded the body cap.
+    #[error("metainfo response exceeds 32 MiB")]
+    BodyTooLarge,
+    /// The server returned an unsuccessful HTTP status.
+    #[error("metainfo server returned HTTP {0}")]
+    HttpStatus(u16),
+    /// The HTTP client could not be initialized or the exchange failed.
+    #[error("metainfo HTTP request failed")]
+    Http,
+}
+
+impl From<FetchError> for MetainfoFetchError {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::InvalidDocumentUrl => Self::InvalidUrl,
+            FetchError::InvalidCookie => Self::InvalidCookie,
+            FetchError::AddressBlocked => Self::AddressBlocked,
+            FetchError::Timeout => Self::Timeout,
+            FetchError::NetworkClosed => Self::NetworkClosed,
+            FetchError::Response(ResponseError::BodyTooLarge) => Self::BodyTooLarge,
+            FetchError::Response(ResponseError::Status(status)) => Self::HttpStatus(status),
+            _ => Self::Http,
+        }
+    }
+}
+
+/// Shared HTTP(S) metainfo fetcher for one session network generation.
+pub struct MetainfoFetcher {
+    http: Fetcher,
+    cancel: CancellationToken,
+    http_tasks: Option<Arc<GenerationTasks>>,
+}
+
+impl fmt::Debug for MetainfoFetcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetainfoFetcher").finish_non_exhaustive()
+    }
+}
+
+impl MetainfoFetcher {
+    /// Fetches a document or a validated magnet redirect. The caller validates torrent bodies.
+    /// The returned future owns its inputs and stops if this network generation retires.
+    ///
+    /// # Errors
+    /// The URL or cookie is invalid, the destination is blocked, or the HTTP exchange fails.
+    pub fn fetch(
+        self: &Arc<Self>,
+        url: String,
+        cookie: Option<String>,
+    ) -> impl Future<Output = Result<Document, MetainfoFetchError>> + Send + 'static {
+        let fetcher = Arc::clone(self);
+        async move {
+            let url = Url::parse(&url).map_err(|_| MetainfoFetchError::InvalidUrl)?;
+            let mut request = DocumentRequest::new(METAINFO_MAX_BODY);
+            request.cookie = cookie
+                .map(|value| {
+                    HeaderValue::try_from(value).map_err(|_| MetainfoFetchError::InvalidCookie)
+                })
+                .transpose()?;
+            let task = GenerationTasks::admit(fetcher.http_tasks.as_ref())
+                .map_err(|()| MetainfoFetchError::NetworkClosed)?;
+            task.run(async {
+                tokio::select! {
+                    biased;
+                    () = fetcher.cancel.cancelled() => Err(MetainfoFetchError::NetworkClosed),
+                    result = fetcher.http.fetch_document(&url, request) => result.map_err(Into::into),
+                }
+            })
+            .await
+        }
+    }
+}
 
 pub(crate) struct Network {
     pub(super) local_addr: Option<SocketAddr>,
@@ -32,6 +133,7 @@ pub(crate) struct Network {
     http_tasks: Option<Arc<GenerationTasks>>,
     recheck: Option<Arc<Notify>>,
     webseed: OnceLock<Option<Arc<crate::webseed::Fetcher>>>,
+    metainfo: OnceLock<Result<Arc<MetainfoFetcher>, MetainfoFetchError>>,
 }
 
 impl Network {
@@ -129,6 +231,60 @@ impl Network {
                 }
             })
             .clone()
+    }
+
+    fn metainfo_fetcher(
+        &self,
+        shared: &Shared,
+    ) -> Result<Arc<MetainfoFetcher>, MetainfoFetchError> {
+        if self.cancel.is_cancelled() {
+            return Err(MetainfoFetchError::NetworkClosed);
+        }
+        self.metainfo
+            .get_or_init(|| {
+                let config = FetchConfig {
+                    max_body_bytes: METAINFO_MAX_BODY,
+                    max_in_flight_bytes: METAINFO_IN_FLIGHT_BYTES,
+                    request_timeout: Duration::from_secs(30),
+                    max_redirects: 5,
+                    address_filter: if shared.cfg.metainfo_url_allow_local
+                        || shared.cfg.local_only()
+                    {
+                        AddressFilter::AllowLocal
+                    } else {
+                        AddressFilter::PublicOnly
+                    },
+                    ..FetchConfig::default()
+                };
+                let http = if let Some(binding) = &self.binding {
+                    Fetcher::with_binding_generation(config, binding.clone(), self.cancel.clone())
+                } else if let Some(proxy) =
+                    shared.proxy.as_ref().filter(|p| p.trackers || p.web_seeds)
+                {
+                    Fetcher::with_proxy(config, proxy.reqwest())
+                } else {
+                    Fetcher::new(config)
+                }?;
+                Ok(Arc::new(MetainfoFetcher {
+                    http,
+                    cancel: self.cancel.clone(),
+                    http_tasks: self.http_tasks.clone(),
+                }))
+            })
+            .clone()
+    }
+}
+
+impl Session {
+    /// Gets the shared metainfo fetcher for the current network generation.
+    ///
+    /// # Errors
+    /// The network is unavailable, or the HTTP client could not be initialized.
+    pub fn metainfo_fetcher(&self) -> Result<Arc<MetainfoFetcher>, MetainfoFetchError> {
+        self.shared
+            .network()
+            .ok_or(MetainfoFetchError::NetworkClosed)?
+            .metainfo_fetcher(&self.shared)
     }
 }
 
@@ -301,6 +457,7 @@ pub(super) async fn start(
         http_tasks,
         recheck,
         webseed: OnceLock::new(),
+        metainfo: OnceLock::new(),
     });
     for listener in [listener, listener6].into_iter().flatten() {
         tasks.push(tokio::spawn(wrap(

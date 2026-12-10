@@ -35,6 +35,11 @@ class Element extends EventTarget {
     }
   }
   replaceChildren(...children) { this.children = []; this.append(...children); }
+  before(node) {
+    const siblings = this.parent.children;
+    siblings.splice(siblings.indexOf(this), 0, node);
+    node.parent = this.parent;
+  }
   remove() { this.parent.children = this.parent.children.filter((child) => child !== this); }
   find(matches) {
     if (matches(this)) return this;
@@ -66,6 +71,7 @@ export function installSheetDom(extraIds = []) {
   globalThis.Node = Element;
   globalThis.document = Object.assign(new EventTarget(), {
     activeElement: viewport,
+    body: new Element('body'),
     documentElement: { dataset: {} },
     getElementById: (id) => elements[id],
     createElement: (tag) => new Element(tag),

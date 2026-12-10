@@ -151,6 +151,9 @@ pub struct AddTorrentFileArgs {
     pub bytes: Vec<u8>,
     /// Destination directory for the payload.
     pub save_path: PathBuf,
+    /// Host-selected initial directory while the download is incomplete.
+    #[serde(skip)]
+    pub incomplete_path: Option<PathBuf>,
     /// Whether the torrent should start paused.
     pub paused: bool,
     /// Disk allocation override. An omitted value uses the engine default.
@@ -171,6 +174,9 @@ pub struct AddMagnetArgs {
     pub uri: String,
     /// Destination directory for the payload.
     pub save_path: PathBuf,
+    /// Host-selected initial directory while the download is incomplete.
+    #[serde(skip)]
+    pub incomplete_path: Option<PathBuf>,
     /// Whether the torrent should start paused.
     pub paused: bool,
     /// Disk allocation override. An omitted value uses the engine default.

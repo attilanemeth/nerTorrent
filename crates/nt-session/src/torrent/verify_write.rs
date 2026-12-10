@@ -80,8 +80,9 @@ impl Actor {
         buffered: ByteCharge,
         expected: Id20,
     ) {
-        self.verify_write_attempt += 1;
-        let attempt = self.verify_write_attempt;
+        let attempt = self
+            .disk_stall
+            .submit_write("verify and write piece", self.storage_generation);
         self.pieces.insert(
             piece,
             PieceState::VerifyWriting {

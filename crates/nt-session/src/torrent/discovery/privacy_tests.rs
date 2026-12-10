@@ -126,6 +126,7 @@ fn actor_for_magnet(session: &Session, root: &Path, magnet: Magnet) -> Actor {
             file_priorities: Vec::new(),
             select_files_before_download: true,
             confirmed_magnet_start_paused: None,
+            defer_check_for_move: false,
             tracker_override: None,
         },
         root.to_path_buf(),

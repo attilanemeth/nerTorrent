@@ -102,7 +102,7 @@ test('phone label filter offers All labels and one checked choice for case-equiv
 });
 
 test('empty text differs by layout', () => {
-  assert.equal(emptyText(false, false), 'Drop a .torrent file or magnet link here');
+  assert.equal(emptyText(false, false), 'Drop .torrent files or links to add');
   assert.match(emptyText(true, false), /^Add a \.torrent/);
   assert.equal(emptyText(true, true), 'No matching torrents');
 });

@@ -93,6 +93,7 @@ fn assert_headers(reply: &Reply, cache: &str) {
 struct AddDefaultsHost {
     root: PathBuf,
     defaults: Mutex<(bool, Preallocation)>,
+    incomplete: Mutex<(Option<PathBuf>, bool)>,
 }
 
 impl ApiHost for AddDefaultsHost {
@@ -102,9 +103,12 @@ impl ApiHost for AddDefaultsHost {
 
     fn get_session_settings(&self) -> SessionSettings {
         let (paused, preallocation) = *self.defaults.lock().unwrap();
+        let incomplete = self.incomplete.lock().unwrap();
         SessionSettings {
             start_paused: Some(paused),
             preallocation: Some(preallocation),
+            incomplete_dir: incomplete.0.clone(),
+            incomplete_dir_enabled: Some(incomplete.1),
             ..SessionSettings::default()
         }
     }
@@ -120,6 +124,13 @@ impl ApiHost for AddDefaultsHost {
             }
             if let Some(preallocation) = settings.preallocation {
                 defaults.1 = preallocation;
+            }
+            let mut incomplete = self.incomplete.lock().unwrap();
+            if let Some(dir) = settings.incomplete_dir {
+                incomplete.0 = Some(dir);
+            }
+            if let Some(enabled) = settings.incomplete_dir_enabled {
+                incomplete.1 = enabled;
             }
             Ok(())
         })
@@ -153,6 +164,7 @@ fn web_with_add_defaults(
     let host = Arc::new(AddDefaultsHost {
         root: root.to_owned(),
         defaults: Mutex::new((paused, preallocation)),
+        incomplete: Mutex::default(),
     });
     let web = Web::new(config()).with_api(Arc::clone(&engine), host.clone());
     (web, engine, host)
@@ -369,6 +381,90 @@ async fn web_settings_ignore_echoed_add_defaults() {
     );
 }
 
+#[tokio::test]
+async fn web_incomplete_dir_is_authorized_on_settings_edits_and_adds() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("allowed");
+    let outside = work.path().join("outside");
+    let incomplete = root.join("incomplete");
+    let (web, engine, host) = web_with_add_defaults(&root, true, Preallocation::Sparse);
+    let cookie = issued_cookie(&web).await;
+    let send = |request| async {
+        web.handle(PEER, with_cookie(request, &cookie))
+            .await
+            .unwrap()
+    };
+    let set_folder = |path: &Path| {
+        json_post(
+            "/api/v1/cmd/set_session_settings",
+            json!({"incomplete_dir": path, "incomplete_dir_enabled": true}),
+        )
+    };
+    for path in [&outside, Path::new("relative")] {
+        assert_eq!(send(set_folder(path)).await.status(), StatusCode::FORBIDDEN);
+    }
+    assert_eq!(*host.incomplete.lock().unwrap(), (None, false));
+    assert_eq!(
+        send(set_folder(&root.join("unused/../incomplete")))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        *host.incomplete.lock().unwrap(),
+        (Some(incomplete.clone()), true)
+    );
+
+    let magnet_add = |name, hash: u8, save: &Path| {
+        json_post(
+            &format!("/api/v1/cmd/{name}"),
+            json!({"uri": format!("magnet:?xt=urn:btih:{hash:040x}"), "savePath": save, "paused": true}),
+        )
+    };
+    let canonical_root = root.canonicalize().unwrap();
+    let adds = [
+        raw_add(&root, None, Full::new(unique_metainfo('i'))),
+        json_post(
+            ADD,
+            json!({"metainfo": STANDARD.encode(unique_metainfo('j')), "savePath": root}),
+        ),
+        magnet_add("add_magnet", 11, &root),
+        magnet_add("add_magnet_for_selection", 12, &root),
+    ];
+    for request in adds {
+        let reply = send(request).await;
+        let status = reply.status();
+        assert_eq!(status, StatusCode::OK, "{:?}", body(reply).await);
+        let entry = last_saved_torrent(&root);
+        assert_eq!(entry["save_path"], json!(incomplete));
+        assert_eq!(
+            entry["save_scope"]["resolved_path"],
+            json!(canonical_root.join("incomplete"))
+        );
+        assert_eq!(entry["completion"]["path"], json!(root));
+        assert_eq!(
+            entry["completion"]["scope"]["resolved_path"],
+            json!(canonical_root)
+        );
+    }
+
+    assert_eq!(
+        send(magnet_add("add_magnet", 13, &incomplete))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert!(last_saved_torrent(&root).get("completion").is_none());
+    // A folder selected locally or whose scope changed must still be checked during add.
+    *host.incomplete.lock().unwrap() = (Some(outside.clone()), true);
+    assert_eq!(
+        send(magnet_add("add_magnet", 14, &root)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(!outside.exists());
+    engine.shutdown().await;
+}
+
 #[derive(Debug)]
 struct DeferredUpload {
     first_poll: Option<oneshot::Sender<()>>,
@@ -423,6 +519,158 @@ async fn raw_upload_reads_host_defaults_after_body_arrives() {
         (entry["paused"].clone(), entry["preallocation"].clone()),
         (json!(true), json!("full"))
     );
+}
+
+const FETCH_TORRENT_URL: &str = "/api/v1/cmd/fetch_torrent_url";
+
+#[tokio::test]
+async fn fetch_torrent_url_requires_auth_and_csrf() {
+    let web = Web::new(config());
+    let request = || {
+        json_post(
+            FETCH_TORRENT_URL,
+            json!({"url": "https://example.com/a.torrent"}),
+        )
+    };
+    assert_eq!(
+        web.handle(PEER, request()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let cookie = issued_cookie(&web).await;
+    let mut missing_header = with_cookie(request(), &cookie);
+    missing_header.headers_mut().remove("X-NT-Request");
+    let mut foreign_origin = with_cookie(request(), &cookie);
+    foreign_origin
+        .headers_mut()
+        .insert(ORIGIN, HeaderValue::from_static("https://example.com"));
+    for request in [missing_header, foreign_origin] {
+        assert_eq!(
+            web.handle(PEER, request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let reply = web
+        .handle(PEER, with_cookie(get(FETCH_TORRENT_URL), &cookie))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(reply.headers()[ALLOW], "POST");
+}
+
+#[tokio::test]
+async fn fetch_torrent_url_routes_validated_torrents_and_magnets() {
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    const MAGNET: &str = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let serve = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (stream, _) = listener.accept().await.unwrap();
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(
+                    TokioIo::new(stream),
+                    service_fn(|request: Request<_>| async move {
+                        let reply = match request.uri().path() {
+                            "/torrent" => {
+                                assert_eq!(request.headers()[COOKIE], "upstream=session");
+                                Response::new(Full::new(unique_metainfo('a')))
+                            }
+                            "/redirect" => Response::builder()
+                                .status(StatusCode::FOUND)
+                                .header(hyper::header::LOCATION, MAGNET)
+                                .body(Full::default())
+                                .unwrap(),
+                            "/missing" => Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .body(Full::default())
+                                .unwrap(),
+                            _ => panic!("unexpected upstream request"),
+                        };
+                        Ok::<_, Infallible>(reply)
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        Engine::start(EngineConfig {
+            state_dir: dir.path().join("state"),
+            settings: EngineSettings {
+                metainfo_url_allow_local: true,
+                ..EngineSettings::default()
+            },
+        })
+        .unwrap(),
+    );
+    let host = Arc::new(AddDefaultsHost {
+        root: dir.path().to_path_buf(),
+        defaults: Mutex::new((false, Preallocation::Sparse)),
+        incomplete: Mutex::default(),
+    });
+    let web = Web::new(config()).with_api(Arc::clone(&engine), host);
+    let cookie = issued_cookie(&web).await;
+    let call = |path, args| web.handle(PEER, with_cookie(json_post(path, args), &cookie));
+    let invalid = call(FETCH_TORRENT_URL, json!({"url": "file:///test.torrent"}))
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = serde_json::from_slice(&body(invalid).await).unwrap();
+    assert_eq!(error["error"], "Torrent URL must use HTTP or HTTPS.");
+    let update = call(
+        "/api/v1/cmd/set_session_settings",
+        json!({"metainfo_url_allow_local": false}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(update.status(), StatusCode::BAD_REQUEST);
+
+    for (args, expected) in [
+        (
+            json!({"url": format!("{origin}/torrent"), "cookie": "upstream=session"}),
+            json!({
+                "kind": "torrent", "name": "testa", "metainfo": STANDARD.encode(unique_metainfo('a'))
+            }),
+        ),
+        (
+            json!({"url": format!("{origin}/redirect")}),
+            json!({"kind": "magnet", "uri": MAGNET}),
+        ),
+    ] {
+        let reply = tokio::time::timeout(Duration::from_secs(5), call(FETCH_TORRENT_URL, args))
+            .await
+            .unwrap()
+            .unwrap();
+        let status = reply.status();
+        let body: Value = serde_json::from_slice(&body(reply).await).unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, expected);
+    }
+    let failed = call(
+        FETCH_TORRENT_URL,
+        json!({"url": format!("{origin}/missing")}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let error: Value = serde_json::from_slice(&body(failed).await).unwrap();
+    assert!(
+        error["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Could not download the torrent: ")
+    );
+    serve.await.unwrap();
+    assert!(engine.snapshot().torrents.is_empty());
+    engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -619,6 +867,7 @@ async fn paginated_selection_routes(use_folders: bool) {
     let host = Arc::new(AddDefaultsHost {
         root: dir.path().into(),
         defaults: Mutex::new((true, Preallocation::Full)),
+        incomplete: Mutex::default(),
     });
     let web = Web::new(config()).with_api(Arc::clone(&engine), host);
     let cookie = issued_cookie(&web).await;

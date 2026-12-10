@@ -11,6 +11,7 @@ publish = false
 [features]
 bench-counters = []
 test-preallocation = []
+test-relocate = []
 test-writeback = []
 
 [dependencies]
@@ -33,6 +34,8 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 fs_at.workspace = true
+# Checks available bytes on the destination of a cross-volume copy.
+fs4 = { version = "1.1.0", default-features = false }
 # Provides the Windows no-replace rename used by bound relocation.
 tempfile.workspace = true
 winapi-util.workspace = true

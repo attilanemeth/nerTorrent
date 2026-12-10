@@ -175,6 +175,7 @@ async fn held_magnet_survives_restart_and_creates_only_selected_files_after_conf
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{hash}&so=1"),
+            incomplete_path: None,
             save_path: root.clone(),
             paused: true,
             preallocation: Some(Preallocation::Full),
@@ -375,6 +376,7 @@ async fn restoring_held_magnet_with_cached_metadata_does_not_claim_output_paths(
     actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{hash}"),
+            incomplete_path: None,
             save_path: root.clone(),
             paused: true,
             preallocation: None,
@@ -422,6 +424,7 @@ async fn held_magnet_can_be_cancelled_without_deleting_existing_payload() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{hash}"),
+            incomplete_path: None,
             save_path: root.clone(),
             paused: false,
             preallocation: Some(Preallocation::Full),
@@ -465,6 +468,7 @@ async fn confirming_before_metadata_restores_all_files_instead_of_the_magnet_so_
     let CommandOutcome::Added { id } = actor
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{hash}&so=0"),
+            incomplete_path: None,
             save_path: root.clone(),
             paused: false,
             preallocation: Some(Preallocation::Full),
@@ -523,6 +527,7 @@ fn cache_metadata(state: &Path, meta: &Metainfo) {
 fn magnet_add(meta: &Metainfo, root: &Path, held: bool) -> Command {
     Command::AddMagnet {
         uri: format!("magnet:?xt=urn:btih:{}", meta.info_hash.wire_id()),
+        incomplete_path: None,
         save_path: root.to_path_buf(),
         paused: held,
         preallocation: Some(Preallocation::Full),
@@ -553,6 +558,70 @@ async fn wait_for_metadata(actor: &Actor, id: TorrentId) -> nt_session::TorrentH
 
 fn fail_sync(_: &Path) -> io::Result<()> {
     Err(io::Error::other("injected directory sync failure"))
+}
+
+#[tokio::test]
+async fn move_storage_before_the_initial_check_of_a_restarted_paused_torrent() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let source = work.path().join("source");
+    let destination = work.path().join("destination");
+    let meta = Metainfo::from_bytes(&payload(&source)).unwrap();
+    let wanted = fs::read(file(&source, 0)).unwrap();
+
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &meta);
+    let id = add(&mut actor, magnet_add(&meta, &source, true)).await;
+    wait_for_metadata(&actor, id).await;
+    actor
+        .command(Command::ConfirmFileSelection {
+            id,
+            files: priorities(),
+            paused: true,
+        })
+        .await
+        .unwrap();
+    actor.stop().await;
+    drop(actor);
+
+    let mut actor = start_goals_actor(&state, None).await;
+    let mut handle = actor.started_handle(actor.find(id).unwrap()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while handle.stats().pieces_total == 0 {
+            assert!(handle.changed().await);
+        }
+    })
+    .await
+    .expect("the restarted paused torrent binds cached metadata");
+    let before = handle.stats();
+    assert_eq!(before.state, nt_session::TorrentState::Paused);
+    assert_eq!(before.pieces_rechecked, 0);
+    assert_eq!(before.pieces_have, 0);
+
+    let (reply, result) = oneshot::channel();
+    actor
+        .handle(Msg::Command(
+            Command::MoveStorage {
+                id,
+                save_path: destination.clone(),
+            },
+            reply,
+        ))
+        .await;
+    assert_eq!(
+        await_command_reply(&mut actor, result).await.unwrap(),
+        CommandOutcome::Accepted
+    );
+    let moved = handle.stats();
+    assert_eq!(moved.state, nt_session::TorrentState::Paused);
+    assert_eq!(moved.pieces_rechecked, 0);
+    assert_eq!(moved.pieces_have, 0);
+    assert!(!file(&source, 0).exists());
+    assert_eq!(fs::read(file(&destination, 0)).unwrap(), wanted);
+
+    actor.command(Command::Resume { id }).await.unwrap();
+    assert_wanted_complete(&actor, &destination).await;
+    actor.stop().await;
 }
 
 #[tokio::test]

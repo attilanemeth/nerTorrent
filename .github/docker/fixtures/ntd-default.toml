@@ -1,4 +1,4 @@
-# ntd configuration. Every key is optional; the values below are the defaults.
+# ntd configuration. Active values below are the defaults.
 
 # torrents.json, resume data and ntd.json live here. Never share it with the desktop app.
 # The platform default is shown for Linux; macOS uses ~/Library/Application Support/ntd,
@@ -6,6 +6,9 @@
 state_dir = "~/.local/share/ntd"
 # Default save directory for torrent-add without a download-dir. Created if missing.
 download_dir = "~/Downloads"
+# Optional separate folder for incomplete RPC downloads. Must be inside [web] allowed_dirs.
+incomplete_dir = ""
+incomplete_dir_enabled = false
 
 [rpc]
 enabled = true                    # false returns HTTP 404 on Transmission RPC paths
@@ -25,10 +28,29 @@ allowed_dirs = []
 secure_cookie = false             # set true behind an HTTPS reverse proxy
 session_idle_days = 7
 
+# Uncomment and repeat to watch up to 16 directories for .torrent files.
+# [[watch]]
+# dir = "~/Torrents/incoming"    # required and outside state_dir
+# download_dir = "~/Downloads"   # optional; defaults to the top-level download_dir
+# start_paused = true             # optional; defaults to false
+# after_add = "rename"            # "rename" (append .added) or "delete"
+#
+# [watch_options]
+# interval_secs = 5               # 1 to 3600 seconds between scans
+
 [update]
 check = true                      # contact GitHub for release notifications; NTD_UPDATE_CHECK=0 disables
 interval_hours = 24               # 1 to 168 hours between checks
 
 # nt_engine::EngineSettings; every field is optional.
 [engine]
+# network_interface = "any"      # or { interface = "wg0" } or { address = "10.8.0.2" }
 listen_port = 6881
+# Ask the router (UPnP IGD, NAT-PMP, PCP) to forward the listen port. Turn it off in Docker
+# bridge networks; it is already off while network_interface selects a VPN binding.
+enable_portmap = true
+tcp_recv_lowat = true             # reduce TCP Piece read wakeups on Linux and Android
+announce_to_all_tiers = true      # public torrents announce to every tracker tier
+announce_to_all_trackers = false  # one working tracker per selected tier for public torrents
+# Allow torrent URL downloads from private or local network addresses.
+metainfo_url_allow_local = false

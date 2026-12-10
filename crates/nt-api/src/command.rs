@@ -4,7 +4,7 @@
 //! operation and reply [`CommandOutcome::Accepted`]; watch the effect in the next
 //! [`Snapshot`](crate::snapshot::Snapshot) and in the [alerts](crate::alert).
 
-use std::path::PathBuf;
+use std::{fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,8 +31,12 @@ pub enum Command {
     AddTorrent {
         /// The metainfo, as raw bytes or as a path to a `.torrent` file.
         source: MetainfoSource,
-        /// Directory the payload is written to.
+        /// Final payload directory.
         save_path: PathBuf,
+        /// Initial payload directory, with a move to `save_path` once the selected
+        /// files are durable. Existing payload only at `save_path` is used in place.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incomplete_path: Option<PathBuf>,
         /// Add the torrent in the [`Paused`](crate::snapshot::TorrentState::Paused) state.
         #[serde(default)]
         paused: bool,
@@ -62,8 +66,12 @@ pub enum Command {
     AddMagnet {
         /// The `magnet:?xt=urn:btih:…` (or `urn:btmh:`) link.
         uri: String,
-        /// Directory the payload is written to.
+        /// Final payload directory.
         save_path: PathBuf,
+        /// Initial payload directory, with a move to `save_path` once the selected
+        /// files are durable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incomplete_path: Option<PathBuf>,
         /// Add the torrent in the [`Paused`](crate::snapshot::TorrentState::Paused) state.
         #[serde(default)]
         paused: bool,
@@ -151,6 +159,8 @@ pub enum Command {
     /// [`Moving`](crate::snapshot::TorrentState::Moving) while the files are copied, and the
     /// reply arrives after the new path is durably saved or the move fails. A library save
     /// failure returns [`CommandErrorCode::Io`] after the engine tries to move the files back.
+    /// A committed move cancels a pending completion move. A request during a move
+    /// returns [`CommandErrorCode::Busy`].
     MoveStorage {
         /// The torrent to move.
         id: TorrentId,
@@ -416,6 +426,56 @@ pub enum MetainfoSource {
     Path(PathBuf),
 }
 
+/// A request to fetch `.torrent` metainfo from an HTTP(S) URL with the engine.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct MetainfoUrl {
+    /// The HTTP(S) URL, which may contain a private query string.
+    pub url: String,
+    /// Optional Cookie header value, sent only while redirects stay on the original origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cookie: Option<String>,
+}
+
+impl MetainfoUrl {
+    /// Creates a request without a cookie.
+    #[must_use]
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            cookie: None,
+        }
+    }
+}
+
+impl fmt::Debug for MetainfoUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetainfoUrl").finish_non_exhaustive()
+    }
+}
+
+/// Validated metainfo returned by the engine's URL fetch.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchedMetainfo {
+    /// The original `.torrent` bytes, ready for [`MetainfoSource::Bytes`].
+    Torrent(Vec<u8>),
+    /// A magnet URI from a redirect, ready for [`Command::AddMagnet`].
+    Magnet(String),
+}
+
+impl fmt::Debug for FetchedMetainfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Torrent(bytes) => f
+                .debug_struct("Torrent")
+                .field("len", &bytes.len())
+                .finish(),
+            Self::Magnet(_) => f.write_str("Magnet(..)"),
+        }
+    }
+}
+
 /// What a [`Command::SetLimits`] applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -512,6 +572,8 @@ pub enum CommandErrorCode {
     InvalidState,
     /// A file system operation failed.
     Io,
+    /// A network request failed, timed out, or was blocked by the destination policy.
+    Network,
     /// An earlier operation on the same torrent is still running (a removal or a move).
     Busy,
     /// The engine has shut down.

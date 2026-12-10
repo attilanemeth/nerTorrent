@@ -1,17 +1,20 @@
 //! The TOML configuration file: parsing, `~` expansion, validation and the default template.
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use nt_engine::EngineSettings;
+use ntops::watch::{AfterAdd, MAX_FOLDERS, WatchFolder};
 use serde::Deserialize;
 
 /// The path Sonarr, Radarr and Transmission remotes use.
 pub const DEFAULT_RPC_PATH: &str = "/transmission/rpc";
 
 /// A commented template for `ntd --print-default-config`.
-pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# ntd configuration. Every key is optional; the values below are the defaults.
+pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# ntd configuration. Active values below are the defaults.
 
 # torrents.json, resume data and ntd.json live here. Never share it with the desktop app.
 # The platform default is shown for Linux; macOS uses ~/Library/Application Support/ntd,
@@ -19,6 +22,9 @@ pub const DEFAULT_CONFIG_TEMPLATE: &str = r#"# ntd configuration. Every key is o
 state_dir = "~/.local/share/ntd"
 # Default save directory for torrent-add without a download-dir. Created if missing.
 download_dir = "~/Downloads"
+# Optional separate folder for incomplete RPC downloads. Must be inside [web] allowed_dirs.
+incomplete_dir = ""
+incomplete_dir_enabled = false
 
 [rpc]
 enabled = true                    # false returns HTTP 404 on Transmission RPC paths
@@ -38,6 +44,16 @@ allowed_dirs = []
 secure_cookie = false             # set true behind an HTTPS reverse proxy
 session_idle_days = 7
 
+# Uncomment and repeat to watch up to 16 directories for .torrent files.
+# [[watch]]
+# dir = "~/Torrents/incoming"    # required and outside state_dir
+# download_dir = "~/Downloads"   # optional; defaults to the top-level download_dir
+# start_paused = true             # optional; defaults to false
+# after_add = "rename"            # "rename" (append .added) or "delete"
+#
+# [watch_options]
+# interval_secs = 5               # 1 to 3600 seconds between scans
+
 [update]
 check = true                      # contact GitHub for release notifications; NTD_UPDATE_CHECK=0 disables
 interval_hours = 24               # 1 to 168 hours between checks
@@ -46,9 +62,14 @@ interval_hours = 24               # 1 to 168 hours between checks
 [engine]
 # network_interface = "any"      # or { interface = "wg0" } or { address = "10.8.0.2" }
 listen_port = 6881
+# Ask the router (UPnP IGD, NAT-PMP, PCP) to forward the listen port. Turn it off in Docker
+# bridge networks; it is already off while network_interface selects a VPN binding.
+enable_portmap = true
 tcp_recv_lowat = true             # reduce TCP Piece read wakeups on Linux and Android
 announce_to_all_tiers = true      # public torrents announce to every tracker tier
 announce_to_all_trackers = false  # one working tracker per selected tier for public torrents
+# Allow torrent URL downloads from private or local network addresses.
+metainfo_url_allow_local = false
 "#;
 
 /// A configuration problem. The message says what to change.
@@ -75,10 +96,18 @@ pub struct Config {
     pub state_dir: PathBuf,
     /// Default save directory.
     pub download_dir: PathBuf,
+    /// Separate directory for incomplete RPC downloads. Empty uses the final directory.
+    pub incomplete_dir: PathBuf,
+    /// Use the incomplete directory for new RPC adds when configured.
+    pub incomplete_dir_enabled: bool,
     /// The RPC server.
     pub rpc: RpcConfig,
     /// Web UI and restrictions shared by remote interfaces.
     pub web: WebConfig,
+    /// Operator-configured watch directories.
+    pub watch: Vec<WatchFolderConfig>,
+    /// Watch folder polling settings.
+    pub watch_options: WatchOptions,
     /// Release notifications.
     pub update: UpdateConfig,
     /// Startup settings of the engine.
@@ -119,6 +148,49 @@ pub struct WebConfig {
     pub secure_cookie: bool,
     /// Expire web sessions after this many days without use.
     pub session_idle_days: u32,
+}
+
+/// A `[[watch]]` entry. Each directory is required and the other fields override defaults.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchFolderConfig {
+    dir: PathBuf,
+    download_dir: Option<PathBuf>,
+    start_paused: Option<bool>,
+    #[serde(default, with = "WatchAfterAdd")]
+    after_add: AfterAdd,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "AfterAdd", rename_all = "snake_case")]
+enum WatchAfterAdd {
+    Rename,
+    Delete,
+}
+
+impl From<&WatchFolderConfig> for WatchFolder {
+    fn from(config: &WatchFolderConfig) -> Self {
+        Self {
+            dir: config.dir.clone(),
+            download_dir: config.download_dir.clone(),
+            start_paused: config.start_paused,
+            after_add: config.after_add,
+        }
+    }
+}
+
+/// The `[watch_options]` table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WatchOptions {
+    /// Seconds between watch folder scans.
+    pub interval_secs: u64,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self { interval_secs: 5 }
+    }
 }
 
 /// The `[update]` table.
@@ -188,8 +260,12 @@ impl Default for Config {
             download_dir: home
                 .as_deref()
                 .map_or_else(|| PathBuf::from("Downloads"), |h| h.join("Downloads")),
+            incomplete_dir: PathBuf::new(),
+            incomplete_dir_enabled: false,
             rpc: RpcConfig::default(),
             web: WebConfig::default(),
+            watch: Vec::new(),
+            watch_options: WatchOptions::default(),
             update: UpdateConfig::default(),
             engine: EngineSettings::default(),
         }
@@ -261,8 +337,15 @@ impl Config {
         let mut cfg: Self = toml::from_str(text).map_err(|e| ConfigError(e.to_string()))?;
         cfg.state_dir = expand_tilde(&cfg.state_dir, home);
         cfg.download_dir = expand_tilde(&cfg.download_dir, home);
+        cfg.incomplete_dir = expand_tilde(&cfg.incomplete_dir, home);
         for dir in &mut cfg.web.allowed_dirs {
             *dir = expand_tilde(dir, home);
+        }
+        for folder in &mut cfg.watch {
+            folder.dir = expand_tilde(&folder.dir, home);
+            if let Some(dir) = &mut folder.download_dir {
+                *dir = expand_tilde(dir, home);
+            }
         }
         if let Some(file) = cfg.rpc.password_file.take() {
             if !cfg.rpc.password.is_empty() {
@@ -325,12 +408,7 @@ impl Config {
                 self.rpc.path
             ));
         }
-        if !self.download_dir.is_absolute() {
-            return err(format!(
-                "download_dir must be an absolute path (got {}); '~' needs a home directory",
-                self.download_dir.display()
-            ));
-        }
+        require_absolute(&self.download_dir, "download_dir")?;
         for dir in &self.web.allowed_dirs {
             if !dir.is_absolute() {
                 return err(format!(
@@ -339,12 +417,17 @@ impl Config {
                 ));
             }
         }
-        if !self.state_dir.is_absolute() {
-            return err(format!(
-                "state_dir must be an absolute path (got {}); '~' needs a home directory",
-                self.state_dir.display()
-            ));
+        if !self.incomplete_dir.as_os_str().is_empty() {
+            require_absolute(&self.incomplete_dir, "incomplete_dir")?;
+            let roots = if self.web.allowed_dirs.is_empty() {
+                std::slice::from_ref(&self.download_dir)
+            } else {
+                &self.web.allowed_dirs
+            };
+            crate::paths::authorize_path(roots, &self.incomplete_dir)
+                .map_err(|e| ConfigError(format!("incomplete_dir {e}")))?;
         }
+        require_absolute(&self.state_dir, "state_dir")?;
         if let Some(app) = app_state_dir
             && same_dir(&self.state_dir, app)
         {
@@ -352,6 +435,41 @@ impl Config {
                 "state_dir {} is the desktop app's state directory; ntd needs its own",
                 self.state_dir.display()
             ));
+        }
+        self.validate_watch()
+    }
+
+    fn validate_watch(&self) -> Result<(), ConfigError> {
+        if !(1..=3600).contains(&self.watch_options.interval_secs) {
+            return err("watch_options.interval_secs must be between 1 and 3600");
+        }
+        if self.watch.len() > MAX_FOLDERS {
+            return err(format!(
+                "at most {MAX_FOLDERS} [[watch]] entries are allowed"
+            ));
+        }
+        if self.watch.is_empty() {
+            return Ok(());
+        }
+
+        let state_dir = resolve_watch_path(&self.state_dir, "state_dir")?;
+        let mut seen = BTreeSet::new();
+        for (index, folder) in self.watch.iter().enumerate() {
+            let entry = format!("watch[{}]", index + 1);
+            let dir = resolve_watch_path(&folder.dir, &format!("{entry}.dir"))?;
+            if let Some(download_dir) = &folder.download_dir {
+                require_absolute(download_dir, &format!("{entry}.download_dir"))?;
+            }
+            if dir.starts_with(&state_dir) {
+                return err(format!(
+                    "{entry}.dir {} must be outside state_dir {}",
+                    folder.dir.display(),
+                    self.state_dir.display()
+                ));
+            }
+            if !seen.insert(dir) {
+                return err(format!("duplicate {entry}.dir {}", folder.dir.display()));
+            }
         }
         Ok(())
     }
@@ -368,6 +486,52 @@ impl Config {
         }
         Ok(())
     }
+}
+
+fn require_absolute(path: &Path, field: &str) -> Result<(), ConfigError> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        err(format!(
+            "{field} must be an absolute path (got {}); '~' needs a home directory",
+            path.display()
+        ))
+    }
+}
+
+fn resolve_watch_path(path: &Path, field: &str) -> Result<PathBuf, ConfigError> {
+    require_absolute(path, field)?;
+    // Canonicalize aliases even when the last components have yet to be created.
+    for prefix in path.ancestors() {
+        match prefix.canonicalize() {
+            Ok(mut resolved) => {
+                let suffix = path.components().skip(prefix.components().count());
+                for component in suffix {
+                    match component {
+                        Component::ParentDir => {
+                            resolved.pop();
+                        }
+                        Component::CurDir => {}
+                        _ => resolved.push(component.as_os_str()),
+                    }
+                }
+                return Ok(resolved);
+            }
+            // A dangling symlink is an entry whose destination could not be resolved.
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && prefix
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == ErrorKind::NotFound) => {}
+            Err(error) => {
+                return err(format!(
+                    "cannot resolve {field} {}: {error}",
+                    prefix.display()
+                ));
+            }
+        }
+    }
+    err(format!("cannot resolve {field} {}", path.display()))
 }
 
 fn optional_config_missing(path: &Path) -> std::io::Result<bool> {
@@ -403,6 +567,9 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 #[cfg(test)]
+mod watch_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -427,10 +594,14 @@ mod tests {
         assert!(cfg.web.allowed_dirs.is_empty());
         assert!(!cfg.web.secure_cookie);
         assert_eq!(cfg.web.session_idle_days, 7);
+        assert!(cfg.watch.is_empty());
+        assert_eq!(cfg.watch_options.interval_secs, 5);
         assert!(cfg.update.check);
         assert_eq!(cfg.update.interval_hours, 24);
         assert_eq!(cfg.rpc.path, DEFAULT_RPC_PATH);
         assert_eq!(cfg.download_dir, test_home().join("Downloads"));
+        assert!(cfg.incomplete_dir.as_os_str().is_empty());
+        assert!(!cfg.incomplete_dir_enabled);
         assert_eq!(cfg.state_dir, test_home().join(".local/share/ntd"));
         assert_eq!(cfg.engine.listen_port, 6881);
         assert!(cfg.engine.tcp_recv_lowat);
@@ -438,6 +609,35 @@ mod tests {
         assert!(!cfg.engine.announce_to_all_trackers);
         assert!(!cfg.auth_enabled());
         cfg.validate(None).expect("loopback defaults are valid");
+    }
+
+    #[test]
+    fn incomplete_dir_is_expanded_and_checked_even_when_disabled() {
+        let home = tempfile::tempdir().unwrap();
+        let mut cfg =
+            Config::parse("incomplete_dir = '~/downloads/staging'", Some(home.path())).unwrap();
+        cfg.download_dir = home.path().join("downloads");
+        cfg.state_dir = home.path().join("state");
+        assert_eq!(cfg.incomplete_dir, cfg.download_dir.join("staging"));
+        cfg.validate(None).unwrap();
+
+        cfg.incomplete_dir = home.path().join("staging");
+        assert!(
+            cfg.validate(None)
+                .unwrap_err()
+                .0
+                .contains("outside [web] allowed_dirs")
+        );
+        cfg.web.allowed_dirs = vec![home.path().to_path_buf()];
+        cfg.validate(None).unwrap();
+
+        cfg.incomplete_dir = PathBuf::from("relative");
+        assert!(
+            cfg.validate(None)
+                .unwrap_err()
+                .0
+                .contains("incomplete_dir must be an absolute path")
+        );
     }
 
     #[test]
@@ -459,6 +659,8 @@ mod tests {
         assert!(cfg.rpc.enabled);
         assert!(cfg.web.allowed_dirs.is_empty());
         assert!(cfg.rpc.host_whitelist.is_empty());
+        assert!(cfg.watch.is_empty());
+        assert_eq!(cfg.watch_options.interval_secs, 5);
         assert!(cfg.update.check);
         assert_eq!(cfg.update.interval_hours, 24);
     }
@@ -699,6 +901,41 @@ mod tests {
         cfg.state_dir = dir.path().join("b/state");
         cfg.prepare().unwrap();
         assert!(cfg.download_dir.is_dir() && cfg.state_dir.is_dir());
+    }
+
+    #[test]
+    fn port_mapping_option_defaults_on_and_can_be_turned_off() {
+        assert!(parse("").engine.enable_portmap);
+        assert!(parse("[engine]\nlisten_port = 6881").engine.enable_portmap);
+        assert!(
+            parse("[engine]\nenable_portmap = true")
+                .engine
+                .enable_portmap
+        );
+        assert!(
+            !parse("[engine]\nenable_portmap = false")
+                .engine
+                .enable_portmap
+        );
+        assert!(parse(DEFAULT_CONFIG_TEMPLATE).engine.enable_portmap);
+    }
+
+    #[test]
+    fn template_line_matches_the_docker_entrypoint_rewrite() {
+        // release/public/.github/docker/entrypoint.sh switches port mapping off in the image by
+        // rewriting a line of this template in the [engine] table (`^enable_portmap[ \t]*=`) and
+        // fails when it finds none. Keep exactly one such line, in that table.
+        let mut section = "";
+        let mut found = Vec::new();
+        for line in DEFAULT_CONFIG_TEMPLATE.lines() {
+            if line.starts_with('[') {
+                section = line;
+            }
+            if line.starts_with("enable_portmap") {
+                found.push((section, line));
+            }
+        }
+        assert_eq!(found, [("[engine]", "enable_portmap = true")]);
     }
 
     #[test]

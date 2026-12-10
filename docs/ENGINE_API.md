@@ -67,8 +67,8 @@ login).
 ## A minimal program
 
 This is [`crates/nt-engine/examples/embed.rs`](../crates/nt-engine/examples/embed.rs). It
-adds one torrent or magnet link, prints its progress and new tracker issues, and stops
-when the download finishes. Run it from the repository with:
+adds one torrent from a file, magnet link or HTTP(S) URL, prints its progress and new tracker issues, and stops
+when the download and any completion move finish. Run it from the repository with:
 
 ```sh
 cargo run -p nt-engine --example embed -- ~/Downloads/some.torrent ~/Downloads
@@ -77,14 +77,15 @@ cargo run -p nt-engine --example embed -- ~/Downloads/some.torrent ~/Downloads
 Pass `--tracker-list <file>` to replace the added torrent's trackers. Use one URL per line
 and a blank line between tiers. On Linux and macOS, pass an interface name or local IP
 after the download directory, or use `--interface <name or IP>`, to restrict torrent networking.
+Pass `--incomplete-dir <path>` to store the download in a separate directory until it is complete.
 
 <!-- embed.rs begins (kept in sync by crates/nt-engine/tests/guide.rs) -->
 ```rust
 //! A minimal UI that adds one torrent, shows its progress and new tracker issues,
-//! and stops when the download finishes.
+//! and stops when the download and any completion move finish.
 //!
 //! ```sh
-//! cargo run -p nt-engine --example embed -- <file.torrent | magnet:?…> [download dir] [interface name or IP] [--tracker-list <file>]
+//! cargo run -p nt-engine --example embed -- <file.torrent | magnet:?… | https://…> [download dir] [interface name or IP] [--tracker-list <file>] [--incomplete-dir <path>]
 //! ```
 //!
 //! Each run needs exclusive access to `./embed-state`, a directory separate from the
@@ -100,8 +101,10 @@ use std::time::Duration;
 use nt_engine::create::parse_tiers;
 use nt_engine::nt_api::alert::Alert;
 use nt_engine::nt_api::command::{
-    Command, CommandErrorCode, CommandOutcome, DetailParts, MetainfoSource,
+    Command, CommandErrorCode, CommandOutcome, DetailParts, FetchedMetainfo, MetainfoSource,
+    MetainfoUrl,
 };
+use nt_engine::nt_api::snapshot::TorrentState;
 use nt_engine::{Engine, EngineConfig, EngineSettings, NetworkInterface};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -113,11 +116,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ""
         };
         eprintln!(
-            "usage: embed <file.torrent | magnet:?…> [download dir]{binding_arg} [--tracker-list <file>]"
+            "usage: embed <file.torrent | magnet:?… | https://…> [download dir]{binding_arg} [--tracker-list <file>] [--incomplete-dir <path>]"
         );
         std::process::exit(2);
     };
-    let (save_path, network_interface, tracker_list) = options(args)?;
+    let Options {
+        save_path,
+        network_interface,
+        tracker_list,
+        incomplete_path,
+    } = options(args)?;
     let tracker_tiers = tracker_list
         .map(|path| std::fs::read_to_string(path).map(|text| parse_tiers(&text)))
         .transpose()?;
@@ -136,7 +144,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
-    let result = rt.block_on(run(&engine, source, save_path, tracker_tiers));
+    let result = rt.block_on(run(
+        &engine,
+        source,
+        save_path,
+        incomplete_path,
+        tracker_tiers,
+    ));
     // Lets torrents write their resume data and gives background removals time to finish.
     rt.block_on(engine.shutdown());
     result
@@ -146,6 +160,7 @@ async fn run(
     engine: &Engine,
     source: String,
     save_path: PathBuf,
+    incomplete_path: Option<PathBuf>,
     tracker_tiers: Option<Vec<Vec<String>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let network = engine.session_network_status().await?;
@@ -154,25 +169,40 @@ async fn run(
         network.peer_limit_global, network.peer_limit_per_torrent
     );
 
-    let add = if source.starts_with("magnet:") {
-        Command::AddMagnet {
-            uri: source,
+    enum AddSource {
+        Torrent(MetainfoSource),
+        Magnet(String),
+    }
+    let source = if source.starts_with("https://") || source.starts_with("http://") {
+        match engine.fetch_metainfo(MetainfoUrl::new(source)).await? {
+            FetchedMetainfo::Torrent(bytes) => AddSource::Torrent(MetainfoSource::Bytes(bytes)),
+            FetchedMetainfo::Magnet(uri) => AddSource::Magnet(uri),
+        }
+    } else if source.starts_with("magnet:") {
+        AddSource::Magnet(source)
+    } else {
+        AddSource::Torrent(MetainfoSource::Path(source.into()))
+    };
+    let add = match source {
+        AddSource::Magnet(uri) => Command::AddMagnet {
+            uri,
             save_path,
+            incomplete_path,
             paused: false,
             preallocation: None,
             select_files_before_download: false, // enable to hold payload for ConfirmFileSelection
             file_priorities: vec![],             // optional (FileIndex, FilePriority) overrides
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
-        }
-    } else {
-        Command::AddTorrent {
-            source: MetainfoSource::Path(source.into()),
+        },
+        AddSource::Torrent(source) => Command::AddTorrent {
+            source,
             save_path,
+            incomplete_path,
             paused: false,
             preallocation: None,
             file_priorities: vec![], // optional (FileIndex, FilePriority) overrides
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
-        }
+        },
     };
     // Added confirms the library entry is saved. Progress arrives through snapshots.
     // Conflicting outputs, including filesystem aliases, can fail an add or later magnet adoption.
@@ -251,6 +281,8 @@ async fn run(
     let mut last_version = 0;
     let mut previous_issues = HashSet::new();
     let mut showed_piece_map = false;
+    let mut finished = false;
+    let mut previous_move_error = None;
     loop {
         tick.tick().await;
 
@@ -258,8 +290,7 @@ async fn run(
         for alert in engine.drain_alerts(256).await {
             match alert {
                 Alert::TorrentFinished { id: done } if done == id => {
-                    println!("finished");
-                    return Ok(());
+                    finished = true;
                 }
                 Alert::TorrentError { id: failed, code } if failed == id => {
                     let snapshot = engine.snapshot();
@@ -283,6 +314,14 @@ async fn run(
 
         // Snapshot: the latest state, cheap to read (an `Arc`). Skip it if nothing changed.
         let snapshot = engine.snapshot();
+        if finished
+            && let Some(torrent) = snapshot.torrents.get(&id)
+            && torrent.row.complete_path.is_none()
+            && torrent.row.state == TorrentState::Seeding
+        {
+            println!("finished in {}", torrent.row.save_path.display());
+            return Ok(());
+        }
         if snapshot.version == last_version {
             continue;
         }
@@ -295,6 +334,12 @@ async fn run(
             continue;
         };
         let r = &t.row;
+        if r.move_error != previous_move_error {
+            if let Some(error) = &r.move_error {
+                eprintln!("completion move: {error}");
+            }
+            previous_move_error.clone_from(&r.move_error);
+        }
         // Request detail when needed. A magnet may need time to install its picker.
         // GetTorrentDetail with files requested returns InvalidState if a held
         // magnet's file preview exceeds its limits. Page the metainfo as shown above.
@@ -358,15 +403,22 @@ async fn run(
     }
 }
 
-fn options(
-    args: impl Iterator<Item = String>,
-) -> Result<(PathBuf, NetworkInterface, Option<PathBuf>), Box<dyn std::error::Error>> {
+#[derive(Debug)]
+struct Options {
+    save_path: PathBuf,
+    network_interface: NetworkInterface,
+    tracker_list: Option<PathBuf>,
+    incomplete_path: Option<PathBuf>,
+}
+
+fn options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn std::error::Error>> {
     let mut args = args.peekable();
     let save_path = args
         .next_if(|arg| !arg.starts_with("--"))
         .map_or_else(|| PathBuf::from("downloads"), PathBuf::from);
     let mut binding = args.next_if(|arg| !arg.starts_with("--"));
     let mut tracker_list = None;
+    let mut incomplete_path = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--interface" if binding.is_none() => {
@@ -381,6 +433,12 @@ fn options(
                         .ok_or("--tracker-list requires a file")?,
                 ));
             }
+            "--incomplete-dir" if incomplete_path.is_none() => {
+                incomplete_path = Some(PathBuf::from(
+                    args.next_if(|arg| !arg.starts_with("--"))
+                        .ok_or("--incomplete-dir requires a directory")?,
+                ));
+            }
             _ => return Err("unknown or repeated embed option".into()),
         }
     }
@@ -391,7 +449,12 @@ fn options(
         )
     });
     network_interface.validate_address()?;
-    Ok((save_path, network_interface, tracker_list))
+    Ok(Options {
+        save_path,
+        network_interface,
+        tracker_list,
+        incomplete_path,
+    })
 }
 
 #[cfg(test)]
@@ -411,11 +474,14 @@ mod tests {
                 Some("trackers.txt"),
             ),
         ] {
-            let (path, binding, trackers) =
+            let options =
                 options(args.iter().map(|arg| (*arg).to_owned())).expect("valid embed options");
-            assert_eq!(path, PathBuf::from("downloads"));
-            assert_eq!(binding, NetworkInterface::Interface("utun4".into()));
-            assert_eq!(trackers, expected.map(PathBuf::from));
+            assert_eq!(options.save_path, PathBuf::from("downloads"));
+            assert_eq!(
+                options.network_interface,
+                NetworkInterface::Interface("utun4".into())
+            );
+            assert_eq!(options.tracker_list, expected.map(PathBuf::from));
         }
     }
 
@@ -614,6 +680,7 @@ let reply = engine
     .command(Command::AddTorrent {
         source: MetainfoSource::Path("bundle.torrent".into()), // or ::Bytes(vec)
         save_path: "/data/downloads".into(),
+        incomplete_path: Some("/data/incomplete".into()),
         paused: false,
         preallocation: None, // use the session default
         file_priorities: vec![(FileIndex(1), FilePriority::Skip)],
@@ -644,6 +711,66 @@ Adding a different torrent whose output paths overlap a library entry returns
 `InvalidState`, including when either entry is paused or the overlap is through a filesystem
 alias such as a Windows short name. A magnet with an output conflict discovered after fetching
 its metadata enters `Error` before opening payload files.
+
+### Fetch metainfo from an HTTP(S) URL
+
+```rust,ignore
+use nt_engine::nt_api::command::{FetchedMetainfo, MetainfoUrl};
+
+let request = MetainfoUrl::new("https://example.org/bundle.torrent");
+match engine.fetch_metainfo(request).await? {
+    FetchedMetainfo::Torrent(bytes) => { /* use MetainfoSource::Bytes(bytes) with AddTorrent */ }
+    FetchedMetainfo::Magnet(uri) => { /* use the redirect URI with AddMagnet */ }
+}
+```
+
+`Engine::fetch_metainfo` returns the original bytes of a `.torrent` after parsing them on a
+blocking worker, or a validated magnet from an HTTP redirect. Fetching leaves the library
+unchanged. The engine can process commands during the HTTP exchange.
+
+The engine applies the selected network binding. It uses the configured proxy if either
+`proxy.trackers` or `proxy.web_seeds` is enabled. By default the fetcher permits public
+addresses only. With a proxy, the engine checks literal target IPs. The configured
+proxy resolves hostnames, and the engine trusts its DNS results. Enable
+`EngineSettings::metainfo_url_allow_local` at startup to allow private, loopback and
+link-local destinations. A redirect from a public or unknown peer, including through a
+proxy, restricts the remaining hops to public addresses.
+
+Responses are capped at 32 MiB, with a shared 64 MiB reservation budget per network
+generation. The 30-second HTTP deadline includes waiting for a reservation, following up to
+five redirects and reading the response body. Set `MetainfoUrl::cookie` to send an optional
+Cookie header of at most 4 KiB. A redirect to a different origin clears the cookie for the
+rest of the exchange. Request debug output and fetch errors omit the cookie and URL.
+
+Malformed URLs, invalid cookies, oversized responses and invalid torrent bytes return
+`InvalidInput`. Blocked destinations, timeouts and HTTP or transport failures return
+`Network`. The new `CommandErrorCode::Network` variant is a breaking change for callers
+that exhaustively match `CommandErrorCode`.
+
+### Completion moves
+
+Both add commands accept an optional `incomplete_path`. The library captures the final
+`save_path` for that torrent at add time. Magnets start in the incomplete directory. For
+a `.torrent`, existing payload files only in the final directory cause the engine to use
+that directory directly. When both paths resolve to the same directory spelling, the final
+path is used directly.
+
+The move starts once all selected pieces are verified and flushed and the torrent is
+unpaused. `Alert::TorrentFinished` reports durable selection completion. Observe the row
+to follow the storage move. `save_path` is the current location, and `complete_path` is
+the pending final directory. The engine publishes the new `save_path` and clears
+`complete_path` together. A move that rolls back leaves the torrent seeding at the
+incomplete path and reports `move_error`. Retries start at 30 seconds, double up to ten
+minutes, and run immediately on `Resume` when the torrent is ready to move.
+Snapshots omit absent `complete_path` and `move_error` fields. A patch sends `null`
+when clearing either field.
+
+The engine matches the destination's volume before writing any payload. A restart during
+the move keeps the torrent paused until recovery settles at the final directory, then
+restores its saved pause setting. An unavailable target leaves it paused with a
+`move_error`. A successful explicit `MoveStorage` cancels a pending completion move.
+`MoveStorage` returns `Busy` while a move is running. Removal with data waits for a
+running move and considers both recorded roots if the completion move remains interrupted.
 
 ### Initial file priorities
 
@@ -734,12 +861,13 @@ in case count as duplicates: the first spelling and the order are kept.
 `nt_api::labels::normalize_labels` applies the same rules, for UIs that want to check input
 before sending it.
 
-Trusted remote hosts can run adds and moves with `Engine::command_with_save_scope`. The
-host authorizes the client path and supplies a `SavePathScope` with the canonical
-destination and matching allowed root. The engine retains the client-visible spelling,
-persists the scope, and verifies it when it binds storage or deletes payload. The host
-can use `SavePathScope::create_directory` on a blocking worker when updating a default
-download folder.
+Trusted remote hosts can run adds and moves with `Engine::command_with_save_scopes`. The
+host authorizes each command path and supplies a `SaveScopes` with `save` and, for an
+add with `incomplete_path`, `incomplete`. Each `SavePathScope` holds the canonical
+destination and its allowed root. The engine retains the client-visible spellings,
+persists the scopes, and verifies them when it binds storage or deletes payload.
+`Engine::command_with_save_scope` delegates with only `save` set. The host can use
+`SavePathScope::create_directory` on a blocking worker when updating a default download folder.
 
 ## Controlling torrents
 
@@ -998,6 +1126,7 @@ to the existing torrent's ID. Other errors omit this field in JSON.
 | `Unsupported` | Not implemented (for example per-peer limits). |
 | `InvalidState` | The operation conflicts with the current state, for example overlapping library output paths or `ForceReannounce` on a torrent that has never been started. |
 | `Io` | A file system operation failed. |
+| `Network` | A network request failed, timed out, or was blocked by the destination policy. |
 | `Busy` | A removal or move of the same torrent is still running. |
 | `EngineStopped` | The engine has shut down. |
 | `Internal` | Unexpected engine failure. |

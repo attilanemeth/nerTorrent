@@ -47,13 +47,45 @@ pub enum UtpPolicy {
 
 /// Test hook: holds a storage move just before its files are relocated.
 #[doc(hidden)]
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MoveGate {
     state: std::sync::Mutex<(bool, bool)>,
     cv: std::sync::Condvar,
+    #[cfg(feature = "test-relocate")]
+    hook: Option<std::sync::Arc<RelocationHook>>,
+}
+
+#[cfg(feature = "test-relocate")]
+type RelocationHook = dyn Fn(nt_storage::bound::RelocateStep) -> std::io::Result<()> + Send + Sync;
+
+impl std::fmt::Debug for MoveGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MoveGate").finish_non_exhaustive()
+    }
 }
 
 impl MoveGate {
+    /// Runs the supplied hook on the relocation worker after opening the gate.
+    #[cfg(feature = "test-relocate")]
+    pub fn with_relocate_hook(
+        hook: impl Fn(nt_storage::bound::RelocateStep) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            hook: Some(std::sync::Arc::new(hook)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn relocate<T>(&self, run: impl FnOnce() -> T) -> T {
+        self.wait();
+        #[cfg(feature = "test-relocate")]
+        if let Some(hook) = &self.hook {
+            let hook = std::sync::Arc::clone(hook);
+            return nt_storage::bound::with_relocate_hook(move |step| hook(step), run);
+        }
+        run()
+    }
+
     /// Whether a move is waiting at the gate.
     #[must_use]
     pub fn reached(&self) -> bool {
@@ -72,7 +104,7 @@ impl MoveGate {
         self.cv.notify_all();
     }
 
-    pub(crate) fn wait(&self) {
+    fn wait(&self) {
         let mut st = self
             .state
             .lock()
@@ -121,6 +153,10 @@ pub struct AddTorrentOptions {
     /// Reopens an explicitly confirmed magnet with the library's priorities and paused flag.
     /// The library selection takes precedence over BEP 53 and checkpoint priorities.
     pub confirmed_magnet_start_paused: Option<bool>,
+    /// Keep a restored torrent paused and defer its initial check until the
+    /// library has finished recovering an interrupted storage move.
+    #[doc(hidden)]
+    pub defer_check_for_move: bool,
     /// Recorded canonical allowed root for an externally authorized save directory.
     pub allowed_save_root: Option<std::path::PathBuf>,
     /// Tracker tiers configured by the library. An empty override clears the source trackers.
@@ -285,6 +321,9 @@ pub struct SessionConfig {
     /// that only talks to the local network (see [`SessionConfig::listen_addr`]: a specific
     /// private or loopback address) allows them anyway, like it does for peers.
     pub webseed_allow_local: bool,
+    /// Allow private, loopback and link-local destinations for metainfo URL fetches.
+    /// Defaults to false. Sessions listening on a specific local address allow them anyway.
+    pub metainfo_url_allow_local: bool,
     /// Local Service Discovery (BEP 14): announce non-private torrents on the LAN by multicast
     /// and take the peers other clients announce there. Needs a listener on a non-loopback
     /// address (a loopback listener cannot be reached from the LAN, so LSD stays off for it).
@@ -434,6 +473,7 @@ impl Default for SessionConfig {
             webseed_backoff: Duration::from_secs(5),
             webseed_backoff_max: Duration::from_secs(300),
             webseed_allow_local: false,
+            metainfo_url_allow_local: false,
             enable_lsd: true,
             lsd_bind_addr: None,
             lsd_extra_dests: Vec::new(),

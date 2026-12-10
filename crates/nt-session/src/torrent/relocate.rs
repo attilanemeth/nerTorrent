@@ -18,10 +18,12 @@
 //!    a clash with another torrent is [`MoveError::PathConflict`] and nothing has been
 //!    touched. (A clash with the torrent's own old keys counts too, so a move into the
 //!    torrent's own file tree is refused.)
-//! 3. **Relocate** (blocking thread, never a tokio worker): `BoundFileStorage::relocate_with_journal`
+//! 3. **Relocate** (blocking thread, never a tokio worker): `BoundFileStorage::relocate_reversibly_with_recovery`
 //!    renames each existing payload on the same filesystem, otherwise copies it to a
 //!    staging file, syncs, publishes and removes the source, one file at a time. Missing
 //!    payloads stay missing; directories the torrent created are pruned from the old tree.
+//!    A library can supply copy evidence for a retry and acknowledge durable publication
+//!    of new off-length copies before their source names are removed.
 //! 4. **Approve** (optional): a library owner can save the new path before the actor
 //!    swaps storage. Both reservations and the journal stay held, and payload I/O
 //!    stays paused. If the owner rejects the move, the blocking worker undoes it.
@@ -49,8 +51,10 @@
 //!   held until it is removed, and the caller gets [`MoveError::Inconsistent`].
 //! * A crash mid-move leaves the resume record with the old save path: the next start finds
 //!   that path inconsistent with the files and checks the torrent again (never trusts the
-//!   old record for files that are not there). A leftover `.nt-relocate-*.tmp` staging file
-//!   may remain in the destination.
+//!   old record for files that are not there). A library with a durable copy record can
+//!   reopen the torrent with its initial check deferred and retry the move. The installed
+//!   storage is then checked at the destination. A leftover `.nt-relocate-*.tmp` staging
+//!   file may remain in the destination.
 //! * Shutting the torrent down while a move runs drops the move's reply (the caller sees
 //!   [`MoveError::Stopped`]). A relocation already running on its blocking thread is awaited
 //!   (bounded) first, and no final flush or record is written against the old storage; the
@@ -66,7 +70,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use nt_core::{Bitfield, Id20, PieceIndex};
 use nt_storage::Storage;
 use nt_storage::bound::{
-    BoundFileStorage, PreparedLayout, RelocateJournal, RelocateVerification, SaveDirectory,
+    BoundFileStorage, PreparedLayout, RelocateJournal, RelocateRecovery, RelocateVerification,
+    SaveDirectory,
 };
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -157,7 +162,14 @@ impl Drop for Shadow {
 
 type Reply = oneshot::Sender<Result<(), MoveError>>;
 pub(crate) type DestinationBinding = (SaveVolume, bool);
-pub(crate) type MoveReady = oneshot::Sender<(oneshot::Sender<bool>, Option<DestinationBinding>)>;
+type MoveReady = oneshot::Sender<(oneshot::Sender<bool>, Option<DestinationBinding>)>;
+
+#[derive(Debug)]
+pub(crate) struct MoveApproval {
+    pub(crate) ready: MoveReady,
+    pub(crate) recovery: Option<RelocateRecovery>,
+    pub(crate) pinned: Option<DestinationBinding>,
+}
 
 /// A storage move awaiting the result of an external library save.
 /// Dropping it before deciding rejects the move.
@@ -196,6 +208,7 @@ pub(super) struct MoveJob {
     destination: Option<DestinationBinding>,
     reply: Option<Reply>,
     ready: Option<MoveReady>,
+    recovery: Option<RelocateRecovery>,
     /// Stay paused afterwards (it was paused before, or the user paused it meanwhile).
     keep_paused: bool,
     phase: Phase,
@@ -284,9 +297,12 @@ impl Actor {
         allowed_save_root: Option<PathBuf>,
         destination: Option<io::Result<DestinationBinding>>,
         before_metadata: bool,
-        ready: Option<MoveReady>,
+        approval: Option<MoveApproval>,
         reply: Reply,
     ) {
+        let (ready, recovery, pinned) = approval.map_or((None, None, None), |approval| {
+            (Some(approval.ready), approval.recovery, approval.pinned)
+        });
         if self.mv.is_some() || self.removal.is_some() {
             let _ = reply.send(Err(MoveError::InProgress));
             return;
@@ -320,6 +336,7 @@ impl Actor {
                         destination,
                         reply: Some(reply),
                         ready: Some(ready),
+                        recovery,
                         keep_paused: true,
                         phase: Phase::Draining,
                         outcome: None,
@@ -347,6 +364,12 @@ impl Actor {
             let _ = reply.send(Err(MoveError::BadState("the storage is not ready")));
             return;
         }
+        if self.defer_check_for_move && self.storage_lost.is_some() {
+            let _ = reply.send(Err(MoveError::BadState(
+                "the recorded source is unavailable",
+            )));
+            return;
+        }
         info!(name = %self.name(), dir = %dir.display(), "moving the torrent's files");
         // Only the user's pause is a wish to keep: a queue hold is applied again by the
         // resume at the end, and the queue's later grants take effect then.
@@ -355,9 +378,10 @@ impl Actor {
         self.mv = Some(MoveJob {
             dir,
             allowed_save_root,
-            destination: None,
+            destination: pinned,
             reply: Some(reply),
             ready,
+            recovery,
             keep_paused,
             phase: Phase::Draining,
             outcome: None,
@@ -371,7 +395,7 @@ impl Actor {
     /// except that partial pieces without a write in flight may stay.
     fn move_drained(&self) -> bool {
         (self.state != TorrentState::Checking || self.check_deferred)
-            && !self.selecting()
+            && (self.defer_check_for_move || !self.selecting())
             && (!self.is_finished() || self.durable)
             && !self.recheck_drain
             && self.payload_io_drained()
@@ -421,17 +445,38 @@ impl Actor {
         job.phase = Phase::Preparing;
         let dir = job.dir.clone();
         let allowed_save_root = job.allowed_save_root.clone();
+        let pinned = job.destination.clone();
+        let retry = job
+            .recovery
+            .as_ref()
+            .is_some_and(RelocateRecovery::is_retry);
         let layout = self.ctx.storage.layout().clone();
         let io = self.ctx.io.clone();
         tokio::task::spawn_blocking(move || {
-            let prepared: Prepared =
-                SaveDirectory::open_within(&dir, allowed_save_root.as_deref(), true).and_then(
-                    |root| {
-                        let volume = save_volume(&root, &dir)?;
-                        let prepared = layout.output_path_keys_in(&root)?;
-                        Ok((root, prepared, volume))
-                    },
-                );
+            let prepared = (|| {
+                let allowed = allowed_save_root.as_deref();
+                let root = if let Some((volume, create_missing)) = &pinned {
+                    crate::resume::open_save_location(
+                        &dir,
+                        allowed,
+                        Some(volume),
+                        *create_missing && !retry,
+                    )?
+                } else {
+                    SaveDirectory::open_within(&dir, allowed, !retry)?
+                };
+                let volume = save_volume(&root, &dir)?;
+                if pinned
+                    .as_ref()
+                    .is_some_and(|(expected, _)| *expected != volume)
+                {
+                    return Err(io::Error::other(
+                        "a different volume is mounted at the target path",
+                    ));
+                }
+                let prepared = layout.output_path_keys_in(&root)?;
+                Ok((root, prepared, volume))
+            })();
             let _ = io.send(IoEvent::MovePrepared(Box::new(prepared)));
         });
     }
@@ -470,6 +515,15 @@ impl Actor {
         };
         match reserved {
             None => {
+                if self.defer_check_for_move {
+                    self.finish_move(
+                        Err(MoveError::BadState(
+                            "the recorded move roots now refer to the same directory",
+                        )),
+                        false,
+                    );
+                    return;
+                }
                 info!(name = %self.name(), "the torrent already lives in that directory");
                 if self.mv.as_ref().is_some_and(|job| job.ready.is_some()) {
                     self.await_move_commit(None);
@@ -495,14 +549,16 @@ impl Actor {
         let staged = job.ready.is_some();
         let io = self.ctx.io.clone();
         let gate = self.shared.cfg.move_gate.clone();
+        let mut recovery = job.recovery.take();
         let handle = tokio::task::spawn_blocking(move || {
-            if let Some(gate) = gate {
-                gate.wait();
-            }
             // Held until the relocation is over, so neither the torrent's registration and
             // reservation nor the target reservation can go while files are moving.
             let _hold = bound.guard.clone();
-            let outcome = run_move(&bound.storage, &root, &prepared);
+            let mut run = || run_move(&bound.storage, &root, &prepared, recovery.as_mut());
+            let outcome = match gate {
+                Some(gate) => gate.relocate(run),
+                None => run(),
+            };
             if let Err(undeliverable) = io.send(IoEvent::MoveDone(Box::new(outcome), shadow))
                 && staged
                 && let IoEvent::MoveDone(outcome, _shadow) = undeliverable.0
@@ -588,7 +644,8 @@ impl Actor {
                 self.allowed_save_root = job.allowed_save_root.clone();
                 self.save_volume = job.destination.as_ref().map(|(volume, _)| volume.clone());
                 info!(name = %self.name(), dir = %dir.display(), "files moved");
-                self.install_storage(fresh, verification, dir, Ok(()));
+                let recovering = std::mem::take(&mut self.defer_check_for_move);
+                self.install_storage(fresh, verification, dir, Ok(()), recovering);
                 drop(shadow);
             }
             MoveOutcome::RolledBack { error, restored } => {
@@ -602,6 +659,7 @@ impl Actor {
                     verification,
                     old,
                     error.map_or(Ok(()), |e| Err(MoveError::Failed(e))),
+                    false,
                 );
                 drop(shadow);
             }
@@ -747,6 +805,7 @@ impl Actor {
         verification: Vec<Option<RelocateVerification>>,
         dir: PathBuf,
         outcome: Result<(), MoveError>,
+        recovering: bool,
     ) {
         let Some(bound) = self.bound.clone() else {
             return;
@@ -784,11 +843,16 @@ impl Actor {
         } else {
             affected
         };
-        for piece in missing.iter_ones() {
-            mask.clear(piece);
+        // Recovery stages selection on the new root before scanning. A missing
+        // skipped file may still supply a wanted boundary piece from the parts store.
+        if !recovering {
+            for piece in missing.iter_ones() {
+                mask.clear(piece);
+            }
         }
         self.check_next = if mask.none() { self.ctx.num_pieces } else { 0 };
         self.check_mask = Some(mask);
+        self.check_deferred &= !recovering;
         if self.check_deferred {
             self.checkpoint_move();
         } else {
@@ -1019,8 +1083,9 @@ fn run_move(
     source: &BoundFileStorage,
     root: &SaveDirectory,
     destination: &PreparedLayout,
+    recovery: Option<&mut RelocateRecovery>,
 ) -> MoveOutcome {
-    match source.relocate_reversibly(root, destination) {
+    match source.relocate_reversibly_with_recovery(root, destination, recovery) {
         Ok((fresh, journal)) => MoveOutcome::Moved(fresh, journal),
         Err(mut failure) => {
             let error = failure.source;

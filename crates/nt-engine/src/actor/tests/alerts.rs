@@ -90,6 +90,7 @@ async fn observed_torrent_error_is_reported_once() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path: src,
             paused: false,
             preallocation: None,
@@ -208,6 +209,7 @@ async fn alert_reads_share_a_fifo_and_overflow_is_counted_in_snapshots() {
 
     let add = |hash: u8| Command::AddMagnet {
         uri: format!("magnet:?xt=urn:btih:{hash:040x}"),
+        incomplete_path: None,
         save_path: work.path().join("downloads"),
         paused: true,
         preallocation: None,

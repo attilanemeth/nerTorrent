@@ -95,7 +95,12 @@ async fn web_api_round_trip() {
             worker_threads: Some(2),
             ..EngineSettings::default()
         },
-        ..Config::default()
+        ..Config::parse(
+            "[[watch]]\ndir = '~/incoming'\ndownload_dir = '~/local'\nstart_paused = true\n\
+             [watch_options]\ninterval_secs = 10",
+            Some(work.path()),
+        )
+        .unwrap()
     };
     config.web.allowed_dirs.push(config.download_dir.clone());
     config.validate(None).unwrap();
@@ -471,6 +476,20 @@ async fn web_api_round_trip() {
     assert_eq!(settings["download_dir"], json!(new_dir));
     assert_eq!(settings["speed_limit_up"], 83);
     assert_eq!(settings["allowed_dirs"], json!(config.web.allowed_dirs));
+    for (field, value) in [
+        ("watch", json!([{"dir": new_dir}])),
+        ("watch_options", json!({"interval_secs": 1})),
+    ] {
+        assert!(settings.get(field).is_none());
+        let (status, _) = command(
+            &web,
+            cookie,
+            "set_session_settings",
+            json!({(field): value}),
+        )
+        .await;
+        assert_eq!(status, 400, "{field}");
+    }
     // Read-only fields are accepted in updates and keep their original values.
     let (status, _) = command(
         &web,
@@ -497,6 +516,22 @@ async fn web_api_round_trip() {
     assert_eq!(saved.announce_to_all_trackers, Some(true));
     let rpc_values = rpc.handle(json!({"method":"session-get"})).await;
     assert_eq!(rpc_values["arguments"]["speed-limit-up"], 83);
+    let watch_update = json!({
+        "watch": [{"dir": config.download_dir}],
+        "watch_options": {"interval_secs": 1},
+        "watch-dir": config.download_dir,
+        "watch-dir-enabled": true,
+    });
+    for field in watch_update.as_object().unwrap().keys() {
+        assert!(rpc_values["arguments"].get(field).is_none());
+    }
+    let reply = rpc
+        .handle(json!({"method": "session-set", "arguments": watch_update}))
+        .await;
+    assert_eq!(
+        reply["result"],
+        "unsupported arguments: watch, watch-dir, watch-dir-enabled, watch_options"
+    );
 
     // One failure on RPC and nine on web reach the shared throttle limit.
     let bad_rpc = request(Method::GET, RPC).header(AUTHORIZATION, "Basic YWxpY2U6d3Jvbmc=");

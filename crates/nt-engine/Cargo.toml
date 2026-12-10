@@ -42,7 +42,9 @@ nt-core.workspace = true
 nt-hash.workspace = true
 # Verifies the old checkpoint is still on disk during a library move commit.
 nt-resume.workspace = true
+nt-session = { workspace = true, features = ["test-relocate"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

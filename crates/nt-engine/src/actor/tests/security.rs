@@ -64,6 +64,7 @@ async fn rejects_paused_and_running_adds_that_overlap_library_outputs() {
         let error = actor
             .command(Command::AddTorrent {
                 source: MetainfoSource::Bytes(second.clone()),
+                incomplete_path: None,
                 save_path: save.join("."),
                 paused,
                 preallocation: None,
@@ -303,6 +304,7 @@ async fn magnet_rechecks_its_output_when_verified_metadata_arrives() {
         actor
             .command(Command::AddMagnet {
                 uri: format!("magnet:?xt=urn:btih:{key}&dn=unrelated"),
+                incomplete_path: None,
                 save_path: save,
                 paused: true,
                 preallocation: None,
@@ -359,6 +361,7 @@ async fn a_running_magnet_can_change_destination_before_metadata() {
         actor
             .command(Command::AddMagnet {
                 uri: format!("magnet:?xt=urn:btih:{}", "01".repeat(20)),
+                incomplete_path: None,
                 save_path: work.path().join("downloads"),
                 paused: false,
                 preallocation: None,
@@ -447,6 +450,7 @@ async fn v2_add_checks_piece_layers_on_the_blocking_worker_for_both_sources() {
     fs::write(&bad_file, &bad).unwrap();
     let add = |source, save_path| Command::AddTorrent {
         source,
+        incomplete_path: None,
         save_path,
         paused: true,
         preallocation: None,
@@ -499,15 +503,19 @@ async fn remote_paused_add_refuses_a_symlink_planted_before_resume_after_restart
         .handle(Msg::ScopedCommand(
             Command::AddTorrent {
                 source: MetainfoSource::Bytes(torrent),
+                incomplete_path: None,
                 save_path: save.clone(),
                 paused: true,
                 preallocation: None,
                 file_priorities: Vec::new(),
                 labels: Vec::new(),
             },
-            SavePathScope {
-                allowed_root: allowed.clone(),
-                resolved_path: save.clone(),
+            SaveScopes {
+                save: SavePathScope {
+                    allowed_root: allowed.clone(),
+                    resolved_path: save.clone(),
+                },
+                incomplete: None,
             },
             reply,
         ))
@@ -556,15 +564,19 @@ async fn remote_payload_deletion_refuses_a_swapped_save_path_parent() {
         .handle(Msg::ScopedCommand(
             Command::AddTorrent {
                 source: MetainfoSource::Bytes(torrent),
+                incomplete_path: None,
                 save_path: save.clone(),
                 paused: true,
                 preallocation: None,
                 file_priorities: Vec::new(),
                 labels: Vec::new(),
             },
-            SavePathScope {
-                allowed_root: allowed.clone(),
-                resolved_path: save,
+            SaveScopes {
+                save: SavePathScope {
+                    allowed_root: allowed.clone(),
+                    resolved_path: save,
+                },
+                incomplete: None,
             },
             reply,
         ))
@@ -627,6 +639,7 @@ async fn local_payload_deletion_uses_the_root_captured_at_add() {
                     TorrentFormat::V1,
                     "local",
                 )),
+                incomplete_path: None,
                 save_path: alias.join("downloads"),
                 paused: true,
                 preallocation: None,

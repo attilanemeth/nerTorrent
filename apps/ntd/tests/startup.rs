@@ -109,3 +109,34 @@ fn rejects_malformed_or_unreadable_settings_before_starting_the_engine() {
         "{unreadable}"
     );
 }
+
+#[test]
+fn rejects_watch_folders_inside_state_dir_before_preparing_directories() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let config = work.path().join("ntd.toml");
+    fs::write(
+        &config,
+        format!(
+            "state_dir = {:?}\ndownload_dir = {:?}\n[[watch]]\ndir = {:?}\n",
+            state,
+            work.path().join("downloads"),
+            state.join("incoming")
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ntd"))
+        .arg("--config")
+        .arg(config)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("watch[1].dir") && stderr.contains("must be outside state_dir"),
+        "{stderr}"
+    );
+    assert!(!state.exists());
+    assert!(!work.path().join("downloads").exists());
+}

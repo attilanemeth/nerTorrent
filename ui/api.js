@@ -5,6 +5,7 @@
 // `ctx.caps` says which features the chosen transport supports; the UI hides or disables
 // whatever a capability rules out.
 import { createHttpTransport } from './transport-http.js';
+import { base64Torrent, torrentFile } from './util.js';
 
 /** What the Tauri (desktop) transport can do. */
 export const TAURI_CAPS = Object.freeze({
@@ -25,6 +26,15 @@ export function createTauriTransport(T) {
     name: 'tauri',
     caps: { ...TAURI_CAPS },
     invoke: (cmd, args) => T.core.invoke(cmd, args),
+    async previewTorrent(file, page) {
+      return T.core.invoke('preview_torrent_bytes', { metainfo: await base64Torrent(file), page });
+    },
+    async torrentSelectionSummary(file, selection) {
+      return T.core.invoke('torrent_selection_summary_bytes', { metainfo: await base64Torrent(file), ...selection });
+    },
+    async uploadTorrent(file, opts) {
+      return T.core.invoke('add_torrent_bytes', { metainfo: await base64Torrent(file), ...opts });
+    },
     listen: (name, fn) => T.event.listen(name, fn),
     channel: (onmessage) => new T.core.Channel(onmessage),
     dialog: {
@@ -68,14 +78,23 @@ export const dialog = {
   open: (opts) => transport.dialog.open(opts),
   save: (opts) => transport.dialog.save(opts),
 };
-/** Web only: upload one .torrent File. */
-export const uploadTorrent = (file, opts) => transport.uploadTorrent(file, opts);
+export const addTorrent = (file, opts) => typeof file === 'string'
+  ? invoke('add_torrent_file', { path: file, ...opts })
+  : transport.uploadTorrent(file, opts);
 export const previewTorrent = (file, page, signal) => typeof file === 'string'
   ? invoke('preview_torrent', { path: file, page }, signal)
   : transport.previewTorrent(file, page, signal);
 export const torrentSelectionSummary = (file, selection, signal) => typeof file === 'string'
   ? invoke('torrent_selection_summary', { path: file, ...selection }, signal)
   : transport.torrentSelectionSummary(file, selection, signal);
+
+export async function fetchTorrentUrl(args, signal) {
+  const result = await invoke('fetch_torrent_url', args, signal);
+  signal?.throwIfAborted();
+  if (result?.kind === 'torrent') return { kind: 'torrent', file: torrentFile(result.metainfo, result.name) };
+  if (result?.kind === 'magnet' && typeof result.uri === 'string') return result;
+  throw new Error('Invalid torrent download response.');
+}
 
 export const ctx = {
   settings: null,

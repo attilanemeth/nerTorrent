@@ -435,6 +435,7 @@ async fn add_paused(engine: &Engine, save_path: PathBuf, digit: char) -> Torrent
     let outcome = engine
         .command(Command::AddMagnet {
             uri: format!("magnet:?xt=urn:btih:{}", digit.to_string().repeat(40)),
+            incomplete_path: None,
             save_path,
             paused: true,
             preallocation: None,

@@ -21,7 +21,7 @@ same client code.
 |---|---|---|
 | `session-get` | none | `version` (must parse as ≥ 2.40; **≥ 4.0 turns on labels**), `rpc-version`, `download-dir`, `seedRatioLimit`, `seedRatioLimited`, `idle-seeding-limit`, `idle-seeding-limit-enabled` |
 | `session-stats` | none | only success (connection test) |
-| `torrent-add` | `filename` (magnet URI only) **or** `metainfo` (base64 .torrent); `paused`; `download-dir` (only without labels or with a configured directory); `labels: [category]` | result only |
+| `torrent-add` | `filename` (magnet URI or HTTP(S) URL), with optional `cookies` for HTTP(S), **or** `metainfo` (base64 .torrent); `paused`; `download-dir` (only without labels or with a configured directory); `labels: [category]` | result only |
 | `torrent-set` | `ids: [hash]`; `seedRatioLimit` + `seedRatioMode: 1`; `seedIdleLimit` (minutes) + `seedIdleMode: 1`; or `labels` (after import: add imported category, maybe drop the original) | result only |
 | `torrent-get` | `fields` (below); `ids` only when asking for specific hashes | `torrents[]` |
 | `torrent-remove` | `ids: [hash]`, `delete-local-data` | result only |
@@ -85,7 +85,7 @@ Dependencies: `hyper` 1, `hyper-util`, `http-body-util` and `base64` are already
 The reusable `nt-web` service dispatches native commands through `nt-ops`.
 
 Runtime: `Engine::start` creates the engine's own runtime. `ntd` runs a second, small tokio
-runtime (2 worker threads) for serving HTTP and checking GitHub for releases. HTTP handlers
+runtime (2 worker threads) for serving HTTP, polling watch folders and checking GitHub for releases. HTTP handlers
 send commands and read the snapshot `Arc`.
 
 ## 3. Configuration
@@ -102,6 +102,8 @@ Set `MallocSpaceEfficient=0` to opt out on direct launches.
 ```toml
 state_dir = "~/.local/share/ntd"   # torrents.json, resume data, ntd.json; never shared with the app
 download_dir = "~/Downloads"       # default for torrent-add without download-dir
+incomplete_dir = ""
+incomplete_dir_enabled = false
 
 [rpc]
 enabled = true                    # false returns HTTP 404 on all Transmission RPC paths
@@ -118,6 +120,16 @@ allowed_dirs = []                  # empty uses the download_dir above
 secure_cookie = false              # set true behind an HTTPS reverse proxy
 session_idle_days = 7
 
+# Uncomment and repeat to watch up to 16 directories for .torrent files.
+# [[watch]]
+# dir = "~/Torrents/incoming"    # required and outside state_dir
+# download_dir = "~/Downloads"   # optional; defaults to the top-level download_dir
+# start_paused = true             # optional; defaults to false
+# after_add = "rename"            # "rename" (append .added) or "delete"
+#
+# [watch_options]
+# interval_secs = 5               # 1 to 3600 seconds between scans
+
 [update]
 check = true                       # NTD_UPDATE_CHECK=0 disables GitHub requests
 interval_hours = 24                # 1 to 168 hours
@@ -125,9 +137,11 @@ interval_hours = 24                # 1 to 168 hours
 [engine]                           # nt_engine::EngineSettings, every field optional (serde default)
 # network_interface = "any"         # or { interface = "wg0" } or { address = "10.8.0.2" }
 listen_port = 6881
+enable_portmap = true              # ask the router to forward listen_port (UPnP, NAT-PMP, PCP)
 tcp_recv_lowat = true              # reduce TCP Piece read wakeups on Linux and Android
 announce_to_all_tiers = true       # public torrents announce to every tracker tier
 announce_to_all_trackers = false   # one working tracker per selected tier for public torrents
+metainfo_url_allow_local = false   # allow torrent URL downloads from private or local addresses
 ```
 
 Disable `announce_to_all_tiers` to use lower tracker tiers as fallbacks. Enable
@@ -145,8 +159,10 @@ Validation at start (refuse to run with a clear message):
 - `state_dir` must not be the desktop app's `nt_engine::default_state_dir()`.
 
 `web.allowed_dirs` applies to `torrent-add` (including adds using the default directory),
-`torrent-set-location`, and `session-set` changes to `download-dir`. It also applies to
+`torrent-set-location`, the configured `incomplete_dir`, and `session-set` changes to
+`download-dir` and `incomplete-dir`. It also applies to
 native API uploads, magnet adds, storage moves, and `set_session_settings.download_dir`.
+It limits remote clients only.
 Paths must be absolute. The daemon resolves `.` and `..` lexically, then compares the
 path with the configured directories and their canonical forms before opening the
 requested path. It canonicalizes the longest existing prefix and checks containment
@@ -178,10 +194,42 @@ can still be renamed away after verification, and an already open file remains u
 through its handle. Restrict write access to the download directories and their parents
 on shared hosts.
 
-`state_dir/ntd.json` keeps the live download directory override, global speed limits, queue
+`state_dir/ntd.json` keeps the live download and incomplete folder overrides, global speed limits, queue
 sizes, and default seeding goals from either API. The daemon applies it after every start
 and writes it atomically on change. It loads the file after the engine locks the state directory.
 A single writer applies live updates and saves them in the order they enter its bounded queue.
+
+### Incomplete folder
+
+Set `incomplete_dir` to an absolute path (after `~` expansion) and set
+`incomplete_dir_enabled = true` in `ntd.toml`, or set `incomplete-dir` and
+`incomplete-dir-enabled` through Transmission RPC. Use `[web] allowed_dirs` to permit
+both the incomplete folder and the final download folder. An empty path or a path that
+resolves to the final download folder uses the final folder directly. Saved RPC settings
+override the corresponding TOML values and apply to subsequent adds.
+
+A torrent added through Transmission RPC keeps the final folder chosen at add time.
+Once the selected files are verified and safely on disk, the engine moves them there.
+RPC reports the final `downloadDir` throughout and delays reporting seeding until the
+move finishes, so Sonarr and Radarr import from the final folder. If a move rolls back,
+the torrent can keep seeding from the incomplete folder while the engine retries.
+
+### Watch folders
+
+Create the incoming directories, add a `[[watch]]` entry for each one in `ntd.toml`, and
+restart `ntd`. You can configure up to 16 distinct directories. Each `dir` and optional
+`download_dir` must be absolute after `~` expansion. Keep watch directories outside `state_dir`.
+Restrict write access to the incoming directories to users you trust to add torrents.
+When `download_dir` is omitted, the watcher uses the top-level TOML `download_dir`.
+When `start_paused` is omitted, torrents start automatically. Watch settings are configured
+in `ntd.toml` only.
+
+The daemon scans each directory without recursing, every five seconds by default.
+Set `[watch_options] interval_secs` to an integer from 1 through 3600 to change the cadence.
+It adds a `.torrent` file after its size and modification time stay unchanged across
+scans for at least two seconds. Successfully added files and duplicates receive an `.added`
+suffix by default, or are deleted with `after_add = "delete"`. Invalid files receive an
+`.invalid` suffix. The watcher stops when the daemon receives its shutdown signal.
 
 ### Torrent network binding
 
@@ -194,6 +242,38 @@ and resumes automatically when the interface or address returns. The RPC and web
 keep their own bind settings. The native web API exposes the configured value, platform
 support, and the unavailable status. See [Engine API](ENGINE_API.md#torrent-network-binding)
 for platform, proxy, port mapping, and DNS behavior.
+
+### Router port mapping
+
+With `[engine] enable_portmap = true` (the default for native installs), `ntd` asks the
+router to forward the listen port so remote peers can connect in. It tries UPnP IGD,
+NAT-PMP and PCP, maps TCP, and also UDP for uTP and DHT unless uTP is disabled, renews the
+leases while it runs, and deletes the mappings on a clean shutdown (SIGINT/SIGTERM). If the
+router reports another external port, `ntd` announces that port to trackers. Nothing is
+mapped when the listener is loopback-only, and the mapper stays off while
+`network_interface` selects a VPN binding (see below). The key is read at startup, so
+restart `ntd` after changing it.
+
+Turn it off (`enable_portmap = false`) where the router is not reachable or the traffic is
+noise:
+
+- Docker bridge networks. The image's default config (`/config/ntd.toml`, written on first
+  start) sets `enable_portmap = false`. With `--network host` or `network_mode: host`,
+  set it to `true` in `/config/ntd.toml`. An existing `ntd.toml` is never rewritten by the
+  image, so edit it yourself after upgrading.
+- Setups that forward the port by hand, or routers with UPnP disabled on purpose.
+- VPN-bound mode (`network_interface = { interface = ... }` or `{ address = ... }`), where
+  the engine already skips the mapper.
+
+To check the mapping, look at the router's UPnP or port-forwarding page, or run
+`upnpc -l` from `miniupnpc` on the same LAN and look for the listen port with `TCP` (and
+`UDP`). NAT-PMP and PCP leases are not shown by `upnpc`. The log lines come from the
+`nt_session::portmap` target at `debug` level, so start with
+`--log-level nt_session::portmap=debug,info`: `portmap: starting` (gateway found),
+`portmap: mapped` (protocol, internal port and external address), `portmap: no mapping`
+(the router refused), `portmap: no usable gateway` (nothing answered; it retries with a
+growing delay), `portmap: external address changed`, and `portmap: stopped` after the
+mappings were removed at shutdown. Nothing is logged at `info`.
 
 ### Release notifications
 
@@ -304,6 +384,7 @@ Each writable setting takes effect immediately and is saved to `ntd.json`.
 | Writable keys | Value |
 |---|---|
 | `download-dir` | Default directory for new torrents, from the config or its live override. |
+| `incomplete-dir`, `incomplete-dir-enabled` | Separate folder for incomplete RPC downloads and its enable flag. Defaults to `""` and `false`. |
 | `speed-limit-down`, `speed-limit-down-enabled`, `speed-limit-up`, `speed-limit-up-enabled` | Global speed caps in kB/s (1 kB = 1000 B) and their enabled flags. |
 | `download-queue-size`, `download-queue-enabled`, `seed-queue-size`, `seed-queue-enabled` | Download and seeding queue slots and their enabled flags. |
 | `seedRatioLimit`, `seedRatioLimited` | Default seeding ratio and its enabled flag. The engine applies the ratio in thousandths. |
@@ -322,7 +403,6 @@ Each writable setting takes effect immediately and is saved to `ntd.json`.
 | `blocklist-enabled`, `blocklist-size` | Whether a local IP filter file is configured and the number of merged ranges it blocks. A configured file can have zero ranges. |
 | `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). Payload files use their final names. |
 | `alt-speed-enabled`, `alt-speed-down`, `alt-speed-up`, `alt-speed-time-begin`, `alt-speed-time-day`, `alt-speed-time-enabled`, `alt-speed-time-end` | No alternate rates or schedule. The enable flags are false and all associated numbers are zero. |
-| `incomplete-dir`, `incomplete-dir-enabled` | No separate staging directory (`""`, false). |
 | `queue-stalled-enabled`, `queue-stalled-minutes` | No stalled-torrent exemption or timer (false, 0). |
 
 Other fields are omitted, including `blocklist-url`, `default-trackers`, the `script-torrent-*`
@@ -358,9 +438,14 @@ cumulative = current until totals are persisted).
 ### torrent-add
 
 - `metainfo` (base64, standard alphabet, padding optional) → `AddTorrent { Bytes }`.
-- `filename` starting with `magnet:` → `AddMagnet`. Other `filename` values (URL or path)
-  → error `"unsupported filename"`: Sonarr downloads .torrent files itself, and reading
-  local paths or fetching URLs on behalf of a remote caller is a risk we don't need.
+- `filename` starting with `magnet:` → `AddMagnet`. An HTTP(S) `filename` downloads the
+  `.torrent` before the add enters the edit queue. A redirect to a magnet URI adds the magnet.
+  Local paths and other URL schemes return `"unsupported filename"`.
+- Optional `cookies` is a string sent as the `Cookie` header for HTTP(S) downloads. The engine
+  drops the cookie when a redirect changes origin. The default address policy blocks private
+  and local destinations. To allow them, set `[engine] metainfo_url_allow_local = true` and
+  restart the daemon. The [fetch policy](DECISIONS.md) covers limits and proxy routing.
+- Network failures return `"Could not download the torrent: …"` in `result`.
 - `download-dir` or the default; `paused`; `labels` (validated as in §7).
 - `files-unwanted` and `files-wanted` take arrays of zero-based file indices. Files in
   both arrays are wanted. `priority-low`, `priority-normal` and `priority-high` use the
@@ -386,7 +471,7 @@ RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldes
 |---|---|
 | `id` | `row.id.0` |
 | `hashString` | `row.info_hash` (lowercase) |
-| `name`, `downloadDir` | `row.name`, `row.save_path` |
+| `name`, `downloadDir` | `row.name` and the final directory (`row.complete_path` when present, otherwise `row.save_path`). |
 | `totalSize` | `row.total_bytes` (0 before metadata) |
 | `sizeWhenDone` | Verified bytes plus the remaining wanted bytes. This includes already verified data in pieces that are now skipped. |
 | `leftUntilDone` | `wanted_bytes - wanted_verified_bytes`, in whole pieces including those that cross a file boundary |
@@ -394,7 +479,7 @@ RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldes
 | `haveValid` | All verified bytes |
 | `percentDone`, `percentComplete` | Verified bytes divided by `sizeWhenDone` and `totalSize`, respectively. Zero when the corresponding size is zero. |
 | `status` | see below |
-| `isFinished` | True when a seeding goal stopped the torrent and the current wanted selection is complete. Resume clears the stop cause. |
+| `isFinished` | True when a seeding goal stopped the torrent, the current wanted selection is complete, and no completion move is pending. Resume clears the stop cause. |
 | `eta` | `eta_secs` or −1 |
 | `rateDownload`, `rateUpload` | rates |
 | `downloadLimit`, `downloadLimited`, `uploadLimit`, `uploadLimited` | Rate caps in whole kB/s and their enabled flags. An enabled cap comes from the engine. A disabled cap shows the last configured RPC rate for this daemon run, or 100 kB/s if none was set. |
@@ -404,7 +489,7 @@ RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldes
 | `uploadRatio` | `uploadedEver / sizeWhenDone` as in Transmission 4.0.6. For zero size, −1 if nothing was uploaded or −2 if bytes were uploaded. |
 | `secondsSeeding`, `secondsDownloading` | Exact lifetime seconds from `Engine::transfer_seconds`, including running transfer intervals |
 | `addedDate`, `doneDate` | `row.added_at`, `row.completed_at` or 0 (new) |
-| `error`, `errorString` | 3 and the message when `row.error` is set, else 0 and `""` |
+| `error`, `errorString` | 3 and the message from `row.move_error` or `row.error` (in that order), else 0 and `""`. |
 | `seedRatioLimit`, `seedRatioMode`, `seedIdleLimit`, `seedIdleMode` | Engine `SeedingGoalsView` with independent modes. 0 follows the session, 1 uses a torrent threshold and 2 is unlimited. Ratio = milli / 1000, time = secs / 60. |
 | `fileCount`, `file-count` | Metainfo file count, cached once known, 0 before metadata |
 | `labels` | `row.labels` (new) |
@@ -444,6 +529,9 @@ Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait,
 | `Queued` | 5 if all wanted pieces are verified, else 3 | |
 | `FetchingMetadata`, `Downloading` | 4 | |
 | `Seeding` | 6 | |
+
+While a completion move is pending, a completed torrent reports 4 even if it is already
+seeding from the incomplete folder. An active move reports 1.
 
 The daemon caches metainfo file counts once metadata is available and drops
 the entry on removal. When requested, rate caps and seeding goals are read from the

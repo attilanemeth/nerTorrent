@@ -321,6 +321,7 @@ mod tests {
             }
             let cold = engine.command(Command::AddMagnet {
                 uri: format!("magnet:?xt=urn:btih:{}", "3".repeat(40)),
+                incomplete_path: None,
                 save_path: daemon.download_dir(),
                 paused: true,
                 preallocation: None,

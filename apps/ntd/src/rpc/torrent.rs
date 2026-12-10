@@ -12,12 +12,15 @@ use std::sync::{Arc, OnceLock};
 use base64::Engine as _;
 use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
-use nt_api::command::{Command, FilePriority, Limits, MetainfoSource, QueueMove};
+use nt_api::command::{
+    Command, FetchedMetainfo, FilePriority, Limits, MetainfoSource, MetainfoUrl, QueueMove,
+};
 use nt_api::labels::normalize_labels;
 use nt_api::{FileIndex, TorrentId};
-use nt_engine::{Engine, TorrentSettingsUpdate};
+use nt_engine::{Engine, SaveScopes, TorrentSettingsUpdate};
 use serde_json::{Map, Value, json};
 
+use super::Context;
 use super::arguments::{invalid, opt_bool, opt_str, opt_u64};
 use super::files;
 use super::ids::{self, Identity};
@@ -91,36 +94,131 @@ fn add_file_priorities(
         .collect())
 }
 
-fn add_command(args: &Map<String, Value>, save_path: PathBuf) -> Result<Command, String> {
-    let paused = opt_bool(args, "paused")?.unwrap_or(false);
-    let labels = labels(args)?.unwrap_or_default();
-    let file_priorities = add_file_priorities(args)?;
+/// The checked download folder and, when enabled and distinct, the incomplete folder.
+pub(super) struct AddPaths {
+    pub(super) save_path: PathBuf,
+    pub(super) incomplete_path: Option<PathBuf>,
+    pub(super) scopes: SaveScopes,
+}
+
+pub(super) async fn add_paths(
+    args: &Map<String, Value>,
+    ctx: &Context,
+) -> Result<AddPaths, String> {
+    let live = ctx.live();
+    let dir = add_download_dir(
+        args,
+        live.download_dir
+            .clone()
+            .unwrap_or_else(|| ctx.default_download_dir.clone()),
+    )?;
+    let save = ctx.checked_save_path(dir, "download-dir").await?;
+    let incomplete_dir = live.incomplete_dir();
+    let incomplete = if live.incomplete_dir_enabled()
+        && !incomplete_dir.as_os_str().is_empty()
+        && incomplete_dir != save.path
+    {
+        let checked = ctx
+            .checked_save_path(incomplete_dir.to_path_buf(), "incomplete-dir")
+            .await?;
+        (checked.scope.resolved_path != save.scope.resolved_path).then_some(checked)
+    } else {
+        None
+    };
+    let (incomplete_path, incomplete_scope) = incomplete.map_or((None, None), |checked| {
+        (Some(checked.path), Some(checked.scope))
+    });
+    Ok(AddPaths {
+        save_path: save.path,
+        incomplete_path,
+        scopes: SaveScopes {
+            save: save.scope,
+            incomplete: incomplete_scope,
+        },
+    })
+}
+
+struct AddOptions {
+    paused: bool,
+    labels: Vec<String>,
+    file_priorities: Vec<(FileIndex, FilePriority)>,
+}
+
+fn add_url(args: &Map<String, Value>) -> Result<Option<MetainfoUrl>, String> {
+    // Let inline metainfo retain precedence, including validation of its argument type.
+    if args.get("metainfo").is_some_and(|value| !value.is_null()) {
+        return Ok(None);
+    }
+    let filename = args.get("filename").and_then(Value::as_str);
+    let Some(url) = filename.filter(|filename| {
+        filename.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        })
+    }) else {
+        return Ok(None);
+    };
+    let mut request = MetainfoUrl::new(url);
+    request.cookie = opt_str(args, "cookies")?.map(str::to_owned);
+    Ok(Some(request))
+}
+
+fn inline_metainfo(args: &Map<String, Value>) -> Result<FetchedMetainfo, String> {
     if let Some(metainfo) = opt_str(args, "metainfo")? {
         let bytes = METAINFO_BASE64
             .decode(metainfo)
             .map_err(|_| "invalid base64 metainfo")?;
-        return Ok(Command::AddTorrent {
-            source: MetainfoSource::Bytes(bytes),
-            save_path,
-            paused,
-            preallocation: None,
-            file_priorities,
-            labels,
-        });
+        return Ok(FetchedMetainfo::Torrent(bytes));
     }
     let uri = opt_str(args, "filename")?.ok_or("missing metainfo or filename")?;
-    if !uri.starts_with("magnet:") {
-        return Err("unsupported filename".into());
+    if uri.starts_with("magnet:") {
+        Ok(FetchedMetainfo::Magnet(uri.to_owned()))
+    } else {
+        Err("unsupported filename".into())
     }
-    Ok(Command::AddMagnet {
-        uri: uri.to_owned(),
-        save_path,
-        paused,
-        preallocation: None,
-        select_files_before_download: false,
-        file_priorities,
-        labels,
-    })
+}
+
+impl AddOptions {
+    fn parse(args: &Map<String, Value>) -> Result<Self, String> {
+        Ok(Self {
+            paused: opt_bool(args, "paused")?.unwrap_or(false),
+            labels: labels(args)?.unwrap_or_default(),
+            file_priorities: add_file_priorities(args)?,
+        })
+    }
+
+    pub(super) fn command(
+        self,
+        metainfo: FetchedMetainfo,
+        save_path: PathBuf,
+        incomplete_path: Option<PathBuf>,
+    ) -> Command {
+        let Self {
+            paused,
+            labels,
+            file_priorities,
+        } = self;
+        match metainfo {
+            FetchedMetainfo::Torrent(bytes) => Command::AddTorrent {
+                source: MetainfoSource::Bytes(bytes),
+                incomplete_path,
+                save_path,
+                paused,
+                preallocation: None,
+                file_priorities,
+                labels,
+            },
+            FetchedMetainfo::Magnet(uri) => Command::AddMagnet {
+                uri,
+                incomplete_path,
+                save_path,
+                paused,
+                preallocation: None,
+                select_files_before_download: false,
+                file_priorities,
+                labels,
+            },
+        }
+    }
 }
 
 fn identity_reply(identity: &Identity) -> Value {
@@ -275,8 +373,10 @@ pub fn parse_untrusted_arguments(arguments: &Value) {
     let Some(args) = arguments.as_object() else {
         return;
     };
-    let _ =
-        add_download_dir(args, PathBuf::from("/downloads")).and_then(|dir| add_command(args, dir));
+    let _ = add_download_dir(args, PathBuf::from("/downloads"));
+    let _ = AddOptions::parse(args);
+    let _ = add_url(args);
+    let _ = inline_metainfo(args);
     let _ = Set::parse(args);
     trackers::fuzz_arguments(args);
     let _ = ids::parse_args(args);
@@ -399,12 +499,18 @@ mod tests {
         let directory = std::env::temp_dir();
         for encoded in ["eA==", "eA"] {
             let args = json!({"metainfo": encoded, "paused": true, "labels": ["TV", "tv"]});
-            let command = add_command(args.as_object().expect("arguments"), directory.clone())
-                .expect("add command");
+            let args = args.as_object().expect("arguments");
+            let metainfo = inline_metainfo(args).expect("inline metainfo");
+            let command = AddOptions::parse(args).expect("add options").command(
+                metainfo,
+                directory.clone(),
+                None,
+            );
             assert_eq!(
                 command,
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(b"x".to_vec()),
+                    incomplete_path: None,
                     save_path: directory.clone(),
                     paused: true,
                     preallocation: None,
@@ -413,12 +519,38 @@ mod tests {
                 }
             );
         }
-        for filename in ["show.torrent", "https://example.test/show.torrent"] {
+    }
+
+    #[test]
+    fn torrent_add_rejects_unsupported_filenames() {
+        for filename in [
+            "show.torrent",
+            "file:///etc/passwd",
+            "/etc/passwd",
+            "ftp://example.test/show.torrent",
+        ] {
             let args = json!({"filename": filename});
+            let args = args.as_object().expect("arguments");
+            assert!(add_url(args).unwrap().is_none());
             assert_eq!(
-                add_command(args.as_object().expect("arguments"), directory.clone()),
-                Err("unsupported filename".into())
+                inline_metainfo(args).err().as_deref(),
+                Some("unsupported filename"),
             );
+        }
+    }
+
+    #[test]
+    fn torrent_add_parses_http_sources_with_optional_cookies() {
+        for (filename, cookies) in [
+            ("http://example.test/show.torrent", None),
+            ("HTTPS://example.test/show.torrent", Some("session=example")),
+        ] {
+            let args = json!({"filename": filename, "cookies": cookies});
+            let request = add_url(args.as_object().unwrap())
+                .expect("valid URL arguments")
+                .expect("URL source");
+            assert_eq!(request.url, filename);
+            assert_eq!(request.cookie.as_deref(), cookies);
         }
     }
 

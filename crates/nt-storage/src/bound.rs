@@ -51,7 +51,12 @@ pub use ordered::OrderedPathKey;
 pub use owned_links::{OwnedLinks, OwnedLinksError};
 pub use pool::BoundFilePool;
 pub use preallocation::Preallocation;
-pub use relocate::{RelocateError, RelocateJournal, RelocateVerification};
+pub use relocate::{
+    OffLengthCopies, RelocateError, RelocateJournal, RelocateRecovery, RelocateVerification,
+};
+#[cfg(feature = "test-relocate")]
+#[doc(hidden)]
+pub use relocate::{Step as RelocateStep, with_relocate_hook};
 pub use removal::{OwnedDirectory, PayloadRemoval, RemovalAttempt, RemovalEvidence, RemovalKind};
 pub use storage::{BoundFileStorage, PrepareFileError};
 pub use symlinks::{SymlinkCreation, SymlinkRemoval};
@@ -59,7 +64,9 @@ pub use symlinks::{SymlinkCreation, SymlinkRemoval};
 /// A filesystem object identifier from a bound lookup or an open handle.
 ///
 /// On Unix this is the device and inode. On Windows it is the volume serial and
-/// file index. Use it for live reservations, since filesystems can recycle IDs.
+/// file index. These IDs survive a process restart on filesystems with stable
+/// file indices on the same mounted volume. Filesystems can recycle IDs after
+/// deletion, and some (such as FAT) can change them across lookups or remounts.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -108,6 +115,8 @@ pub struct SaveDirectory {
     path: PathBuf,
     #[cfg(windows)]
     sparse_fs: bool,
+    #[cfg(windows)]
+    refs: bool,
     // Number of ancestor entries to sync if binding created the root.
     new_root_depth: usize,
 }
@@ -270,7 +279,7 @@ impl SaveDirectory {
         #[cfg(not(unix))]
         let handle = Arc::new(handle);
         #[cfg(windows)]
-        let sparse_fs = platform::sparse_files_supported(path);
+        let filesystem = platform::filesystem_name(path);
         Ok(Self {
             handle,
             identity,
@@ -278,7 +287,13 @@ impl SaveDirectory {
             #[cfg(windows)]
             path: path.to_path_buf(),
             #[cfg(windows)]
-            sparse_fs,
+            sparse_fs: filesystem
+                .as_deref()
+                .is_none_or(platform::sparse_by_windows_name),
+            #[cfg(windows)]
+            refs: filesystem
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case("ReFS")),
             new_root_depth,
         })
     }
@@ -530,7 +545,7 @@ struct CreationState {
     symlinks: BTreeMap<usize, FileIdentity>,
     // Normally a retry can use the layout length. Keep the actual identity
     // and length for partial or overlong files copied during this relocation.
-    off_length_copies: HashMap<usize, (FileIdentity, u64)>,
+    off_length_copies: OffLengthCopies,
 }
 
 impl PreparedLayout {

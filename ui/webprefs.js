@@ -36,9 +36,10 @@ export function rememberPath(path) {
   } catch { /* no storage */ }
 }
 
-/** Suggestions for a folder field: the server's allowed folders, the default folder, recent paths and where torrents are saved now. */
+/** Suggestions for a folder field from server settings, recent paths and torrent save paths. */
 export function pathChoices(settings, rowPaths = []) {
-  return [...new Set([...(settings?.allowed_dirs ?? []), settings?.download_dir, ...recentPaths(), ...rowPaths].filter((p) => typeof p === 'string' && p))];
+  return [...new Set([...(settings?.allowed_dirs ?? []), settings?.download_dir,
+    settings?.incomplete_dir, ...recentPaths(), ...rowPaths].filter((p) => typeof p === 'string' && p))];
 }
 
 /** Default seeding goals from the session settings (ratio as a float, time in minutes). */
@@ -68,6 +69,8 @@ export async function loadWebSettings(invoke, ctx) {
   ctx.session = session;
   ctx.settings = {
     download_dir: session.download_dir ?? '',
+    incomplete_dir: session.incomplete_dir ?? null,
+    incomplete_dir_enabled: session.incomplete_dir_enabled ?? false,
     allowed_dirs: session.allowed_dirs ?? [],
     start_paused: session.start_paused ?? false,
     appearance: readAppearance(),

@@ -9,7 +9,10 @@ use bytes::Bytes;
 use nt_core::PieceIndex;
 
 use super::{HOOK, Hook, RelocateVerification, Step, TEMP_PREFIX};
-use crate::bound::{BoundFilePool, BoundFileStorage, PreparedLayout, SaveDirectory};
+use crate::bound::{
+    BoundFilePool, BoundFileStorage, OffLengthCopies, PreparedLayout, RelocateRecovery,
+    SaveDirectory,
+};
 use crate::{LayoutFile, Storage, StorageLayout};
 
 struct Fixture {
@@ -286,6 +289,194 @@ fn retry_finishes_a_copy_interrupted_after_publication() {
     storage.relocate(&destination.root, &destination).unwrap();
     assert!(!fixture.old.join("a").exists());
     assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+}
+
+#[test]
+fn fresh_reversible_move_recovers_a_copy_interrupted_after_publication() {
+    recover_interrupted_copy(Step::Published, b"data");
+}
+
+#[test]
+fn fresh_reversible_move_recovers_a_copy_interrupted_after_source_removal() {
+    recover_interrupted_copy(Step::SourceRemoved, b"data");
+}
+
+#[test]
+fn fresh_reversible_move_recovers_a_short_copy_interrupted_after_source_removal() {
+    // A skipped file may still contain bytes written before it was skipped.
+    recover_interrupted_copy(Step::SourceRemoved, b"da");
+}
+
+#[test]
+fn fresh_reversible_move_recovers_a_short_rename_with_journaled_identity() {
+    let fixture = Fixture::new(vec![payload("a"), payload("b")]);
+    fs::write(fixture.old.join("a"), b"da").unwrap();
+    fs::write(fixture.old.join("b"), b"next").unwrap();
+    let copies = Arc::new(Mutex::new(OffLengthCopies::new()));
+    let evidence = Arc::clone(&copies);
+    let source = fixture.old.join("a");
+    let mut recovery =
+        RelocateRecovery::new(OffLengthCopies::new(), move |index, identity, len| {
+            assert!(
+                source.exists(),
+                "save rename evidence while the source still exists"
+            );
+            evidence.lock().unwrap().insert(index, (identity, len));
+            Ok(())
+        })
+        .with_rename_evidence();
+    let mut renames = 0;
+    let hook = TestHook::install(move |step| {
+        if step == Step::RenamePayload {
+            renames += 1;
+            if renames == 2 {
+                return Err(std::io::Error::other("interrupted rename"));
+            }
+        }
+        Ok(())
+    });
+    let target = fixture.destination();
+    let error = fixture
+        .source()
+        .relocate_reversibly_with_recovery(&target.root, &target, Some(&mut recovery))
+        .unwrap_err();
+    assert!(error.source.to_string().contains("interrupted rename"));
+    drop(hook);
+    assert!(!fixture.old.join("a").exists());
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"da");
+
+    let copies = std::mem::take(&mut *copies.lock().unwrap());
+    let mut recovery = RelocateRecovery::new(copies, |_, _, _| panic!("unexpected evidence save"));
+    let target = fixture.destination();
+    fixture
+        .source()
+        .relocate_reversibly_with_recovery(&target.root, &target, Some(&mut recovery))
+        .unwrap();
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"da");
+    assert_eq!(fs::read(fixture.new.join("b")).unwrap(), b"next");
+}
+
+fn recover_interrupted_copy(interrupt_at: Step, contents: &[u8]) {
+    let fixture = Fixture::new(vec![payload("a"), payload("b")]);
+    fs::write(fixture.old.join("a"), contents).unwrap();
+    fs::write(fixture.old.join("b"), b"next").unwrap();
+    let copies = interrupt_copy(&fixture, interrupt_at);
+    assert_eq!(
+        fixture.old.join("a").exists(),
+        interrupt_at == Step::Published
+    );
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), contents);
+    assert_eq!(fs::read(fixture.old.join("b")).unwrap(), b"next");
+
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let mut recovery = RelocateRecovery::new(copies, |_, _, _| panic!("unexpected evidence save"));
+    let (fresh, journal) = storage
+        .relocate_reversibly_with_recovery(&destination.root, &destination, Some(&mut recovery))
+        .unwrap();
+    assert_eq!(
+        journal.verification(&fresh),
+        [
+            Some(RelocateVerification::Recheck),
+            Some(RelocateVerification::Renamed(4)),
+        ]
+    );
+    assert_eq!(fs::read_dir(&fixture.old).unwrap().count(), 0);
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), contents);
+    assert_eq!(fs::read(fixture.new.join("b")).unwrap(), b"next");
+}
+
+fn interrupt_copy(fixture: &Fixture, interrupt_at: Step) -> OffLengthCopies {
+    let storage = fixture.source();
+    let destination = fixture.destination();
+    let copies = Arc::new(Mutex::new(OffLengthCopies::new()));
+    let saved = Arc::clone(&copies);
+    let source_path = fixture.old.join("a");
+    let destination_path = fixture.new.join("a");
+    let mut recovery =
+        RelocateRecovery::new(OffLengthCopies::new(), move |index, identity, len| {
+            assert!(source_path.exists());
+            assert_eq!(fs::metadata(&destination_path).unwrap().len(), len);
+            saved.lock().unwrap().insert(index, (identity, len));
+            Ok(())
+        });
+    let _hook = TestHook::install(move |step| {
+        if step == interrupt_at {
+            Err(std::io::Error::other("interrupted copy"))
+        } else if step == Step::RenamePayload {
+            Err(std::io::ErrorKind::CrossesDevices.into())
+        } else {
+            Ok(())
+        }
+    });
+    // A crash discards the journal and the reservations. Only saved evidence survives.
+    let error = storage
+        .relocate_reversibly_with_recovery(&destination.root, &destination, Some(&mut recovery))
+        .unwrap_err();
+    assert!(error.source.to_string().contains("interrupted copy"));
+    std::mem::take(&mut *copies.lock().unwrap())
+}
+
+#[test]
+fn fresh_reversible_move_rejects_replaced_off_length_copy() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    fs::write(fixture.old.join("a"), b"da").unwrap();
+    let copies = interrupt_copy(&fixture, Step::SourceRemoved);
+    fs::rename(fixture.new.join("a"), fixture.new.join("original")).unwrap();
+    fs::write(fixture.new.join("a"), b"xx").unwrap();
+    assert_recovery_collision(&fixture, copies, b"xx");
+}
+
+#[test]
+fn failed_copy_evidence_save_preserves_the_source() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    fs::write(fixture.old.join("a"), b"da").unwrap();
+    let hook = TestHook::install(|step| match step {
+        Step::RenamePayload => Err(std::io::ErrorKind::CrossesDevices.into()),
+        Step::SourceRemoved => panic!("the source was removed without durable evidence"),
+        _ => Ok(()),
+    });
+    let destination = fixture.destination();
+    let mut recovery = RelocateRecovery::new(OffLengthCopies::new(), |_, _, _| {
+        Err(std::io::Error::other("injected evidence write failure"))
+    });
+    let mut error = fixture
+        .source()
+        .relocate_reversibly_with_recovery(&destination.root, &destination, Some(&mut recovery))
+        .unwrap_err();
+    assert!(
+        error
+            .source
+            .to_string()
+            .contains("injected evidence write failure")
+    );
+    drop(hook);
+    error.journal.undo().unwrap();
+    assert_eq!(fs::read(fixture.old.join("a")).unwrap(), b"da");
+    assert!(!fixture.new.join("a").exists());
+}
+
+#[test]
+fn fresh_reversible_move_rejects_off_length_copy_whose_length_changed() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    fs::write(fixture.old.join("a"), b"da").unwrap();
+    let copies = interrupt_copy(&fixture, Step::SourceRemoved);
+    // The destination still has the recorded identity and now has the metainfo length.
+    fs::write(fixture.new.join("a"), b"data").unwrap();
+    assert_recovery_collision(&fixture, copies, b"data");
+}
+
+fn assert_recovery_collision(fixture: &Fixture, copies: OffLengthCopies, contents: &[u8]) {
+    assert_eq!(copies.len(), 1);
+    let destination = fixture.destination();
+    let mut recovery = RelocateRecovery::new(copies, |_, _, _| panic!("unexpected evidence save"));
+    let error = fixture
+        .source()
+        .relocate_reversibly_with_recovery(&destination.root, &destination, Some(&mut recovery))
+        .unwrap_err();
+    assert_eq!(error.source.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), contents);
+    assert!(!fixture.old.join("a").exists());
 }
 
 #[test]

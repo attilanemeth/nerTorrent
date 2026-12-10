@@ -33,6 +33,7 @@ nt-storage = { path = "../crates/nt-storage" }
 nt-api = { path = "../crates/nt-api" }
 nt-engine = { path = "../crates/nt-engine" }
 nt-session = { path = "../crates/nt-session" }
+nt-ops = { path = "../apps/nt-ops" }
 nt-web = { path = "../apps/nt-web" }
 ntd = { path = "../apps/ntd" }
 hyper = { version = "1.13", default-features = false }
@@ -207,6 +208,13 @@ bench = false
 [[bin]]
 name = "webseed_body"
 path = "fuzz_targets/webseed_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "document_redirect"
+path = "fuzz_targets/document_redirect.rs"
 test = false
 doc = false
 bench = false

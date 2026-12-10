@@ -84,6 +84,7 @@ fn shutdown_waits_for_a_pending_removal_save_before_unlocking() {
         let CommandOutcome::Added { id } = engine
             .command(Command::AddMagnet {
                 uri: format!("magnet:?xt=urn:btih:{:040x}", 1),
+                incomplete_path: None,
                 save_path: work.path().into(),
                 paused: true,
                 preallocation: None,
@@ -211,6 +212,7 @@ fn state_directory_stays_fixed_when_working_directory_changes() {
         .unwrap();
         rt.block_on(engine.command(Command::AddMagnet {
             uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+            incomplete_path: None,
             save_path: original.join("downloads"),
             paused: true,
             preallocation: None,
@@ -269,6 +271,7 @@ fn save_torrent_rejects_the_active_lock_and_its_aliases() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
             save_path: src,
             paused: true,
             preallocation: None,
@@ -352,6 +355,7 @@ async fn tracker_rejection_is_published_in_the_torrent_row() {
             "magnet:?xt=urn:btih:{:040x}&dn=Debian&tr={origin}/announce",
             1
         ),
+        incomplete_path: None,
         save_path: dir.path().join("downloads"),
         paused: false,
         preallocation: None,
@@ -396,6 +400,7 @@ fn lifecycle() {
     let engine = Engine::start(config(&state)).unwrap();
     let add = Command::AddTorrent {
         source: MetainfoSource::Bytes(built.torrent.clone()),
+        incomplete_path: None,
         save_path: src.clone(),
         paused: false,
         preallocation: None,
@@ -520,6 +525,7 @@ fn row_carries_the_info_hash_and_times_that_survive_a_restart_while_paused() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent.clone()),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: false,
             preallocation: None,
@@ -562,6 +568,7 @@ fn magnet_add_validates_and_pauses() {
     let bad = rt
         .block_on(engine.command(Command::AddMagnet {
             uri: "http://x".into(),
+            incomplete_path: None,
             save_path: work.path().into(),
             paused: false,
             preallocation: None,
@@ -575,6 +582,7 @@ fn magnet_add_validates_and_pauses() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddMagnet {
             uri: uri.into(),
+            incomplete_path: None,
             save_path: work.path().into(),
             paused: true,
             preallocation: None,
@@ -604,6 +612,7 @@ fn labels_are_validated_set_replaced_and_kept_across_restarts() {
     let uri = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=hello";
     let add = |labels: Vec<String>| Command::AddMagnet {
         uri: uri.into(),
+        incomplete_path: None,
         save_path: work.path().into(),
         paused: true,
         preallocation: None,
@@ -664,6 +673,7 @@ fn pause_keeps_the_torrent_in_the_session_and_recheck_and_reannounce_are_mapped(
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent.clone()),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: false,
             preallocation: None,
@@ -732,6 +742,7 @@ fn file_priorities_single_and_batch_are_mapped() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent.clone()),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: false,
             preallocation: None,
@@ -790,6 +801,7 @@ fn sequential_and_streaming_commands_are_mapped() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent.clone()),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: false,
             preallocation: None,
@@ -869,6 +881,7 @@ fn move_storage_moves_the_files_and_the_new_path_survives_a_restart() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent.clone()),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: false,
             preallocation: None,
@@ -938,6 +951,7 @@ fn a_move_runs_detached_and_the_row_says_moving() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent.clone()),
+            incomplete_path: None,
             save_path: src.clone(),
             paused: false,
             preallocation: None,
@@ -1005,6 +1019,7 @@ fn removing_a_torrent_deletes_the_selection_sidecars() {
         let CommandOutcome::Added { id } = rt
             .block_on(engine.command(Command::AddTorrent {
                 source: MetainfoSource::Bytes(built.torrent.clone()),
+                incomplete_path: None,
                 save_path: src.clone(),
                 paused: false,
                 preallocation: None,

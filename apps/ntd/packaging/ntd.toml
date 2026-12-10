@@ -27,3 +27,4 @@ session_idle_days = 7
 # nt_engine::EngineSettings; every field is optional.
 [engine]
 listen_port = 6881
+enable_portmap = true             # router port forwarding (UPnP, NAT-PMP, PCP)

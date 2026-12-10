@@ -1,32 +1,35 @@
 # Roadmap
 
-Status: M1–M4 done; 0.1.0 released 2026-12-01, 0.2.0 released 2026-12-04. The next release is **0.2.1**
-(see below). The M1–M4 sections are kept as the history of the original plan.
+Status: M1–M4 done; 0.1.0 released 2026-12-01, 0.2.0 on 2026-12-04 and 0.2.1 on 2026-12-08. The next
+release is **0.3.0** (see below; there is no 0.2.2). The M1–M4 sections are kept as the history of the original plan.
 
-## Next: 0.2.1 — bug fixes and performance
+## Next: 0.3.0 — fixes and a few everyday features
 
-0.2.1 contains bug fixes and performance work only. No new features until it ships; feature requests wait for
-the release after it. 0.2.1 is released when the work below is done, not on a date.
+0.3.0 is released when the work below is done, not on a date. Tracked in the `v0.3.0` milestone.
 
-**Bugs and robustness**
+**Fixes**
 
-- A healthy save drive can be treated as disconnected at quit, so torrents fully recheck on the next start.
-- Removing a torrent can block for seconds on a busy, slow disk, and removing a finished torrent with its data
-  is slower than in 0.1.0.
-- The global download limit may favour one torrent over another.
-- Remaining robustness items from the latest code review: size limits for update downloads, paging in the
-  torrent preview, bulk remote edits blocking other requests, oversized tracker URLs, and verified build tools
-  for the Linux AppImage.
-- Web UI: sorting and label filters on phones, the desktop app's defaults in its own web UI, and accessibility
-  labels and shortcuts.
-- Windows: removed-drive and network-share error handling, and flaky Windows tests.
+- `ntd`: document and expose UPnP / NAT-PMP port mapping, off in Docker, checked on a real router (#526).
+- Release tooling: negative cases in the AppImage tool checks no longer show up as red error annotations (#522).
+- Windows: verify which OS errors a removed drive or network share reports (#447), and test the release on a
+  Windows VM as the last step before tagging.
 
-**Performance**
+**Features**
 
-- Compare throughput, CPU per GiB and memory against 0.2.0 on a simulated network after every
-  performance-sensitive change and before the release; no regression beyond noise.
-- Pick the next targets from the measurements (small-piece CPU, removal latency, idle memory on Linux), each with
-  a benchmark and before/after numbers.
+- Add a torrent from an HTTP(S) link, and drop or paste magnet and torrent links onto the window (#385).
+- Watch folders that add `.torrent` files automatically, in the desktop app and in `ntd` (#380).
+- A separate folder for incomplete downloads, with an automatic move once a torrent is complete (#382).
+
+**Before the release**
+
+- Compare throughput, CPU per GiB and memory against 0.2.1 on a simulated network; no regression beyond noise.
+
+## Done: 0.2.1 — bug fixes and performance
+
+Released 2026-12-08 with bug fixes and robustness work only: no false "drive lost" rechecks at quit, removal
+that no longer blocks the UI on slow disks, a fairer global download limit, paged file lists, bounded update
+downloads, verified AppImage build tools, phone layout and accessibility fixes, and hardening of the web
+listener and release signing. See `CHANGELOG.md` for the full list.
 
 ## M1 — Foundations, measurement, engine core (CLI) · ~1–1.5 weeks
 

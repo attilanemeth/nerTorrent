@@ -4,7 +4,7 @@ Thanks for your interest in nertorrent. Please read [`docs/ARCHITECTURE.md`](doc
 
 ## Building
 
-See the build section of [`README.md`](README.md#building). The toolchain is pinned in `rust-toolchain.toml` (stable, edition 2024, no nightly features).
+See [`docs/BUILDING.md`](docs/BUILDING.md). The toolchain is pinned in `rust-toolchain.toml` (stable, edition 2024, no nightly features).
 
 ## Quality gates
 

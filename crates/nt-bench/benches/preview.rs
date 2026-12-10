@@ -135,6 +135,7 @@ fn held_detail(c: &mut Criterion) {
         let CommandOutcome::Added { id } = engine
             .command(Command::AddMagnet {
                 uri: format!("magnet:?xt=urn:btih:{hash}"),
+                incomplete_path: None,
                 save_path: dir.path().join("download"),
                 paused: true,
                 preallocation: None,

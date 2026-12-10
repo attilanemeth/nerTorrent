@@ -1,6 +1,51 @@
-// Formatting and small DOM helpers.
+// Formatting, file and small DOM helpers.
 
 const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+const MAX_LINK_TEXT_LENGTH = 64 * 1024;
+const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
+const fetchedMetainfo = new WeakMap();
+
+export function torrentFile(metainfo, name) {
+  if (typeof metainfo !== 'string' || typeof name !== 'string') throw new Error('Invalid torrent download response.');
+  if (metainfo.length > Math.ceil(MAX_TORRENT_BYTES / 3) * 4) throw new Error('Torrent body exceeds 32 MiB.');
+  const binary = atob(metainfo);
+  if (binary.length > MAX_TORRENT_BYTES) throw new Error('Torrent body exceeds 32 MiB.');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  const file = new File([bytes], name, { type: 'application/x-bittorrent' });
+  // Preview and selection can revisit the same file without encoding it again.
+  fetchedMetainfo.set(file, metainfo);
+  return file;
+}
+
+export async function base64Torrent(file) {
+  if (file.size > MAX_TORRENT_BYTES) throw new Error('Torrent body exceeds 32 MiB.');
+  if (fetchedMetainfo.has(file)) return fetchedMetainfo.get(file);
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Reads plain text or text/uri-list, preferring the first magnet over any HTTP(S) URLs. */
+export function parseDroppedLinks(text) {
+  if (typeof text !== 'string' || text.length > MAX_LINK_TEXT_LENGTH) return null;
+  let url = null;
+  for (const line of text.split(/\r?\n/)) {
+    const value = line.trim();
+    if (!value || value.startsWith('#')) continue;
+    if (/^magnet:\S+$/i.test(value)) return { kind: 'magnet', value };
+    if (!url && /^https?:\/\/\S+$/i.test(value)) {
+      try {
+        new URL(value);
+        url = { kind: 'url', value };
+      } catch { /* malformed URL */ }
+    }
+  }
+  return url;
+}
 
 export function trackerIssueMessages(row, previous) {
   if (!row.tracker_issues?.length) return [];
@@ -66,6 +111,11 @@ export function fmtGoals(g) {
     parts.push(`${n} ${n === 1 ? singular : plural}`);
   }
   return parts.length ? parts.join(' · ') : null;
+}
+
+/** Text describing the destination of a pending completion move. */
+export function completionMoveText(row) {
+  return row?.complete_path ? `Moves to ${row.complete_path} when complete` : null;
 }
 
 export const STATES = {

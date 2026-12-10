@@ -87,9 +87,17 @@ pub(crate) fn storage_loss_candidate(e: &io::Error, required: bool) -> bool {
     const CODES: &[i32] = &[5, 6, 9, 19, 20, 116]; // EIO, ENXIO, EBADF, ENODEV, ENOTDIR, ESTALE
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     const CODES: &[i32] = &[5, 6, 9, 19, 20, 70]; // ESTALE is 70 on macOS and the BSDs
-    // ERROR_NOT_READY, ERROR_INVALID_HANDLE, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED
     #[cfg(windows)]
-    const CODES: &[i32] = &[21, 6, 55, 1167];
+    const CODES: &[i32] = &[
+        21,   // ERROR_NOT_READY
+        6,    // ERROR_INVALID_HANDLE
+        53, // ERROR_BAD_NETPATH: SMB share unreachable (also NotFound, but writes are not required)
+        55, // ERROR_DEV_NOT_EXIST
+        64, // ERROR_NETNAME_DELETED: handle on an SMB share that went away
+        433, // ERROR_NO_SUCH_DEVICE
+        1006, // ERROR_FILE_INVALID
+        1167, // ERROR_DEVICE_NOT_CONNECTED
+    ];
     #[cfg(not(any(unix, windows)))]
     const CODES: &[i32] = &[];
     e.raw_os_error().is_some_and(|c| CODES.contains(&c))
@@ -326,7 +334,7 @@ mod tests {
         #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
         let candidates = [5, 6, 9, 19, 20, 70];
         #[cfg(windows)]
-        let candidates = [21, 6, 55, 1167];
+        let candidates = [21, 6, 53, 55, 64, 433, 1006, 1167];
         let exhausted = if cfg!(unix) { 24 } else { 4 };
         let dir = tempfile::tempdir().unwrap();
         let root = SaveDirectory::open(dir.path()).unwrap();
@@ -392,6 +400,39 @@ mod tests {
         let exhausted = DiskErr::payload(Some(&check), "write piece", None, &exhausted, true);
         assert!(exhausted.transient);
         assert!(!exhausted.checked_root());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn lost_share_on_write_with_failed_root_check_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SaveDirectory::open(dir.path()).unwrap();
+        let volume = crate::resume::save_volume(&root, dir.path()).unwrap();
+        let check = StorageCheck::new(&root, dir.path(), None, &volume);
+        check.fault.store(53, std::sync::atomic::Ordering::Relaxed);
+
+        // A write is not "required": without the code in the list, 53 (mapped to NotFound)
+        // and 64 would count as disk faults instead of a lost share.
+        for code in [53, 64] {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(
+                DiskErr::payload(Some(&check), "write piece", None, &error, false).unavailable(),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn no_such_device_on_write_with_failed_root_check_is_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = SaveDirectory::open(dir.path()).unwrap();
+        let volume = crate::resume::save_volume(&root, dir.path()).unwrap();
+        let check = StorageCheck::new(&root, dir.path(), None, &volume);
+        check.fault.store(433, std::sync::atomic::Ordering::Relaxed);
+
+        let error = io::Error::from_raw_os_error(433);
+        assert!(DiskErr::payload(Some(&check), "write piece", None, &error, false).unavailable());
     }
 
     #[test]

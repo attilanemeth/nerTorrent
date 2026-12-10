@@ -107,11 +107,13 @@ pub use memory::SessionMemoryStats;
 pub use nt_picker::Priority as FilePriority;
 pub use nt_resume::SaveVolume;
 pub use nt_storage::{Preallocation, SymlinkPolicy};
+pub use nt_webseed::fetch::Document as MetainfoDocument;
 #[doc(hidden)]
 pub use peer_cmd::bench_have_fanout;
 pub use portmap::{PortmapEntry, PortmapGateway, PortmapState, PortmapVia};
 pub use proxy::{ProxyConfig, ProxyKind};
 pub use resume::{CheckpointProgress, StoppedSelection, capture_save_location, save_volume};
+pub use session::network::{MetainfoFetchError, MetainfoFetcher};
 pub use session::{
     AddTorrentError, FilePriorityError, PreparedFileSelection, Session, TorrentHandle,
     TorrentObserver, TorrentStopped, TrackerEditError, remove_recorded_symlinks,

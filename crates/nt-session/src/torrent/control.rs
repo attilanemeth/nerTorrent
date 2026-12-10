@@ -119,6 +119,7 @@ impl Actor {
 
     pub(super) fn start_deferred_check(&mut self) {
         if self.check_deferred
+            && !self.defer_check_for_move
             && !self.binding_pending
             && self.mv.is_none()
             && self.removal.is_none()

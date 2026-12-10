@@ -70,7 +70,7 @@ for a release candidate tagged `X.Y.Z-rc.N` and `--deb-version X.Y.Z-1` for the 
 ## Docker
 
 The daemon and the `nt` CLI are available for amd64 and arm64 at `ghcr.io/attilanemeth/ntd`.
-Use `latest` for the current stable release or an exact tag such as `0.1.0-rc.1` for a prerelease.
+Use `latest` for the current stable release or an exact version tag such as `0.2.1`.
 For Docker Compose, save a password in `./ntd_rpc_password.txt` and make the file readable
 by UID 1000 inside the container. With file-backed Compose secrets, file ownership and
 mode come from the host file.

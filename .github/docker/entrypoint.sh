@@ -49,8 +49,14 @@ if [ ! -e "$config" ]; then
             password++
             next
         }
+        # UPnP and NAT-PMP cannot reach the router from a bridge network.
+        section == "[engine]" && /^enable_portmap[[:space:]]*=/ {
+            print "enable_portmap = false            # on a --network host container, set true"
+            portmap++
+            next
+        }
         { print }
-        END { if (state != 1 || download != 1 || bind != 1 || password != 1) exit 1 }
+        END { if (state != 1 || download != 1 || bind != 1 || password != 1 || portmap != 1) exit 1 }
     ' > "$temp_config" || {
         echo 'ntd: Could not apply the container defaults to ntd --print-default-config.' >&2
         exit 1

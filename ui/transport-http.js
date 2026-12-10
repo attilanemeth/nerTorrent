@@ -1,7 +1,8 @@
 // HTTP transport for the browser: fetch for commands, one EventSource for live updates
 // (docs/WEBUI.md §3, §4). It mirrors the Tauri transport: `invoke(cmd, args)`, `listen(name, fn)`
-// with `{payload}` events, plus `uploadTorrent` and `torrentUrl`, which only exist here.
+// with `{payload}` events. It also exposes `torrentUrl` for browser downloads.
 import { applyChanges } from './diff.js';
+import { base64Torrent } from './util.js';
 
 /** What a browser can do. The server's `info.caps` is merged over this. */
 export const HTTP_CAPS = Object.freeze({
@@ -18,19 +19,8 @@ export const HTTP_CAPS = Object.freeze({
 export const API = '/api/v1';
 const JSON_HEADERS = { 'Content-Type': 'application/json', 'X-NT-Request': '1' };
 const TORRENT_HEADERS = { 'Content-Type': 'application/x-bittorrent', 'X-NT-Request': '1' };
-const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
 /** Reconnect delays in seconds: 1, 2, 4, … capped at 30. */
 export const BACKOFF_SECS = [1, 2, 4, 8, 16, 30];
-
-function base64Torrent(file) {
-  if (file.size > MAX_TORRENT_BYTES) throw new Error('Torrent body exceeds 32 MiB.');
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
 
 /** Reads the error message of a failed reply: `{"error": "…"}`, else the status text. */
 export async function replyError(reply) {

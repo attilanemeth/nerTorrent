@@ -151,6 +151,10 @@ body.blurred .row[aria-selected="true"] { background: var(--inactive-selection);
 .viewport:focus-visible .row.focused { outline: 2px solid var(--accent); outline-offset: -2px; }
 .viewport:focus-visible { outline: none; }
 .cell { padding: 0 8px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 24px; }
+.row.has-move-note { height: calc(var(--row-h) + 16px); }
+.row-name, .move-note { display: block; overflow: hidden; text-overflow: ellipsis; }
+.move-note { color: var(--muted); font-size: 11px; line-height: 16px; }
+.move-note.err { color: var(--error); }
 .cell.r { text-align: right; font-variant-numeric: tabular-nums; }
 .cell.na, .cell.labels { color: var(--muted); }
 .cell.progress { display: flex; align-items: center; }

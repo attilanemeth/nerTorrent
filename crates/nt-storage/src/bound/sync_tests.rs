@@ -143,6 +143,23 @@ fn flush_reports_current_sync_error_before_sticky_writeback_error() {
 }
 
 #[test]
+fn failed_payload_write_skips_temporary_sync() {
+    let (temp, storage) = fixture(0);
+    let mut storage = storage.with_preallocation(Preallocation::Full);
+    storage.allocate_full = |_, _| Err(io::Error::other("payload extension failed"));
+    fs::write(temp.path().join("first"), []).unwrap();
+    storage.fail_next_sync_data(io::Error::other("temporary sync failed"));
+
+    let blocks = [Bytes::from_static(b"data")];
+    let error = storage.write(PieceIndex(0), 0, &blocks).unwrap_err();
+    assert_eq!(error.to_string(), "payload extension failed");
+    assert!(!storage.has_writeback_error());
+
+    let error = storage.write(PieceIndex(1), 0, &blocks).unwrap_err();
+    assert_eq!(error.to_string(), "temporary sync failed");
+}
+
+#[test]
 fn recheck_propagates_a_second_sync_failure_on_the_writing_descriptor() {
     let (_temp, storage) = fixture(1);
     storage

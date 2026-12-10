@@ -27,11 +27,11 @@ test('the primary magnet Add stays disabled until the file tree appears', { time
     return Promise.resolve(null);
   };
   const { ctx, ready } = await import('../api.js');
-  const { addMagnetSheet } = await import('../sheets.js');
+  const { addLinkSheet } = await import('../sheets.js');
   await ready;
   ctx.settings = { download_dir: '/downloads', start_paused: true };
   const button = (label) => root.find((el) => el.tag === 'button' && el.textContent === label);
-  addMagnetSheet(`magnet:?xt=urn:btih:${'1'.repeat(40)}`);
+  addLinkSheet(`magnet:?xt=urn:btih:${'1'.repeat(40)}`);
   assert.equal(button('Add').disabled, false);
   button('Add').click();
   await new Promise(setImmediate);
@@ -72,11 +72,11 @@ for (const mutation of ['Add', 'Cancel']) {
       }
     };
     const { ctx, ready } = await import('../api.js');
-    const { addMagnetSheet } = await import('../sheets.js');
+    const { addLinkSheet } = await import('../sheets.js');
     await ready;
     ctx.settings = { download_dir: '/downloads', start_paused: true };
     const button = (label) => root.find((el) => el.tag === 'button' && el.textContent === label);
-    addMagnetSheet('', undefined, { id: '2', save_path: '/downloads', name: 'Example' });
+    addLinkSheet('', undefined, { id: '2', save_path: '/downloads', name: 'Example' });
     await firstLoaded.promise;
     await new Promise(setImmediate);
     assert.equal(calls.filter(({ cmd }) => cmd === 'get_magnet_files').length, 1);
@@ -115,11 +115,11 @@ test('a paged magnet cannot be added while its only folder is deselected', { tim
     if (cmd === 'magnet_selection_summary') return stats.promise;
   };
   const { ctx, ready } = await import('../api.js');
-  const { addMagnetSheet } = await import('../sheets.js');
+  const { addLinkSheet } = await import('../sheets.js');
   await ready;
   ctx.settings = { download_dir: '/downloads', start_paused: true };
   const button = (label) => root.find((el) => el.tag === 'button' && el.textContent === label);
-  addMagnetSheet('', undefined, { id: '3', save_path: '/downloads', name: 'Example' });
+  addLinkSheet('', undefined, { id: '3', save_path: '/downloads', name: 'Example' });
   await firstLoaded.promise;
   await new Promise(setImmediate);
   assert.equal(button('Add').disabled, false);
@@ -163,7 +163,7 @@ test('a new browser magnet refreshes Start paused and a held magnet uses its sav
     return Response.json(null);
   });
   const { ctx, invoke } = await import('../api.js');
-  const { addMagnetSheet } = await import('../sheets.js');
+  const { addLinkSheet } = await import('../sheets.js');
   const { loadWebSettings } = await import('../webprefs.js');
   const uri = `magnet:?xt=urn:btih:${'1'.repeat(40)}`;
   const button = (label) => root.find((el) => el.tag === 'button' && el.textContent === label);
@@ -171,7 +171,7 @@ test('a new browser magnet refreshes Start paused and a held magnet uses its sav
 
   await loadWebSettings(invoke, ctx);
   assert.equal(ctx.settings.start_paused, false);
-  addMagnetSheet(uri);
+  addLinkSheet(uri);
   assert.equal(root.children.length, 0);
   assert.equal(settingsReads, 2);
   refresh.resolve(Response.json({ download_dir: '/downloads', start_paused: true }));
@@ -187,7 +187,7 @@ test('a new browser magnet refreshes Start paused and a held magnet uses its sav
   await new Promise(setImmediate);
   assert.equal(root.children.length, 0);
 
-  addMagnetSheet('', undefined, { id: '2', name: 'Pending magnet', save_path: '/downloads', state: 'fetching_metadata' });
+  addLinkSheet('', undefined, { id: '2', name: 'Pending magnet', save_path: '/downloads', state: 'fetching_metadata' });
   assert.equal(checkbox().checked, false);
   assert.equal(settingsReads, 2);
   button('Add without choosing').click();

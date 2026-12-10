@@ -362,7 +362,7 @@ patchable! {
         fields {
             /// Display name (from the metainfo, or the magnet link until metadata arrives).
             name: String,
-            /// Download directory.
+            /// Current payload directory.
             save_path: PathBuf,
             /// What the torrent is doing.
             state: TorrentState,
@@ -450,6 +450,12 @@ patchable! {
             tracker_issues: Vec<TrackerIssue>,
         }
         optional {
+            /// Final payload directory while a completion move is pending.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            complete_path: PathBuf,
+            /// Most recent completion move failure while the move remains pending.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            move_error: String,
             /// Estimated seconds until the download completes, if it can be estimated.
             eta_secs: u64,
             /// Uploaded / downloaded, in thousandths. Absent when undefined.
@@ -501,6 +507,8 @@ impl TorrentRow {
             seeding_secs: 0,
             labels: Vec::new(),
             tracker_issues: Vec::new(),
+            complete_path: None,
+            move_error: None,
             eta_secs: None,
             ratio_milli: None,
             error: None,

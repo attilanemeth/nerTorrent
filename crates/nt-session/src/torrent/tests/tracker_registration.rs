@@ -60,6 +60,7 @@ pub(super) fn magnet_actor_for(
             file_priorities: Vec::new(),
             select_files_before_download: true,
             confirmed_magnet_start_paused: None,
+            defer_check_for_move: false,
             tracker_override: None,
         },
         dir.to_path_buf(),

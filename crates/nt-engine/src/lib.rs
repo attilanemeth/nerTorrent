@@ -25,6 +25,7 @@
 //! let CommandOutcome::Added { id } = engine
 //!     .command(Command::AddMagnet {
 //!         uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".into(),
+//!         incomplete_path: None,
 //!         save_path: "/tmp/downloads".into(),
 //!         paused: false,
 //!         preallocation: None,
@@ -79,16 +80,18 @@ mod store;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io;
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use nt_api::alert::Alert;
 use nt_api::command::{
     Command, CommandError, CommandErrorCode, CommandOutcome, CommandResult, DetailParts,
-    FilePriority, Limits, SeedingGoals,
+    FetchedMetainfo, FilePriority, Limits, MetainfoUrl, SeedingGoals,
 };
 use nt_api::snapshot::{RateHistory, SeedingGoalsView, Snapshot, TorrentDetail as DetailTables};
 use nt_api::{FileIndex, TorrentId};
+use nt_session::{MetainfoDocument, MetainfoFetchError, MetainfoFetcher};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 pub use detail::{
@@ -186,6 +189,15 @@ impl SavePathScope {
     }
 }
 
+/// Canonical scopes supplied by a trusted host for an add or storage move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveScopes {
+    /// Scope of the command's `save_path`.
+    pub save: SavePathScope,
+    /// Scope of an add's `incomplete_path`, when present.
+    pub incomplete: Option<SavePathScope>,
+}
+
 /// A torrent settings edit computed from the engine's current values.
 #[derive(Debug, Default)]
 pub struct TorrentSettingsUpdate {
@@ -218,7 +230,7 @@ impl<M> From<M> for QueuedMsg<M> {
 
 pub(crate) enum Msg {
     Command(Command, oneshot::Sender<CommandResult>),
-    ScopedCommand(Command, SavePathScope, oneshot::Sender<CommandResult>),
+    ScopedCommand(Command, SaveScopes, oneshot::Sender<CommandResult>),
     EditTorrentSettings(
         TorrentId,
         EditTorrentSettings,
@@ -256,6 +268,7 @@ pub(crate) enum Query {
     ),
     SessionRateHistory(oneshot::Sender<RateHistory>),
     SessionNetworkStatus(oneshot::Sender<SessionNetworkStatus>),
+    MetainfoFetcher(oneshot::Sender<Result<Arc<MetainfoFetcher>, MetainfoFetchError>>),
     TorrentSettings(Box<[TorrentId]>, oneshot::Sender<TorrentSettingsSnapshot>),
     DesiredAvailable(TorrentId, oneshot::Sender<u64>),
     TransferSeconds(
@@ -416,6 +429,24 @@ pub fn default_state_dir() -> Option<PathBuf> {
             .filter(|d| d.is_absolute())
             .or_else(|| var("HOME").map(|d| d.join(".local/share")))
             .map(|d| d.join("nertorrent"))
+    }
+}
+
+fn metainfo_fetch_error(error: MetainfoFetchError) -> CommandError {
+    let code = match error {
+        MetainfoFetchError::InvalidUrl
+        | MetainfoFetchError::InvalidCookie
+        | MetainfoFetchError::BodyTooLarge => CommandErrorCode::InvalidInput,
+        _ => CommandErrorCode::Network,
+    };
+    actor::cmd_err(code, error.to_string())
+}
+
+fn metainfo_task_error(error: tokio::task::JoinError) -> CommandError {
+    if error.is_cancelled() {
+        stopped()
+    } else {
+        actor::cmd_err(CommandErrorCode::Internal, "metainfo task failed")
     }
 }
 
@@ -652,7 +683,7 @@ impl Engine {
             })
     }
 
-    async fn send_command(&self, cmd: Command, scope: Option<SavePathScope>) -> CommandResult {
+    async fn send_command(&self, cmd: Command, scope: Option<SaveScopes>) -> CommandResult {
         let budget = self.reserve_command_bytes(&cmd)?;
         Self::ask(&self.tx, |reply| QueuedMsg {
             msg: match scope {
@@ -721,7 +752,30 @@ impl Engine {
         cmd: Command,
         scope: SavePathScope,
     ) -> CommandResult {
-        self.send_command(cmd, Some(scope)).await
+        self.command_with_save_scopes(
+            cmd,
+            SaveScopes {
+                save: scope,
+                incomplete: None,
+            },
+        )
+        .await
+    }
+
+    /// Runs an add or move with canonical scopes supplied by a trusted host.
+    /// Each supplied command path must have a matching scope, including an add's
+    /// incomplete directory. Both bindings survive restart. The original command
+    /// paths are visible to clients.
+    ///
+    /// # Errors
+    /// Rejects unsupported commands, missing or extraneous scopes, out-of-scope
+    /// destinations and filesystem errors. Uses the mailbox budget of [Self::command].
+    pub async fn command_with_save_scopes(
+        &self,
+        cmd: Command,
+        scopes: SaveScopes,
+    ) -> CommandResult {
+        self.send_command(cmd, Some(scopes)).await
     }
 
     /// Computes and saves an edit in a single actor turn, returning the previous limits.
@@ -797,6 +851,50 @@ impl Engine {
         Self::ask(&self.queries, Query::SessionNetworkStatus)
             .await
             .ok_or_else(stopped)
+    }
+
+    /// Fetches `.torrent` metainfo or a magnet redirect from an HTTP(S) URL.
+    ///
+    /// HTTP runs on the engine's runtime outside the actor, with a 32 MiB body cap,
+    /// a shared 64 MiB in-flight HTTP budget, a 30-second deadline and at most five
+    /// redirects. The current network interface and tracker or web seed proxy apply.
+    /// Public destinations are required by default, subject to the configured proxy's
+    /// DNS policy. A blocking worker validates torrent bytes before returning them.
+    /// The caller can then use [`Command::AddTorrent`] or [`Command::AddMagnet`] to add it.
+    ///
+    /// # Errors
+    /// Returns [`CommandErrorCode::InvalidInput`] for an invalid URL, cookie, oversized
+    /// body or invalid torrent. Returns [`CommandErrorCode::Network`] for a blocked
+    /// destination, timeout or other failed HTTP exchange. An engine that has stopped
+    /// returns [`CommandErrorCode::EngineStopped`]. Error messages omit secrets.
+    pub async fn fetch_metainfo(&self, req: MetainfoUrl) -> Result<FetchedMetainfo, CommandError> {
+        let fetcher = Self::ask(&self.queries, Query::MetainfoFetcher)
+            .await
+            .ok_or_else(stopped)?
+            .map_err(metainfo_fetch_error)?;
+        let task = self.runtime.spawn(async move {
+            let document = fetcher
+                .fetch(req.url, req.cookie)
+                .await
+                .map_err(metainfo_fetch_error)?;
+            match document {
+                MetainfoDocument::Body(bytes) => tokio::task::spawn_blocking(move || {
+                    nt_metainfo::Metainfo::from_bytes(&bytes).map_err(|_| {
+                        actor::cmd_err(
+                            CommandErrorCode::InvalidInput,
+                            "response contains invalid torrent metainfo",
+                        )
+                    })?;
+                    Ok(FetchedMetainfo::Torrent(bytes.into()))
+                })
+                .await
+                .map_err(metainfo_task_error)?,
+                MetainfoDocument::MagnetRedirect(uri) => Ok(FetchedMetainfo::Magnet(uri)),
+            }
+        });
+        // A dropped request releases HTTP capacity even if the server never responds.
+        let mut task = DropGuard::new(task, |task| task.abort());
+        (&mut *task).await.map_err(metainfo_task_error)?
     }
 
     /// Reads rate caps and effective seeding goals for the selected torrents in one actor
@@ -1235,6 +1333,7 @@ mod tests {
             (
                 Command::AddMagnet {
                     uri: String::new(),
+                    incomplete_path: None,
                     save_path: PathBuf::new(),
                     paused: true,
                     preallocation: None,
@@ -1247,6 +1346,7 @@ mod tests {
             (
                 Command::AddTorrent {
                     source: nt_api::command::MetainfoSource::Bytes(Vec::new()),
+                    incomplete_path: None,
                     save_path: PathBuf::new(),
                     paused: true,
                     preallocation: None,

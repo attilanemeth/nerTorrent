@@ -29,6 +29,7 @@ struct EvidenceInput {
     source: StoredSource,
     meta: Option<Arc<Metainfo>>,
     magnet: Option<Magnet>,
+    completion_volume: Option<nt_session::SaveVolume>,
 }
 
 /// Take only the inputs needed by the worker. The library entry stays on the engine actor.
@@ -40,11 +41,12 @@ pub(super) fn prepare(
 ) -> impl Future<Output = Preparation> + Send + use<> {
     let handle = entry.handle.clone();
     let offline_verified = entry.verified_bytes;
-    let interrupted_move = entry.interrupted_move_root.is_some();
+    let other = entry.other_storage_root();
+    let interrupted_move = other.is_some();
     let mut roots = Vec::new();
     if let Some(primary) = &entry.output_root {
         roots.push(primary.clone());
-        if let Some(other) = &entry.interrupted_move_root
+        if let Some(other) = other
             && primary.path != other.path
         {
             roots.push(other.clone());
@@ -62,6 +64,11 @@ pub(super) fn prepare(
         source: entry.source.clone(),
         meta: entry.meta.clone(),
         magnet: entry.magnet.clone(),
+        completion_volume: entry
+            .completion
+            .as_ref()
+            .filter(|completion| completion.target.started)
+            .map(|completion| completion.target.volume.clone()),
     };
     async move {
         let id = input.record.id;
@@ -145,6 +152,7 @@ async fn capture(
         source,
         meta,
         magnet,
+        completion_volume,
     } = input;
     let meta = match (meta, magnet) {
         (None, Some(magnet)) => {
@@ -228,12 +236,15 @@ async fn capture(
                 remember_seed_directories(primary, &save, &meta, &evidence[0]);
             }
             for root in also {
-                evidence.push(capture_root(
-                    &open_root(root)?,
-                    &meta,
-                    None,
-                    &BTreeMap::new(),
-                )?);
+                let save = open_root(root)?;
+                if let Some(volume) = &completion_volume
+                    && nt_session::save_volume(&save, &root.path)? != *volume
+                {
+                    return Err(io::Error::other(
+                        "the saved completion volume is unavailable",
+                    ));
+                }
+                evidence.push(capture_root(&save, &meta, None, &BTreeMap::new())?);
             }
             record.evidence = Some(evidence);
             record.validate_evidence(&meta)?;

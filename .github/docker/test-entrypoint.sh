@@ -53,6 +53,8 @@ grep -Fx 'state_dir = "/config/state"' "$config"
 grep -Fx 'download_dir = "/downloads"' "$config"
 grep -Fx 'bind = "0.0.0.0:9091"' "$config"
 grep -Fx 'listen_port = 6881' "$config"
+grep -E '^enable_portmap = false([[:space:]]|$)' "$config"
+[[ $(grep -c '^enable_portmap' "$config") == 1 ]]
 grep -Fx "password_file = \"$work/secrets/password\"" "$config"
 if grep -Eq '^password[[:space:]]*=|mounted-password' "$config"; then
   echo 'The mounted password leaked into the config.' >&2
