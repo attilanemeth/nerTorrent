@@ -102,7 +102,8 @@ impl Updates {
             .and_then(|config| config.get("pubkey"))
             .and_then(serde_json::Value::as_str);
         Self {
-            enabled: has_public_key(pubkey),
+            // Store builds are updated by the Microsoft Store, never by the app itself.
+            enabled: !cfg!(feature = "store") && has_public_key(pubkey),
             can_install: can_install_here(),
             operations: Semaphore::new(1),
             offer: Mutex::new(None),

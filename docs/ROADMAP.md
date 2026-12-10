@@ -1,28 +1,22 @@
 # Roadmap
 
-Status: M1–M4 done; 0.1.0 released 2026-12-01, 0.2.0 on 2026-12-04 and 0.2.1 on 2026-12-08. The next
-release is **0.3.0** (see below; there is no 0.2.2). The M1–M4 sections are kept as the history of the original plan.
+Status: M1–M4 done; 0.1.0 released 2026-12-01, 0.2.0 on 2026-12-04, 0.2.1 on 2026-12-08, 0.3.0 and 1.0.0 on
+2026-12-10. Later work is planned per release in GitHub milestones and issues. The M1–M4 sections are kept as the
+history of the original plan.
 
-## Next: 0.3.0 — fixes and a few everyday features
+## Done: 1.0.0 — Microsoft Store launch
 
-0.3.0 is released when the work below is done, not on a date. Tracked in the `v0.3.0` milestone.
+Released 2026-12-10 with the features of 0.3.0 plus a Microsoft Store package for Windows (MSIX, signed by the
+Store, updated by the Store instead of the in-app updater). The version starts at 1 because Store package versions
+cannot start with 0; app and Store versions stay the same from now on. Later stable releases are submitted to the
+Store automatically.
 
-**Fixes**
+## Done: 0.3.0 — fixes and a few everyday features
 
-- `ntd`: document and expose UPnP / NAT-PMP port mapping, off in Docker, checked on a real router (#526).
-- Release tooling: negative cases in the AppImage tool checks no longer show up as red error annotations (#522).
-- Windows: verify which OS errors a removed drive or network share reports (#447), and test the release on a
-  Windows VM as the last step before tagging.
-
-**Features**
-
-- Add a torrent from an HTTP(S) link, and drop or paste magnet and torrent links onto the window (#385).
-- Watch folders that add `.torrent` files automatically, in the desktop app and in `ntd` (#380).
-- A separate folder for incomplete downloads, with an automatic move once a torrent is complete (#382).
-
-**Before the release**
-
-- Compare throughput, CPU per GiB and memory against 0.2.1 on a simulated network; no regression beyond noise.
+Released 2026-12-10: adding torrents from HTTP(S) links and by drag-and-drop or paste (#385), watch folders (#380),
+a separate folder for incomplete downloads (#382), documented router port mapping in `ntd` (#526), and Windows
+handling of removed drives and network shares (#447, #549), checked on a Windows VM before tagging. Throughput, CPU
+and memory matched 0.2.1 on a simulated network.
 
 ## Done: 0.2.1 — bug fixes and performance
 

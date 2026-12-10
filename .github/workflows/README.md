@@ -6,7 +6,7 @@ Copy the contents of `release/public/.github/` into `.github/` in `attilanemeth/
 
 **Release (`release.yml`)** starts when a `v*` tag is pushed. Tag a commit on `main` whose workspace version and `CHANGELOG.md` section match the tag. The workflow builds the universal macOS app and DMG plus amd64 and arm64 Linux desktop and daemon packages. After the smoke tests and digest checks pass, `sign-publish` signs the updater assets and verifies every staged `.sig` against its payload and the updater public key in the tagged Tauri config. The signed filename and version must match the staged asset and release version. On success, the job generates the updater manifest and checksums, attests the release assets, and creates a draft GitHub release for the maintainer to publish. Stable tags produce `latest.json` and prerelease tags produce `beta.json`. The daemon deb build requires the ntd packaging metadata.
 
-**Publish release channels (`post-release.yml`)** starts when the maintainer publishes the draft. It verifies checksums and release attestations, rebuilds the Pages site, and publishes the multi-arch daemon image to GHCR. Stable releases also update `attilanemeth/homebrew-tap`. To retry, dispatch the workflow from `main` with a published `tag`.
+**Publish release channels (`post-release.yml`)** starts when the maintainer publishes the draft. It verifies checksums and release attestations, rebuilds the Pages site, and publishes the multi-arch daemon image to GHCR. Stable releases also update `attilanemeth/homebrew-tap` and submit the MSIX, built from the tag, to the Microsoft Store. To retry, dispatch the workflow from `main` with a published `tag`.
 
 The stable DMG must contain `nerTorrent.app`, matching the cask.
 
@@ -37,6 +37,7 @@ Create `release` and allow deployments from the `main` branch and tags matching 
 - `APT_GPG_SUBKEY` is the armored export of the CI signing subkey, for example from `gpg --armor --export-secret-subkeys '<signing-subkey-fingerprint>!'`. Keep the primary secret key offline.
 - `APT_GPG_PASSPHRASE` is the passphrase for the signing subkey. The workflow selects the subkey explicitly, verifies both signatures, and publishes the public keyring and primary fingerprint.
 - `TAP_DEPLOY_KEY` is a dedicated SSH private key. Add its public key to `attilanemeth/homebrew-tap` as a deploy key with write access.
+- `MS_STORE_TENANT_ID`, `MS_STORE_SELLER_ID`, `MS_STORE_CLIENT_ID` and `MS_STORE_CLIENT_SECRET` let `post-release.yml` submit to the Microsoft Store. Register a Microsoft Entra application, add it in Partner Center under Account settings → User management → Microsoft Entra applications with the Manager role, and copy the tenant ID, seller ID, client ID and a client secret. Client secrets expire (at most 24 months), so renew them before then. Without these secrets the job builds the MSIX and skips the submission.
 
 Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. Allow the `github-pages` environment to deploy from `main` and the `v*` release tags. The Pages deploy job needs no environment secrets.
 

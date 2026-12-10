@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy policy · nerTorrent</title>
+<meta name="description" content="What nerTorrent sends over the network and what it stores. No telemetry, no accounts, no ads.">
+<meta name="theme-color" content="#000511">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://nertorrent.com/privacy.html">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="wrap top-inner">
+    <a class="brand" href="./" translate="no">nerTorrent</a>
+    <nav aria-label="Main">
+      <a href="./#download">Download</a>
+      <a href="./#features">Features</a>
+      <a href="./#apt">APT</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/wiki">Docs</a>
+      <a href="https://github.com/attilanemeth/nerTorrent">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+  <section class="section prose">
+    <div class="wrap">
+      <h1>Privacy policy</h1>
+      <p class="section-lede">Last updated: 10 December 2026. This policy covers the nerTorrent desktop app (including the Microsoft Store version), the <code translate="no">ntd</code> daemon and the <code translate="no">nt</code> command-line client.</p>
+
+      <h2>Short version</h2>
+      <p>nerTorrent has no accounts, no ads, no telemetry and no analytics. The developer does not receive any data from the app. Your settings and torrent list stay on your device.</p>
+
+      <h2>What other computers see</h2>
+      <p>BitTorrent is a peer-to-peer protocol. To download and share the torrents you add, nerTorrent connects directly to other computers and services, which then see:</p>
+      <ul>
+        <li><strong>Peers</strong> (other BitTorrent users) see your IP address and port, which pieces of a torrent you have, and the client name and version.</li>
+        <li><strong>Trackers</strong> listed in a torrent receive your IP address, port, the torrent's info hash and how much you have transferred.</li>
+        <li><strong>The DHT network</strong> (if enabled) sees your IP address and the info hashes you look up.</li>
+        <li><strong>Web seeds</strong> listed in a torrent receive ordinary HTTP requests from your IP address.</li>
+        <li><strong>Your router</strong> receives a port-forwarding request if automatic port forwarding (UPnP / NAT-PMP) is enabled.</li>
+      </ul>
+      <p>These parties are not operated by nerTorrent. You can limit what they see with a proxy or VPN, by turning off DHT, peer exchange or port forwarding in Settings, or by adding only torrents you trust.</p>
+
+      <h2>Update checks</h2>
+      <p>The versions downloaded from GitHub check <code translate="no">github.com</code> for new releases, which sends your IP address and the app version to GitHub. You can turn this off in Settings. The Microsoft Store version has no built-in update check: Windows and the Microsoft Store handle updates.</p>
+
+      <h2>Data stored on your device</h2>
+      <p>nerTorrent stores its settings, the list of your torrents, resume data and logs in your user profile on your own device. Downloaded files are saved where you choose. Uninstalling the app removes its settings; your downloads stay where you saved them.</p>
+
+      <h2>Remote access</h2>
+      <p>Remote access (the web UI) is off by default. If you turn it on, it is protected by the user name and password you set, and it is reachable only from the networks you allow.</p>
+
+      <h2>Children</h2>
+      <p>nerTorrent does not knowingly collect any personal data from anyone, including children.</p>
+
+      <h2>Changes and contact</h2>
+      <p>Changes to this policy are published on this page and in the <a href="https://github.com/attilanemeth/nerTorrent/blob/main/CHANGELOG.md">changelog</a>. Questions: open an issue on <a href="https://github.com/attilanemeth/nerTorrent/issues">GitHub</a>.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <div class="wrap foot-inner">
+    <p class="brand-small" translate="no">nerTorrent</p>
+    <nav aria-label="Project">
+      <a href="https://github.com/attilanemeth/nerTorrent/wiki">Documentation</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/releases">All releases</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/issues">Report a bug</a>
+      <a href="https://github.com/attilanemeth/nerTorrent/blob/main/SECURITY.md">Security</a>
+      <a href="updates/beta.json">Beta update feed</a>
+      <a href="privacy.html">Privacy</a>
+    </nav>
+  </div>
+</footer>
+</body>
+</html>

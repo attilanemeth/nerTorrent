@@ -62,6 +62,10 @@ rustls.workspace = true
 # Parentless error dialog after the updater has torn down Tauri's window resources.
 rfd = { version = "0.17.2", default-features = false }
 
+[features]
+# Microsoft Store (MSIX) build: the Store installs updates, so the in-app updater stays off.
+store = []
+
 [dev-dependencies]
 # Local HTTPS updater tests and streamed response fixtures.
 rcgen.workspace = true

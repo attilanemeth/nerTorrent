@@ -2909,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "nertorrent-desktop"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "hyper",
@@ -2998,7 +2998,7 @@ dependencies = [
 
 [[package]]
 name = "nt-api"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "proptest",
@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "nt-bench"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "clap",
@@ -3041,7 +3041,7 @@ dependencies = [
 
 [[package]]
 name = "nt-bencode"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3049,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "nt-cli"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "nt-bench",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "nt-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "nt-dht"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "nt-bencode",
  "nt-core",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "nt-engine"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "nt-api",
@@ -3110,7 +3110,7 @@ dependencies = [
 
 [[package]]
 name = "nt-hash"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "nt-core",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "nt-metainfo"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "caseless",
@@ -3140,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "nt-net"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3173,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "nt-ops"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "fs4",
@@ -3191,7 +3191,7 @@ dependencies = [
 
 [[package]]
 name = "nt-picker"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "nt-core",
  "proptest",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "nt-portmap"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "proptest",
  "roxmltree",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "nt-resume"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "nt-bencode",
  "nt-core",
@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "nt-session"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "nix 0.30.1",
@@ -3258,7 +3258,7 @@ dependencies = [
 
 [[package]]
 name = "nt-sim"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "nt-core",
@@ -3269,7 +3269,7 @@ dependencies = [
 
 [[package]]
 name = "nt-sockopt"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "rustix",
@@ -3278,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "nt-storage"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "criterion",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "nt-tracker"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "nt-bencode",
  "nt-core",
@@ -3319,7 +3319,7 @@ dependencies = [
 
 [[package]]
 name = "nt-updater-sigcheck"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3332,7 +3332,7 @@ dependencies = [
 
 [[package]]
 name = "nt-utp"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "proptest",
@@ -3342,7 +3342,7 @@ dependencies = [
 
 [[package]]
 name = "nt-web"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "http-body-util",
@@ -3363,7 +3363,7 @@ dependencies = [
 
 [[package]]
 name = "nt-webseed"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -3383,7 +3383,7 @@ dependencies = [
 
 [[package]]
 name = "nt-wire"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "bytes",
  "nt-bencode",
@@ -3398,7 +3398,7 @@ dependencies = [
 
 [[package]]
 name = "ntd"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "clap",

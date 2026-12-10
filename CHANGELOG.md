@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-10
+
+### Added
+
+- Windows: nerTorrent is also published in the Microsoft Store. The Store version is updated by the Store, so it has no built-in update check; the installers on GitHub keep their own updater.
+
+### Changed
+
+- Version 1.0.0 is the first release in the Microsoft Store, whose package versions cannot start with 0. Apart from the Store package it has the same features as 0.3.0; settings, saved torrents and the ntd configuration carry over unchanged.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added
