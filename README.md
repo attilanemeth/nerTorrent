@@ -22,7 +22,7 @@ brew tap attilanemeth/tap && brew trust attilanemeth/tap
 brew install --cask nertorrent
 ```
 
-The app is not notarized yet: on first launch, allow it in **System Settings → Privacy & Security → Open Anyway**.
+The app is signed with a Developer ID and notarized by Apple, so it opens without a Gatekeeper warning.
 
 **Windows:** download `nertorrent_<version>_x64-setup.exe` from [Releases](https://github.com/attilanemeth/nerTorrent/releases/latest) and run it. SmartScreen warns because the installer is not signed yet: click **More info → Run anyway**.
 
