@@ -27,13 +27,4 @@ cask "nertorrent" do
     "~/Library/Saved Application State/io.github.attilanemeth.nertorrent.savedState",
     "~/Library/WebKit/io.github.attilanemeth.nertorrent",
   ]
-
-  caveats <<~EOS
-    nerTorrent is not notarized. If macOS blocks the first launch, open
-    System Settings > Privacy & Security and select Open Anyway, or run:
-
-      xattr -dr com.apple.quarantine "#{appdir}/nerTorrent.app"
-
-    Repeat this after a brew upgrade. Use the in-app updater for normal updates.
-  EOS
 end

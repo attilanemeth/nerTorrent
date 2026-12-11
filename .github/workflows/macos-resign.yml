@@ -1,0 +1,169 @@
+name: Re-sign macOS DMG
+
+# Signs and notarizes the DMG of a stable release that was published before Developer ID signing
+# was part of release.yml (v1.0.0 and older), then replaces the DMG and SHA256SUMS on the release
+# and points the Homebrew cask at the new DMG. No new version and no other platform is touched.
+# The updater archive and latest.json stay as they are: in-place updates do not need notarization.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag (vX.Y.Z)
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: post-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fetch:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download and verify the released macOS assets
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          source .github/scripts/release-assets.sh
+          if [[ ! $INPUT_TAG =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo '::error::Expected a stable vX.Y.Z tag.'
+            exit 1
+          fi
+          release=$(gh release view "$INPUT_TAG" --repo "$release_repo" --json isDraft,isPrerelease)
+          if ! jq -e '.isDraft == false and .isPrerelease == false' <<< "$release" > /dev/null; then
+            echo '::error::The tag must have a published stable release.'
+            exit 1
+          fi
+          version=${INPUT_TAG#v}
+          download_verified_release_assets "$INPUT_TAG" "$RUNNER_TEMP/released" \
+            "nertorrent_${version}_universal.dmg" "nertorrent_${version}_universal.app.tar.gz"
+          rm -f -- "$RUNNER_TEMP/released/SHA256SUMS"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: released-macos
+          path: ${{ runner.temp }}/released/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  sign:
+    needs: fetch
+    runs-on: macos-latest
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ needs.fetch.outputs.version }}
+    env:
+      VERSION: ${{ needs.fetch.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: released-macos
+          path: ${{ runner.temp }}/released
+      - name: Refuse a DMG that is already Developer ID signed
+        run: |
+          info="$(codesign -dvv "$RUNNER_TEMP/released/nertorrent_${VERSION}_universal.dmg" 2>&1 || true)"
+          if grep -q '^Authority=Developer ID Application:' <<< "$info"; then
+            echo "::error::The v$VERSION DMG is already signed with a Developer ID."
+            exit 1
+          fi
+      - name: Import the Developer ID certificate into a temporary keychain
+        env:
+          APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+        run: bash .github/scripts/import-apple-signing.sh
+      - name: Sign, notarize and staple the app and DMG
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          bash .github/scripts/sign-macos.sh \
+            "$RUNNER_TEMP/released/nertorrent_${VERSION}_universal.app.tar.gz" \
+            "$RUNNER_TEMP/released/nertorrent_${VERSION}_universal.dmg" "$VERSION" "$RUNNER_TEMP/signed"
+          mkdir -p dist
+          mv -- "$RUNNER_TEMP/signed/nertorrent_${VERSION}_universal.dmg" dist/
+      - name: Remove the keychain and keys
+        if: always()
+        run: bash .github/scripts/remove-apple-signing.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-dmg
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.sign.outputs.version }}
+      TAG: v${{ needs.sign.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-dmg
+          path: dist/upload
+      - name: Replace the DMG line in SHA256SUMS
+        id: sums
+        run: |
+          source .github/scripts/release-assets.sh
+          download_verified_release_assets "$TAG" dist/released
+          dmg="nertorrent_${VERSION}_universal.dmg"
+          hash=$(sha256sum -- "dist/upload/$dmg" | cut -d' ' -f1)
+          awk -v asset="$dmg" -v hash="$hash" '
+            $2 == asset { $0 = hash "  " asset; count++ }
+            { print }
+            END { if (count != 1) exit 1 }
+          ' dist/released/SHA256SUMS > dist/upload/SHA256SUMS
+          diff -u dist/released/SHA256SUMS dist/upload/SHA256SUMS || true
+          printf 'dmg_sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/upload/*
+      - name: Replace the assets on the release
+        run: gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber -- dist/upload/*
+      - name: Update the tap cask
+        env:
+          DMG_SHA256: ${{ steps.sums.outputs.dmg_sha256 }}
+          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+          CASK_SKIP_OLDER: "1"
+        run: bash .github/scripts/publish-cask.sh
+      - name: Remove the tap deploy key
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/nertorrent-tap-ssh"

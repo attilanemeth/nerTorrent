@@ -37,6 +37,16 @@ asset_sha256() {
   ' "$manifest"
 }
 
+# Release assets are attested by release.yml at the tag. macos-resign.yml, run from main, replaces
+# the DMG and SHA256SUMS of a release published before Developer ID signing and attests those.
+verify_release_attestation() {
+  local file=$1 tag=$2
+  gh attestation verify "$file" --repo "$release_repo" \
+    --signer-workflow "$release_repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag" ||
+    gh attestation verify "$file" --repo "$release_repo" \
+      --signer-workflow "$release_repo/.github/workflows/macos-resign.yml" --source-ref refs/heads/main
+}
+
 download_verified_release_assets() {
   local tag=$1 destination=$2
   shift 2
@@ -50,16 +60,14 @@ download_verified_release_assets() {
 
   (
     cd -- "$destination"
-    gh attestation verify SHA256SUMS --repo "$release_repo" \
-      --signer-workflow "$release_repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag"
+    verify_release_attestation SHA256SUMS "$tag"
     for asset in "$@"; do
       if ! hash=$(asset_sha256 SHA256SUMS "$asset"); then
         printf '::error::Missing or invalid SHA256SUMS entry for %s in %s\n' "$asset" "$tag" >&2
         exit 1
       fi
       printf '%s  %s\n' "$hash" "$asset" | sha256sum --strict -c -
-      gh attestation verify "$asset" --repo "$release_repo" \
-        --signer-workflow "$release_repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag"
+      verify_release_attestation "$asset" "$tag"
     done
   )
 }

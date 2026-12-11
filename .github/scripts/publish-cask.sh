@@ -29,11 +29,17 @@ if [[ -f $cask ]]; then
     echo '::error::Could not read the current tap cask version.'
     exit 1
   fi
-  if [[ $current == "$VERSION" ]]; then
+  # The same version is rewritten only when the cask changed, e.g. after macos-resign.yml
+  # replaced the DMG with a notarized one.
+  if [[ $current == "$VERSION" ]] && cmp -s -- "$rendered" "$cask"; then
     printf 'The tap already has nertorrent %s.\n' "$VERSION"
     exit 0
   fi
   newest=$(printf '%s\n' "$current" "$VERSION" | sort -V | tail -n 1)
+  if [[ $newest != "$VERSION" && ${CASK_SKIP_OLDER:-} == 1 ]]; then
+    printf '::notice::The tap has the newer nertorrent %s; leaving it unchanged.\n' "$current"
+    exit 0
+  fi
   if [[ $newest != "$VERSION" ]]; then
     printf '::error::Refusing to downgrade the tap from %s to %s.\n' "$current" "$VERSION" >&2
     exit 1
@@ -42,6 +48,10 @@ fi
 mkdir -p Casks
 cp -- "$rendered" "$cask"
 git add -- "$cask"
+message="nertorrent $VERSION"
+if [[ ${current:-} == "$VERSION" ]]; then
+  message="nertorrent $VERSION: update cask"
+fi
 git -c user.name='Attila Nemeth' -c user.email='47851441+attilanemeth@users.noreply.github.com' \
-  commit -m "nertorrent $VERSION"
+  commit -m "$message"
 git push origin HEAD
