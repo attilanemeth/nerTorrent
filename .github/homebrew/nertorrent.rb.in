@@ -22,9 +22,11 @@ cask "nertorrent" do
     "~/Library/Application Support/io.github.attilanemeth.nertorrent",
     "~/Library/Application Support/nertorrent",
     "~/Library/Caches/io.github.attilanemeth.nertorrent",
+    "~/Library/Caches/nertorrent",
     "~/Library/Logs/io.github.attilanemeth.nertorrent",
     "~/Library/Preferences/io.github.attilanemeth.nertorrent.plist",
     "~/Library/Saved Application State/io.github.attilanemeth.nertorrent.savedState",
     "~/Library/WebKit/io.github.attilanemeth.nertorrent",
+    "~/Library/WebKit/nertorrent",
   ]
 end
