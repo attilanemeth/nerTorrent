@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use tokio::task::JoinHandle;
 use tokio::time::advance;
 
@@ -95,6 +97,48 @@ fn seed(actor: &mut Actor) {
     actor.queued = false;
     actor.sync_transfer_clocks();
     actor.ckpt.dirty = true;
+}
+
+fn partial_seed(actor: &mut Actor) {
+    actor.picker = make_picker(&actor.ctx);
+    actor.picker.set_priority(PieceIndex(0), Priority::Skip);
+    actor.file_prio[0] = Priority::Skip;
+    actor.skip_mask.set(0);
+    actor.refresh_wanted_bytes();
+    actor.set_state(TorrentState::Finished);
+}
+
+async fn select_file(
+    actor: &mut Actor,
+    io: &mut mpsc::UnboundedReceiver<IoEvent>,
+    priority: Priority,
+) {
+    let (reply, mut applied) = oneshot::channel();
+    actor.on_select(Change::One(0, priority), reply);
+    while actor.selecting() {
+        actor.on_io(next_disk_event(io).await);
+    }
+    applied
+        .try_recv()
+        .expect("selection reply")
+        .expect("selection applied");
+}
+
+fn defer_known_seed(actor: &mut Actor, addr: SocketAddr, now: Instant) {
+    let tracker = crate::trackers::TrackerId::new(0).unwrap();
+    actor.add_candidates_from(
+        vec![addr],
+        Source::Tracker(tracker),
+        true,
+        actor.ctx.info_hash,
+    );
+    actor.known.get_mut(&addr).unwrap().known_seed = true;
+    actor.connect_peers(now);
+    assert_eq!(
+        actor.known.get(&addr).unwrap().retry_at(),
+        Some(now + SEED_RECHECK)
+    );
+    assert!(actor.candidates.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -261,7 +305,8 @@ async fn candidates_publish_on_arrival_and_restore_one_second_maintenance() {
     actor.fd_backoff_until = Some(now() + Duration::from_secs(60));
     let mut running = Running::start(actor, rx, io, stats);
     running.detail().await;
-    running.snapshot();
+    let stats = running.snapshot();
+    assert_eq!((stats.candidates, stats.known_peers), (0, 0));
     for _ in 1..HEARTBEAT.as_secs() {
         advance(SECOND).await;
     }
@@ -274,7 +319,8 @@ async fn candidates_publish_on_arrival_and_restore_one_second_maintenance() {
         .await
         .expect("add candidate");
     running.detail().await;
-    assert_eq!(running.snapshot().candidates, 1);
+    let stats = running.snapshot();
+    assert_eq!((stats.candidates, stats.known_peers), (1, 1));
 
     for second in 10..=12 {
         advance(SECOND).await;
@@ -308,22 +354,48 @@ async fn retry_deadline_skips_stale_heads_and_precedes_the_heartbeat() {
     }
     let mut running = Running::start(actor, rx, io, stats);
     running.detail().await;
-    running.snapshot();
+    let stats = running.snapshot();
+    assert_eq!((stats.candidates, stats.known_peers), (0, 1));
 
     advance(short - Duration::from_millis(1)).await;
     running.detail().await;
     running.unchanged();
     advance(Duration::from_millis(1)).await;
     running.detail().await;
-    running.snapshot();
+    let stats = running.snapshot();
+    assert_eq!((stats.candidates, stats.known_peers), (0, 1));
 
     let actor = running.stop().await;
     assert_eq!(actor.maintenance.total, 2);
     assert_eq!(actor.maintenance.quiet, 1);
     assert_eq!(
-        actor.known.get(&addr).unwrap().retry_at,
+        actor.known.get(&addr).unwrap().retry_at(),
         Some(start + short + SEED_RECHECK)
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stats_count_a_deferred_seed_with_no_dials_or_connections() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, rx, io, stats) = actor(&session, dir.path());
+    seed(&mut actor);
+    let addr = "127.0.0.1:45001".parse().unwrap();
+    actor
+        .known
+        .insert(addr, Source::Manual, actor.ctx.info_hash);
+    actor.known.get_mut(&addr).unwrap().known_seed = true;
+    let deadline = now() + Duration::from_secs(60);
+    actor.known.set_retry(&addr, deadline);
+
+    let mut running = Running::start(actor, rx, io, stats);
+    running.detail().await;
+    let stats = running.snapshot();
+    assert_eq!(stats.peers, 0);
+    assert_eq!(stats.connecting, 0);
+    assert_eq!(stats.candidates, 0);
+    assert_eq!(stats.known_peers, 1);
+    assert_eq!(running.stop().await.known.retry_deadline(), Some(deadline));
 }
 
 #[tokio::test(start_paused = true)]
@@ -479,10 +551,7 @@ async fn a_selection_change_reactivates_a_durable_partial_seed() {
     assert!(actor.quiet_eligible());
     actor.set_state(TorrentState::Finished);
     assert!(actor.quiet_eligible(), "a full Finished torrent");
-    actor.picker = make_picker(&actor.ctx);
-    actor.picker.set_priority(PieceIndex(0), Priority::Skip);
-    actor.file_prio[0] = Priority::Skip;
-    actor.skip_mask.set(0);
+    partial_seed(&mut actor);
     assert!(actor.picker.is_complete());
     assert!(!actor.have_all());
     assert!(actor.quiet_eligible(), "a partial Finished torrent");
@@ -511,6 +580,434 @@ async fn a_selection_change_reactivates_a_durable_partial_seed() {
     let actor = running.stop().await;
     assert_eq!(actor.maintenance.total, 2);
     assert!(!actor.quiet_eligible());
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_releases_deferred_seed_immediately() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    seed(&mut actor);
+    partial_seed(&mut actor);
+    let addr = SocketAddr::from(([127, 0, 0, 1], 45001));
+    let permits: Vec<_> = std::iter::from_fn(|| actor.shared.admission.try_conn()).collect();
+    assert!(!permits.is_empty());
+    let t0 = now();
+    defer_known_seed(&mut actor, addr, t0);
+    assert_eq!(actor.known.retry_deadline(), Some(t0 + SEED_RECHECK));
+
+    select_file(&mut actor, &mut io, Priority::Normal).await;
+
+    assert_eq!(now(), t0);
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert_eq!(actor.candidates, [addr]);
+    assert!(actor.known.get(&addr).unwrap().retry_at().is_none());
+    advance(SEED_RECHECK + SECOND).await;
+    actor.on_tick(now());
+    assert_eq!(actor.candidates, [addr]);
+    assert!(actor.peers.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn seed_release_preserves_normal_backoff() {
+    let session = Session::new(SessionConfig {
+        strict_loopback_per_ip: true,
+        ..session_config()
+    })
+    .await
+    .unwrap();
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    seed(&mut actor);
+    partial_seed(&mut actor);
+
+    let failed = spawn_peer_without_transport(&mut actor);
+    let failed_addr = actor.peers[&failed].addr;
+    actor
+        .known
+        .insert(failed_addr, Source::Manual, actor.ctx.info_hash);
+    actor.known.get_mut(&failed_addr).unwrap().known_seed = true;
+    let t0 = now();
+    actor.on_peer(failed, PeerEvent::Disconnected);
+    assert_eq!(actor.known.get(&failed_addr).unwrap().fails(), 1);
+    let failed_deadline = t0
+        + actor
+            .known
+            .get(&failed_addr)
+            .unwrap()
+            .retry_delay(actor.shared.cfg.reconnect_backoff);
+
+    let permit = actor.shared.admission.try_conn().unwrap();
+    actor.spawn_peer(
+        SocketAddr::from(([127, 0, 0, 1], 45003)),
+        Conn::Outgoing {
+            swarm_id: actor.ctx.info_hash,
+            plaintext_only: true,
+            order: [None, None],
+        },
+        permit,
+        None,
+    );
+    let collision_addr = SocketAddr::from(([127, 0, 0, 1], 45002));
+    actor.add_candidates_from(
+        vec![collision_addr],
+        Source::Manual,
+        true,
+        actor.ctx.info_hash,
+    );
+    actor.connect_peers(t0);
+    let reconnect_deadline = t0 + actor.shared.cfg.reconnect_backoff;
+    assert_eq!(
+        actor.known.get(&collision_addr).unwrap().retry_at(),
+        Some(reconnect_deadline)
+    );
+    actor.known.get_mut(&collision_addr).unwrap().known_seed = true;
+
+    select_file(&mut actor, &mut io, Priority::Normal).await;
+
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert_eq!(
+        actor.known.get(&failed_addr).unwrap().retry_at(),
+        Some(failed_deadline)
+    );
+    assert_eq!(
+        actor.known.get(&collision_addr).unwrap().retry_at(),
+        Some(reconnect_deadline)
+    );
+    assert!(actor.candidates.is_empty());
+}
+
+/// How the connection to a connected seed of a finished torrent ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum SeedEnd {
+    /// We close it as redundant and the peer task ends cleanly.
+    Redundant,
+    /// The peer closes the stream cleanly.
+    RemoteEof,
+    /// The connection fails (protocol, I/O or timeout error).
+    Error,
+    /// We close it for another reason (here: a rotation-style close).
+    OtherClose,
+}
+
+/// A finished torrent with one connected seed (known in the address book) whose
+/// connection ends as `end`. Admission permits are exhausted so released addresses stay in
+/// `candidates`. Returns the seed's address and the time the connection ended.
+async fn finished_with_dropped_seed(
+    actor: &mut Actor,
+    seed_signal: PeerEvent,
+    end: SeedEnd,
+) -> (SocketAddr, Instant, Vec<ConnPermit>) {
+    seed(actor);
+    partial_seed(actor);
+    let peer = connect_peer(actor, 1);
+    let addr = actor.peers[&peer].addr;
+    actor
+        .known
+        .insert(addr, Source::Manual, actor.ctx.info_hash);
+    actor.known.get_mut(&addr).unwrap().active = true;
+    actor.on_peer(peer, seed_signal);
+    let permits: Vec<_> = std::iter::from_fn(|| actor.shared.admission.try_conn()).collect();
+    match end {
+        SeedEnd::Redundant => {
+            advance(REDUNDANT_GRACE).await;
+            actor.close_redundant(now());
+            assert!(actor.peers[&peer].closing);
+        }
+        SeedEnd::OtherClose => actor.mark_closing_with(peer, AvailabilityWithdrawal::OnDisconnect),
+        SeedEnd::RemoteEof | SeedEnd::Error => {}
+    }
+    let t0 = now();
+    let ev = if end == SeedEnd::Error {
+        PeerEvent::Disconnected
+    } else {
+        PeerEvent::Closed
+    };
+    actor.on_peer(peer, ev);
+    assert!(actor.known.get(&addr).unwrap().known_seed);
+    (addr, t0, permits)
+}
+
+/// #633: a seed that left a finished torrent only because neither side needed the other
+/// waits like any known seed (never sooner than before) and is dialled again as soon as the
+/// torrent wants data.
+async fn assert_seed_close_released(seed_signal: PeerEvent, end: SeedEnd) {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    let (addr, t0, _permits) = finished_with_dropped_seed(&mut actor, seed_signal, end).await;
+    assert_eq!(actor.known.retry_deadline(), Some(t0 + SEED_RECHECK));
+    assert!(SEED_RECHECK >= actor.shared.cfg.reconnect_backoff);
+    assert!(
+        actor
+            .known
+            .due(t0 + actor.shared.cfg.reconnect_backoff)
+            .is_empty()
+    );
+
+    select_file(&mut actor, &mut io, Priority::Normal).await;
+
+    assert_eq!(now(), t0);
+    assert_eq!(actor.state, TorrentState::Downloading);
+    // The dropped connection's permit is free again, so the seed is dialled at once.
+    assert_eq!(dials(&actor, addr), 1, "{end:?}");
+    assert!(actor.candidates.is_empty());
+    assert!(actor.known.get(&addr).unwrap().retry_at().is_none());
+    assert!(actor.known.due(t0 + SEED_RECHECK).is_empty());
+}
+
+/// Connections to `addr` that are queued or being dialled.
+fn dials(actor: &Actor, addr: SocketAddr) -> usize {
+    actor.candidates.iter().filter(|&&a| a == addr).count()
+        + actor
+            .peers
+            .values()
+            .filter(|p| p.addr == addr && !p.closing)
+            .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seed_we_closed_as_redundant_comes_back_when_the_torrent_downloads() {
+    assert_seed_close_released(PeerEvent::HaveAll, SeedEnd::Redundant).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seed_that_closed_on_a_finished_torrent_comes_back_when_it_downloads() {
+    assert_seed_close_released(PeerEvent::HaveAll, SeedEnd::RemoteEof).await;
+    assert_seed_close_released(PeerEvent::UploadOnly(true), SeedEnd::RemoteEof).await;
+}
+
+/// A failed connection, or one we closed for another reason, keeps the normal backoff and
+/// is not released by a selection change.
+async fn assert_seed_drop_keeps_normal_backoff(end: SeedEnd) {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    let (addr, t0, _permits) =
+        finished_with_dropped_seed(&mut actor, PeerEvent::HaveAll, end).await;
+    let deadline = t0 + actor.shared.cfg.reconnect_backoff;
+    assert_eq!(actor.known.retry_deadline(), Some(deadline), "{end:?}");
+
+    select_file(&mut actor, &mut io, Priority::Normal).await;
+
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert!(actor.candidates.is_empty(), "{end:?}");
+    assert!(actor.known.due(t0).is_empty());
+    assert_eq!(actor.known.due(deadline), [addr]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_seed_connection_keeps_normal_backoff_while_finished() {
+    assert_seed_drop_keeps_normal_backoff(SeedEnd::Error).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_seed_closed_for_another_reason_keeps_normal_backoff() {
+    assert_seed_drop_keeps_normal_backoff(SeedEnd::OtherClose).await;
+}
+
+/// The selection changes after we asked the redundant seed to close but before its task
+/// reports the close: the seed is redialled at once instead of after the normal backoff.
+#[tokio::test(start_paused = true)]
+async fn a_redundant_close_racing_a_selection_change_redials_at_once() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    seed(&mut actor);
+    partial_seed(&mut actor);
+    let peer = connect_peer(&mut actor, 1);
+    let addr = actor.peers[&peer].addr;
+    actor
+        .known
+        .insert(addr, Source::Manual, actor.ctx.info_hash);
+    actor.known.get_mut(&addr).unwrap().active = true;
+    actor.on_peer(peer, PeerEvent::HaveAll);
+    advance(REDUNDANT_GRACE).await;
+    actor.close_redundant(now());
+
+    select_file(&mut actor, &mut io, Priority::Normal).await;
+    assert_eq!(actor.state, TorrentState::Downloading);
+    let t0 = now();
+    actor.on_peer(peer, PeerEvent::Closed);
+
+    assert_eq!(actor.known.retry_deadline(), Some(t0));
+    assert_eq!(actor.known.due(t0), [addr]);
+}
+
+/// A seed that closes cleanly while we download is not deferred: normal backoff.
+#[tokio::test(start_paused = true)]
+async fn a_seed_closing_while_downloading_keeps_normal_backoff() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, _, _) = actor(&session, dir.path());
+    seed(&mut actor);
+    partial_seed(&mut actor);
+    actor.set_state(TorrentState::Downloading);
+    assert!(!actor.is_finished());
+    let peer = connect_peer(&mut actor, 1);
+    let addr = actor.peers[&peer].addr;
+    actor
+        .known
+        .insert(addr, Source::Manual, actor.ctx.info_hash);
+    actor.known.get_mut(&addr).unwrap().active = true;
+    actor.on_peer(peer, PeerEvent::HaveAll);
+    let t0 = now();
+    actor.on_peer(peer, PeerEvent::Closed);
+    assert_eq!(
+        actor.known.retry_deadline(),
+        Some(t0 + actor.shared.cfg.reconnect_backoff)
+    );
+}
+
+/// Toggling the file between Skip and Normal while the seed keeps closing on us never
+/// queues the address more than once and never schedules it sooner than the seed recheck
+/// while finished.
+#[tokio::test(start_paused = true)]
+async fn toggling_selection_with_a_closing_seed_does_not_storm() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    let (addr, _, _permits) =
+        finished_with_dropped_seed(&mut actor, PeerEvent::HaveAll, SeedEnd::RemoteEof).await;
+    for _ in 0..5 {
+        select_file(&mut actor, &mut io, Priority::Normal).await;
+        assert_eq!(actor.state, TorrentState::Downloading);
+        assert_eq!(dials(&actor, addr), 1);
+        let key = actor
+            .peers
+            .iter()
+            .find(|(_, p)| p.addr == addr)
+            .map(|(&k, _)| k)
+            .expect("seed dialled");
+        actor.on_peer(
+            key,
+            PeerEvent::Connected {
+                peer_id: Id20([1; 20]),
+                swarm_id: actor.ctx.info_hash,
+                encrypted: false,
+                fell_back: false,
+                transport: TransportKind::Tcp,
+                transport_fell_back: false,
+            },
+        );
+        actor.on_peer(key, PeerEvent::HaveAll);
+        // Skip again; finishing waits on disk flushes, so set the finished state directly.
+        partial_seed(&mut actor);
+        assert!(actor.is_finished());
+        // The seed closes on the finished torrent again; it is deferred, not redialled.
+        actor.on_peer(key, PeerEvent::Closed);
+        actor.connect_peers(now());
+        assert_eq!(dials(&actor, addr), 0);
+        assert_eq!(actor.known.retry_deadline(), Some(now() + SEED_RECHECK));
+        advance(SECOND).await;
+    }
+    assert_eq!(actor.known.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn seed_release_deduplicates_bounded_candidates() {
+    use super::super::addrbook::TOTAL_BUDGET;
+
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    seed(&mut actor);
+    partial_seed(&mut actor);
+    let permits: Vec<_> = std::iter::from_fn(|| actor.shared.admission.try_conn()).collect();
+    assert!(!permits.is_empty());
+    let tracker = Source::Tracker(crate::trackers::TrackerId::new(0).unwrap());
+    let swarm = actor.ctx.info_hash;
+    let already_queued = SocketAddr::from(([127, 0, 0, 1], 45001));
+    let missing = [45002, 45003].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+    let stale = SocketAddr::from(([127, 0, 0, 1], 45004));
+    let seeds = [already_queued, missing[0], missing[1]];
+    for seed in seeds {
+        defer_known_seed(&mut actor, seed, now());
+    }
+    actor.add_candidates_from(seeds.to_vec(), tracker, true, swarm);
+    assert!(
+        actor.candidates.is_empty(),
+        "tracker rediscovery leaves the deferrals in place"
+    );
+
+    let mut existing = Vec::new();
+    for source in [
+        tracker,
+        Source::Dht,
+        Source::Pex,
+        Source::Manual,
+        Source::Incoming,
+        Source::Lsd,
+    ] {
+        let deferred = if source == tracker { seeds.len() } else { 0 };
+        for _ in deferred..source.budget() {
+            let addr = SocketAddr::from(([127, 0, 0, 1], 46000 + existing.len() as u16));
+            actor.known.insert(addr, source, swarm);
+            existing.push(addr);
+        }
+    }
+    assert_eq!(actor.known.len(), TOTAL_BUDGET);
+    actor.candidates.extend(existing);
+    actor
+        .candidates
+        .extend([stale, already_queued, already_queued]);
+    assert_eq!(actor.candidates.len(), TOTAL_BUDGET);
+    let mut prefix = actor.candidates.clone();
+    prefix.truncate(TOTAL_BUDGET - seeds.len());
+    prefix.push_back(already_queued);
+
+    select_file(&mut actor, &mut io, Priority::Normal).await;
+    assert_eq!(actor.candidates.len(), TOTAL_BUDGET);
+    assert!(actor.candidates.iter().take(prefix.len()).eq(&prefix));
+    let tail: HashSet<_> = actor
+        .candidates
+        .iter()
+        .skip(prefix.len())
+        .copied()
+        .collect();
+    assert_eq!(tail, HashSet::from(missing));
+    let expected = actor.candidates.clone();
+    for _ in 0..2 {
+        select_file(&mut actor, &mut io, Priority::Skip).await;
+        while actor.state != TorrentState::Finished {
+            actor.on_io(next_disk_event(&mut io).await);
+        }
+        actor.add_candidates_from(seeds.to_vec(), tracker, true, swarm);
+        select_file(&mut actor, &mut io, Priority::Normal).await;
+        assert_eq!(actor.candidates, expected);
+    }
+    assert!(actor.known.retry_deadline().is_none());
+    assert!(actor.peers.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_selection_does_not_dial() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, mut io, _) = actor(&session, dir.path());
+    seed(&mut actor);
+    partial_seed(&mut actor);
+    let addr = SocketAddr::from(([127, 0, 0, 1], 45001));
+    defer_known_seed(&mut actor, addr, now());
+    let key = actor.next_key;
+    actor.pause();
+
+    select_file(&mut actor, &mut io, Priority::Normal).await;
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert!(actor.user_paused && actor.paused);
+    assert_eq!(actor.candidates, [addr]);
+    assert_eq!(actor.next_key, key);
+
+    actor.resume();
+    assert!(!actor.user_paused);
+    assert!(actor.queued && actor.paused);
+    assert_eq!(actor.next_key, key);
+
+    actor.set_queued(false);
+    assert!(!actor.queued && !actor.paused);
+    assert!(actor.candidates.is_empty());
+    assert_eq!(actor.next_key, key + 1);
+    assert_eq!(actor.peers[&key].addr, addr);
 }
 
 #[tokio::test(start_paused = true)]

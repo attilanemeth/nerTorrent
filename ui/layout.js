@@ -2,6 +2,8 @@
 // module must agree, so the width lives in one place and the JS asks the browser through the very
 // same media query instead of measuring the window itself.
 
+import { COLUMNS } from './torrent-columns.js';
+
 export const PHONE_MAX_WIDTH = 640;
 export const PHONE_QUERY = `(max-width: ${PHONE_MAX_WIDTH}px)`;
 
@@ -62,8 +64,8 @@ export function dispatchToolbarShortcut(event, buttons, isMac) {
   return true;
 }
 
-/** The phone list controls stay enabled regardless of which rows are visible or selected. */
-export function listViewMenuItems({ columns, labels, sortKey, sortDir, label, sortBy, setLabelFilter }) {
+/** Phone sorting uses the full catalogue, including columns hidden on the desktop. */
+export function listViewMenuItems({ columns = COLUMNS, labels, sortKey, sortDir, label, sortBy, setLabelFilter }) {
   const direction = sortDir > 0 ? 'ascending' : 'descending';
   return [
     { label: 'Sort by', on: true, sub: columns.map(({ key, label: name }) => ({

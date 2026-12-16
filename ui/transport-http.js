@@ -8,12 +8,14 @@ import { base64Torrent } from './util.js';
 export const HTTP_CAPS = Object.freeze({
   nativeDialogs: false,
   reveal: false,
+  openFile: false,
   createTorrent: false,
   appSettings: false,
   localPaths: false,
   upload: true, // add .torrent files by uploading them
   download: true, // save a .torrent through the browser
   webSettings: true, // the web Settings sheet
+  playback: false, // desktop only: the stream server and the player live in the desktop app
 });
 
 export const API = '/api/v1';
@@ -22,14 +24,23 @@ const TORRENT_HEADERS = { 'Content-Type': 'application/x-bittorrent', 'X-NT-Requ
 /** Reconnect delays in seconds: 1, 2, 4, … capped at 30. */
 export const BACKOFF_SECS = [1, 2, 4, 8, 16, 30];
 
-/** Reads the error message of a failed reply: `{"error": "…"}`, else the status text. */
+/** Reads the message and optional engine or field details of a failed reply. */
 export async function replyError(reply) {
   let message = '';
+  let details;
   try {
     const text = await reply.text();
-    try { message = JSON.parse(text)?.error ?? ''; } catch { message = text.trim().slice(0, 200); }
+    try {
+      details = JSON.parse(text);
+      message = details?.error ?? '';
+    } catch { message = text.trim().slice(0, 200); }
   } catch { /* unreadable body */ }
-  return new Error(typeof message === 'string' && message ? message : `${reply.status} ${reply.statusText ?? ''}`.trim());
+  const error = new Error(typeof message === 'string' && message ? message : `${reply.status} ${reply.statusText ?? ''}`.trim());
+  if (typeof details?.code === 'string') error.code = details.code;
+  if (typeof details?.existing_id === 'string') error.existing_id = details.existing_id;
+  if (typeof details?.field === 'string') error.field = details.field;
+  if (typeof details?.label === 'string') error.label = details.label;
+  return error;
 }
 
 /**
@@ -163,12 +174,17 @@ export async function createHttpTransport(deps = {}) {
       if (!current()) return;
       try { emit('release-update', JSON.parse(event.data)); } catch { /* invalid notice */ }
     });
+    es.addEventListener('speed-mode', (event) => {
+      if (!current()) return;
+      const data = parse(event);
+      if (data && typeof data.enabled === 'boolean') emit('speed-mode', data);
+    });
     es.addEventListener('error', () => { if (current()) onFailure(); });
   }
 
   return {
     name: 'http',
-    caps: { ...HTTP_CAPS, ...(info.caps ?? {}), logout: !!info.auth_required },
+    caps: { ...HTTP_CAPS, ...(info.caps ?? {}), playback: false, logout: !!info.auth_required },
     info,
     get connection() { return state; },
 
@@ -228,10 +244,11 @@ export async function createHttpTransport(deps = {}) {
         });
         return reply.json();
       }
-      const query = new URLSearchParams({ save_path: savePath });
+      const query = new URLSearchParams();
+      if (savePath !== undefined && savePath !== null) query.set('save_path', savePath);
       if (paused !== undefined) query.set('paused', String(!!paused));
       if (labels?.length) query.set('labels', labels.join(','));
-      const reply = await request(`${API}/torrents?${query}`, {
+      const reply = await request(query.size ? `${API}/torrents?${query}` : `${API}/torrents`, {
         method: 'POST',
         headers: TORRENT_HEADERS,
         body: file,

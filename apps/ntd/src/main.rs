@@ -20,6 +20,7 @@ use ntdaemon::http::{self, HttpState};
 use ntdaemon::rpc::{Context, Rpc};
 use ntdaemon::state::{self, LiveSettings};
 use ntdaemon::update;
+use ntops::speed::SpeedState;
 use ntops::watch::WatchDefaults;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
@@ -87,18 +88,24 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
     let config = Config::load(&path, required, home.as_deref())?;
     config.validate(nt_engine::default_state_dir().as_deref())?;
     config.prepare()?;
-    let mut settings = config.engine.clone();
-    // Load the tracker policy before the engine can restore and announce torrents.
-    if let Some(live) = state::load(&state::path(&config.state_dir))? {
-        (
-            settings.announce_to_all_tiers,
-            settings.announce_to_all_trackers,
-        ) = live.tracker_announce_policy(&config.engine);
-    }
-    let engine = Engine::start(EngineConfig {
-        state_dir: config.state_dir.clone(),
-        settings,
-    })
+    // Load the rate limits, tracker policy and proxy before the engine restores torrents.
+    let live = state::load(&state::path(&config.state_dir))?;
+    // The effective pair (alternative mode, or an active schedule) must be known before the
+    // engine starts. The time zone is only read when a schedule needs it.
+    let now = live
+        .as_ref()
+        .is_some_and(|live| live.speed_schedule.enabled)
+        .then(ntops::speed::system_now)
+        .flatten();
+    let (speed, limits) = state::startup_speed(live.as_ref(), now.as_ref());
+    let settings = state::startup_settings(&config.engine, live.as_ref(), limits)?;
+    let engine = Engine::start_with_magnet_selection(
+        EngineConfig {
+            state_dir: config.state_dir.clone(),
+            settings,
+        },
+        ntops::magnet_selection_policy(|| true),
+    )
     .map_err(|e| format!("cannot start the engine: {e}"))?;
 
     // The engine has its own runtime; this one serves HTTP, watches folders and checks for releases.
@@ -107,25 +114,35 @@ fn run(args: &Args) -> Result<(), Box<dyn Error>> {
         .thread_name("ntd-http")
         .enable_all()
         .build()?;
-    runtime.block_on(daemon(config, Arc::new(engine)))
+    runtime.block_on(daemon(config, Arc::new(engine), speed))
 }
 
-async fn daemon(config: Config, engine: Arc<Engine>) -> Result<(), Box<dyn Error>> {
-    let result = serve(&config, &engine).await;
+async fn daemon(
+    config: Config,
+    engine: Arc<Engine>,
+    speed: SpeedState,
+) -> Result<(), Box<dyn Error>> {
+    let result = serve(&config, &engine, speed).await;
     // Whatever happened, let every torrent write its resume data.
     engine.shutdown().await;
     tracing::info!("stopped");
     result
 }
 
-async fn serve(config: &Config, engine: &Arc<Engine>) -> Result<(), Box<dyn Error>> {
+async fn serve(
+    config: &Config,
+    engine: &Arc<Engine>,
+    speed: SpeedState,
+) -> Result<(), Box<dyn Error>> {
     // Reload under the engine's state-directory lock in case an exiting daemon saved an edit.
     let state_file = state::path(engine.state_dir());
     let live = tokio::task::spawn_blocking(move || state::load(&state_file))
         .await??
         .unwrap_or_else(|| LiveSettings::initial(&config.engine))
         .with_incomplete_defaults(config);
-    if let Err(e) = state::apply(engine, &live, &config.engine).await {
+    if let Err(e) =
+        state::apply_session_settings(engine, live.session_settings(&config.engine)).await
+    {
         tracing::warn!("cannot apply the saved live settings: {e}");
     }
     let listener = TcpListener::bind(config.rpc.bind)
@@ -145,6 +162,8 @@ async fn serve(config: &Config, engine: &Arc<Engine>) -> Result<(), Box<dyn Erro
         config.web.allowed_dirs.clone(),
         live,
     );
+    ctx.set_startup_speed(speed);
+    ctx.start_speed_scheduler().await;
     if !config.auth_enabled() {
         tracing::warn!(
             "authentication is off (rpc.password is empty); only Host names that are IP \
@@ -204,6 +223,7 @@ async fn serve(config: &Config, engine: &Arc<Engine>) -> Result<(), Box<dyn Erro
     if let Some(updates) = updates {
         updates.abort();
     }
+    ctx.stop_speed_scheduler().await;
     ctx.drain_settings_writes().await;
     if let Some(watcher) = watcher {
         watcher.await??;

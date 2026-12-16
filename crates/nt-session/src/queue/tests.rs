@@ -212,8 +212,10 @@ fn seed_rank_orders_swarm_ratio_share_ratio_and_seeding_time() {
         queue.update_stats(
             TorrentId(id),
             TorrentStats {
-                seeds_in_swarm: seeds,
-                peers_in_swarm: peers,
+                swarm: Some(SwarmCounts {
+                    seeders: seeds,
+                    leechers: peers,
+                }),
                 total_uploaded: uploaded,
                 total_size: size,
                 seeding_time: Duration::from_secs(time),
@@ -242,15 +244,11 @@ fn seed_rank_changes_after_minimum_active_time_and_exact_ties_keep_the_incumbent
     });
     add(&mut queue, 9, Seeding);
     add(&mut queue, 0, Seeding);
+    queue.update_stats(TorrentId(0), measured_seed(1));
+    queue.update_stats(TorrentId(9), measured_seed(1));
     assert_eq!(changes(&mut queue, now), [change(9, true)]);
 
-    queue.update_stats(
-        TorrentId(9),
-        TorrentStats {
-            seeds_in_swarm: 9,
-            ..TorrentStats::default()
-        },
-    );
+    queue.update_stats(TorrentId(9), measured_seed(9));
     assert_eq!(queue.next_evaluation(), Some(now + EVALUATION_INTERVAL));
     assert!(changes(&mut queue, now + Duration::from_secs(29)).is_empty());
     assert!(changes(&mut queue, now + EVALUATION_INTERVAL).is_empty());
@@ -259,7 +257,73 @@ fn seed_rank_changes_after_minimum_active_time_and_exact_ties_keep_the_incumbent
         [change(9, false), change(0, true)]
     );
     queue.update_stats(TorrentId(9), TorrentStats::default());
+    queue.update_stats(TorrentId(0), TorrentStats::default());
     assert!(changes(&mut queue, now + EVALUATION_INTERVAL * 4).is_empty());
+}
+
+fn measured_seed(seeders: u32) -> TorrentStats {
+    TorrentStats {
+        swarm: Some(SwarmCounts {
+            seeders,
+            leechers: 10,
+        }),
+        up_rate: RECOVERY_RATE,
+        ..TorrentStats::default()
+    }
+}
+
+#[test]
+fn scarce_seed_wins_at_first_evaluation_after_incumbent_protection() {
+    for (arrival, first_due_after_protection) in [(29, 149), (30, 120)] {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut queue = QueueManager::new(QueueConfig {
+            active_seeds: 1,
+            ..QueueConfig::default()
+        });
+        add(&mut queue, 0, Seeding);
+        queue.update_stats(TorrentId(0), measured_seed(50));
+        assert_eq!(changes(&mut queue, start), [change(0, true)]);
+        add(&mut queue, 1, Seeding);
+        queue.update_stats(TorrentId(1), measured_seed(1));
+        for seconds in (arrival..120).step_by(30) {
+            assert!(changes(&mut queue, at(seconds)).is_empty());
+        }
+        assert!(changes(&mut queue, at(119)).is_empty());
+        assert!(queue.is_active(TorrentId(0)));
+        assert_eq!(
+            queue.next_evaluation(),
+            Some(at(first_due_after_protection))
+        );
+        assert_eq!(
+            changes(&mut queue, at(first_due_after_protection)),
+            [change(0, false), change(1, true)]
+        );
+        queue.update_stats(TorrentId(0), measured_seed(0));
+        queue.update_stats(TorrentId(1), measured_seed(50));
+        assert!(changes(&mut queue, at(first_due_after_protection + 30)).is_empty());
+    }
+}
+
+#[test]
+fn measured_zero_competes_for_known_positions_while_unknown_keeps_its_place() {
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    for id in 0..3 {
+        add(&mut queue, id, Seeding);
+    }
+    queue.update_stats(TorrentId(0), measured_seed(50));
+    queue.update_stats(TorrentId(2), measured_seed(0));
+    assert_eq!(changes(&mut queue, Instant::now()), [change(2, true)]);
+    assert!(
+        queue
+            .ranked_seeds
+            .iter()
+            .map(|seed| seed.id.0)
+            .eq([2, 1, 0])
+    );
 }
 
 #[test]
@@ -589,8 +653,10 @@ fn two_thousand_torrents_reach_total_limit_and_stop_emitting_deltas() {
         let stats = TorrentStats {
             down_rate: rate,
             up_rate: rate,
-            seeds_in_swarm: id,
-            peers_in_swarm: 1,
+            swarm: Some(SwarmCounts {
+                seeders: id,
+                leechers: 1,
+            }),
             ..TorrentStats::default()
         };
         queue.update_stats(TorrentId(id), stats);
@@ -707,13 +773,12 @@ fn operations() -> impl Strategy<Value = Operation> {
         1 => Just(Operation::Remove),
         1 => state.prop_map(Operation::State),
         1 => any::<bool>().prop_map(Operation::AutoManaged),
-        2 => (rate.clone(), rate, 0..4u32, 0..4u32, 0..4u64, 0..4u64, 0..10u64)
-            .prop_map(|(down_rate, up_rate, seeds_in_swarm, peers_in_swarm, total_uploaded, total_size, tick)| {
+        2 => (rate.clone(), rate, proptest::option::of((0..4u32, 0..4u32)), 0..4u64, 0..4u64, 0..10u64)
+            .prop_map(|(down_rate, up_rate, counts, total_uploaded, total_size, tick)| {
                 Operation::Stats(TorrentStats {
                     down_rate,
                     up_rate,
-                    seeds_in_swarm,
-                    peers_in_swarm,
+                    swarm: counts.map(|(seeders, leechers)| SwarmCounts { seeders, leechers }),
                     total_uploaded,
                     total_size,
                     seeding_time: Duration::from_secs(tick * 15),
@@ -782,7 +847,114 @@ fn apply_operation(
 
 const SIM_TORRENTS: usize = 16;
 
+fn count() -> impl Strategy<Value = u32> {
+    prop_oneof![Just(0), Just(u32::MAX), any::<u32>()]
+}
+
+fn swarm_counts() -> impl Strategy<Value = SwarmCounts> {
+    (count(), count()).prop_map(|(seeders, leechers)| SwarmCounts { seeders, leechers })
+}
+
+fn seed_ranks() -> impl Strategy<Value = Vec<SeedRank>> {
+    proptest::collection::vec(
+        (
+            proptest::option::of(swarm_counts()),
+            0..4u64,
+            0..4u64,
+            any::<bool>(),
+            0..3u8,
+        ),
+        1..40,
+    )
+    .prop_map(|seeds| {
+        seeds
+            .into_iter()
+            .enumerate()
+            .map(
+                |(position, (swarm, uploaded, time, active, class))| SeedRank {
+                    id: TorrentId(position as u32),
+                    position,
+                    stats: TorrentStats {
+                        swarm,
+                        total_uploaded: uploaded,
+                        total_size: 4,
+                        seeding_time: Duration::from_secs(time),
+                        ..TorrentStats::default()
+                    },
+                    active,
+                    preference: [
+                        SeedPreference::Protected,
+                        SeedPreference::Ranked,
+                        SeedPreference::RecentlyStopped,
+                    ][usize::from(class)],
+                },
+            )
+            .collect()
+    })
+}
+
+fn rank_of_first(mut ranks: Vec<SeedRank>, counts: SwarmCounts) -> Option<usize> {
+    ranks.first_mut()?.stats.swarm = Some(counts);
+    order_seeds(&mut ranks, &mut Vec::new());
+    ranks.iter().position(|seed| seed.id == TorrentId(0))
+}
+
 proptest! {
+    #[test]
+    fn seed_order_is_deterministic_and_preserves_every_candidate_and_unknown_position(
+        mut seeds in seed_ranks(),
+    ) {
+        let mut baseline = seeds.clone();
+        baseline.sort_unstable_by(SeedRank::compare_baseline);
+        let mut reversed = seeds.clone();
+        reversed.reverse();
+        let mut scratch = Vec::new();
+        order_seeds(&mut seeds, &mut scratch);
+        order_seeds(&mut reversed, &mut scratch);
+        prop_assert!(seeds.iter().map(|s| s.id).eq(reversed.iter().map(|s| s.id)));
+        let mut ids: Vec<_> = seeds.iter().map(|s| s.id.0).collect();
+        ids.sort_unstable();
+        prop_assert!(ids.into_iter().eq(0..seeds.len() as u32));
+        for (original, ranked) in baseline.iter().zip(&seeds) {
+            prop_assert_eq!(original.preference, ranked.preference);
+            if original.stats.swarm.is_none() {
+                prop_assert_eq!(original.id, ranked.id);
+            }
+        }
+        let known = seeds.iter().filter(|s| s.stats.swarm.is_some());
+        prop_assert!(known.is_sorted_by(|a, b| a.compare_known(b) != Ordering::Greater));
+    }
+
+    #[test]
+    fn increasing_seeders_cannot_improve_rank_and_more_leechers_cannot_worsen_it(
+        seeds in seed_ranks(),
+        counts in swarm_counts(),
+        extra_seeders in count(),
+        extra_leechers in count(),
+    ) {
+        let before = rank_of_first(seeds.clone(), counts).expect("candidate is present");
+        let more_seeders = rank_of_first(seeds.clone(), SwarmCounts {
+            seeders: counts.seeders.saturating_add(extra_seeders),
+            ..counts
+        }).expect("candidate is present");
+        let more_leechers = rank_of_first(seeds, SwarmCounts {
+            leechers: counts.leechers.saturating_add(extra_leechers),
+            ..counts
+        }).expect("candidate is present");
+        prop_assert!(more_seeders >= before);
+        prop_assert!(more_leechers <= before);
+    }
+
+    #[test]
+    fn swarm_ratio_matches_wider_arithmetic_at_u32_extremes(
+        a in swarm_counts(),
+        b in swarm_counts(),
+    ) {
+        let numerator = u128::from(a.seeders) * u128::from(b.leechers.max(1));
+        let denominator = u128::from(b.seeders) * u128::from(a.leechers.max(1));
+        prop_assert_eq!(a.compare_ratio(b), numerator.cmp(&denominator));
+    }
+
     #[test]
     fn arbitrary_operation_sequences_preserve_limits_and_delta_invariants(
         limits in (0..5usize, 0..5usize, 0..4usize, 0..=SIM_TORRENTS),

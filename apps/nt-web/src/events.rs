@@ -14,6 +14,7 @@ use hyper::{HeaderMap, Response, StatusCode};
 use nt_api::diff::{self, Changes};
 use nt_api::snapshot::Snapshot;
 use nt_engine::{Engine, EngineStatus};
+use ntops::speed::SpeedStatus;
 use ntops::{RemovalToasts, SnapshotReply};
 use serde::Serialize;
 use tokio::sync::{Semaphore, SemaphorePermit, broadcast, mpsc, watch};
@@ -53,7 +54,11 @@ impl Web {
             }),
             Authentication::BasicOrDisabled => None,
         };
-        hub.serve(session, self.release_updates.clone())
+        hub.serve(
+            session,
+            self.release_updates.clone(),
+            self.speed_status.clone(),
+        )
     }
 }
 
@@ -82,6 +87,7 @@ impl Hub {
         self: &Arc<Self>,
         session: Option<CookieSession>,
         mut updates: Option<watch::Receiver<Option<AvailableUpdate>>>,
+        mut speed: Option<watch::Receiver<SpeedStatus>>,
     ) -> Reply {
         let Ok(slot) = STREAM_SLOTS.try_acquire() else {
             return error(StatusCode::SERVICE_UNAVAILABLE, "Too many event streams.");
@@ -100,7 +106,10 @@ impl Hub {
             // A new connection gets the current value even if it changed after /info.
             updates.mark_changed();
         }
-        tokio::spawn(stream(subscription, sender, updates));
+        if let Some(speed) = &mut speed {
+            speed.mark_changed();
+        }
+        tokio::spawn(stream(subscription, sender, updates, speed));
         let mut reply = Response::new(
             EventBody {
                 initial: Some(initial),
@@ -372,13 +381,14 @@ impl Subscription {
     }
 }
 
-async fn next_release_update(
-    updates: &mut Option<watch::Receiver<Option<AvailableUpdate>>>,
+async fn next_status<T: Serialize>(
+    event: &str,
+    updates: &mut Option<watch::Receiver<T>>,
 ) -> Option<Bytes> {
     if let Some(updates) = updates
         && updates.changed().await.is_ok()
     {
-        return sse("release-update", &*updates.borrow_and_update());
+        return sse(event, &*updates.borrow_and_update());
     }
     std::future::pending().await
 }
@@ -387,6 +397,7 @@ async fn stream(
     mut subscription: Subscription,
     sender: mpsc::Sender<Bytes>,
     mut updates: Option<watch::Receiver<Option<AvailableUpdate>>>,
+    mut speed: Option<watch::Receiver<SpeedStatus>>,
 ) {
     let mut ping = periodic(KEEPALIVE);
     while let Ok(permit) = sender.reserve().await {
@@ -394,7 +405,8 @@ async fn stream(
             biased;
             () = sender.closed() => break,
             _ = ping.tick() => Some(PING),
-            frame = next_release_update(&mut updates) => frame,
+            frame = next_status("release-update", &mut updates) => frame,
+            frame = next_status("speed-mode", &mut speed) => frame,
             frame = subscription.next() => frame,
         };
         let Some(frame) = frame else { break };

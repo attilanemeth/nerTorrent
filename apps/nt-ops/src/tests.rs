@@ -2,12 +2,13 @@ use nt_api::FileIndex;
 use nt_api::alert::Alert;
 use nt_api::command::{CommandErrorCode, FilePriority, LimitScope, QueueMove};
 use nt_api::snapshot::{SeedingGoalsSource, TorrentState};
-use nt_engine::{EngineConfig, EngineSettings};
+use nt_engine::{EngineConfig, EngineSettings, ProxyKind, ProxySettings};
 use serde_json::json;
 
 use super::*;
 use crate::export::ScratchDir;
 
+mod auto_confirm;
 mod wire;
 
 // One-byte file named tiny.txt, with the SHA-1 piece hash of "a", no trackers or web seeds.
@@ -19,7 +20,11 @@ fn start(dir: &ScratchDir) -> Engine {
 }
 
 pub(super) fn start_engine(state_dir: std::path::PathBuf) -> Engine {
-    Engine::start(EngineConfig {
+    Engine::start(offline_config(state_dir)).expect("start in-process engine")
+}
+
+fn offline_config(state_dir: std::path::PathBuf) -> EngineConfig {
+    EngineConfig {
         state_dir,
         settings: EngineSettings {
             listen_port: 0,
@@ -27,11 +32,17 @@ pub(super) fn start_engine(state_dir: std::path::PathBuf) -> Engine {
             enable_dht: false,
             enable_lsd: false,
             enable_trackers: false,
+            proxy: ProxySettings {
+                kind: ProxyKind::Socks5,
+                host: "127.0.0.1".into(),
+                port: 1,
+                force_proxy: true,
+                ..ProxySettings::default()
+            },
             worker_threads: Some(2),
             ..EngineSettings::default()
         },
-    })
-    .expect("start in-process engine")
+    }
 }
 
 async fn add_file(engine: &Engine, dir: &ScratchDir) -> TorrentId {
@@ -54,6 +65,50 @@ async fn add_file(engine: &Engine, dir: &ScratchDir) -> TorrentId {
 
 fn ids(id: TorrentId) -> TorrentIdsArgs {
     TorrentIdsArgs { ids: vec![id] }
+}
+
+#[tokio::test]
+async fn file_and_held_magnet_adds_preserve_duplicate_code_and_id() {
+    let dir = ScratchDir::create().unwrap();
+    let engine = start(&dir);
+    let id = add_file(&engine, &dir).await;
+    let magnet = nt_metainfo::Metainfo::from_bytes(TORRENT).unwrap();
+    let duplicate_file = add_torrent_file(
+        &engine,
+        AddTorrentFileArgs {
+            bytes: TORRENT.to_vec(),
+            save_path: dir.path().join("another-folder"),
+            incomplete_path: None,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        },
+    )
+    .await
+    .unwrap_err();
+    let duplicate_magnet = add_magnet_for_selection(
+        &engine,
+        AddMagnetArgs {
+            uri: format!("magnet:?xt=urn:btih:{}", magnet.info_hash),
+            save_path: dir.path().join("another-folder"),
+            incomplete_path: None,
+            paused: true,
+            auto_confirm: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        },
+        None,
+    )
+    .await
+    .unwrap_err();
+    for duplicate in [duplicate_file, duplicate_magnet] {
+        assert_eq!(duplicate.code, Some(CommandErrorCode::Duplicate));
+        assert_eq!(duplicate.existing_id, Some(id));
+        assert_eq!(duplicate.to_string(), "torrent already added");
+    }
+    engine.shutdown().await;
 }
 
 #[test]
@@ -314,8 +369,10 @@ async fn magnet_and_partial_batch_updates_keep_desktop_results() {
             uri: "magnet:?xt=urn:btih:0123456789012345678901234567890123456789&dn=Magnet".into(),
             save_path: dir.path().join("downloads"),
             paused: true,
+            auto_confirm: false,
             preallocation: None,
             file_priorities: Vec::new(),
+            labels: vec!["Magnet label".into()],
         },
     )
     .await
@@ -323,6 +380,7 @@ async fn magnet_and_partial_batch_updates_keep_desktop_results() {
     let snapshot = engine.snapshot();
     let (&magnet_id, magnet) = snapshot.torrents.last_key_value().expect("magnet row");
     assert_eq!(magnet.row.name, "Magnet");
+    assert_eq!(magnet.row.labels, ["Magnet label"]);
     assert_eq!(
         save_torrent_bytes(&engine, TorrentArgs { id: magnet_id })
             .await

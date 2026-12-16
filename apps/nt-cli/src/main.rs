@@ -25,6 +25,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 mod batch;
+mod content_warning;
 mod create;
 #[cfg(target_os = "macos")]
 #[path = "../../shared/macos_startup.rs"]
@@ -495,6 +496,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                     }
                 });
             }
+            let is_magnet = matches!(&target, Target::Magnet(_));
             let magnet_trackers;
             let mut h = match target {
                 Target::File(m) => {
@@ -503,6 +505,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                         eprintln!("--save-torrent only applies to magnet links; ignored");
                     }
                     eprintln!("{}", m.name);
+                    content_warning::print(&m);
                     session
                         .add_torrent_async(*m, &output)
                         .await
@@ -521,14 +524,20 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 h.add_peers(peers).await;
             }
             let started = Instant::now();
-            let mut announced_metadata = h.metainfo().is_some();
+            let initial_metadata = h.metainfo();
+            if is_magnet && let Some(meta) = &initial_metadata {
+                content_warning::print(meta);
+            }
+            let mut announced_metadata = !is_magnet || initial_metadata.is_some();
+            drop(initial_metadata);
             let mut announced_resume = false;
+            let mut waiting_for_storage = false;
             let mut download_started: Option<Instant> = None;
             let mut start_bytes = 0;
             let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
             let mut memory_tick = tokio::time::interval(Duration::from_secs(1));
             memory_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let final_stats = loop {
+            let (final_stats, outcome) = loop {
                 tokio::select! {
                     _ = memory_tick.tick(), if memory_stats => {
                         eprintln!("\nmemory t={:.1}s {:?}", started.elapsed().as_secs_f64(), session.memory_stats());
@@ -537,6 +546,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                         let st = h.stats();
                         if !announced_metadata && let Some(meta) = h.metainfo() {
                             announced_metadata = true;
+                            content_warning::print(&meta);
                             eprintln!(
                                 "\n{}: metadata fetched in {:.1}s ({} files, {})",
                                 meta.name,
@@ -572,16 +582,18 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                                 );
                             }
                         }
-                        if !alive { break st; }
-                        if st.state == TorrentState::Downloading && download_started.is_none() {
-                            download_started = Some(Instant::now());
-                            start_bytes = st.verified_bytes;
+                        if alive {
+                            if st.state == TorrentState::Downloading && download_started.is_none() {
+                                download_started = Some(Instant::now());
+                                start_bytes = st.verified_bytes;
+                            }
+                            print_progress(&st, session.dht_stats().as_ref(), &mut waiting_for_storage);
                         }
-                        print_progress(&st, session.dht_stats().as_ref());
-                        if st.state == TorrentState::Error { break st; }
-                        if st.is_durable_complete() && !seed { break st; }
+                        if let Some(outcome) = DownloadOutcome::from_stats(&st, seed, alive) {
+                            break (st, outcome);
+                        }
                     }
-                    _ = &mut ctrl_c => break h.stats(),
+                    _ = &mut ctrl_c => break (h.stats(), DownloadOutcome::Interrupted),
                 }
             };
             eprintln!();
@@ -595,7 +607,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             if json {
                 println!(
                     "{{\"complete\":{},\"seconds\":{:.3},\"bytes\":{},\"avg_bytes_per_sec\":{:.0},\"downloaded\":{},\"hash_failures\":{},\"wasted_bytes\":{},\"pieces_resumed\":{},\"pieces_rechecked\":{},\"peers\":{},\"unchoked_by_remote\":{},\"requests_outstanding\":{}}}",
-                    final_stats.is_complete(),
+                    final_stats.is_durable_complete(),
                     secs,
                     fetched,
                     avg,
@@ -619,17 +631,47 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             }
             h.shutdown().await;
             session.shutdown().await;
-            Ok(match final_stats.state {
-                TorrentState::Error => {
-                    eprintln!(
-                        "error: {}",
-                        final_stats.error.unwrap_or_else(|| "unknown".to_owned())
-                    );
-                    ExitCode::FAILURE
+            match outcome {
+                DownloadOutcome::Failed => eprintln!(
+                    "error: {}",
+                    terminal_text(final_stats.error.as_deref().unwrap_or("unknown"))
+                ),
+                DownloadOutcome::Closed => {
+                    eprintln!("error: torrent stopped before completing the download");
                 }
-                _ if final_stats.is_complete() => ExitCode::SUCCESS,
-                _ => ExitCode::from(130),
-            })
+                DownloadOutcome::Complete | DownloadOutcome::Interrupted => {}
+            }
+            Ok(outcome.exit_code())
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadOutcome {
+    Complete,
+    Failed,
+    Closed,
+    Interrupted,
+}
+
+impl DownloadOutcome {
+    fn from_stats(st: &TorrentStats, seed: bool, alive: bool) -> Option<Self> {
+        if st.is_terminal_error() {
+            Some(Self::Failed)
+        } else if !st.waiting_for_storage && st.is_durable_complete() && (!seed || !alive) {
+            Some(Self::Complete)
+        } else if !alive {
+            Some(Self::Closed)
+        } else {
+            None
+        }
+    }
+
+    fn exit_code(self) -> ExitCode {
+        match self {
+            Self::Complete => ExitCode::SUCCESS,
+            Self::Failed | Self::Closed => ExitCode::FAILURE,
+            Self::Interrupted => ExitCode::from(130),
         }
     }
 }
@@ -654,6 +696,131 @@ fn terminal_text(text: &str) -> Cow<'_, str> {
         }
     }
     Cow::Owned(escaped)
+}
+
+fn storage_wait_message(st: &TorrentStats, waiting: &mut bool) -> Option<String> {
+    match (
+        std::mem::replace(waiting, st.waiting_for_storage),
+        st.waiting_for_storage,
+    ) {
+        (false, true) => Some(format!(
+            "waiting for save location: {}",
+            terminal_text(st.error.as_deref().unwrap_or("unknown"))
+        )),
+        (true, false) if !st.is_terminal_error() => Some("save location is back".to_owned()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::*;
+
+    pub(super) async fn stats(state: TorrentState) -> TorrentStats {
+        // Take an empty snapshot from a magnet with discovery disabled.
+        let session = Session::new(SessionConfig {
+            listen_addr: None,
+            enable_trackers: false,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_portmap: false,
+            utp: nt_session::UtpPolicy::Disabled,
+            ..SessionConfig::default()
+        })
+        .await
+        .expect("test session");
+        let magnet = Magnet::parse("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567")
+            .expect("test magnet");
+        let root = tempfile::tempdir().expect("test save directory");
+        let handle = session.add_magnet(magnet, root.path()).expect("add magnet");
+        let mut st = handle.stats();
+        handle.shutdown().await;
+        session.shutdown().await;
+        st.state = state;
+        st.pieces_total = 1;
+        st.total_bytes = 16_384;
+        st
+    }
+
+    #[tokio::test]
+    async fn download_waits_for_storage_then_completes() {
+        let mut st = stats(TorrentState::Downloading).await;
+        assert_eq!(DownloadOutcome::from_stats(&st, false, true), None);
+
+        // The volume disappeared during the final flush, with every piece verified.
+        st.state = TorrentState::Error;
+        st.pieces_have = st.pieces_total;
+        st.waiting_for_storage = true;
+        assert_eq!(DownloadOutcome::from_stats(&st, false, true), None);
+        assert_eq!(
+            DownloadOutcome::from_stats(&st, false, false),
+            Some(DownloadOutcome::Closed)
+        );
+        assert_eq!(DownloadOutcome::Closed.exit_code(), ExitCode::FAILURE);
+
+        st.waiting_for_storage = false;
+        assert_eq!(
+            DownloadOutcome::from_stats(&st, false, true),
+            Some(DownloadOutcome::Failed)
+        );
+        assert_eq!(DownloadOutcome::Failed.exit_code(), ExitCode::FAILURE);
+
+        st.state = TorrentState::Checking;
+        assert_eq!(DownloadOutcome::from_stats(&st, false, true), None);
+        st.state = TorrentState::Seeding;
+        assert_eq!(DownloadOutcome::from_stats(&st, false, true), None);
+
+        st.durable = true;
+        assert_eq!(
+            DownloadOutcome::from_stats(&st, false, true),
+            Some(DownloadOutcome::Complete)
+        );
+        assert_eq!(DownloadOutcome::Complete.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(DownloadOutcome::from_stats(&st, true, true), None);
+    }
+
+    #[tokio::test]
+    async fn interrupted_storage_wait_returns_130() {
+        let mut st = stats(TorrentState::Error).await;
+        st.waiting_for_storage = true;
+        st.pieces_have = st.pieces_total;
+        assert!(st.is_complete());
+        assert!(!st.is_durable_complete());
+        assert_eq!(DownloadOutcome::from_stats(&st, false, true), None);
+        assert_eq!(
+            DownloadOutcome::Interrupted.exit_code(),
+            ExitCode::from(130)
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_wait_prints_once_per_outage() {
+        let mut waiting = false;
+        let mut st = stats(TorrentState::Error).await;
+        st.waiting_for_storage = true;
+        st.error = Some("drive\nmissing".to_owned());
+        let expected = Some(r"waiting for save location: drive\nmissing");
+        assert_eq!(storage_wait_message(&st, &mut waiting).as_deref(), expected);
+        assert_eq!(storage_wait_message(&st, &mut waiting), None);
+
+        st.state = TorrentState::Checking;
+        st.waiting_for_storage = false;
+        st.error = None;
+        assert_eq!(
+            storage_wait_message(&st, &mut waiting).as_deref(),
+            Some("save location is back")
+        );
+        assert_eq!(storage_wait_message(&st, &mut waiting), None);
+
+        st.state = TorrentState::Error;
+        st.waiting_for_storage = true;
+        st.error = Some("drive\nmissing".to_owned());
+        assert_eq!(storage_wait_message(&st, &mut waiting).as_deref(), expected);
+
+        st.waiting_for_storage = false;
+        assert_eq!(storage_wait_message(&st, &mut waiting), None);
+        assert!(!waiting);
+    }
 }
 
 #[cfg(test)]
@@ -810,7 +977,10 @@ fn default_state_dir() -> Option<PathBuf> {
     }
 }
 
-fn print_progress(st: &TorrentStats, dht: Option<&nt_session::DhtStats>) {
+fn print_progress(st: &TorrentStats, dht: Option<&nt_session::DhtStats>, waiting: &mut bool) {
+    if let Some(message) = storage_wait_message(st, waiting) {
+        eprintln!("\n{message}");
+    }
     let state = match st.state {
         TorrentState::FetchingMetadata => "metadata",
         TorrentState::Checking => "checking",
@@ -818,6 +988,7 @@ fn print_progress(st: &TorrentStats, dht: Option<&nt_session::DhtStats>) {
         TorrentState::Paused => "paused",
         TorrentState::Seeding => "seeding",
         TorrentState::Finished => "finished",
+        TorrentState::Error if st.waiting_for_storage => return,
         TorrentState::Error => "error",
     };
     let mut err = std::io::stderr().lock();

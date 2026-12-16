@@ -14,12 +14,12 @@ const root = installSheetDom();
 let send;
 globalThis.__TAURI__ = { core: { invoke: (cmd, args) => send(cmd, args) } };
 
-async function open(handler) {
+async function open(handler, settings = {}) {
   send = handler;
   const { ctx, ready } = await import('../api.js');
   const { addFilesSheet } = await import('../sheets.js');
   await ready;
-  ctx.settings = { download_dir: '/downloads', start_paused: true };
+  ctx.settings = { download_dir: '/downloads', start_paused: true, ...settings };
   addFilesSheet(['/tmp/example.torrent']);
   return {
     root,
@@ -295,7 +295,7 @@ test('the add button is disabled until metainfo is available and after Select no
   assert.deepEqual(calls.at(-1), {
     cmd: 'add_torrent_file',
     args: {
-      path: '/tmp/example.torrent', savePath: '/downloads', paused: true,
+      path: '/tmp/example.torrent', paused: true,
       filePriorities: [], previewInfoHash: 'test-hash', skipDefault: undefined, selectionRules: undefined,
     },
   });
@@ -366,9 +366,116 @@ test('browser file and batch sheets refresh the host default before displaying t
     assert.equal(root.children.length, 0);
   }
   assert.deepEqual(uploads, [
-    { metainfo: 'YWJj', savePath: '/downloads', paused: false, filePriorities: [], previewInfoHash: 'test-hash' },
-    { save_path: '/downloads', paused: 'false' },
-    { save_path: '/downloads', paused: 'false' },
+    { metainfo: 'YWJj', paused: false, filePriorities: [], previewInfoHash: 'test-hash' },
+    { metainfo: 'YWJj', paused: false, filePriorities: [], previewInfoHash: 'test-hash' },
+    { metainfo: 'YWJj', paused: false, filePriorities: [], previewInfoHash: 'test-hash' },
   ]);
   assert.equal(settingsReads, 4);
 });
+
+const suspicious = (risk, rows) => ({
+  risk, media: true, reasons: [...new Set(rows.map(({ flag }) => flag))],
+  samples: rows.map(({ index, path, flag, risk }) => ({ index, path: path.join('/'), reason: flag, risk })),
+  flagged_files: rows.length, flagged_indices: rows.map(({ index, risk }) => [Number(index), risk]),
+  danger_files: rows.filter((row) => row.risk === 'danger').length,
+  danger_size: rows.reduce((size, row) => size + (row.risk === 'danger' ? row.size : 0), 0),
+});
+const executable = { index: '121', path: ['sample.mkv.exe'], flag: 'double_extension', risk: 'danger', size: 7 };
+const script = { index: '122', path: ['lesson.js'], flag: 'script_in_media', risk: 'caution', size: 3 };
+
+test('Danger selections apply before later pages, and Select them restores only Danger files', async () => {
+  const calls = [];
+  const content_warning = suspicious('danger', [executable, script]);
+  const { root, button, summary } = await open(async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (cmd === 'preview_torrent') return {
+      ...(args.page.cursor ? page([executable, script]) : page([firstFile], '121')), content_warning,
+    };
+  });
+  await flush();
+  assert.match(root.textContent, /programs disguised as video/);
+  assert.match(root.textContent, /Real extension hidden \(\.mkv\.exe\)/);
+  assert.match(summary(), /9,999 of 10,000 files/);
+  assert.equal(button('Add').disabled, false);
+  button('Show more').click();
+  await flush();
+  const control = (label) => root.find((el) => el.tag === 'input' && el['aria-label'] === label);
+  assert.equal(control('sample.mkv.exe').checked, false);
+  assert.equal(control('lesson.js').checked, true);
+  assert.ok(root.find((el) => el.role === 'img' && el.title === 'Real extension hidden (.mkv.exe)'));
+  change(root, 'lesson.js', false);
+  button('Previous').click();
+  await flush();
+  button('Select them').click();
+  assert.match(root.textContent, /1 flagged file selected/);
+  button('Show more').click();
+  await flush();
+  assert.equal(control('sample.mkv.exe').checked, true);
+  assert.equal(control('lesson.js').checked, false);
+  button('Add').click();
+  await flush();
+  assert.deepEqual(calls.at(-1).args.selectionRules, {
+    infoHash: 'test-hash', defaultWanted: true, edits: [{ index: '122', wanted: false }],
+    dangerSelection: { afterEdits: 1, wanted: true },
+  });
+});
+
+test('Caution files stay selected and the warn switch hides the entire add-sheet warning', async () => {
+  const content_warning = suspicious('caution', [script]);
+  for (const warn of [true, false]) {
+    const { root, button } = await open(async (cmd) => cmd === 'preview_torrent'
+      ? { ...page([script]), files_total: 1, total_size: 3, content_warning } : null,
+    { warn_suspicious_files: warn });
+    await flush();
+    const banner = root.find((el) => el.className === 'content-warning');
+    const glyph = root.find((el) => el.className === 'content-glyph');
+    assert.equal(banner?.dataset.risk, warn ? 'caution' : undefined);
+    assert.equal(glyph?.title, warn ? 'Script (.js) in a video torrent' : undefined);
+    if (warn) assert.match(banner.textContent, /contains scripts or shortcuts/);
+    const check = root.find((el) => el.tag === 'input' && el['aria-label'] === 'lesson.js');
+    assert.equal(check.checked, true);
+    assert.equal(button('Select them'), null);
+    button('Cancel').click();
+  }
+});
+
+test('Add stays enabled when the only file is automatically skipped', async () => {
+  const calls = [];
+  const content_warning = { ...suspicious('danger', [executable]), media: false };
+  const { root, button } = await open(async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (cmd === 'preview_torrent') return { ...page([executable]), files_total: 1, total_size: 7, content_warning };
+  });
+  await flush();
+  assert.match(root.textContent, /hide what they really are/);
+  assert.equal(button('Add').disabled, false);
+  button('Add').click();
+  await flush();
+  assert.deepEqual(calls.at(-1).args.filePriorities, [['121', 'skip']]);
+});
+
+test('disabling automatic exclusion leaves the Danger warning and initial selection visible', async () => {
+  const content_warning = suspicious('danger', [executable]);
+  const { root, button } = await open(async (cmd) => cmd === 'preview_torrent'
+    ? { ...page([executable]), files_total: 1, total_size: 7, content_warning } : null,
+  { skip_suspicious_files: false });
+  await flush();
+  assert.equal(root.find((el) => el.tag === 'input' && el['aria-label'] === 'sample.mkv.exe').checked, true);
+  assert.match(root.textContent, /1 flagged file selected/);
+  assert.equal(button('Select them'), null);
+  button('Cancel').click();
+});
+
+for (const count of [2, 4, 5]) {
+  test(`the ${count}-file add sheet lists the files with no stray "null" line (#623)`, async () => {
+    send = (cmd) => (cmd === 'preview_torrent' ? Promise.resolve(page([firstFile])) : Promise.resolve(null));
+    const { addFilesSheet } = await import('../sheets.js');
+    root.children = [];
+    addFilesSheet(Array.from({ length: count }, (_, i) => `/tmp/t${i + 1}.torrent`));
+    await flush();
+    const list = root.find((el) => el.tag === 'ul' && el.className === 'list');
+    const want = Array.from({ length: Math.min(count, 4) }, (_, i) => `t${i + 1}.torrent`);
+    if (count > 4) want.push(`and ${count - 4} more`);
+    assert.deepEqual(list.children.map((li) => li.textContent), want);
+  });
+}

@@ -379,3 +379,10 @@ path = "fuzz_targets/bound_dns.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "desktop_stream_request"
+path = "fuzz_targets/desktop_stream_request.rs"
+test = false
+doc = false
+bench = false

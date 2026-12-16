@@ -20,11 +20,13 @@ pub mod alert;
 pub mod command;
 pub mod diff;
 pub mod labels;
+pub mod read;
 pub mod snapshot;
 
 mod id;
 
 pub use id::{FileIndex, PeerId, TorrentId, TrackerRevision};
+pub use snapshot::FileStatus;
 
 /// Version of the public data format, independent of a snapshot's sequence number.
 pub const API_VERSION: u32 = 1;

@@ -1259,7 +1259,7 @@ mod tests {
         )
         .unwrap();
         let r = t.scrape(&[Id20([0xAB; 20])]).await.unwrap();
-        assert_eq!(r[0].1.complete, 1);
+        assert_eq!(r[0].1.complete, Some(1));
         assert!(head.await.unwrap().starts_with("GET /scrape?info_hash=%AB"));
     }
 
@@ -1405,7 +1405,7 @@ mod tests {
         let r = t.scrape(&hashes).await.unwrap();
         assert_eq!(r.len(), 2);
         assert_eq!(r[1].0, hashes[1]);
-        assert_eq!(r[0].1.complete, 7);
+        assert_eq!(r[0].1.complete, Some(7));
         h.abort();
     }
 

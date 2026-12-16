@@ -30,25 +30,23 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use nt_core::{BLOCK_SIZE, Bitfield, BlockRef, PieceIndex, blocks_in_piece};
 use nt_picker::deadline::{ByteRangeDeadlines, DeadlineScheduler, PeerEstimate, PickActions};
 use nt_picker::{PeerKey, Picker};
-use nt_storage::DiskJob;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
-use super::{Actor, IoEvent, PeerEntry, PieceState, send_cancels_for};
+use super::{Actor, PeerEntry, PieceState, send_cancels_for};
 use crate::peer::PeerCmd;
-use crate::select;
 use crate::stats::TorrentState;
+
+use super::readers::MAX_READ_RANGE;
 
 /// Longest window of one streaming request; a longer request is clamped.
 pub(crate) const MAX_WINDOW_BYTES: u64 = 128 << 20;
-/// Largest `read_range` request.
-pub const MAX_READ_RANGE: u64 = 8 << 20;
-/// `read_range` calls one torrent keeps waiting; further ones are refused.
-const MAX_PENDING_READS: usize = 64;
+/// Maximum covering pieces of an automatic playback window.
+const MAX_PLAYBACK_PIECES: u64 = 1024;
 /// Initial estimate until a peer answers a streaming request.
 const DEFAULT_RTT: Duration = Duration::from_millis(150);
 const DEFAULT_RATE: u64 = 64 << 10;
@@ -85,7 +83,7 @@ pub enum StreamError {
     /// The read is larger than [`MAX_READ_RANGE`].
     #[error("the read is larger than {MAX_READ_RANGE} bytes")]
     TooLarge,
-    /// The range lies in a skipped file, so its pieces will not be downloaded.
+    /// The range is unavailable under the applied file selection.
     #[error("the range is in a skipped file")]
     Skipped,
     /// Too many `read_range` calls are already waiting on this torrent.
@@ -116,6 +114,12 @@ pub(crate) enum StreamCmd {
 }
 
 pub(crate) type StreamReply = oneshot::Sender<Result<(), StreamError>>;
+
+impl StreamError {
+    pub(super) fn storage_unavailable() -> Self {
+        Self::Io("the save location is unavailable".into())
+    }
+}
 
 #[derive(Default)]
 struct StreamPeer {
@@ -227,6 +231,7 @@ struct ReadAhead {
     rate: u64,
     at: Instant,
     end_piece: u32,
+    coverage: u64,
 }
 
 /// A streaming window request, kept while the torrent cannot download (paused or queued).
@@ -236,16 +241,6 @@ pub(super) struct Window {
     offset: u64,
     len: u64,
     bytes_per_sec: u64,
-}
-
-/// A `read_range` waiting for its pieces.
-pub(super) struct Reader {
-    file: usize,
-    /// Torrent byte offset of the range and its length.
-    start: u64,
-    len: u64,
-    pieces: std::ops::RangeInclusive<u32>,
-    reply: oneshot::Sender<Result<Bytes, StreamError>>,
 }
 
 /// What a peer event did to the peer's piece set, as far as the scheduler cares.
@@ -439,9 +434,15 @@ impl Actor {
                 offset,
                 len,
                 bytes_per_sec,
-            } => self.set_streaming_range(file, offset, len, bytes_per_sec),
+            } => {
+                self.pump_chunks();
+                self.set_streaming_range(file, offset, len, bytes_per_sec)
+                    .map(|()| self.explicit_playback(true))
+            }
             StreamCmd::Clear => {
+                self.pump_chunks();
                 self.clear_streaming();
+                self.explicit_playback(false);
                 Ok(())
             }
             StreamCmd::Read {
@@ -475,16 +476,7 @@ impl Actor {
     pub(super) fn reset_picker_modes(&mut self) {
         self.picker.set_sequential(self.sequential);
         self.stream = None;
-    }
-
-    /// Layout index, torrent byte offset and length of metainfo file `file`.
-    fn file_span(&self, file: usize) -> Result<(usize, u64, u64), StreamError> {
-        let meta = self.meta.as_ref().ok_or(StreamError::NoMetadata)?;
-        let layout = self.ctx.storage.layout();
-        let map = select::meta_to_layout(meta, layout);
-        let &l = map.get(file).ok_or(StreamError::BadIndex)?;
-        let start: u64 = layout.files()[..l].iter().map(|f| f.length).sum();
-        Ok((l, start, layout.files()[l].length))
+        self.forget_streaming_window();
     }
 
     fn set_streaming_range(
@@ -516,6 +508,74 @@ impl Actor {
         }
         self.deferred_window = None;
         let now = super::maintenance::now();
+        self.install_window(
+            ReadAhead {
+                start: start + offset,
+                len,
+                rate: bytes_per_sec,
+                at: now,
+                end_piece: 0,
+                coverage: 0,
+            },
+            None,
+            false,
+        )
+    }
+
+    /// Advance from the current cursor after consuming half the active read-ahead.
+    pub(super) fn set_playback_window(
+        &mut self,
+        start: u64,
+        len: u64,
+        rate: u64,
+        blocking: PieceIndex,
+        fresh: bool,
+        now: Instant,
+    ) -> bool {
+        if !fresh
+            && self
+                .stream
+                .as_ref()
+                .and_then(|st| st.range)
+                .is_some_and(|range| start.saturating_sub(range.start) < range.coverage.div_ceil(2))
+            && let Some(mut st) = self.stream.take()
+        {
+            // A seek can land on a piece already hashing. If it later fails without
+            // entering parole, schedule the current piece ahead of the remainder.
+            if !st.scheduled.contains(&blocking.0) {
+                self.schedule_stream_piece(&mut st, blocking, now, now);
+            }
+            st.sched.set_blocking_piece(Some(blocking));
+            self.stream = Some(st);
+            return true;
+        }
+
+        let pl = u64::from(self.ctx.piece_length);
+        let len = len
+            .min(MAX_WINDOW_BYTES)
+            .min(MAX_PLAYBACK_PIECES * pl - start % pl);
+        self.install_window(
+            ReadAhead {
+                start,
+                len,
+                rate,
+                at: now,
+                end_piece: 0,
+                coverage: 0,
+            },
+            Some(blocking),
+            !fresh,
+        )
+        .is_ok()
+    }
+
+    fn install_window(
+        &mut self,
+        mut range: ReadAhead,
+        blocking: Option<PieceIndex>,
+        preserve: bool,
+    ) -> Result<(), StreamError> {
+        let now = range.at;
         let mut st = self.stream.take().unwrap_or_else(|| {
             let mut st = Streaming::new(&self.ctx, now);
             for (&key, peer) in &self.peers {
@@ -526,13 +586,6 @@ impl Actor {
             st
         });
         st.poll_missed(now);
-        let mut range = ReadAhead {
-            start: start + offset,
-            len,
-            rate: bytes_per_sec,
-            at: now,
-            end_piece: 0,
-        };
         let coverage = self.read_ahead(&st, range);
         let plan = match st
             .sched
@@ -556,11 +609,12 @@ impl Actor {
         for &p in &gone {
             self.unschedule(&mut st, p);
         }
-        self.schedule_ahead(&mut st, &mut range, plan, now);
+        self.schedule_ahead(&mut st, &mut range, plan, now, preserve);
+        range.coverage = coverage;
+        st.sched.set_blocking_piece(blocking);
         st.range = Some(range);
         debug!(
-            file,
-            offset,
+            start = range.start,
             len = coverage,
             pieces = st.scheduled.len(),
             "streaming window set"
@@ -588,25 +642,38 @@ impl Actor {
         range: &mut ReadAhead,
         plan: ByteRangeDeadlines,
         now: Instant,
+        preserve: bool,
     ) {
         let pieces = plan.pieces();
         let skip = range.end_piece.saturating_sub(pieces.start) as usize;
         for (index, deadline) in plan.iter().skip(skip) {
-            if self.picker.have(index)
-                || self.picker.parole_suspects(index).is_some()
-                || matches!(
-                    self.pieces.get(&index.0),
-                    Some(PieceState::Hashing { .. } | PieceState::Writing)
-                )
-            {
-                continue;
-            }
-            st.sched.set_deadline(index, deadline);
-            if st.schedule(index.0) {
-                self.take_over_piece(st, index.0, now);
+            if !preserve || !st.scheduled.contains(&index.0) {
+                self.schedule_stream_piece(st, index, deadline, now);
             }
         }
         range.end_piece = pieces.end;
+    }
+
+    fn schedule_stream_piece(
+        &mut self,
+        st: &mut Streaming,
+        index: PieceIndex,
+        deadline: Instant,
+        now: Instant,
+    ) {
+        if self.picker.have(index)
+            || self.picker.parole_suspects(index).is_some()
+            || matches!(
+                self.pieces.get(&index.0),
+                Some(PieceState::Hashing { .. } | PieceState::Writing)
+            )
+        {
+            return;
+        }
+        st.sched.set_deadline(index, deadline);
+        if st.schedule(index.0) {
+            self.take_over_piece(st, index.0, now);
+        }
     }
 
     /// Re-evaluate the reach once per regular tick, keeping the original deadlines.
@@ -616,9 +683,10 @@ impl Actor {
         if let Ok(plan) = st
             .sched
             .byte_range_deadlines(range.start, coverage, range.at, range.rate)
-            && plan.pieces().end > range.end_piece
+            && coverage > range.coverage
         {
-            self.schedule_ahead(st, &mut range, plan, now);
+            self.schedule_ahead(st, &mut range, plan, now, true);
+            range.coverage = coverage;
             st.range = Some(range);
         }
     }
@@ -678,7 +746,7 @@ impl Actor {
         }
     }
 
-    fn clear_streaming(&mut self) {
+    pub(super) fn clear_streaming(&mut self) {
         if self.deferred_window.take().is_some() {
             self.publish();
         }
@@ -817,189 +885,6 @@ impl Actor {
             self.grow_stream_window(&mut st, now);
             self.stream = Some(st);
         }
-        self.pump_readers();
-    }
-
-    // ---- read_range -----------------------------------------------------------------------
-
-    pub(super) fn fail_queued_reads(&mut self, reason: &str) {
-        for reader in self.readers.drain(..) {
-            let _ = reader.reply.send(Err(StreamError::Io(reason.into())));
-        }
-    }
-
-    fn queue_read(
-        &mut self,
-        file: usize,
-        offset: u64,
-        len: u64,
-        reply: oneshot::Sender<Result<Bytes, StreamError>>,
-    ) {
-        self.readers.retain(|r| !r.reply.is_closed());
-        let checked = (|| {
-            if self.readers.len() >= MAX_PENDING_READS {
-                return Err(StreamError::Busy);
-            }
-            let (layout_file, start, file_len) = self.file_span(file)?;
-            if len > MAX_READ_RANGE {
-                return Err(StreamError::TooLarge);
-            }
-            if len == 0 || offset >= file_len || len > file_len - offset {
-                return Err(StreamError::BadRange);
-            }
-            let first = start + offset;
-            let pl = u64::from(self.ctx.piece_length);
-            let pieces = (first / pl) as u32..=((first + len - 1) / pl) as u32;
-            if pieces.clone().any(|p| self.skip_mask.get(p)) {
-                return Err(StreamError::Skipped);
-            }
-            Ok((layout_file, first, pieces))
-        })();
-        match checked {
-            Ok((layout_file, start, pieces)) => {
-                self.readers.push(Reader {
-                    file: layout_file,
-                    start,
-                    len,
-                    pieces,
-                    reply,
-                });
-                self.pump_readers();
-            }
-            Err(e) => {
-                let _ = reply.send(Err(e));
-            }
-        }
-    }
-
-    /// Starts the reads of every waiting range whose pieces are verified and whose bytes the
-    /// store buffer admits; drops ranges whose caller went away.
-    pub(super) fn pump_readers(&mut self) {
-        // Wait for storage to settle after a move or prepared removal. While storage is
-        // lost, answer with an error without submitting any read. Recheck also drains these
-        // reads before replacing the picker or reopening storage.
-        let storage_lost = self.storage_lost.is_some();
-        if self.readers.is_empty()
-            || self.removal.is_some()
-            || self.recheck_drain
-            || (self.mv.is_some() && !storage_lost)
-        {
-            return;
-        }
-        let waiting = std::mem::take(&mut self.readers);
-        for r in waiting {
-            if r.reply.is_closed() {
-                continue;
-            }
-            if storage_lost || !r.pieces.clone().all(|p| self.picker.have(PieceIndex(p))) {
-                // Missing pieces that will never be downloaded (the selection changed) or a
-                // torrent that cannot continue: answer now instead of waiting forever.
-                if storage_lost || self.state == TorrentState::Error {
-                    let _ = r.reply.send(Err(StreamError::Io(
-                        "the torrent stopped with an error".into(),
-                    )));
-                } else if r
-                    .pieces
-                    .clone()
-                    .any(|p| self.skip_mask.get(p) && !self.picker.have(PieceIndex(p)))
-                {
-                    let _ = r.reply.send(Err(StreamError::Skipped));
-                } else {
-                    self.readers.push(r);
-                }
-                continue;
-            }
-            let Some(permit) = self.shared.store.try_reserve(r.len as usize) else {
-                self.readers.push(r);
-                continue;
-            };
-            self.start_read(r, permit);
-        }
-    }
-
-    fn start_read(&mut self, r: Reader, permit: nt_storage::Permit) {
-        let pl = u64::from(self.ctx.piece_length);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let mut segments = 0usize;
-        let file = r.file;
-        let mut at = r.start;
-        let end = r.start + r.len;
-        while at < end {
-            let piece = (at / pl) as u32;
-            let off = (at - u64::from(piece) * pl) as u32;
-            let plen = self.ctx.piece_len(piece);
-            let take = u64::from(plen.saturating_sub(off)).min(end - at) as u32;
-            if take == 0 {
-                break;
-            }
-            let tx = tx.clone();
-            let payload = self.ctx.disk_payload();
-            let io = self.ctx.io.clone();
-            let generation = self.storage_generation;
-            let index = segments;
-            let job = DiskJob::Read {
-                storage: Arc::clone(&self.ctx.storage),
-                piece: PieceIndex(piece),
-                offset: off,
-                len: take,
-                on_done: Box::new(move |res| {
-                    let error = res
-                        .as_ref()
-                        .err()
-                        .map(|e| {
-                            payload.error(
-                                "read range",
-                                Some(&payload.storage.layout().files()[file].path),
-                                e,
-                                true,
-                            )
-                        })
-                        .filter(super::DiskErr::checked_root);
-                    let _ = tx.send((index, res));
-                    let _ = io.send(IoEvent::RangeReadDone { generation, error });
-                }),
-            };
-            self.range_reads += 1;
-            self.submit_disk(job);
-            segments += 1;
-            at += u64::from(take);
-        }
-        drop(tx);
-        let reply = r.reply;
-        let want = r.len as usize;
-        tokio::spawn(async move {
-            let _permit = permit;
-            let mut rx = rx;
-            let mut parts: Vec<Option<Bytes>> = vec![None; segments];
-            let mut failed = None;
-            while let Some((i, res)) = rx.recv().await {
-                match res {
-                    Ok(b) => parts[i] = Some(b),
-                    Err(e) => failed = Some(e.to_string()),
-                }
-            }
-            let out = if let Some(e) = failed {
-                Err(StreamError::Io(e))
-            } else if parts.iter().any(Option::is_none) {
-                Err(StreamError::Io("the read was dropped".into()))
-            } else if parts.len() == 1 {
-                Ok(parts.remove(0).unwrap_or_default())
-            } else {
-                let mut buf = BytesMut::with_capacity(want);
-                for p in parts.into_iter().flatten() {
-                    buf.extend_from_slice(&p);
-                }
-                Ok(buf.freeze())
-            };
-            let out = out.and_then(|b| {
-                if b.len() == want {
-                    Ok(b)
-                } else {
-                    Err(StreamError::Io("short read".into()))
-                }
-            });
-            let _ = reply.send(out);
-        });
     }
 }
 
@@ -1148,6 +1033,72 @@ mod tests {
                 .requests,
             [target]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_caps_piece_count_and_keeps_the_overdue_cursor_first() {
+        let session = crate::Session::new(session_config()).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let piece_count = 4096;
+        let info = OwnedValue::dict()
+            .with("name", "tiny-pieces")
+            .with("length", i64::from(piece_count))
+            .with("piece length", 1)
+            .with("pieces", vec![0_u8; piece_count as usize * 20]);
+        let bytes = OwnedValue::dict().with("info", info).to_bytes();
+        let meta = Arc::new(nt_metainfo::Metainfo::from_bytes(&bytes).unwrap());
+        let (mut actor, ..) = actor_with_metainfo(&session, dir.path(), meta);
+        actor.set_state(TorrentState::Downloading);
+        actor.set_queued(false);
+        let now = super::super::maintenance::now();
+        let cursor = 17;
+        assert!(actor.set_playback_window(
+            u64::from(cursor),
+            2048,
+            1024,
+            PieceIndex(cursor),
+            true,
+            now
+        ));
+        let st = actor.stream.as_mut().unwrap();
+        assert_eq!(st.range.unwrap().coverage, MAX_PLAYBACK_PIECES);
+        assert_eq!(st.scheduled.len(), MAX_PLAYBACK_PIECES as usize);
+        let estimate = PeerEstimate {
+            bytes_per_sec: 1 << 20,
+            rtt: Duration::ZERO,
+            other_queued_bytes: 0,
+            request_limit: 2,
+        };
+        let mut available = Bitfield::full(piece_count);
+        available.clear(cursor + 1);
+        assert!(st.sched.add_peer(PeerKey(0), available, estimate));
+        // The cursor deadline has passed while the next available piece is still on time.
+        tokio::time::advance(Duration::from_micros(500)).await;
+        let now = super::super::maintenance::now();
+        let requests = st
+            .sched
+            .pick_time_critical_with_actions(&actor.picker, PeerKey(0), now, 1);
+        assert_eq!(requests.requests[0].piece, PieceIndex(cursor));
+
+        let half = u64::from(cursor) + MAX_PLAYBACK_PIECES / 2;
+        assert!(actor.set_playback_window(
+            half - 1,
+            1500,
+            1024,
+            PieceIndex(half as u32 - 1),
+            false,
+            now
+        ));
+        assert_eq!(
+            actor.stream.as_ref().unwrap().range.unwrap().start,
+            u64::from(cursor)
+        );
+        assert!(actor.set_playback_window(half, 1500, 1024, PieceIndex(half as u32), false, now));
+        let st = actor.stream.as_ref().unwrap();
+        assert_eq!(st.range.unwrap().start, half);
+        assert_eq!(st.scheduled.len(), MAX_PLAYBACK_PIECES as usize);
+        assert!(!st.scheduled.contains(&cursor));
+        assert!(st.scheduled.contains(&(half as u32)));
     }
 
     #[test]

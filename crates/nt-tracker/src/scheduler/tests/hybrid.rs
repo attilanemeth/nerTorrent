@@ -395,7 +395,7 @@ fn shared_scrape_updates_each_subscriber_and_ignores_replies_from_before_resume(
     let sent_at = now + seconds(10);
     let job = scheduler.poll_scrape(sent_at).unwrap();
     let entry = ScrapeEntry {
-        complete: 9,
+        complete: Some(9),
         ..Default::default()
     };
     let reply = ScrapeResponse {

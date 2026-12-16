@@ -4,8 +4,8 @@ Headless nertorrent daemon with an embedded web service and a Transmission-compa
 RPC for Sonarr, Radarr and Transmission remote apps. See [the daemon design](../../docs/DAEMON.md).
 
 The daemon serves the Transmission session, torrent and queue methods described in the
-design. Torrent adds accept base64 metainfo and magnet links. The disk-space RPC reports
-unknown free space until the remote-app fields are implemented.
+design. Torrent adds accept base64 metainfo, magnet links and HTTP(S) links to `.torrent`
+files. `free-space` and `download-dir-free-space` report the space available to the daemon.
 
 ## Run
 
@@ -23,8 +23,10 @@ Log level: `--log-level info` (also `RUST_LOG`).
 
 ## Debian / Ubuntu package
 
-Install the `.deb` for your architecture with `sudo apt install ./ntd_0.0.1-1_amd64.deb`,
-substituting the filename you downloaded. The package installs both `ntd` and `nt`. The
+Install `ntd` from the nerTorrent APT repository (amd64 and arm64; setup in the
+[Installation](https://github.com/attilanemeth/nerTorrent/wiki/Installation) wiki page) with
+`sudo apt install ntd`, or install a downloaded `.deb` with
+`sudo apt install ./ntd_<version>-1_amd64.deb`. The package installs both `ntd` and `nt`. The
 service requires explicit activation. Edit `/etc/ntd/ntd.toml` if needed, then run
 `sudo systemctl enable --now ntd`. The stock config listens on `127.0.0.1:9091` and stores
 state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow service logs with
@@ -70,7 +72,11 @@ for a release candidate tagged `X.Y.Z-rc.N` and `--deb-version X.Y.Z-1` for the 
 ## Docker
 
 The daemon and the `nt` CLI are available for amd64 and arm64 at `ghcr.io/attilanemeth/ntd`.
-Use `latest` for the current stable release or an exact version tag such as `0.2.1`.
+Use `latest` for the current stable release or an exact version tag such as `1.0.0`.
+The alternative speed schedule runs in the daemon's local time, regardless of the
+client's time zone. The container includes `tzdata`. Set `TZ` to an IANA zone such
+as `Europe/Budapest` to use that zone's local time and daylight saving rules.
+
 For Docker Compose, save a password in `./ntd_rpc_password.txt` and make the file readable
 by UID 1000 inside the container. With file-backed Compose secrets, file ownership and
 mode come from the host file.
@@ -80,6 +86,8 @@ services:
   ntd:
     image: ghcr.io/attilanemeth/ntd:latest
     restart: unless-stopped
+    environment:
+      TZ: Europe/Budapest
     ports:
       - "127.0.0.1:9091:9091"
       - "6881:6881/tcp"

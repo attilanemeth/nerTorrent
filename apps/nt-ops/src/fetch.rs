@@ -111,10 +111,11 @@ fn metainfo_url(args: FetchTorrentUrlArgs) -> Result<MetainfoUrl> {
 }
 
 fn fetch_error(error: CommandError) -> Error {
-    if error.code == CommandErrorCode::Network {
-        return Error::new(format!("Could not download the torrent: {}", error.message));
+    let mut error = Error::from(error);
+    if error.code == Some(CommandErrorCode::Network) {
+        error.message = format!("Could not download the torrent: {}", error.message);
     }
-    error.into()
+    error
 }
 
 fn torrent_reply(bytes: Vec<u8>) -> Result<FetchedTorrent> {
@@ -184,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn download_error_uses_the_engine_reason() {
+    fn download_error_preserves_code_and_uses_the_engine_reason() {
         let error = fetch_error(CommandError {
             code: CommandErrorCode::Network,
             message: "destination blocked by address policy".into(),
@@ -194,6 +195,8 @@ mod tests {
             error.message,
             "Could not download the torrent: destination blocked by address policy"
         );
+        assert_eq!(error.code, Some(CommandErrorCode::Network));
+        assert_eq!(error.existing_id, None);
     }
 
     #[test]

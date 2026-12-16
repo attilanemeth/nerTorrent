@@ -139,8 +139,9 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
     assert!(staging.is_dir());
 
     let state_path = state::path(&d.state_dir);
-    let blocked_write = state_path.with_extension("json.tmp");
-    std::fs::create_dir(&blocked_write).unwrap();
+    // The rename onto a directory fails after the temporary file is complete.
+    std::fs::remove_file(&state_path).unwrap();
+    std::fs::create_dir(&state_path).unwrap();
     let body =
         json!({"method": "session-set", "arguments": {"incomplete-dir-enabled": true}}).to_string();
     let response = d.request("POST", path, &headers, &body).await;
@@ -158,7 +159,7 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
         false
     );
 
-    std::fs::remove_dir(blocked_write).unwrap();
+    std::fs::remove_dir(&state_path).unwrap();
     let response = d.request("POST", path, &headers, &body).await;
     assert_eq!(response.json()["result"], "success");
     let saved = state::load(&state_path).unwrap().unwrap();

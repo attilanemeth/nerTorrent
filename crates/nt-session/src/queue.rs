@@ -87,13 +87,28 @@ pub struct TorrentStats {
     pub down_rate: u64,
     /// Payload bytes per second.
     pub up_rate: u64,
-    /// Other complete peers in the swarm.
-    pub seeds_in_swarm: u32,
-    /// Incomplete peers in the swarm.
-    pub peers_in_swarm: u32,
+    /// Recent tracker counts, or `None` if the swarm size is unknown.
+    pub swarm: Option<SwarmCounts>,
     pub total_uploaded: u64,
     pub total_size: u64,
     pub seeding_time: Duration,
+}
+
+/// Tracker-reported peer counts used to rank seeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwarmCounts {
+    /// Complete peers reported by the tracker.
+    pub seeders: u32,
+    /// Incomplete peers reported by the tracker.
+    pub leechers: u32,
+}
+
+impl SwarmCounts {
+    fn compare_ratio(self, other: Self) -> Ordering {
+        let ratio = u64::from(self.seeders) * u64::from(other.leechers.max(1));
+        let other_ratio = u64::from(other.seeders) * u64::from(self.leechers.max(1));
+        ratio.cmp(&other_ratio)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +145,7 @@ impl Torrent {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct SeedRank {
     id: TorrentId,
     position: usize,
@@ -139,7 +154,7 @@ struct SeedRank {
     preference: SeedPreference,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum SeedPreference {
     Protected,
     Ranked,
@@ -147,23 +162,66 @@ enum SeedPreference {
 }
 
 impl SeedRank {
-    fn compare(&self, other: &Self) -> Ordering {
-        let a = self.stats;
-        let b = other.stats;
-        let swarm_ratio = u64::from(a.seeds_in_swarm) * u64::from(b.peers_in_swarm.max(1));
-        let other_swarm_ratio = u64::from(b.seeds_in_swarm) * u64::from(a.peers_in_swarm.max(1));
+    fn compare_baseline(&self, other: &Self) -> Ordering {
         self.preference
             .cmp(&other.preference)
-            .then_with(|| swarm_ratio.cmp(&other_swarm_ratio))
+            .then_with(|| self.compare_ties(other))
+    }
+
+    /// Used only when both candidates have counts.
+    fn compare_known(&self, other: &Self) -> Ordering {
+        self.preference
+            .cmp(&other.preference)
             .then_with(|| {
-                // Cross products compare the ratios without rounding or division.
-                let ratio = u128::from(a.total_uploaded) * u128::from(b.total_size.max(1));
-                let other_ratio = u128::from(b.total_uploaded) * u128::from(a.total_size.max(1));
-                ratio.cmp(&other_ratio)
+                self.stats
+                    .swarm
+                    .zip(other.stats.swarm)
+                    .map_or(Ordering::Equal, |(a, b)| a.compare_ratio(b))
             })
+            .then_with(|| self.compare_ties(other))
+    }
+
+    fn compare_ties(&self, other: &Self) -> Ordering {
+        let a = self.stats;
+        let b = other.stats;
+        let ratio = u128::from(a.total_uploaded) * u128::from(b.total_size.max(1));
+        let other_ratio = u128::from(b.total_uploaded) * u128::from(a.total_size.max(1));
+        ratio
+            .cmp(&other_ratio)
             .then_with(|| a.seeding_time.cmp(&b.seeding_time))
             .then_with(|| other.active.cmp(&self.active))
             .then_with(|| self.position.cmp(&other.position))
+    }
+}
+
+fn order_seeds(seeds: &mut [SeedRank], known: &mut Vec<SeedRank>) {
+    let known_count = seeds
+        .iter()
+        .filter(|seed| seed.stats.swarm.is_some())
+        .count();
+    if known_count == seeds.len() {
+        seeds.sort_unstable_by(SeedRank::compare_known);
+    } else {
+        seeds.sort_unstable_by(SeedRank::compare_baseline);
+        if known_count > 1 {
+            known.clear();
+            known.extend(
+                seeds
+                    .iter()
+                    .copied()
+                    .filter(|seed| seed.stats.swarm.is_some()),
+            );
+            // Both sorts group by protection class. Refilling only known positions
+            // preserves those classes and every unknown candidate's baseline position.
+            known.sort_unstable_by(SeedRank::compare_known);
+            for (slot, seed) in seeds
+                .iter_mut()
+                .filter(|seed| seed.stats.swarm.is_some())
+                .zip(known.drain(..))
+            {
+                *slot = seed;
+            }
+        }
     }
 }
 
@@ -171,10 +229,11 @@ impl SeedRank {
 /// Checking is FIFO. Downloading follows the user-controlled queue order.
 /// `QueueConfig::seed_hysteresis_period` gives recently started seeds first
 /// priority and recently displaced seeds last priority, so they can still fill
-/// an available slot. Within each group,
-/// seeds use ascending lexicographic order by
-/// `(seeds_in_swarm / max(1, peers_in_swarm), total_uploaded / max(1, total_size), seeding_time)`.
-/// The ratios are compared exactly. Ties favor active seeds, then FIFO.
+/// an available slot. Within each group, the baseline order is ascending share
+/// ratio (`total_uploaded / max(1, total_size)`), then seeding time. Ties favor
+/// active seeds, then FIFO. Seeds with counts compete for the known positions
+/// by ascending `seeders / max(1, leechers)`, with ties in baseline order.
+/// Both ratios are compared exactly. Unknown counts keep their baseline position.
 ///
 /// An active transfer can become slow after its grace period at less than
 /// 2048 B/s. It remains slow below 2304 B/s. Only already-active transfers
@@ -188,6 +247,7 @@ pub struct QueueManager {
     download_order: Vec<TorrentId>,
     seeding: Vec<TorrentId>,
     ranked_seeds: Vec<SeedRank>,
+    known_seeds: Vec<SeedRank>,
     changes: Vec<Change>,
     last_evaluation: Option<Instant>,
     dirty: bool,
@@ -202,6 +262,7 @@ impl QueueManager {
             download_order: Vec::new(),
             seeding: Vec::new(),
             ranked_seeds: Vec::new(),
+            known_seeds: Vec::new(),
             changes: Vec::new(),
             last_evaluation: None,
             dirty: true,
@@ -267,10 +328,16 @@ impl QueueManager {
         true
     }
 
-    /// Refreshes the queue task's elapsed seed time before a policy evaluation.
-    pub(crate) fn set_seeding_time(&mut self, id: TorrentId, seeding_time: Duration) {
+    /// Refreshes inputs that change with elapsed time even without new actor stats.
+    pub(crate) fn refresh_seed_inputs(
+        &mut self,
+        id: TorrentId,
+        seeding_time: Duration,
+        swarm: Option<SwarmCounts>,
+    ) {
         if let Some(torrent) = self.torrents.get_mut(&id) {
             torrent.stats.seeding_time = seeding_time;
+            torrent.stats.swarm = swarm;
         }
     }
 
@@ -471,7 +538,7 @@ impl QueueManager {
                     })
                 }),
         );
-        self.ranked_seeds.sort_unstable_by(SeedRank::compare);
+        order_seeds(&mut self.ranked_seeds, &mut self.known_seeds);
         slots.select(
             &mut self.torrents,
             self.ranked_seeds.iter().map(|seed| seed.id),

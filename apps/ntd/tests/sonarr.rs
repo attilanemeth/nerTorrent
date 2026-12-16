@@ -107,6 +107,104 @@ async fn rpc_call(
     .await
 }
 
+async fn configure_sonarr_label_folders(daemon: &Daemon) {
+    let response = daemon
+        .request(
+            "POST",
+            "/api/v1/cmd/set_session_settings",
+            &native_headers(daemon).await,
+            &json!({"label_definitions": [
+                {"name": "Sonarr", "download_dir": daemon.download_dir.join("tv")},
+                {"name": "sonarr-imported", "download_dir": daemon.download_dir.join("imported")}
+            ]})
+            .to_string(),
+        )
+        .await;
+    assert_eq!(response.status, 200);
+}
+
+#[tokio::test]
+async fn label_selects_destination_without_download_dir() {
+    let daemon = start_in_process(AUTH_CONFIG).await;
+    let headers = rpc_headers(&daemon).await;
+    configure_sonarr_label_folders(&daemon).await;
+    let (_, hash, metainfo) = create_replay_payload(&daemon);
+    rpc(&daemon, &headers, &ADD.replace("${METAINFO}", &metainfo)).await;
+    let result = rpc_call(
+        &daemon,
+        &headers,
+        "torrent-get",
+        json!({
+            "ids": [hash], "fields": ["downloadDir", "labels"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        result["torrents"][0],
+        json!({
+            "downloadDir": daemon.download_dir.join("tv"), "labels": ["sonarr"]
+        })
+    );
+
+    let manual = daemon.download_dir.join("manual");
+    let added = rpc_call(
+        &daemon,
+        &headers,
+        "torrent-add",
+        json!({
+            "filename": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "download-dir": manual, "labels": ["sonarr"], "paused": true
+        }),
+    )
+    .await;
+    let result = rpc_call(
+        &daemon,
+        &headers,
+        "torrent-get",
+        json!({
+            "ids": [added["torrent-added"]["id"]], "fields": ["downloadDir", "labels"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        result["torrents"][0],
+        json!({"downloadDir": manual, "labels": ["sonarr"]})
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn relabel_after_import_keeps_destination() {
+    let daemon = start_in_process(AUTH_CONFIG).await;
+    let headers = rpc_headers(&daemon).await;
+    configure_sonarr_label_folders(&daemon).await;
+    let (payload, hash, metainfo) = create_replay_payload(&daemon);
+    let tv = daemon.download_dir.join("tv");
+    std::fs::create_dir(&tv).unwrap();
+    let stored = tv.join(payload.file_name().unwrap());
+    std::fs::rename(payload, &stored).unwrap();
+    rpc(&daemon, &headers, &ADD.replace("${METAINFO}", &metainfo)).await;
+    rpc(&daemon, &headers, &SET_LABELS.replace("${HASH}", &hash)).await;
+    let result = rpc_call(
+        &daemon,
+        &headers,
+        "torrent-get",
+        json!({
+            "ids": [hash], "fields": ["downloadDir", "labels"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        result["torrents"][0],
+        json!({
+            "downloadDir": tv, "labels": ["sonarr-imported"]
+        })
+    );
+    assert_eq!(std::fs::read(stored).unwrap(), PAYLOAD);
+    assert!(!daemon.download_dir.join("imported").exists());
+    daemon.shutdown().await;
+}
+
 // HasReachedSeedLimit in Sonarr and Radarr with RemoveCompletedDownloads enabled.
 fn can_be_removed(torrent: &Value, session: &Value) -> bool {
     let stopped = torrent["status"] == 0;

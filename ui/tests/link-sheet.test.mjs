@@ -61,7 +61,7 @@ test('submitting a URL uses the native bytes commands for preview, selection, an
   button('Add').click();
   await flush();
   assert.deepEqual(calls.at(-1), { cmd: 'add_torrent_bytes', args: {
-    metainfo, savePath: '/downloads', paused: true, filePriorities: [], skipDefault: undefined,
+    metainfo, paused: true, filePriorities: [], skipDefault: undefined,
     selectionRules: rules, previewInfoHash: 'test-hash',
   } });
   assert.equal(root.children.length, 0);
@@ -81,7 +81,7 @@ test('a URL redirect continues the magnet flow with the returned URI', async () 
   await flush();
   assert.deepEqual(calls.slice(0, 2), [
     { cmd: 'fetch_torrent_url', args: { url } },
-    { cmd: 'add_magnet_for_selection', args: { uri, savePath: '/downloads', paused: false } },
+    { cmd: 'add_magnet_for_selection', args: { uri, paused: false } },
   ]);
   assert.equal(input().value, uri);
   assert.match(root.textContent, /Fetching file list from peers/);
@@ -108,3 +108,110 @@ for (const result of [{ kind: 'torrent', name: 'Late', metainfo }, { kind: 'magn
     assert.equal(input().value, '');
   });
 }
+
+test('labels pick the folder until a manual choice, and automatic adds omit the save path', async () => {
+  const calls = [];
+  send = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (cmd === 'add_magnet_for_selection') return { id: '1' };
+    if (cmd === 'get_detail') return { detail: { awaiting_file_selection: true, has_metadata: false } };
+    if (cmd === 'cancel_file_selection') return;
+    assert.fail(`unexpected command ${cmd}`);
+  };
+  const previous = ctx.settings;
+  ctx.settings = { ...previous, label_definitions: [
+    { name: 'TV', download_dir: '/data/tv' }, { name: 'Movies', download_dir: '/data/movies' },
+  ] };
+  try {
+    const field = (name) => root.find((el) => el['aria-label'] === name);
+    const addLabel = (text) => { field('Add label').value = text; field('Add label').dispatchEvent(new Event('change')); };
+    const resetButton = () => button('Use label default');
+
+    addLinkSheet();
+    assert.equal(field('Save to').value, '/downloads');
+    addLabel('Movies, TV');
+    assert.equal(field('Save to').value, '/data/movies');
+    field('Remove Movies').click();
+    assert.equal(field('Save to').value, '/data/tv');
+    assert.equal(resetButton().hidden, true);
+
+    input().value = uri;
+    button('Add').click();
+    await flush();
+    assert.deepEqual(calls[0].args, { uri, labels: ['TV'], paused: false });
+    assert.equal('savePath' in calls[0].args, false);
+    button('Cancel').click();
+    await flush();
+
+    addLinkSheet();
+    addLabel('TV');
+    field('Save to').value = '/mnt/custom';
+    field('Save to').dispatchEvent(new Event('change'));
+    assert.equal(resetButton().hidden, false);
+    addLabel('Movies');
+    assert.equal(field('Save to').value, '/mnt/custom');
+    resetButton().click();
+    assert.equal(field('Save to').value, '/data/tv');
+    field('Save to').value = '/mnt/custom';
+    field('Save to').dispatchEvent(new Event('change'));
+    input().value = uri;
+    button('Add').click();
+    await flush();
+    assert.deepEqual(calls.findLast((c) => c.cmd === 'add_magnet_for_selection').args, { uri, labels: ['TV', 'Movies'], savePath: '/mnt/custom', paused: false });
+  } finally {
+    ctx.settings = previous;
+  }
+});
+
+test('a downloaded torrent keeps the labels and a manual folder in the add sheet', async () => {
+  const calls = [];
+  send = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (cmd === 'fetch_torrent_url') return { kind: 'torrent', name: 'Pack', metainfo };
+    if (cmd === 'preview_torrent_bytes') return {
+      name: 'Pack', files_total: 1, total_size: 1, info_hash: 'test-hash', single_file: true,
+      files: [{ index: '0', path: ['a'], size: 1 }], next_cursor: null,
+    };
+    if (cmd === 'add_torrent_bytes' || cmd === 'download_disk_space') return;
+    assert.fail(`unexpected command ${cmd}`);
+  };
+  const previous = ctx.settings;
+  ctx.settings = { ...previous, label_definitions: [{ name: 'TV', download_dir: '/data/tv' }] };
+  try {
+    const field = (name) => root.find((el) => el['aria-label'] === name);
+    addLinkSheet();
+    field('Add label').value = 'TV';
+    field('Add label').dispatchEvent(new Event('change'));
+    input().value = url;
+    button('Add').click();
+    await flush();
+    assert.match(root.textContent, /Add Torrent/);
+    assert.equal(field('Save to').value, '/data/tv');
+    button('Add').click();
+    await flush();
+    const add = calls.find((c) => c.cmd === 'add_torrent_bytes').args;
+    assert.deepEqual(add.labels, ['TV']);
+    assert.equal('savePath' in add, false);
+  } finally {
+    ctx.settings = previous;
+  }
+});
+
+test('one magnet in the multiline entry still opens the ordinary manual file-selection flow', async () => {
+  const calls = [];
+  send = async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === 'add_magnet_for_selection') return { id: '1' };
+    if (cmd === 'get_detail') return { detail: { awaiting_file_selection: true, has_metadata: false } };
+    if (cmd === 'cancel_file_selection') return;
+    assert.fail(`unexpected command ${cmd}`);
+  };
+  addLinkSheet();
+  input().value = `# one magnet\n\n${uri}\n`;
+  input().dispatchEvent(new Event('input'));
+  button('Add').click();
+  await flush();
+  assert.deepEqual(calls[0], ['add_magnet_for_selection', { uri, paused: false }]);
+  assert.match(root.textContent, /Fetching file list from peers/);
+  assert.doesNotMatch(root.textContent, /Start magnets when their file list arrives/);
+});

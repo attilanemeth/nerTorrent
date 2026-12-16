@@ -293,6 +293,10 @@ impl BandwidthHub {
         self.refresh(inner);
     }
 
+    pub(crate) fn global_limits(&self) -> Limits {
+        self.lock().global
+    }
+
     /// Session-wide limits (bytes per second; `None` unlimited, `Some(0)` stops the direction).
     pub(crate) fn set_global(self: &Arc<Self>, limits: Limits) {
         let mut inner = self.lock();

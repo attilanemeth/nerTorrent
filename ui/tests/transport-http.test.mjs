@@ -43,6 +43,12 @@ test('caps come from /api/v1/info on top of the browser defaults', async () => {
   assert.equal(e.calls[0].url, '/api/v1/info');
 });
 
+test('the browser never gets the playback capability, even if the server claims it', async () => {
+  const claims = env((url) => (url === '/api/v1/info' ? json({ ...INFO, caps: { playback: true } }) : json(null)));
+  assert.equal((await createHttpTransport(claims.deps)).caps.playback, false);
+  assert.equal((await createHttpTransport(env(ok).deps)).caps.playback, false);
+});
+
 test('release metadata is available at startup and over the live stream', async () => {
   const update = { version: '0.1.0', url: 'https://github.com/owner/project/releases/tag/v0.1.0' };
   const e = env(() => json({ ...INFO, update }));
@@ -54,6 +60,25 @@ test('release metadata is available at startup and over the live stream', async 
   FakeES.all[0].fire('release-update', update);
   FakeES.all[0].fire('release-update', null);
   assert.deepEqual(seen, [update, null]);
+});
+
+test('speed-mode events reach listeners, including the one sent after a reconnect', async () => {
+  const e = env(ok);
+  const t = await createHttpTransport(e.deps);
+  const seen = [];
+  await t.listen('speed-mode', ({ payload }) => seen.push(payload));
+  await t.listen('snapshot', () => {});
+  const initial = { enabled: true, scheduled: true, overridden: false };
+  FakeES.all[0].fire('speed-mode', initial);
+  FakeES.all[0].fire('speed-mode', { enabled: 'yes' }); // malformed: ignored
+  FakeES.all[0].fire('error');
+  await new Promise(setImmediate);
+  e.timers.at(-1).fn(); // the reconnect timer
+  assert.equal(FakeES.all.length, 2);
+  const again = { enabled: false, scheduled: true, overridden: true };
+  FakeES.all[0].fire('speed-mode', { enabled: true, scheduled: false, overridden: false }); // old stream: ignored
+  FakeES.all[1].fire('speed-mode', again);
+  assert.deepEqual(seen, [initial, again]);
 });
 
 test('invoke posts JSON with the CSRF header and same-origin credentials', async () => {
@@ -156,6 +181,15 @@ test('an empty reply body is null', async () => {
   assert.equal(await t.invoke('x', {}), null);
 });
 
+test('HTTP upload and held magnet failures preserve duplicate IDs and messages', async () => {
+  const duplicate = { error: 'torrent already added', code: 'duplicate', existing_id: '9007199254740993' };
+  const e = env((url) => url === '/api/v1/info' ? json(INFO) : json(duplicate, 422));
+  const t = await createHttpTransport(e.deps);
+  const expected = { message: duplicate.error, code: duplicate.code, existing_id: duplicate.existing_id };
+  await assert.rejects(t.uploadTorrent(new Blob(['torrent']), { paused: true }), expected);
+  await assert.rejects(t.invoke('add_magnet_for_selection', { uri: 'magnet:?xt=urn:btih:example' }), expected);
+});
+
 test('non-2xx replies throw the error field, else the status', async () => {
   const e = env((url, _i, calls) => {
     if (url === '/api/v1/info') return json(INFO);
@@ -164,6 +198,22 @@ test('non-2xx replies throw the error field, else the status', async () => {
   const t = await createHttpTransport(e.deps);
   await assert.rejects(t.invoke('move_storage', {}), { message: 'Path not allowed.' });
   await assert.rejects(t.invoke('pause', {}), { message: 'oops' });
+});
+
+test('HTTP path failures preserve the field and the label name when supplied', async () => {
+  const message = 'Choose a folder inside one of the allowed download folders.';
+  const e = env((url, _init, calls) => {
+    if (url === '/api/v1/info') return json(INFO);
+    if (calls.length === 2) return json({ error: message, field: 'label_download_dir', label: 'TV' }, 403);
+    if (calls.length === 3) return json({ error: message, field: 'download_dir' }, 403);
+    return json({ error: message, field: ['download_dir'], label: 17 }, 403);
+  });
+  const t = await createHttpTransport(e.deps);
+  await assert.rejects(t.invoke('set_session_settings', {}), { message, field: 'label_download_dir', label: 'TV' });
+  await assert.rejects(t.invoke('set_session_settings', {}), (error) =>
+    error.message === message && error.field === 'download_dir' && !Object.hasOwn(error, 'label'));
+  await assert.rejects(t.invoke('set_session_settings', {}), (error) =>
+    error.message === message && !Object.hasOwn(error, 'field') && !Object.hasOwn(error, 'label'));
 });
 
 test('401 from a command redirects to /login', async () => {
@@ -353,6 +403,17 @@ test('uploadTorrent posts the bytes with the query and headers', async () => {
   assert.equal(t.torrentUrl('7'), '/api/v1/torrents/7/torrent');
   await t.uploadTorrent(blob, { savePath: '/data/a b' });
   assert.equal(e.calls[2].url, '/api/v1/torrents?save_path=%2Fdata%2Fa+b');
+});
+
+test('uploadTorrent omits save_path in automatic mode and sends labels', async () => {
+  const e = env((url) => (url === '/api/v1/info' ? json(INFO) : json({ id: 'x' })));
+  const t = await createHttpTransport(e.deps);
+  const blob = new Blob(['d4:infod]e']);
+  await t.uploadTorrent(blob, { labels: ['TV', 'a b'], paused: false });
+  assert.equal(e.calls[1].url, '/api/v1/torrents?paused=false&labels=TV%2Ca+b');
+  await t.uploadTorrent(blob, {});
+  assert.equal(e.calls[2].url, '/api/v1/torrents');
+  assert.doesNotMatch(e.calls[1].url, /save_path|undefined/);
 });
 
 test('logout posts and goes to /login', async () => {

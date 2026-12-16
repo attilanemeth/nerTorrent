@@ -2,6 +2,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "common/verified_reader.rs"]
+mod verified_reader;
+
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,6 +124,8 @@ async fn a_window_set_while_paused_gets_deadlines_on_activation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pending_read_ends_when_its_file_is_skipped() {
     let (_s, h, _dir) = leech().await;
+    let verified = verified_reader::open(&h, 0).await.unwrap();
+    let chunk = tokio::spawn(async move { verified.pull(0, 100).await });
     let reader = {
         let h = h.clone();
         tokio::spawn(async move { h.read_range(0, 0, 100).await })
@@ -133,4 +138,11 @@ async fn a_pending_read_ends_when_its_file_is_skipped() {
         .expect("the read is still waiting for a piece that will never come")
         .unwrap();
     assert_eq!(res, Err(StreamError::Skipped));
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), chunk)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(nt_session::ReaderError::Skipped)
+    );
 }

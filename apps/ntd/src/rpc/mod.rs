@@ -13,7 +13,10 @@ pub mod session;
 mod torrent;
 
 #[doc(hidden)]
-pub use torrent::parse_untrusted_arguments;
+pub fn parse_untrusted_arguments(arguments: &Value) {
+    torrent::parse_untrusted_arguments(arguments);
+    session::parse_untrusted_arguments(arguments);
+}
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -21,7 +24,9 @@ use std::time::Instant;
 
 use nt_api::command::QueueMove;
 use nt_engine::{Engine, EngineSettings};
+use ntops::speed::{SpeedState, SpeedStatus};
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use crate::paths::{AuthorizedPath, authorize_path};
 use crate::state::{self, LiveSettings};
@@ -54,10 +59,18 @@ pub struct Context {
     /// `download_dir` from the config file.
     pub default_download_dir: PathBuf,
     allowed_dirs: Arc<[PathBuf]>,
-    live: Mutex<LiveSettings>,
+    live: Mutex<LiveState>,
+    speed_status: watch::Sender<SpeedStatus>,
+    speed_scheduler: Mutex<Option<session::SpeedScheduler>>,
     settings_writes: OnceLock<session::SettingsWrites>,
     started: Instant,
     torrents: OnceLock<torrent::Service>,
+}
+
+struct LiveState {
+    settings: LiveSettings,
+    speed: SpeedState,
+    dirty: bool,
 }
 
 impl std::fmt::Debug for Context {
@@ -67,8 +80,8 @@ impl std::fmt::Debug for Context {
 }
 
 impl Context {
-    /// Builds the shared context. `live` is what was loaded from `ntd.json` (and already
-    /// applied to the engine). Empty `allowed_dirs` uses `default_download_dir` as the root.
+    /// Builds the shared context with the saved settings. Start the speed scheduler before
+    /// serving requests. Empty `allowed_dirs` uses `default_download_dir` as the root.
     #[must_use]
     pub fn new(
         engine: Arc<Engine>,
@@ -83,13 +96,21 @@ impl Context {
         } else {
             Arc::from(allowed_dirs)
         };
+        let speed = SpeedState::default();
+        let speed_status = watch::channel(speed.status(live.speed_policy())).0;
         Arc::new(Self {
             engine,
             engine_settings,
             state_dir,
             default_download_dir,
             allowed_dirs,
-            live: Mutex::new(live),
+            live: Mutex::new(LiveState {
+                settings: live,
+                speed,
+                dirty: false,
+            }),
+            speed_status,
+            speed_scheduler: Mutex::new(None),
             settings_writes: OnceLock::new(),
             started: Instant::now(),
             torrents: OnceLock::new(),
@@ -111,14 +132,60 @@ impl Context {
             .await
     }
 
-    fn live_guard(&self) -> MutexGuard<'_, LiveSettings> {
+    fn live_guard(&self) -> MutexGuard<'_, LiveState> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A copy of the current live settings.
     #[must_use]
     pub fn live(&self) -> LiveSettings {
-        self.live_guard().clone()
+        self.live_guard().settings.clone()
+    }
+
+    pub(crate) fn live_with_speed(&self) -> (LiveSettings, SpeedStatus) {
+        let live = self.live_guard();
+        (
+            live.settings.clone(),
+            live.speed.status(live.settings.speed_policy()),
+        )
+    }
+
+    /// The current alternative speed mode, followed by updates.
+    #[must_use]
+    pub fn speed_updates(&self) -> watch::Receiver<SpeedStatus> {
+        self.speed_status.subscribe()
+    }
+
+    /// Records the speed state the engine was started with, so the first reconcile only
+    /// sends limits that changed since. Call before [`Self::start_speed_scheduler`].
+    pub fn set_startup_speed(&self, speed: SpeedState) {
+        let status = {
+            let mut live = self.live_guard();
+            live.speed = speed;
+            speed.status(live.settings.speed_policy())
+        };
+        self.speed_status.send_if_modified(|current| {
+            let changed = *current != status;
+            *current = status;
+            changed
+        });
+    }
+
+    /// Applies saved limits and starts the weekly timer after the engine has started.
+    pub async fn start_speed_scheduler(self: &Arc<Self>) {
+        session::start_speed_scheduler(self).await;
+    }
+
+    /// Stops admitting timer work and waits for its last serialized update.
+    pub async fn stop_speed_scheduler(&self) {
+        let scheduler = self
+            .speed_scheduler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(scheduler) = scheduler {
+            scheduler.stop().await;
+        }
     }
 
     fn settings_writes(&self) -> &session::SettingsWrites {
@@ -135,6 +202,7 @@ impl Context {
     #[must_use]
     pub fn download_dir(&self) -> PathBuf {
         self.live_guard()
+            .settings
             .download_dir
             .clone()
             .unwrap_or_else(|| self.default_download_dir.clone())

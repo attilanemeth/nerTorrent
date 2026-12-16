@@ -58,6 +58,7 @@ impl Actor {
             && self.stream.is_none()
             && self.deferred_window.is_none()
             && self.readers.is_empty()
+            && self.chunks.idle()
             && self.fetch.is_none()
             && !self.saved_metadata_pending
             && self.layer_fetch.is_none()
@@ -163,7 +164,10 @@ impl Actor {
                 msg = rx.recv() => match msg {
                     Some(TorrentMsg::Shutdown(reply)) => break Some(reply),
                     Some(m) => {
-                        let read_only = matches!(&m, TorrentMsg::Detail(..) | TorrentMsg::FileTable(..));
+                        let read_only = matches!(
+                            &m,
+                            TorrentMsg::Detail(..) | TorrentMsg::FileTable(..) | TorrentMsg::FileStatus(..)
+                        );
                         self.on_msg(m).await;
                         self.advance_move();
                         !read_only

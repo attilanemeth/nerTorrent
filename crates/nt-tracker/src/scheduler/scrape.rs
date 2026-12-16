@@ -29,7 +29,7 @@ pub(crate) fn effective_scrape_interval(configured: Duration) -> Duration {
     }
 }
 
-/// Swarm counts and their source. Announce responses can omit either count.
+/// Swarm counts and their source. HTTP responses can omit either peer count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrapeCounts {
     /// Seeders, leechers and completed downloads from a scrape response.
@@ -101,7 +101,7 @@ impl From<&UdpTrackerError> for ScrapeError {
 pub struct ScrapeView<'a> {
     /// Tracker announce URL, as exposed by the announce scheduler.
     pub url: &'a Url,
-    /// Latest usable counts. A scrape takes precedence over announce counts once received.
+    /// Latest reported stats. A scrape takes precedence over announce counts once received.
     pub sample: Option<ScrapeSample>,
     /// Most recent scrape failure for this hash, cleared by a successful scrape.
     pub last_error: Option<ScrapeError>,

@@ -96,8 +96,9 @@ pub use config::{
 #[doc(hidden)]
 pub use crypt::MsePool as BenchMsePool;
 pub use detail::{
-    DetailInclude, FileDetail, MAX_CLIENT_LEN, MAX_DETAIL_PEERS, PeerDetail, PeerSource,
-    PeerTransport, PieceMap, TorrentDetailData, TrackerDetail, TrackerState,
+    DetailInclude, FileDetail, FileStatus, MAX_CLIENT_LEN, MAX_DETAIL_PEERS,
+    MAX_FILE_STATUS_INDICES, PeerDetail, PeerSource, PeerTransport, PieceMap, TorrentDetailData,
+    TrackerDetail, TrackerState,
 };
 pub use dht::{DEFAULT_BOOTSTRAP as DEFAULT_DHT_BOOTSTRAP, DhtStats};
 pub use file_table::{FileTable, FileTableRequest, FileTableRow};
@@ -122,7 +123,8 @@ pub use session::{
 pub use stats::{TorrentState, TorrentStats, TransferClock};
 pub use torrent::{
     CommittedPayloadRemoval, FileSelectionAction, FileSelectionEdit, FileSelectionResult,
-    MAX_READ_RANGE, MoveError, PendingStorageMove, PreparedPayloadRemoval, StreamError,
+    MAX_READ_CHUNK, MAX_READ_RANGE, MoveError, PendingStorageMove, PreparedPayloadRemoval,
+    ReaderError, SessionReader, StreamError,
 };
 pub use tuning::{
     MAX_STORE_BUFFER_BYTES, MAX_WORKER_THREADS, MIN_STORE_BUFFER_BYTES, MIN_WORKER_THREADS,

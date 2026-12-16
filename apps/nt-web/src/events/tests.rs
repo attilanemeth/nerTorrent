@@ -160,7 +160,7 @@ async fn stream_sends_latest_release_state_and_clears_it() {
         url: "https://github.com/example/project/releases/tag/v1.2.3".into(),
     }));
     receiver.mark_changed();
-    let pump = tokio::spawn(stream(subscription, sender, Some(receiver)));
+    let pump = tokio::spawn(stream(subscription, sender, Some(receiver), None));
 
     let frame = frames.recv().await.unwrap();
     assert_eq!(payload(&frame, "release-update")["version"], "1.2.3");
@@ -172,12 +172,62 @@ async fn stream_sends_latest_release_state_and_clears_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn speed_mode_is_delivered_without_snapshot_change() {
+    let feed = Arc::new(Feed::new(snapshot(3)));
+    let (initial, subscription) = feed.subscribe();
+    let (sender, mut frames) = mpsc::channel(1);
+    let (updates, receiver) = watch::channel(SpeedStatus::default());
+    let pump = tokio::spawn(stream(subscription, sender, None, Some(receiver)));
+    updates.send_replace(SpeedStatus {
+        enabled: true,
+        scheduled: true,
+        overridden: true,
+    });
+    assert_eq!(
+        payload(&frames.recv().await.unwrap(), "speed-mode"),
+        json!({"enabled": true, "scheduled": true, "overridden": true}),
+    );
+    assert_eq!(
+        feed.subscribe().0.snapshot.version,
+        initial.snapshot.version
+    );
+    drop(frames);
+    pump.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_receives_current_speed_mode() {
+    let _routes = ROUTES.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = start(&dir);
+    let (updates, receiver) = watch::channel(SpeedStatus::default());
+    let web = Web::new(WebConfig::default())
+        .with_engine(Arc::clone(&engine))
+        .with_speed_status(receiver);
+
+    for enabled in [false, true] {
+        updates.send_replace(SpeedStatus {
+            enabled,
+            ..SpeedStatus::default()
+        });
+        let reply = web.handle(PEER, request()).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let mut body = reply.into_body();
+        let initial = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(payload(&initial, "snapshot").get("snapshot").is_some());
+        let speed = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(payload(&speed, "speed-mode")["enabled"], enabled);
+    }
+    engine.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn stream_sends_toasts_and_periodic_pings_and_exits_when_body_drops() {
     let mut previous = snapshot(2);
     let feed = Arc::new(Feed::new(previous.clone()));
     let (_, subscription) = feed.subscribe();
     let (sender, mut receiver) = mpsc::channel(1);
-    let pump = tokio::spawn(stream(subscription, sender, None));
+    let pump = tokio::spawn(stream(subscription, sender, None, None));
 
     let id = TorrentId(1);
     let mut listed = Snapshot::default();

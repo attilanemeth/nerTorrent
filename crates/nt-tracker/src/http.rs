@@ -342,9 +342,9 @@ pub fn parse_scrape_response_with_metadata(
         out.push((
             hash,
             ScrapeEntry {
-                complete: uint(e, b"complete").unwrap_or(0),
+                complete: uint(e, b"complete"),
                 downloaded: uint(e, b"downloaded").unwrap_or(0),
-                incomplete: uint(e, b"incomplete").unwrap_or(0),
+                incomplete: uint(e, b"incomplete"),
             },
         ));
     }
@@ -559,9 +559,9 @@ mod tests {
             vec![(
                 Id20([9; 20]),
                 ScrapeEntry {
-                    complete: 1,
+                    complete: Some(1),
                     downloaded: 2,
-                    incomplete: 3
+                    incomplete: Some(3)
                 }
             )]
         );
@@ -569,6 +569,29 @@ mod tests {
             parse_scrape_response(b"de"),
             Err(TrackerError::InvalidResponse(_))
         ));
+    }
+
+    #[test]
+    fn scrape_counts_preserve_missing_invalid_and_zero() {
+        for (fields, seeders, leechers) in [
+            ("", None, None),
+            ("8:completei-1e10:incompletei4294967296e", None, None),
+            ("8:completei4294967296e10:incompletei-1e", None, None),
+            ("8:complete1:010:incomplete0:", None, None),
+            ("8:completei0e", Some(0), None),
+            ("10:incompletei0e", None, Some(0)),
+            (
+                "8:completei4294967295e10:incompletei0e",
+                Some(u32::MAX),
+                Some(0),
+            ),
+        ] {
+            let body = format!("d5:filesd20:01234567890123456789d{fields}eee");
+            let entries = parse_scrape_response(body.as_bytes()).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].1.complete, seeders);
+            assert_eq!(entries[0].1.incomplete, leechers);
+        }
     }
 
     #[test]

@@ -566,6 +566,7 @@ impl Actor {
         let io = self.ctx.io.clone();
         let shared = Arc::clone(&self.shared);
         let options = AddTorrentOptions {
+            added_at: self.ckpt.base.added_at,
             preallocation: Some(self.preallocation),
             symlinks: Some(self.symlinks),
             allowed_save_root: self.allowed_save_root.clone(),
@@ -668,6 +669,7 @@ impl Actor {
             storage,
             initial_priorities,
             binding,
+            added_at,
             ..
         } = match prepared {
             Ok(p) => p,
@@ -702,6 +704,7 @@ impl Actor {
                 }
             }
         }
+        self.ckpt.base.added_at = self.ckpt.base.added_at.or(added_at);
         let stat = crate::session::stat_fn(&storage);
         let storage_check = binding.volume().map(|volume| {
             Arc::new(super::StorageCheck::new(

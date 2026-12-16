@@ -1,12 +1,31 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { fileSelection, pagedFileSelection } from '../file-selection.js';
+import { batchFileSelection, batchFileSelectionSubmission, fileSelection, pagedFileSelection } from '../file-selection.js';
 
 const files = [
   { index: '0', path: ['Pack', 'a.iso'], size: 10 },
   { index: '2', path: ['Pack', 'Extras', 'b.iso'], size: 20 },
   { index: '3', path: ['Pack', 'Extras', 'c.txt'], size: 30 },
 ];
+
+test('batch warning visibility and the whole-torrent Danger default are independent', () => {
+  const warning = {
+    risk: 'danger', flagged_indices: [[0, 'danger']], flagged_files: 121, danger_files: 121,
+    indices_truncated: true, reasons: ['double_extension'], samples: [],
+  };
+  const hidden = batchFileSelection('verified', warning, { warn_suspicious_files: false });
+  assert.equal(hidden.warning, undefined);
+  assert.deepEqual(batchFileSelectionSubmission(hidden).submission(), {
+    files: [], selectionRules: {
+      infoHash: 'verified', defaultWanted: true, edits: [], dangerSelection: { afterEdits: 0, wanted: false },
+    },
+  });
+  const seen = batchFileSelection('verified', warning, { skip_suspicious_files: false });
+  assert.equal(seen.warning.flagged_indices, undefined);
+  assert.equal(seen.warning.index_count, 1);
+  assert.equal(seen.warning.danger_files, 121);
+  assert.equal(batchFileSelectionSubmission(seen), undefined);
+});
 
 test('preserves metainfo indices and collapses directories independently of selection', () => {
   const tree = fileSelection(files);

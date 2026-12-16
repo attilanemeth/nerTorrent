@@ -5,9 +5,12 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 
-use nt_api::command::Preallocation;
+use nt_api::command::{Limits, Preallocation};
 use nt_engine::EngineSettings;
+use ntops::kib_to_bytes;
+use ntops::speed::{DEFAULT_ALT_KB, SpeedPolicy, SpeedSchedule};
 use ntops::watch::{AfterAdd, MAX_FOLDERS, WatchFolder};
+use ntops::{LabelDefinition, validate_label_definitions};
 use ntweb::auth::PasswordHash;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +29,34 @@ pub enum Appearance {
 pub struct RateLimits {
     pub download_kib: Option<u64>,
     pub upload_kib: Option<u64>,
+}
+
+impl RateLimits {
+    pub(crate) fn bytes_per_second(self) -> Limits {
+        Limits {
+            upload: kib_to_bytes(self.upload_kib),
+            download: kib_to_bytes(self.download_kib),
+        }
+    }
+}
+
+/// Alternative transfer limits in KiB/s. Zero stops that direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlternativeLimits {
+    pub download_kib: u64,
+    pub upload_kib: u64,
+}
+
+impl Default for AlternativeLimits {
+    fn default() -> Self {
+        // The closest whole KiB/s to the 50 kB/s web and RPC default.
+        let kib = (DEFAULT_ALT_KB * 1000 + 512) / 1024;
+        Self {
+            download_kib: kib,
+            upload_kib: kib,
+        }
+    }
 }
 
 /// Queue slots, applied live. Unlike the engine's startup settings, 0 means no slots.
@@ -89,17 +120,23 @@ impl From<WatchFolderSetting> for WatchFolder {
 #[serde(default)]
 pub struct AppSettings {
     pub download_dir: PathBuf,
+    pub label_definitions: Vec<LabelDefinition>,
     pub incomplete_dir: Option<PathBuf>,
     pub incomplete_dir_enabled: bool,
     pub start_paused: bool,
     pub watch_folders: Vec<WatchFolderSetting>,
     pub watch_interval_secs: u64,
     pub notify_download_finished: bool,
+    pub warn_suspicious_files: bool,
+    pub skip_suspicious_files: bool,
     pub auto_check_updates: bool,
     pub appearance: Appearance,
     /// How space is reserved for new downloads.
     pub preallocation: Preallocation,
     pub limits: RateLimits,
+    pub alternative_limits: AlternativeLimits,
+    pub manual_alt_enabled: bool,
+    pub speed_schedule: SpeedSchedule,
     pub queue: QueueSettings,
     pub seeding: SeedingDefaults,
     pub engine: EngineSettings,
@@ -124,12 +161,15 @@ impl AppSettings {
         }
         apply!(
             download_dir,
+            label_definitions,
             incomplete_dir,
             incomplete_dir_enabled,
             start_paused,
             watch_folders,
             watch_interval_secs,
             notify_download_finished,
+            warn_suspicious_files,
+            skip_suspicious_files,
             auto_check_updates,
             appearance,
             preallocation,
@@ -162,19 +202,17 @@ impl AppSettings {
             engine.share_ratio_limit_percent,
             engine.seed_time_limit_mins,
             engine.create_symlinks,
-            engine.proxy.kind,
-            engine.proxy.host,
-            engine.proxy.port,
-            engine.proxy.username,
-            engine.proxy.password,
-            engine.proxy.peers,
-            engine.proxy.trackers,
-            engine.proxy.web_seeds,
-            engine.proxy.force_proxy,
+            // `engine.proxy` is edited only through `ProxyUpdate`, because clients never see the password.
             engine.announce_to_all_tiers,
             engine.announce_to_all_trackers,
             limits.download_kib,
             limits.upload_kib,
+            alternative_limits.download_kib,
+            alternative_limits.upload_kib,
+            speed_schedule.enabled,
+            speed_schedule.begin_minute,
+            speed_schedule.end_minute,
+            speed_schedule.days,
             queue.active_downloads,
             queue.active_seeds,
             queue.active_checking,
@@ -182,6 +220,32 @@ impl AppSettings {
             seeding.ratio_milli,
             seeding.seed_time_secs,
         );
+    }
+
+    pub(crate) fn speed_policy(&self) -> SpeedPolicy {
+        SpeedPolicy {
+            normal: self.limits.bytes_per_second(),
+            alternative: Limits {
+                download: kib_to_bytes(Some(self.alternative_limits.download_kib)),
+                upload: kib_to_bytes(Some(self.alternative_limits.upload_kib)),
+            },
+            manual_enabled: self.manual_alt_enabled,
+            schedule: self.speed_schedule,
+        }
+    }
+
+    pub(crate) fn validate_speed_settings(&self) -> Result<(), String> {
+        self.speed_schedule.validate()?;
+        if [
+            self.alternative_limits.download_kib,
+            self.alternative_limits.upload_kib,
+        ]
+        .into_iter()
+        .any(|speed| speed > u64::MAX / 1024)
+        {
+            return Err("alternative speed limit is too large".into());
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_watch_settings(&self, state_dir: &Path) -> Result<(), String> {
@@ -215,6 +279,21 @@ impl AppSettings {
         Ok(())
     }
 
+    pub(crate) fn validate_label_folders(&self) -> Result<(), String> {
+        validate_label_definitions(&self.label_definitions).map_err(|error| error.message)?;
+        for definition in &self.label_definitions {
+            if let Some(dir) = &definition.download_dir {
+                directory_identity(dir).map_err(|error| {
+                    format!(
+                        "Cannot use download folder for label '{}': {error}",
+                        definition.name
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn engine_restart_needed(saved: &EngineSettings, active: &EngineSettings) -> bool {
         EngineSettings {
             announce_to_all_tiers: active.announce_to_all_tiers,
@@ -228,16 +307,22 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             download_dir: default_download_dir(),
+            label_definitions: Vec::new(),
             incomplete_dir: None,
             incomplete_dir_enabled: false,
             start_paused: false,
             watch_folders: Vec::new(),
             watch_interval_secs: 5,
             notify_download_finished: true,
+            warn_suspicious_files: true,
+            skip_suspicious_files: true,
             auto_check_updates: true,
             appearance: Appearance::System,
             preallocation: Preallocation::Sparse,
             limits: RateLimits::default(),
+            alternative_limits: AlternativeLimits::default(),
+            manual_alt_enabled: false,
+            speed_schedule: SpeedSchedule::default(),
             queue: QueueSettings::default(),
             seeding: SeedingDefaults::default(),
             engine: EngineSettings::default(),
@@ -316,6 +401,9 @@ pub struct SavedSettings {
     #[serde(flatten)]
     pub app: AppSettings,
     pub remote_access: RemoteAccessSettings,
+    /// External player chosen through the desktop's native picker.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) player_path: Option<PathBuf>,
     /// The desktop-selected download folder preserved across remote default changes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) implicit_remote_root: Option<PathBuf>,
@@ -393,6 +481,12 @@ pub fn load(path: &Path) -> std::io::Result<SavedSettings> {
             ),
         )
     })?;
+    validate_label_definitions(&settings.app.label_definitions)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    settings
+        .app
+        .validate_speed_settings()
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     settings.app.engine.migrate_legacy_store_buffer();
     settings.app.engine.migrate_legacy_thread_counts();
     Ok(settings)
@@ -512,6 +606,8 @@ mod tests {
                 }],
                 watch_interval_secs: 15,
                 notify_download_finished: false,
+                warn_suspicious_files: false,
+                skip_suspicious_files: false,
                 auto_check_updates: false,
                 appearance: Appearance::Dark,
                 ..AppSettings::default()
@@ -525,6 +621,7 @@ mod tests {
                 allowed_dirs: vec![dir.path().to_path_buf()],
             },
             implicit_remote_root: None,
+            player_path: Some(dir.path().join("player")),
         };
         save(&path, &s).unwrap();
         assert_eq!(load(&path).unwrap(), s);
@@ -557,6 +654,8 @@ mod tests {
         assert!(legacy.app.watch_folders.is_empty());
         assert_eq!(legacy.app.watch_interval_secs, 5);
         assert!(legacy.app.notify_download_finished);
+        assert!(legacy.app.warn_suspicious_files);
+        assert!(legacy.app.skip_suspicious_files);
         assert!(legacy.app.auto_check_updates);
         assert_eq!(legacy.allowed_dirs(), std::slice::from_ref(&download_dir));
         let remote = legacy.remote_access;
@@ -634,5 +733,39 @@ mod tests {
         assert_eq!(got(), (None, None, None));
         write(r#"{"engine":{}}"#.into());
         assert_eq!(got(), (None, None, None));
+    }
+
+    #[test]
+    fn legacy_settings_default_to_empty_label_definitions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"start_paused":true}"#).unwrap();
+        let settings = load(&path).unwrap();
+        assert!(settings.app.start_paused);
+        assert!(settings.app.label_definitions.is_empty());
+    }
+
+    #[test]
+    fn label_definitions_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = SavedSettings::default();
+        settings.app.label_definitions = vec![
+            LabelDefinition {
+                name: "TV".into(),
+                download_dir: Some(dir.path().join("tv")),
+            },
+            LabelDefinition {
+                name: "Archive".into(),
+                download_dir: None,
+            },
+        ];
+        save(&path, &settings).unwrap();
+        assert_eq!(load(&path).unwrap(), settings);
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(
+            json["label_definitions"][1],
+            serde_json::json!({"name": "Archive", "download_dir": null})
+        );
     }
 }

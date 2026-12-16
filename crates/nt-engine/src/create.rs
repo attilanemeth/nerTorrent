@@ -122,7 +122,7 @@ pub fn parse_tiers(text: &str) -> Vec<Vec<String>> {
     tiers
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))

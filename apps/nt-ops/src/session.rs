@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use nt_api::command::Preallocation;
 use serde::{Deserialize, Serialize};
 
+use crate::LabelDefinition;
+use crate::proxy::{ProxyUpdate, ProxyView};
+use crate::speed::{MAX_SPEED_KB, SpeedSchedule};
+
 /// Session settings. A read returns every value. On update, omitted and null
 /// fields leave the corresponding settings unchanged.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -12,6 +16,10 @@ use serde::{Deserialize, Serialize};
 pub struct SessionSettings {
     /// Default directory for new downloads.
     pub download_dir: Option<PathBuf>,
+    /// Label defaults for new downloads. An empty list clears the definitions.
+    pub label_definitions: Option<Vec<LabelDefinition>>,
+    /// Whether this host accepts updates to the definitions through the web API. Read-only.
+    pub label_definitions_editable: Option<bool>,
     /// Directory for incomplete data from new downloads.
     pub incomplete_dir: Option<PathBuf>,
     /// Whether new downloads use the incomplete directory when configured.
@@ -28,6 +36,20 @@ pub struct SessionSettings {
     pub speed_limit_up: Option<u64>,
     /// Whether the global upload limit applies.
     pub speed_limit_up_enabled: Option<bool>,
+    /// Whether alternative limits are in effect. A changed value requests a manual switch.
+    pub alt_speed_enabled: Option<bool>,
+    /// Alternative download limit in kB/s (1000 bytes per second).
+    pub alt_speed_down: Option<u64>,
+    /// Alternative upload limit in kB/s (1000 bytes per second).
+    pub alt_speed_up: Option<u64>,
+    /// Whether the weekly alternative speed schedule is enabled.
+    pub alt_speed_time_enabled: Option<bool>,
+    /// Inclusive start, in minutes since local midnight.
+    pub alt_speed_time_begin: Option<u16>,
+    /// Exclusive end, in minutes since local midnight.
+    pub alt_speed_time_end: Option<u16>,
+    /// Selected start days, Sunday in bit 0 through Saturday in bit 6.
+    pub alt_speed_time_day: Option<u8>,
     /// Number of active download slots.
     pub download_queue_size: Option<u32>,
     /// Whether the download queue limit applies.
@@ -55,6 +77,13 @@ pub struct SessionSettings {
     pub announce_to_all_tiers: Option<bool>,
     /// Announce to every tracker in each selected tier for public torrents.
     pub announce_to_all_trackers: Option<bool>,
+    /// Proxy settings without the password. Read-only: returned by `get_session_settings` and
+    /// ignored by `set_session_settings`. Absent when the host does not expose the proxy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyView>,
+    /// A partial proxy change. Write-only; it takes effect when the engine restarts.
+    #[serde(skip_serializing)]
+    pub proxy_update: Option<ProxyUpdate>,
     /// Directories the host accepts for saving files (absolute paths). Read-only: returned
     /// by `get_session_settings` and ignored by `set_session_settings`.
     pub allowed_dirs: Option<Vec<PathBuf>>,
@@ -68,6 +97,37 @@ pub fn incomplete_path_for(save_path: &Path, incomplete_dir: Option<&Path>) -> O
 }
 
 impl SessionSettings {
+    /// Validates individual fields before any host-side edits.
+    pub fn validate_speed_fields(&self) -> Result<(), String> {
+        if [self.alt_speed_down, self.alt_speed_up]
+            .into_iter()
+            .flatten()
+            .any(|speed| speed > MAX_SPEED_KB)
+        {
+            return Err(format!(
+                "speed limits must be between 0 and {MAX_SPEED_KB} kB/s"
+            ));
+        }
+        // Validate the shape without resolving the enabled flag against saved settings.
+        SpeedSchedule {
+            enabled: false,
+            ..self.merge_speed_schedule(SpeedSchedule::default())
+        }
+        .validate()
+    }
+
+    /// Merges the optional schedule fields. The serialized settings writer validates
+    /// the result, since a partial edit can depend on settings changed by another client.
+    #[must_use]
+    pub fn merge_speed_schedule(&self, current: SpeedSchedule) -> SpeedSchedule {
+        SpeedSchedule {
+            enabled: self.alt_speed_time_enabled.unwrap_or(current.enabled),
+            begin_minute: self.alt_speed_time_begin.unwrap_or(current.begin_minute),
+            end_minute: self.alt_speed_time_end.unwrap_or(current.end_minute),
+            days: self.alt_speed_time_day.unwrap_or(current.days),
+        }
+    }
+
     /// Selects the incomplete directory for an add before transport-specific path checks.
     pub fn incomplete_path_for(&self, save_path: &Path) -> Option<PathBuf> {
         if self.incomplete_dir_enabled == Some(true) {

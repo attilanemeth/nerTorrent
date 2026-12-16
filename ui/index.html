@@ -16,6 +16,7 @@
     <div class="selbar" id="selbar" role="toolbar" aria-label="Selection" hidden></div>
 
     <main class="main" id="main">
+      <div class="playback-strip" id="playback-strip" role="status" hidden></div>
       <div class="release-notice" id="release-notice" hidden>
         <span role="status"></span>
         <a target="_blank" rel="noopener">View release</a>
@@ -46,6 +47,7 @@
     <footer class="statusbar" id="statusbar">
       <span class="item" id="status-count"></span>
       <span class="network-badge" id="network-outage" role="status"></span>
+      <button class="alt-speed" id="alt-speed" type="button" aria-pressed="false" hidden><span id="alt-speed-label">Alt speed off</span></button>
       <div class="status-items" id="status-items"></div>
     </footer>
   </div>

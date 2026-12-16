@@ -39,15 +39,25 @@ fn deadline(c: &mut Criterion) {
     }
 
     let mut group = c.benchmark_group("pick_time_critical/500_pieces_200_peers");
-    for (case, peer, expected) in [
-        ("8_blocks", PeerKey(0), 8),
-        ("no_assignment", PeerKey(199), 0),
+    let blocking = PieceIndex(PIECES - 1);
+    for (case, peer, blocking_piece, expected, first) in [
+        ("8_blocks", PeerKey(0), None, 8, Some(PieceIndex(0))),
+        (
+            "8_blocks_blocking_piece",
+            PeerKey(0),
+            Some(blocking),
+            8,
+            Some(blocking),
+        ),
+        ("no_assignment", PeerKey(199), None, 0, None),
     ] {
+        scheduler.set_blocking_piece(blocking_piece);
         group.bench_function(BenchmarkId::from_parameter(case), |b| {
             // Restore reservations outside the measured interval without rebuilding peer
             // availability or deadlines. Preflight each workload to catch empty fast paths.
             let actions = scheduler.pick_time_critical_with_actions(&picker, peer, now, 8);
             assert_eq!(actions.requests.len(), expected);
+            assert_eq!(actions.requests.first().map(|block| block.piece), first);
             assert!(actions.cancel.is_none());
             for block in actions.requests {
                 scheduler.on_request_timeout(peer, block);

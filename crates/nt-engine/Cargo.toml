@@ -12,6 +12,7 @@ publish = false
 test-util = ["tokio/test-util"]
 
 [dependencies]
+bytes.workspace = true
 nt-api.workspace = true
 nt-metainfo.workspace = true
 nt-session.workspace = true

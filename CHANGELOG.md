@@ -4,6 +4,47 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-16
+
+### Added
+
+- Customize the torrent list in the desktop app and web UI. Resize and reorder columns, choose which ones to show, or restore the default layout. Your layout is saved between sessions.
+- See when torrents were added in the new Added column. Enable Completed, Ratio, Seeds and Queue from the column header menu. The torrent list remembers your last sort column and direction.
+- Add many magnet links and torrent URLs at once: paste or drop them, pick one download folder and labels for all, and retry only the ones that failed. Magnets start on their own once their file list arrives, with suspicious files skipped.
+- Desktop: play audio and video files while they download, with seeking and a configurable external media player.
+- Desktop and web: switch between normal and alternative speed limits from the status bar or schedule them by weekday and local time. The desktop tray menu and Transmission RPC also support alternative limits.
+- Assign a default download folder to a label and select it when adding torrents in the desktop app, web UI or Transmission RPC. Changing labels later keeps existing files in place.
+- Embedded applications can now read verified portions of a file while its torrent is still downloading, with optional playback prioritization and seeking.
+- Desktop and web: browse all files in large torrents and change the download priority of an entire folder, including its subfolders.
+- Configure SOCKS5 and HTTP CONNECT proxies in desktop and web Settings, including authentication, traffic selection and force-proxy mode. Changes take effect after restart.
+- Desktop: double-click a finished file in the Files tab (or press Enter, or choose Open from its menu) to open it with its default app. Files flagged as suspicious ask before opening.
+- Desktop, web and CLI warn about suspicious torrent files. The file selection sheet leaves the most concerning files unselected by default and lets you select them again.
+
+### Changed
+
+- The seed queue now gives priority to torrents with fewer seeders relative to leechers when recent tracker counts are available.
+- Windows: the website and the README now link to nerTorrent in the Microsoft Store, next to the GitHub installers.
+- macOS: the app and the DMG are signed with a Developer ID and notarized by Apple, so the first launch no longer needs Open Anyway in System Settings, and the Homebrew cask no longer asks to clear the quarantine flag.
+
+### Fixed
+
+- Selecting a skipped file after the other selected files finish now promptly retries seeders that were skipped while the torrent was finished, including after an automatic move.
+- Selecting a skipped file after the torrent finished no longer waits about a minute when the seeder had already closed the connection to the finished torrent.
+- The torrent list in the desktop app and web UI excludes padding files when displaying and sorting by Size, so the size matches the General tab.
+- Web Settings keeps save errors visible and highlights the folder that needs correcting. Adding torrents and moving storage also show clearer instructions when a folder is rejected.
+- Desktop and web: the Peers tab now counts known peer addresses waiting for a retry, so an empty connection queue no longer makes them disappear from the summary.
+- Recheck now detects deleted files and downloads them again without requiring a restart.
+- Adding several .torrent files at once no longer shows a stray "null" line under the file names.
+- Settings: the Proxy type list is wide enough to show "HTTP CONNECT" in full.
+- The Added and Completed columns are wide enough by default to show the full date and time.
+- The Added column shows the add time for torrents added paused or still fetching metadata, instead of a dash.
+- Global speed limits now apply from the moment the app starts, including to torrents resumed at startup.
+- A slow drive (for example an exFAT USB stick preparing a large file) now logs one disk stall warning instead of repeating it every 20 seconds.
+- The `nt` CLI now waits for an unavailable save location and resumes automatically when the drive or network share returns.
+- Desktop: a proxy password saved in the settings file is no longer sent to the app window.
+- Windows: no console window flashes on screen anymore right after the desktop app starts.
+- Desktop and web: the Details and Settings buttons on the right of the toolbar stay visible when the window is at its minimum width.
+
 ## [1.0.0] - 2026-12-10
 
 ### Added

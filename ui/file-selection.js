@@ -1,3 +1,23 @@
+import { visibleFilePath } from './util.js';
+
+/** Compact whole-torrent selection for sheets that only show an aggregate warning. */
+export function batchFileSelection(infoHash, contentWarning, settings) {
+  const skipDanger = settings.skip_suspicious_files !== false && contentWarning?.risk === 'danger';
+  let warning;
+  if (contentWarning && settings.warn_suspicious_files !== false) {
+    const { flagged_indices, ...aggregate } = contentWarning;
+    warning = { ...aggregate, index_count: flagged_indices.length };
+  }
+  return { infoHash, warning, skipDanger };
+}
+
+export function batchFileSelectionSubmission({ infoHash, skipDanger }) {
+  if (!skipDanger) return undefined;
+  return { submission: () => ({ files: [], selectionRules: {
+    infoHash, defaultWanted: true, edits: [], dangerSelection: { afterEdits: 0, wanted: false },
+  } }) };
+}
+
 // The add dialog's file tree and selection. Indices always refer to metainfo order.
 const PRIORITIES = ['skip', 'low', 'normal', 'high'];
 const SKIP = 0;
@@ -8,23 +28,25 @@ const branch = (name, parent) => ({
   children: [], folders: new Map(), counts: [0, 0, 0, 0], size: 0,
 });
 
-export function fileSelection(files) {
+export function fileSelection(files, skipDanger = false) {
   const root = branch('', null);
-  const leaves = files.map(({ index, path, size, priority }) => {
+  const leaves = files.map(({ index, path, display_path, size, priority, flag, risk }) => {
     let parent = root;
-    for (const name of path.slice(0, -1)) {
+    for (let depth = 0; depth < path.length - 1; depth += 1) {
+      const name = path[depth];
       if (!parent.folders.has(name)) {
         const folder = branch(name, parent);
         parent.folders.set(name, folder);
         parent.children.push(folder);
       }
       parent = parent.folders.get(name);
+      if (display_path) parent.name = display_path[depth];
     }
-    const initial = Math.max(0, PRIORITIES.indexOf(priority ?? 'normal'));
+    const initial = skipDanger && risk === 'danger' ? SKIP : Math.max(0, PRIORITIES.indexOf(priority ?? 'normal'));
     const file = {
-      name: path.at(-1), parent, depth: parent.depth + 1, index: String(index),
-      size, priority: initial, preference: initial || NORMAL,
-      searchPath: path.join('/').toLowerCase(),
+      name: display_path?.at(-1) ?? path.at(-1), parent, depth: parent.depth + 1, index: String(index),
+      size, priority: initial, preference: initial || NORMAL, flag, risk,
+      searchPath: (display_path ?? path).join('/').toLowerCase(),
     };
     parent.children.push(file);
     for (let folder = parent; folder; folder = folder.parent) {
@@ -33,6 +55,9 @@ export function fileSelection(files) {
     }
     return file;
   });
+  const flagged = leaves.filter((file) => file.flag);
+  const allDanger = skipDanger && leaves.length > 0 && leaves.every((file) => file.risk === 'danger');
+  let explicitlyCleared = false;
   let selectedSize = leaves.reduce((sum, file) => sum + (file.priority === SKIP ? 0 : file.size), 0);
 
   function changeFile(file, priority) {
@@ -92,7 +117,14 @@ export function fileSelection(files) {
     roots: root.children,
     state, visible,
     setChecked: (node, checked) => change(node, (file) => checked ? file.preference : SKIP),
-    setAll: (checked) => change(root, (file) => checked ? file.preference : SKIP),
+    setAll(checked) {
+      explicitlyCleared = !checked;
+      change(root, (file) => checked ? file.preference : SKIP);
+    },
+    selectDanger() {
+      for (const file of flagged) if (file.risk === 'danger') changeFile(file, file.preference);
+    },
+    get flaggedSelected() { return flagged.filter((file) => file.priority !== SKIP).length; },
     setPriority(node, priority) {
       const value = PRIORITIES.indexOf(priority);
       if (value > SKIP) change(node, () => value);
@@ -100,7 +132,7 @@ export function fileSelection(files) {
     get summary() {
       return { selected: leaves.length - root.counts[SKIP], count: leaves.length, size: selectedSize, total: root.size };
     },
-    get canAdd() { return root.counts[SKIP] < leaves.length; },
+    get canAdd() { return root.counts[SKIP] < leaves.length || (allDanger && !explicitlyCleared); },
     payload() {
       const pairs = [];
       for (const file of leaves) {
@@ -114,20 +146,27 @@ export function fileSelection(files) {
 }
 
 /** Turns a complete preview into the storage-relative paths expected by the tree. */
-export function previewTreeSelection(preview) {
+export function previewTreeSelection(preview, skipDanger) {
   return fileSelection(preview.files.map((file) => ({
     ...file, path: [preview.name, ...file.path],
-  })));
+    display_path: file.display_path && (preview.single_file ? file.display_path : [visibleFilePath(preview.name), ...file.display_path]),
+  })), skipDanger);
 }
 
 /** Tracks whole-torrent choices without retaining the rows from visited pages. */
-export function pagedFileSelection({ files_total: count, total_size: total, info_hash: infoHash }) {
+export function pagedFileSelection({ files_total: count, total_size: total, info_hash: infoHash, content_warning: warning }, skipDanger, showWarning) {
+  const flagged = new Map((warning?.flagged_indices ?? []).map(([index, risk]) => [String(index), risk]));
+  const flaggedCount = warning?.flagged_files ?? 0;
+  const dangerCount = warning?.danger_files ?? 0;
+  const dangerSize = warning?.danger_size ?? 0;
+  let dangerEdit = skipDanger ? { order: 0, value: false } : undefined;
+  let flaggedSelected = flaggedCount - (skipDanger ? dangerCount : 0);
   const wantedEdits = new Map();
   const preferences = new Map();
   let defaultWanted = true;
   let hasFolderWantedEdits = false;
-  let selected = count;
-  let size = total;
+  let selected = count - (skipDanger ? dangerCount : 0);
+  let size = total - (skipDanger ? dangerSize : 0);
   let folderSummary;
   let order = 0;
 
@@ -148,7 +187,12 @@ export function pagedFileSelection({ files_total: count, total_size: total, info
     return rule;
   }
 
-  const wantedOf = (file) => latest(wantedEdits, file)?.value ?? defaultWanted;
+  const riskOf = (file) => file.risk ?? flagged.get(file.index);
+  function wantedOf(file) {
+    const rule = latest(wantedEdits, file);
+    if (dangerEdit && riskOf(file) === 'danger' && dangerEdit.order > (rule?.order ?? -1)) return dangerEdit.value;
+    return rule?.value ?? defaultWanted;
+  }
   const priorityOf = (file) => wantedOf(file) ? latest(preferences, file)?.value ?? 'normal' : 'skip';
 
   function folderValue(edits, folder, fallback) {
@@ -173,6 +217,7 @@ export function pagedFileSelection({ files_total: count, total_size: total, info
       const { selected, count } = folderSummary;
       return selected === 0 ? false : selected === count ? true : 'mixed';
     }
+    if (dangerEdit) return null;
     const wanted = folderValue(wantedEdits, folder, defaultWanted);
     // A descendant override only proves a difference from the default, not partial coverage.
     return wanted === 'mixed' ? null : wanted;
@@ -193,17 +238,20 @@ export function pagedFileSelection({ files_total: count, total_size: total, info
     folderSummary = undefined;
     if (target.folderDepth != null) hasFolderWantedEdits = true;
     if (hasFolderWantedEdits) {
-      selected = size = null;
+      selected = size = flaggedSelected = null;
     } else {
       const delta = Number(wanted) - Number(wantedOf(target));
       selected += delta;
       size += delta * target.size;
+      if (riskOf(target)) flaggedSelected += delta;
     }
     wantedEdits.set(keyOf(target), { target, value: wanted, order });
   }
 
   function setAll(wanted) {
     defaultWanted = wanted;
+    dangerEdit = undefined;
+    flaggedSelected = wanted ? flaggedCount : 0;
     wantedEdits.clear();
     folderSummary = undefined;
     hasFolderWantedEdits = false;
@@ -211,7 +259,7 @@ export function pagedFileSelection({ files_total: count, total_size: total, info
     size = wanted ? total : 0;
   }
 
-  function selectionRules() {
+  function selectionRules(includeFlagged = false) {
     const edits = new Map();
     const add = (rules, field) => {
       for (const { target, value, order } of rules.values()) {
@@ -224,12 +272,19 @@ export function pagedFileSelection({ files_total: count, total_size: total, info
     };
     add(wantedEdits, 'wanted');
     add(preferences, 'priority');
-    return { infoHash, defaultWanted, edits: [...edits].sort(([a], [b]) => a - b).map(([, edit]) => edit) };
+    const ordered = [...edits].sort(([a], [b]) => a - b);
+    const rules = { infoHash, defaultWanted, edits: ordered.map(([, edit]) => edit) };
+    if (dangerEdit) rules.dangerSelection = {
+      afterEdits: ordered.filter(([order]) => order < dangerEdit.order).length,
+      wanted: dangerEdit.value,
+    };
+    if (includeFlagged) rules.includeFlagged = true;
+    return rules;
   }
 
   function submission() {
     const allEdits = [...wantedEdits.values(), ...preferences.values()];
-    if (allEdits.some(({ target }) => target.folderDepth != null)) {
+    if (dangerEdit || allEdits.some(({ target }) => target.folderDepth != null)) {
       return { files: [], selectionRules: selectionRules() };
     }
     const pairs = [];
@@ -242,6 +297,27 @@ export function pagedFileSelection({ files_total: count, total_size: total, info
 
   return {
     priorityOf, folderState, submission, setAll,
+    selectDanger() {
+      order += 1;
+      dangerEdit = { order, value: true };
+      folderSummary = undefined;
+      if (hasFolderWantedEdits) {
+        selected = size = flaggedSelected = null;
+        return;
+      }
+      selected = defaultWanted ? count : dangerCount;
+      size = defaultWanted ? total : dangerSize;
+      flaggedSelected = defaultWanted ? flaggedCount : dangerCount;
+      for (const { target, value } of wantedEdits.values()) {
+        const risk = riskOf(target);
+        if (risk === 'danger') continue;
+        const delta = Number(value) - Number(defaultWanted);
+        selected += delta;
+        size += delta * target.size;
+        if (risk) flaggedSelected += delta;
+      }
+    },
+    get flaggedSelected() { return flaggedSelected; },
     setPriority(target, priority) {
       order += 1;
       setWanted(target, true);
@@ -254,22 +330,29 @@ export function pagedFileSelection({ files_total: count, total_size: total, info
     summaryRequest(folder) {
       if (folder?.folderDepth > 0 && folderChecked(folder) === null) {
         const { index, folderDepth } = folder;
-        return { rules: selectionRules(), folder: { index, folderDepth } };
+        return { rules: selectionRules(showWarning), folder: { index, folderDepth } };
       }
-      if (selected === null) return { rules: selectionRules() };
+      if (selected === null) return { rules: selectionRules(showWarning) };
     },
     applySummary(summary, folder) {
       selected = summary.selected;
       size = summary.size;
+      if (showWarning) flaggedSelected = summary.flagged_selected;
       if (folder) folderSummary = { key: keyOf(folder), ...summary.folder };
     },
     get summary() { return { selected, count, size, total }; },
-    get canAdd() { return selected > 0; },
+    get canAdd() {
+      if (selected === null) return dangerEdit?.value === true && dangerEdit.order === order;
+      return selected > 0 || (defaultWanted && dangerEdit?.value === false && dangerCount === count);
+    },
   };
 }
 
-export function previewSelection(preview) {
-  return preview.next_cursor == null ? previewTreeSelection(preview) : pagedFileSelection(preview);
+export function previewSelection(preview, { warn_suspicious_files = true, skip_suspicious_files = true } = {}) {
+  const danger = skip_suspicious_files && preview.content_warning?.risk === 'danger';
+  const showWarning = warn_suspicious_files && !!preview.content_warning;
+  return preview.next_cursor == null ? previewTreeSelection(preview, danger)
+    : pagedFileSelection(preview, danger, showWarning);
 }
 
 export function selectionSubmission(selection) {

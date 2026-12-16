@@ -66,9 +66,11 @@ function build(items, depth) {
 
 const enabled = (level) => level.buttons.filter((b) => !b.disabled);
 
-function mark(level, i) {
-  enabled(level).forEach((b, j) => b.classList.toggle('active', j === i));
+function mark(level, i, reveal = false) {
+  const buttons = enabled(level);
+  buttons.forEach((b, j) => b.classList.toggle('active', j === i));
   level.idx = i;
+  if (reveal) buttons[i]?.scrollIntoView?.({ block: 'nearest' });
 }
 
 function openSub(parent, btn, it, focusFirst) {
@@ -80,7 +82,7 @@ function openSub(parent, btn, it, focusFirst) {
   const r = btn.getBoundingClientRect();
   place(level.el, r.right - 2, r.top - 5, r.left + 2);
   mark(parent, enabled(parent).indexOf(btn));
-  if (focusFirst) mark(level, 0);
+  if (focusFirst) mark(level, 0, true);
 }
 
 export function openMenu(items, x, y) {
@@ -90,7 +92,7 @@ export function openMenu(items, x, y) {
   levels.push(level);
   root.append(level.el);
   place(level.el, x, y);
-  mark(level, 0);
+  mark(level, 0, true);
 }
 
 /** Handles a key while a menu is open; returns true when it was consumed. */
@@ -98,13 +100,13 @@ export function menuKey(e) {
   const level = levels[levels.length - 1];
   if (!level) return false;
   const list = enabled(level);
-  const move = (d) => mark(level, list.length ? (level.idx + d + list.length) % list.length : -1);
+  const move = (d) => mark(level, list.length ? (level.idx + d + list.length) % list.length : -1, true);
   switch (e.key) {
     case 'Escape': if (levels.length > 1) closeFrom(levels.length - 1); else closeMenu(); break;
     case 'ArrowDown': move(1); break;
     case 'ArrowUp': move(-1); break;
-    case 'Home': mark(level, 0); break;
-    case 'End': mark(level, list.length - 1); break;
+    case 'Home': mark(level, 0, true); break;
+    case 'End': mark(level, list.length - 1, true); break;
     case 'ArrowRight': {
       const b = list[level.idx];
       if (b && level.items.get(b).sub) openSub(level, b, level.items.get(b), true);

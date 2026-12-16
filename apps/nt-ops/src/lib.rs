@@ -11,8 +11,12 @@ mod args;
 mod disk_space;
 mod export;
 mod fetch;
+mod files;
+mod label_defaults;
 mod preview;
+mod proxy;
 mod session;
+pub mod speed;
 mod toasts;
 pub mod watch;
 
@@ -20,13 +24,24 @@ pub use args::*;
 pub use disk_space::{FilesystemSpace, download_disk_space, filesystem_space};
 pub use export::save_torrent_bytes;
 pub use fetch::{FetchTorrentUrlArgs, FetchedTorrent, fetch_torrent_url};
+pub use files::{
+    FileBrowserEntry, FileChildrenReply, FileStatusReply, MEDIA_TYPES, MediaType,
+    PlaybackCandidate, PlaybackCandidates, file_path_for_open, get_file_children, get_file_status,
+    playback_candidate, set_folder_priority,
+};
+pub use label_defaults::{
+    AddDestination, DestinationSource, LabelDefinition, LabelDefinitionsError, LabelFolderError,
+    resolve_add_destination, validate_label_definitions, validate_label_definitions_detailed,
+};
 pub use preview::{
-    MAX_PREVIEW_BYTES, MAX_PREVIEW_ROWS, MAX_TORRENT_BYTES, MagnetFilesReply, PreviewFile,
-    PreviewFolderSummary, PreviewSelectionSummary, TorrentPreview, TorrentPreviewPage,
-    TorrentPreviewReply, get_magnet_files, magnet_selection_summary, prepare_local_torrent,
+    MAX_PREVIEW_BYTES, MAX_PREVIEW_ROWS, MAX_TORRENT_BYTES, MagnetFilesReply,
+    PreviewContentWarning, PreviewFile, PreviewFolderSummary, PreviewSelectionSummary,
+    TorrentPreview, TorrentPreviewPage, TorrentPreviewReply, get_magnet_files,
+    magnet_selection_policy, magnet_selection_summary, prepare_local_torrent,
     prepare_torrent_upload, preview_torrent_bytes, preview_torrent_path,
     torrent_selection_summary_bytes, torrent_selection_summary_path,
 };
+pub use proxy::{ProxyUpdate, ProxyView, apply_proxy_update, validate_proxy};
 pub use session::{SessionSettings, incomplete_path_for};
 pub use toasts::RemovalToasts;
 pub use watch::{AfterAdd, WatchDefaults, WatchFolder};
@@ -37,7 +52,8 @@ use std::sync::Arc;
 
 use nt_api::TorrentId;
 use nt_api::command::{
-    Command, CommandError, CommandOutcome, DetailParts, Limits, MetainfoSource, SeedingGoals,
+    Command, CommandError, CommandErrorCode, CommandOutcome, DetailParts, Limits, MetainfoSource,
+    SeedingGoals,
 };
 use nt_api::labels::normalize_labels;
 use nt_api::snapshot::{
@@ -53,19 +69,37 @@ use serde::Serialize;
 pub struct Error {
     /// The message shown to the user.
     pub message: String,
+    /// The engine's failure category, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<CommandErrorCode>,
+    /// The existing torrent on a duplicate add.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_id: Option<TorrentId>,
 }
 
 impl Error {
     fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            code: None,
+            existing_id: None,
         }
     }
 }
 
 impl From<CommandError> for Error {
     fn from(error: CommandError) -> Self {
-        Self::new(error.message)
+        Self {
+            message: error.message,
+            code: Some(error.code),
+            existing_id: error.existing_id,
+        }
+    }
+}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Self::new(message)
     }
 }
 
@@ -122,7 +156,7 @@ pub struct DetailReply {
     pub files_total: Option<usize>,
 }
 
-// The shared UI shows only the first 2,000 file rows.
+// The legacy detail reply caps the file table.
 const DETAIL_FILE_LIMIT: usize = 2_000;
 
 /// Samples the detail pane. When general data is requested, the table and settings sample
@@ -184,7 +218,7 @@ async fn api_detail(engine: &Engine, id: TorrentId, include: DetailParts) -> Res
     }
 }
 
-/// The torrent created by a metainfo upload.
+/// The torrent created by a metainfo or magnet add.
 #[derive(Debug, Serialize)]
 pub struct AddedTorrent {
     /// The engine-assigned torrent ID.
@@ -237,6 +271,7 @@ pub async fn add_magnet_with_scope(
 }
 
 /// Adds a magnet and keeps the payload on hold while acquiring its metadata.
+/// With `args.auto_confirm`, the engine persists the request for automatic confirmation.
 pub async fn add_magnet_for_selection(
     engine: &Engine,
     args: AddMagnetArgs,
@@ -251,21 +286,21 @@ async fn add_magnet_inner(
     scopes: Option<SaveScopes>,
     select_files_before_download: bool,
 ) -> Result<AddedTorrent> {
-    let outcome = run_with_scope(
-        engine,
-        Command::AddMagnet {
-            uri: args.uri,
-            incomplete_path: args.incomplete_path,
-            save_path: args.save_path,
-            paused: args.paused,
-            preallocation: args.preallocation,
-            select_files_before_download,
-            file_priorities: args.file_priorities,
-            labels: Vec::new(),
-        },
-        scopes,
-    )
-    .await?;
+    let command = Command::AddMagnet {
+        uri: args.uri,
+        incomplete_path: args.incomplete_path,
+        save_path: args.save_path,
+        paused: args.paused,
+        preallocation: args.preallocation,
+        select_files_before_download,
+        file_priorities: args.file_priorities,
+        labels: args.labels,
+    };
+    let outcome = if select_files_before_download && args.auto_confirm {
+        engine.add_auto_confirm_magnet(command, scopes).await?
+    } else {
+        run_with_scope(engine, command, scopes).await?
+    };
     match outcome {
         CommandOutcome::Added { id } => Ok(AddedTorrent { id }),
         _ => Err(Error::new("unexpected engine reply")),
@@ -341,6 +376,20 @@ async fn dispatch_batch<F: Future<Output = Result<()>>>(
 /// Pauses the selected torrents, attempting each even if an earlier one fails.
 pub async fn pause(engine: &Engine, args: TorrentIdsArgs) -> Result<()> {
     run_each(engine, args.ids, |id| Command::Pause { id }).await
+}
+
+/// Pauses each torrent through the host's per-torrent operation, with the same batch
+/// validation and error reporting as [`pause`].
+pub async fn pause_with<F: Future<Output = std::result::Result<(), String>>>(
+    engine: &Engine,
+    args: TorrentIdsArgs,
+    pause: impl Fn(TorrentId) -> F,
+) -> Result<()> {
+    dispatch_batch(engine, batch_ids(args.ids)?, |id| {
+        let operation = pause(id);
+        async move { operation.await.map_err(Error::new) }
+    })
+    .await
 }
 
 /// Resumes the selected torrents.

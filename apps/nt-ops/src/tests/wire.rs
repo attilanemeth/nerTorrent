@@ -18,6 +18,27 @@ fn accepts<T: DeserializeOwned>(name: &str, mut args: Value) -> T {
 }
 
 #[test]
+fn file_browser_commands_round_trip() {
+    let page = json!({
+        "id": "42", "infoHash": "verified", "folder": {"index": "2100", "folderDepth": 2}, "cursor": 123,
+    });
+    let args = accepts::<GetFileChildrenArgs>("get_file_children", page.clone());
+    assert_eq!(args.folder.as_ref().unwrap().index, FileIndex(2100));
+    assert_eq!(serde_json::to_value(args).unwrap(), page);
+    let status =
+        json!({"id": "42", "infoHash": "verified", "indices": ["18446744073709551615", "0"]});
+    let args = accepts::<GetFileStatusArgs>("get_file_status", status.clone());
+    assert_eq!(args.indices, [FileIndex(u64::MAX), FileIndex(0)]);
+    assert_eq!(serde_json::to_value(args).unwrap(), status);
+    let edit = json!({
+        "id": "42", "infoHash": "verified", "folder": {"index": "2100", "folderDepth": 2}, "priority": "skip",
+    });
+    let args = accepts::<SetFolderPriorityArgs>("set_folder_priority", edit.clone());
+    assert_eq!(args.priority, FilePriority::Skip);
+    assert_eq!(serde_json::to_value(args).unwrap(), edit);
+}
+
+#[test]
 fn desktop_invoke_payloads() {
     // main.js: pull() invokes without arguments. The corresponding JSON object is empty.
     accepts::<SnapshotArgs>("get_snapshot", json!({}));

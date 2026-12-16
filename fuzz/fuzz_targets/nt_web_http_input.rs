@@ -20,6 +20,27 @@ fuzz_target!(|input: &[u8]| {
     let Some((&selector, data)) = input.split_first() else {
         return;
     };
+    // A proxy update arrives in a `set_session_settings` body: parse, merge and validate it.
+    if let Ok(update) = serde_json::from_slice::<ntops::ProxyUpdate>(data) {
+        let saved = nt_engine::ProxySettings {
+            password: Some("saved".into()),
+            ..nt_engine::ProxySettings::default()
+        };
+        let _ = ntops::apply_proxy_update(&saved, update, &nt_engine::NetworkInterface::Any);
+    }
+    // Session edits validate individual fields and the merged schedule separately.
+    if let Ok(update) = serde_json::from_slice::<ntops::SessionSettings>(data) {
+        if let Some(definitions) = &update.label_definitions {
+            let _ = ntops::validate_label_definitions(definitions);
+        }
+        let _ = update.validate_speed_fields();
+        let _ = update
+            .merge_speed_schedule(ntops::speed::SpeedSchedule {
+                enabled: selector & 1 != 0,
+                ..Default::default()
+            })
+            .validate();
+    }
     let mut config = WebConfig::default();
     let mut request = Request::builder().header("x-nt-request", "1");
     let mut body = Bytes::new();

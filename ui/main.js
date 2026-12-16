@@ -1,17 +1,24 @@
+import { contentReason } from './suspicious-files.js';
 import { applyTheme, ctx, dialog, errText, invoke, listen, ready, transport } from './api.js';
 import { DetailPane } from './detail.js';
 import { createSnapshotOrder } from './diff.js';
-import { NO_FILTER, STATE_FILTERS, allLabels, applyFilter, compareRows, filterBarState, labelsSortKey, labelsText, visibleSelection } from './filter.js';
+import { NO_FILTER, STATE_FILTERS, allLabels, applyFilter, compareRows, filterBarState, visibleSelection } from './filter.js';
 import { icon } from './icons.js';
 import { dispatchToolbarShortcut, emptyText, listViewMenuItems, tidyMenu, watchPhone } from './layout.js';
 import { createLongPress } from './longpress.js';
 import { menuOpen, openMenu } from './menu.js';
 import { networkStatus } from './network-interface.js';
+import { playback } from './playback.js';
 import { createReleaseNotice } from './release-notice.js';
-import { addFilesSheet, addLinkSheet, createSheet, labelsSheet, limitsSheet, moveSheet, removeSheet, seedingGoalsSheet, settingsSheet, setupOpenRequests, sheetOpen, webSettingsSheet } from './sheets.js';
+import { addFilesSheet, addLinkSheet, confirmSheet, createSheet, labelsSheet, limitsSheet, moveSheet, openSheet, removeSheet, seedingGoalsSheet, settingsSheet, setupOpenRequests, sheetOpen, webSettingsSheet } from './sheets.js';
+import { createSpeedToggle } from './speed-limits.js';
+import { columnByKey, columnTemplate, nextSort, sortGetter, visibleColumns } from './torrent-columns.js';
+import { createTorrentHeader } from './torrent-header.js';
+import { loadColumns, loadSort, saveColumns, saveSort } from './torrent-list-prefs.js';
+import { createRow, updateRow } from './torrent-row.js';
 import { startUpdates } from './updates.js';
-import { STATES, completionMoveText, fmtBytes, fmtEta, fmtRate, h, parseDroppedLinks, setText, toast, trackerIssueMessages } from './util.js';
-import { loadWebSettings, readAppearance } from './webprefs.js';
+import { fmtBytes, h, parseLinkBatch, setText, toast, trackerIssueMessages } from './util.js';
+import { loadWebSettings, readAppearance, readContentPreferences } from './webprefs.js';
 
 const $ = (id) => document.getElementById(id);
 const viewport = $('viewport');
@@ -25,8 +32,9 @@ let visible = []; // ids in display order
 const selected = new Set();
 let anchor = null;
 let focused = null;
-let sortKey = 'name';
-let sortDir = 1;
+let columns = loadColumns();
+let desktopColumns = visibleColumns(columns);
+let sort = loadSort();
 let filter = { ...NO_FILTER }; // state, label and name query (the filter bar)
 const snapshotOrder = createSnapshotOrder();
 let totals = {};
@@ -42,112 +50,48 @@ const mod = (e) => (ctx.isMac ? e.metaKey : e.ctrlKey);
 const K = (mac, other) => (ctx.isMac ? mac : other);
 
 // ---- Columns ----
-const COLS = [
-  { key: 'name', label: 'Name', get: (r) => r.name },
-  { key: 'labels', label: 'Labels', get: labelsSortKey },
-  { key: 'size', label: 'Size', num: true, get: (r) => (r.total_bytes > 0 ? r.total_bytes : null) },
-  { key: 'progress', label: 'Progress', get: (r) => (r.state === 'fetching_metadata' ? null : r.progress) },
-  { key: 'state', label: 'State', get: (r) => STATES[r.state]?.order ?? 99 },
-  { key: 'down', label: 'Down', num: true, get: (r) => (r.download_rate > 0 ? r.download_rate : null) },
-  { key: 'up', label: 'Up', num: true, get: (r) => (r.upload_rate > 0 ? r.upload_rate : null) },
-  { key: 'peers', label: 'Peers', num: true, get: (r) => (r.state === 'paused' ? null : r.peers) },
-  { key: 'eta', label: 'ETA', num: true, get: (r) => r.eta_secs },
-];
+const header = createTorrentHeader({
+  thead, getColumns: () => columns, setColumns, getSort: () => sort, onSort, openMenu,
+});
 
-function buildHeader() {
-  thead.replaceChildren(...COLS.map((c) => {
-    const b = h('button', { class: `th${c.num ? ' r' : ''}`, type: 'button', role: 'columnheader', 'data-key': c.key, onclick: () => sortBy(c.key) },
-      c.num ? h('span', { class: 'chev', html: icon('chevron-up', 'sm') }) : null,
-      h('span', {}, c.label),
-      c.num ? null : h('span', { class: 'chev', html: icon('chevron-up', 'sm') }));
-    return b;
-  }));
-  markSort();
+function applyColumnTemplate() {
+  const { template, minWidth } = columnTemplate(columns);
+  viewport.style.setProperty('--torrent-cols', template);
+  viewport.style.setProperty('--torrent-min-width', `${minWidth}px`);
 }
 
-function markSort() {
-  for (const b of thead.children) {
-    const on = b.dataset.key === sortKey;
-    if (on) b.setAttribute('aria-sort', sortDir > 0 ? 'ascending' : 'descending'); else b.removeAttribute('aria-sort');
-    const chev = b.querySelector('.chev');
-    chev.innerHTML = icon(sortDir > 0 ? 'chevron-up' : 'chevron-down', 'sm');
-  }
+function setColumns(next) {
+  const { scrollLeft, scrollTop } = viewport;
+  columns = next;
+  desktopColumns = visibleColumns(columns);
+  saveColumns(columns);
+  applyColumnTemplate();
+  header.render();
+  renderTable();
+  viewport.scrollLeft = scrollLeft;
+  viewport.scrollTop = scrollTop;
 }
 
-function sortBy(key) {
-  if (sortKey === key) sortDir = -sortDir; else { sortKey = key; sortDir = 1; }
-  markSort();
+function describeSort() {
+  const direction = sort.dir > 0 ? 'ascending' : 'descending';
+  viewport.setAttribute('aria-description', `Sorted by ${columnByKey(sort.key).label}, ${direction}`);
+}
+
+function onSort(key) {
+  sort = nextSort(sort, key);
+  saveSort(sort);
+  describeSort();
+  header.markSort();
   renderTable();
 }
 
 // ---- Rows ----
-const na = (el, text) => { setText(el, text ?? '—'); el.classList.toggle('na', text == null); };
-
-function createRow(id) {
-  const c = {};
-  const el = h('div', { class: 'row', role: 'row', id: `row-${id}`, 'data-id': id },
-    h('div', { class: 'cell name', role: 'gridcell' },
-      (c.name = h('span', { class: 'row-name' })),
-      (c.move = h('span', { class: 'move-note', hidden: true, 'aria-hidden': 'true' }))),
-    (c.labels = h('div', { class: 'cell labels', role: 'gridcell' })),
-    (c.size = h('div', { class: 'cell r size', role: 'gridcell' })),
-    h('div', { class: 'cell progress', role: 'gridcell' }, h('div', { class: 'bar' }, (c.fill = h('i'))), (c.pct = h('span', { class: 'pct' }))),
-    h('div', { class: 'cell state', role: 'gridcell' }, (c.dot = h('span', { class: 'dot' })), (c.state = h('span'))),
-    (c.down = h('div', { class: 'cell r down', role: 'gridcell' })),
-    (c.up = h('div', { class: 'cell r up', role: 'gridcell' })),
-    (c.peers = h('div', { class: 'cell r peers', role: 'gridcell' })),
-    (c.eta = h('div', { class: 'cell r eta', role: 'gridcell' })));
-  el._c = c;
-  return el;
-}
-
-function updateRow(el, r) {
-  const c = el._c;
-  if (c.name._t !== r.name) c.name.title = r.name;
-  setText(c.name, r.name);
-  const labels = labelsText(r);
-  if (c.labels._t !== (labels ?? '—')) c.labels.title = labels ?? '';
-  na(c.labels, labels);
-  na(c.size, r.total_bytes > 0 ? fmtBytes(r.total_bytes) : null);
-  const known = !r.awaiting_file_selection && r.state !== 'fetching_metadata';
-  const pct = r.progress / 10000;
-  const shown = r.progress >= 1000000 ? 100 : Math.floor(pct);
-  const w = known ? `${pct.toFixed(1)}%` : '0%';
-  if (c.fill._w !== w) { c.fill._w = w; c.fill.style.width = w; }
-  setText(c.pct, known ? `${shown}%` : '—');
-  c.pct.classList.toggle('muted', !known);
-  const st = STATES[r.state] ?? { label: r.state, color: 'var(--paused)' };
-  setText(c.state, r.awaiting_file_selection ? 'Choose files…' : st.label);
-  if (c.dot._c !== st.color) { c.dot._c = st.color; c.dot.style.background = st.color; }
-  na(c.down, fmtRate(r.download_rate));
-  na(c.up, fmtRate(r.upload_rate));
-  na(c.peers, r.state === 'paused' ? null : String(r.peers));
-  na(c.eta, fmtEta(r.eta_secs));
-  const completion = completionMoveText(r);
-  const moveError = r.move_error ? `Move failed: ${r.move_error}` : null;
-  const moveNote = moveError ?? completion;
-  setText(c.move, moveNote ?? '');
-  c.move.hidden = !moveNote;
-  c.move.classList.toggle('err', !!moveError);
-  el.classList.toggle('has-move-note', !!moveNote);
-  const description = [r.error, moveError, completion].filter(Boolean).join('\n');
-  if (description) {
-    el.title = description;
-    el.setAttribute('aria-description', description);
-  } else {
-    el.removeAttribute('title');
-    el.removeAttribute('aria-description');
-  }
-}
-
-function compare(a, b) {
-  return compareRows(a, b, COLS.find((c) => c.key === sortKey).get, sortDir);
-}
-
 function renderTable() {
   const all = [...rows.values()];
   syncFilterBar(all);
-  const list = applyFilter(all, filter).sort(compare);
+  const { key, dir } = sort;
+  const get = sortGetter(key);
+  const list = applyFilter(all, filter).sort((a, b) => compareRows(a, b, get, dir));
   visible = list.map((r) => r.id);
   const seen = new Set(visible);
   for (const [id, el] of els) if (!seen.has(id)) { el.remove(); els.delete(id); }
@@ -155,7 +99,7 @@ function renderTable() {
   for (const r of list) {
     let el = els.get(r.id);
     if (!el) { el = createRow(r.id); els.set(r.id, el); }
-    updateRow(el, r);
+    updateRow(el, r, desktopColumns, phone);
     if (el === ref) ref = ref.nextSibling; else tbody.insertBefore(el, ref);
   }
   for (const id of [...selected]) if (!rows.has(id)) selected.delete(id);
@@ -268,6 +212,7 @@ function selectAllVisible() {
 }
 
 viewport.addEventListener('keydown', (e) => {
+  if (thead.contains(e.target)) return;
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
     if (!visible.length) return;
@@ -345,7 +290,7 @@ function sheetsReady() { return !sheetOpen(); }
 const BUTTONS = [
   { id: 'add', icon: 'plus', label: 'Add', run: (e) => openAddMenu(e.currentTarget), phone: true },
   { id: 'add-file', icon: 'file-plus-2', label: 'Add Torrent File…', key: () => `${K('⌘', 'Ctrl+')}O`, run: addFiles, cap: canAddFile, desk: true },
-  { id: 'add-magnet', icon: 'magnet', label: 'Add Link…', key: () => `${K('⇧⌘', 'Ctrl+Shift+')}O`, run: () => addLinkSheet('', pull), desk: true },
+  { id: 'add-magnet', icon: 'magnet', label: 'Add Links…', key: () => `${K('⇧⌘', 'Ctrl+Shift+')}O`, run: () => openLinks(), desk: true },
   { id: 'create', icon: 'file-archive', label: 'Create Torrent…', key: () => `${K('⌘', 'Ctrl+')}N`, run: () => createSheet(pull), cap: 'createTorrent', desk: true },
   'sep',
   { id: 'pause', icon: 'pause', label: 'Pause', run: doPause },
@@ -390,14 +335,15 @@ function openMenuBelow(items, button, alignRight = false) {
 function openAddMenu(button) {
   openMenuBelow([
     { label: 'Torrent File…', on: canAddFile(), run: addFiles },
-    { label: 'Link…', on: true, run: () => addLinkSheet('', pull) },
+    { label: 'Links…', on: true, run: () => openLinks() },
   ], button);
 }
 
 function overflowItems() {
   const sel = selectedRows();
   const items = listViewMenuItems({
-    columns: COLS, labels: allLabels(rows.values()), sortKey, sortDir, label: filter.label, sortBy, setLabelFilter,
+    labels: allLabels(rows.values()), sortKey: sort.key, sortDir: sort.dir,
+    label: filter.label, sortBy: onSort, setLabelFilter,
   });
   items.push('hr');
   if (sel.length) {
@@ -453,6 +399,7 @@ function buildFilterBar() {
 function syncFilterBar(all) {
   const { labels, label, counts } = filterBarState(all, filter);
   filter.label = label;
+  ctx.knownLabels = labels;
   for (const f of STATE_FILTERS) {
     setText(fbar.counts[f.key], String(counts[f.key]));
     fbar.buttons[f.key].setAttribute('aria-pressed', String(f.key === filter.state));
@@ -523,16 +470,52 @@ function openContextMenu(x, y) {
   openMenu(contextItems(sel), x, y);
 }
 
+async function revealTorrent(row) {
+  const reveal = () => invoke('reveal', { savePath: row.save_path, name: row.name }).catch((e) => toast(errText(e), true));
+  if (row.content_risk === 'danger') {
+    // The existing command reveals the payload itself for a single-file torrent.
+    const { detail, parts } = await invoke('get_detail', { id: row.id, general: true, parts: { files: true } });
+    const file = parts?.files?.find((file) => file.path === row.name && file.flag);
+    const danger = detail?.content_warning?.samples.find((sample) => sample.index === file?.index && sample.risk === 'danger');
+    if (danger) {
+      openSheet({
+        title: 'Show Suspicious File',
+        body: [h('p', {}, `This file was flagged as suspicious (${contentReason(danger.reason, file.path)}). Open it anyway?`)],
+        buttons: [
+          { label: 'Cancel', action: (ctl) => ctl.close() },
+          { label: 'Show in folder', action: (ctl) => ctl.close(reveal) },
+        ],
+      });
+      return;
+    }
+  }
+  await reveal();
+}
+
+/** Opens the Files tab of a torrent (Play with several media files: the user chooses). */
+function showTorrentFiles(id) {
+  if (!rows.has(id)) return;
+  detailPane.select('files');
+  if (phone) openDetailPage(id);
+  else {
+    selectOnly(id);
+    paintSelection();
+    revealFocused();
+    toggleDetail(true);
+  }
+}
+
 function contextItems(sel) {
   const one = sel.length === 1 ? sel[0] : null;
   const auto = sel.some((r) => r.auto_managed);
   const movable = sel.filter((r) => !r.awaiting_file_selection);
   const items = [
     ...(one?.awaiting_file_selection ? [{ label: 'Choose files…', on: true, run: () => addLinkSheet('', pull, one) }] : []),
+    ...(ctx.caps.playback ? [{ label: 'Play', on: !!one && hasMeta(one) && !one.awaiting_file_selection, run: () => playback.playTorrent({ id: one.id, name: one.name }) }] : []),
     { label: 'Pause', on: sel.some(canPause), run: doPause },
     { label: 'Resume', on: sel.some(canResume), run: doResume },
     'hr',
-    { label: ctx.isMac ? 'Show in Finder' : 'Show in File Manager', on: !!one && ctx.caps.reveal, run: () => invoke('reveal', { savePath: one.save_path, name: one.name }).catch((e) => toast(errText(e), true)) },
+    { label: ctx.isMac ? 'Show in Finder' : 'Show in File Manager', on: !!one && ctx.caps.reveal, run: () => revealTorrent(one).catch((e) => toast(errText(e), true)) },
     { label: 'Copy Magnet Link', on: !!one, run: async () => {
       try {
         const uri = await invoke('magnet_uri', { id: one.id });
@@ -570,6 +553,7 @@ function contextItems(sel) {
 }
 
 viewport.addEventListener('contextmenu', (e) => {
+  if (thead.contains(e.target)) return;
   e.preventDefault();
   const id = rowId(e);
   if (phone) { if (id != null && lastPointer === 'mouse') toggleSelected(id); return; } // touch: the long-press timer did it
@@ -577,6 +561,28 @@ viewport.addEventListener('contextmenu', (e) => {
 });
 window.addEventListener('blur', () => document.body.classList.add('blurred'));
 window.addEventListener('focus', () => document.body.classList.remove('blurred'));
+
+// ---- Alternative speed toggle (outside the rebuilt status-items) ----
+const altButton = $('alt-speed');
+const altToggle = createSpeedToggle({
+  button: {
+    get hidden() { return altButton.hidden; }, set hidden(v) { altButton.hidden = v; },
+    get disabled() { return altButton.disabled; }, set disabled(v) { altButton.disabled = v; },
+    setAttribute: (k, v) => altButton.setAttribute(k, v),
+    setLabel: (t) => setText($('alt-speed-label'), t),
+    setActive: (on) => altButton.classList.toggle('on', on),
+  },
+  request: async (enabled) => {
+    if (transport.name === 'http') {
+      await invoke('set_session_settings', { alt_speed_enabled: enabled });
+      const s = await invoke('get_session_settings', {});
+      return { ...(altToggle.status ?? {}), enabled: s.alt_speed_enabled === true, scheduled: s.alt_speed_time_enabled === true };
+    }
+    return invoke('set_alt_speed_enabled', { enabled });
+  },
+  onError: (e) => toast(errText(e), true),
+});
+altButton.addEventListener('click', () => altToggle.toggle());
 
 // ---- Status bar ----
 function updateStatus() {
@@ -684,6 +690,8 @@ function applyLayout() {
 /** The window crossed the phone breakpoint (resize, rotation). */
 function setPhone(p) {
   phone = p;
+  if (p) header.cancel();
+  if (!fbar.stateSelect) return; // the breakpoint can change while boot awaits the transport
   if (!p) closeDetailPage({ keepSelection: true });
   applyLayout();
   syncDetail();
@@ -718,6 +726,7 @@ function setupSplitter() {
 // ---- Snapshot ----
 function applyPush(push, fromStream = false) {
   if (!snapshotOrder.accept(push)) return;
+  playback.setGeneration(push.generation ?? 0);
   const { snapshot, status } = push;
   if (fromStream && transport.name === 'http') ctx.connection = 'connected';
   ctx.status = status;
@@ -756,10 +765,33 @@ const isTextField = (target) => target instanceof HTMLInputElement || target ins
 
 function transferredLink(data) {
   for (const type of LINK_TYPES) {
-    const link = parseDroppedLinks(data?.getData(type));
-    if (link) return link;
+    const text = data?.getData(type) ?? '';
+    if (parseLinkBatch(text).hasLinks) return text;
   }
   return null;
+}
+
+function openLinks(text = '') {
+  addLinkSheet(text, pull, undefined, (id, chooseFiles) => {
+    function show() {
+      if (sheetOpen()) return;
+      const row = rows.get(id);
+      if (!row) { toast('The torrent is no longer available.', true); return; }
+      if (!visible.includes(id)) {
+        filter = { ...NO_FILTER };
+        fbar.search.value = '';
+        renderTable();
+      }
+      selectOnly(id);
+      paintSelection();
+      revealFocused();
+      if (chooseFiles && row.awaiting_file_selection) addLinkSheet('', pull, row);
+      else if (phone) openDetailPage(id);
+      else viewport.focus();
+    }
+    if (rows.has(id)) show();
+    else void pull().then(show);
+  });
 }
 
 /** Use DOM link drops where the webview delivers them, and DOM file drops for browser uploads. */
@@ -786,16 +818,16 @@ function setupDomDrop(zone) {
     depth = 0;
     zone.hidden = true;
     if (!acceptsDrop(e)) return;
-    e.preventDefault();
     if ([...e.dataTransfer.types].includes('Files')) {
+      e.preventDefault();
       const files = [...e.dataTransfer.files].filter((f) => isTorrentName(f.name));
       if (!files.length) { toast('Only .torrent files can be dropped', true); return; }
       if (sheetsReady()) addFilesSheet(files, pull);
       return;
     }
     if (!ctx.settings || !sheetsReady()) return;
-    const link = transferredLink(e.dataTransfer);
-    if (link) addLinkSheet(link.value, pull);
+    const text = transferredLink(e.dataTransfer);
+    if (text) { e.preventDefault(); openLinks(text); }
   });
 }
 
@@ -823,10 +855,10 @@ function setupDrop() {
 
 document.addEventListener('paste', (e) => {
   if (!ctx.settings || isTextField(e.target) || !sheetsReady()) return;
-  const link = transferredLink(e.clipboardData);
-  if (!link) return;
+  const text = transferredLink(e.clipboardData);
+  if (!text) return;
   e.preventDefault();
-  addLinkSheet(link.value, pull);
+  openLinks(text);
 });
 
 // ---- Global keys ----
@@ -857,7 +889,7 @@ document.addEventListener('keydown', (e) => {
       return;
     }
   }
-  if (typing || inDetail) return;
+  if (typing || inDetail || e.target.closest?.('#thead')) return;
   if (e.key === ' ' && !e.target.closest?.('button')) { e.preventDefault(); doToggle(); return; }
   if ((e.key === 'Delete' || (e.key === 'Backspace' && mod(e))) && selectedRows().length) { e.preventDefault(); doRemove(); }
 });
@@ -871,15 +903,25 @@ async function bootWeb() {
   ctx.info = { platform: transport.info.platform, state_dir: '', error: null };
   const agent = (navigator.userAgentData?.platform ?? navigator.platform ?? '');
   ctx.isMac = /mac|iphone|ipad/i.test(agent);
-  ctx.settings = { download_dir: '', start_paused: false, appearance: readAppearance(), seeding: {}, engine: null };
+  ctx.settings = { download_dir: '', start_paused: false, appearance: readAppearance(), ...readContentPreferences(), seeding: {}, engine: null };
   applyTheme(ctx.settings.appearance);
-  try { await loadWebSettings(invoke, ctx); applyTheme(ctx.settings.appearance); } catch (e) { toast(errText(e), true); }
+  await listen('speed-mode', (e) => altToggle.setStatus(e.payload));
+  try {
+    await loadWebSettings(invoke, ctx);
+    applyTheme(ctx.settings.appearance);
+    // A host without alternative limits reports no mode: the toggle stays hidden.
+    if (typeof ctx.session?.alt_speed_enabled === 'boolean' && !altToggle.status) {
+      altToggle.setStatus({ enabled: ctx.session.alt_speed_enabled, scheduled: ctx.session.alt_speed_time_enabled });
+    }
+  } catch (e) { toast(errText(e), true); }
 }
 
 async function boot() {
   try { await ready; } catch (e) { showBanner(errText(e)); return; }
   try { detailOpen = localStorage.getItem('detailOpen') !== '0'; } catch { /* no storage */ }
-  buildHeader();
+  applyColumnTemplate();
+  describeSort();
+  header.render();
   buildToolbar();
   buildFilterBar();
   buildPhoneChrome();
@@ -893,7 +935,9 @@ async function boot() {
       ctx.settings = await invoke('get_settings');
       ctx.isMac = ctx.info.platform === 'macos';
       applyTheme(ctx.settings.appearance);
+      if (ctx.settings.speed_status) altToggle.setStatus(ctx.settings.speed_status);
     } catch (e) { toast(errText(e), true); }
+    await listen('speed-mode', (e) => altToggle.setStatus(e.payload));
     if (transport.name === 'tauri' && ctx.info.updater_enabled) {
       ctx.updates = await startUpdates($('update-notice'), transport);
     }
@@ -916,7 +960,25 @@ async function boot() {
     });
   }
   await listen('snapshot', (e) => applyPush(e.payload, true));
-  if (ctx.caps.localPaths) await setupOpenRequests(pull);
+  if (ctx.caps.playback) {
+    playback.configure({ confirm: confirmSheet, showFiles: showTorrentFiles });
+    await playback.start($('playback-strip'));
+  }
+  if (ctx.caps.localPaths) {
+    await listen('open-suspicious-torrent', async ({ payload: id }) => {
+      if (!rows.has(id)) await pull();
+      if (!rows.has(id)) return;
+      detailPane.select('general');
+      if (phone) openDetailPage(id);
+      else {
+        selectOnly(id);
+        paintSelection();
+        revealFocused();
+        toggleDetail(true);
+      }
+    });
+    await setupOpenRequests(pull);
+  }
   if (ctx.info.error) showBanner(ctx.info.error);
   await pull();
   updateActions();

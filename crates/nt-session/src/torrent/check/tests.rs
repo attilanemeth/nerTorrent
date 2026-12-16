@@ -342,14 +342,10 @@ async fn large_reverse_spills_verify_in_exact_ranges_and_wake_stream_reader() {
         release.send(()).unwrap();
         drain(&mut actor, &mut io).await;
         assert!(actor.picker.have(PIECE));
-        assert_eq!(
-            tokio::time::timeout(TIMEOUT, &mut reader)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-            &data[..BLOCK]
-        );
+        while actor.range_reads != 0 {
+            observe(&mut actor, next(&mut io).await);
+        }
+        assert_eq!(reader.try_recv().unwrap().unwrap(), &data[..BLOCK]);
         assert_eq!(actor.piece_verified_calls, 1);
         assert_eq!(mailbox.take_haves().1.collect::<Vec<_>>(), [PIECE]);
         assert_eq!(actor.spill_readback_bytes, data.len() as u64);
@@ -781,18 +777,29 @@ async fn recheck_cancels_an_fd_parked_spill_and_checks_landed_data() {
     reach_backoff(&mut actor, &mut io).await;
     actor.recheck();
     assert_drained(&actor);
+    expire_backoff(&mut actor);
     actor.restart_check();
+    observe(&mut actor, next(&mut io).await);
     assert!(!actor.recheck_drain);
     assert_eq!(actor.check_in_flight, 1);
-    expire_backoff(&mut actor);
-    drain(&mut actor, &mut io).await;
+    // The failed spill used the old storage. Observe the recheck reads on its replacement.
+    let mut offsets = Vec::new();
+    while !actor.reads.idle() {
+        let event = next(&mut io).await;
+        if let IoEvent::CheckRead { read, .. } = &event {
+            offsets.push((read.key.offset, read.len()));
+        }
+        observe(&mut actor, event);
+    }
     assert!(actor.picker.have(PIECE));
     assert_eq!(actor.spill_readback_bytes, 0);
     assert_eq!(
         plan.lock().unwrap().offsets,
+        [(0, BLOCK_SIZE), (BLOCK_SIZE, BLOCK_SIZE)]
+    );
+    assert_eq!(
+        offsets,
         [
-            (0, BLOCK_SIZE),
-            (BLOCK_SIZE, BLOCK_SIZE),
             (0, BLOCK_SIZE),
             (BLOCK_SIZE, BLOCK_SIZE),
             (2 * BLOCK_SIZE, 37)
@@ -823,6 +830,7 @@ async fn cancelled_initial_read_drains_and_a_prior_generation_cannot_finish_the_
     );
     observe(&mut actor, read);
     actor.restart_check();
+    observe(&mut actor, next(&mut io).await);
     assert!(!actor.recheck_drain);
     assert_eq!(actor.check_in_flight, 1);
     observe(&mut actor, next(&mut io).await);

@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 
 use nt_api::diff::{DiffError, RowChange, RowId, apply, diff};
 use nt_api::snapshot::{
-    FileRow, PeerEncryption, PeerFlags, PeerRow, PeerTransport, Progress, SessionMemoryStats,
-    SessionPatch, SessionSnapshot, Snapshot, TorrentPatch, TorrentRow, TorrentSnapshot,
-    TorrentState, TrackerIssue,
+    ContentRisk, FileRow, PeerEncryption, PeerFlags, PeerRow, PeerTransport, Progress,
+    SessionMemoryStats, SessionPatch, SessionSnapshot, Snapshot, TorrentPatch, TorrentRow,
+    TorrentSnapshot, TorrentState, TrackerIssue,
 };
 use nt_api::{FileIndex, PeerId, TorrentId};
 use proptest::prelude::*;
@@ -58,6 +58,79 @@ fn torrent(id: TorrentId) -> TorrentSnapshot {
         "downloads".into(),
         TorrentState::Downloading,
     ))
+}
+
+#[test]
+fn content_size_round_trips_through_snapshots_and_patches() {
+    let id = TorrentId(1);
+    let mut previous = Snapshot {
+        torrents: BTreeMap::from([(id, torrent(id))]),
+        ..Snapshot::default()
+    };
+    let legacy = serde_json::to_value(&previous).unwrap();
+    assert!(legacy["torrents"]["1"]["row"].get("content_size").is_none());
+    assert_eq!(
+        serde_json::from_value::<Snapshot>(legacy).unwrap(),
+        previous
+    );
+    let legacy_patch: TorrentPatch = serde_json::from_value(json!({"name": "updated"})).unwrap();
+    assert_eq!(legacy_patch.content_size, None);
+
+    for (size, wire) in [
+        (Some(4_608_003), json!(4_608_003)),
+        (Some(0), json!(0)),
+        (None, json!(null)),
+    ] {
+        let mut next = previous.clone();
+        next.version += 1;
+        next.torrents.get_mut(&id).unwrap().row.content_size = size;
+        let snapshot = serde_json::to_value(&next).unwrap();
+        assert_eq!(serde_json::from_value::<Snapshot>(snapshot).unwrap(), next);
+        let patch = serde_json::to_value(diff(&previous, &next).unwrap()).unwrap();
+        assert_eq!(
+            patch["torrents"]["1"]["changed"]["row"].get("content_size"),
+            Some(&wire)
+        );
+        assert_eq!(
+            apply(&previous, &serde_json::from_value(patch).unwrap()).unwrap(),
+            next
+        );
+        previous = next;
+    }
+}
+
+#[test]
+fn content_risk_defaults_and_round_trips_through_snapshot_patches() {
+    let id = TorrentId(1);
+    let before = Snapshot {
+        torrents: BTreeMap::from([(id, torrent(id))]),
+        ..Snapshot::default()
+    };
+    let legacy = serde_json::to_value(&before).unwrap();
+    assert!(legacy["torrents"]["1"]["row"].get("content_risk").is_none());
+    assert_eq!(serde_json::from_value::<Snapshot>(legacy).unwrap(), before);
+    let legacy_patch: TorrentPatch = serde_json::from_value(json!({"name": "updated"})).unwrap();
+    assert_eq!(legacy_patch.content_risk, None);
+
+    let mut previous = before;
+    for (risk, wire) in [(ContentRisk::Danger, "danger"), (ContentRisk::None, "none")] {
+        let mut next = previous.clone();
+        next.version += 1;
+        next.torrents.get_mut(&id).unwrap().row.content_risk = risk;
+        let snapshot = serde_json::to_value(&next).unwrap();
+        assert_eq!(serde_json::from_value::<Snapshot>(snapshot).unwrap(), next);
+        let patch = diff(&previous, &next).unwrap();
+        let patch = serde_json::to_value(&patch).unwrap();
+        assert_eq!(
+            patch["torrents"]["1"]["changed"]["row"]["content_risk"],
+            wire
+        );
+        assert_eq!(
+            apply(&previous, &serde_json::from_value(patch).unwrap()).unwrap(),
+            next
+        );
+        previous = next;
+    }
 }
 
 #[test]

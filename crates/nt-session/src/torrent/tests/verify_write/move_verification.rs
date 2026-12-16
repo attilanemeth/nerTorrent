@@ -198,11 +198,10 @@ async fn move_waits_for_verification(kind: Move) {
         step_actor(&mut actor, &mut io).await;
     }
     moved.try_recv().unwrap().unwrap();
-    let result = tokio::time::timeout(TIMEOUT, reading)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    while actor.range_reads != 0 {
+        step_actor(&mut actor, &mut io).await;
+    }
+    let result = reading.try_recv().unwrap().unwrap();
     assert_eq!(&result[..], data);
     let record = record();
     let winner = if matches!(kind, Move::Reject) {

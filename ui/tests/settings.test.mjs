@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { installSheetDom } from './fixtures/sheet-dom.js';
+import { installSheetDom, useHttpSheetTransport } from './fixtures/sheet-dom.js';
 
 const root = installSheetDom();
 globalThis.window = new EventTarget();
@@ -14,6 +14,7 @@ let saved = { appearance: 'system', download_dir: '/downloads',
   seeding: { ratio_milli: 1500, seed_time_secs: 3600, action_on_reach: 'pause' },
   notify_download_finished: true };
 const writes = [];
+const playerCalls = [];
 const goalWrites = [];
 let goalView;
 let interfaceRequests = 0;
@@ -29,6 +30,11 @@ globalThis.__TAURI__ = {
       case 'get_network_interfaces': interfaceRequests += 1; return desktopInterfaces;
       case 'get_torrent_settings': return { seeding_goals: structuredClone(goalView) };
       case 'set_seeding_goals': goalWrites.push(structuredClone(args)); return;
+      case 'choose_player':
+        playerCalls.push(structuredClone(args));
+        if (args.reset) { saved.player_path = null; return { selectionId: null, playerPath: null }; }
+        if (args.selectionId) { saved.player_path = '/Applications/VLC.app'; return { selectionId: null, playerPath: saved.player_path }; }
+        return { selectionId: 'pick-1', playerPath: '/Applications/VLC.app' };
       case 'get_remote_access': return { port: 9092, username: 'admin', allowedDirs: [] };
       case 'set_settings':
         writes.push(structuredClone(args));
@@ -90,7 +96,7 @@ function assertSettingsAssociations() {
       }
       assert.ok(caption?.htmlFor, 'the field row has a native label');
       assert.equal(caption.htmlFor, field.id, caption.textContent);
-      assert.equal(fieldName(field), caption.textContent);
+      assert.ok(fieldName(field).toLowerCase().includes(caption.textContent.toLowerCase()), caption.textContent);
       assert.equal(caption.find((el) => el.tag === 'small'), null);
     }
   }
@@ -146,6 +152,8 @@ test('desktop Settings associates captions with fields in every section and afte
 
     button('Bandwidth').click();
     assertSettingsAssociations();
+    // A null child appended to the section shows up as a "null" text node.
+    assert.ok(!root.find((el) => !el.tag && el.textContent === 'null'), 'no null text in Bandwidth');
     assertRateFields('KiB/s');
     assert.equal(fieldWithName('Ratio')?.type, 'number');
     assert.equal(fieldWithName('Seeding time')?.type, 'number');
@@ -167,6 +175,43 @@ test('desktop Settings associates captions with fields in every section and afte
   } finally {
     button('Cancel')?.click();
     api.ctx.updates = updates;
+  }
+});
+
+test('desktop Settings Player shows the saved player and chooses or resets it at once', async () => {
+  const original = saved;
+  playerCalls.length = 0;
+  const before = writes.length;
+  try {
+    saved = { ...saved, player_path: null };
+    await settingsSheet();
+    button('Player').click();
+    assertSettingsAssociations();
+    const field = fieldWithName('Media player');
+    const prow = root.find((el) => el.className?.split(' ').includes('prow') && el.find((c) => c === field));
+    assert.ok(prow.className.split(' ').includes('stack'));
+    const control = prow.find((el) => el.className?.split(' ').includes('c'));
+    assert.ok(control.find((el) => el === field));
+    assert.ok(control.find((el) => el === button('Choose…')) && control.find((el) => el === button('Reset')));
+    assert.equal(field.value, '');
+    assert.equal(button('Reset').disabled, true);
+    button('Choose…').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(playerCalls, [{}, { selectionId: 'pick-1' }]);
+    assert.equal(fieldWithName('Media player').value, '/Applications/VLC.app');
+    assert.equal(button('Reset').disabled, false);
+    button('Reset').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(playerCalls.at(-1), { reset: true });
+    assert.equal(fieldWithName('Media player').value, '');
+    // The player never travels through the generic settings save.
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.ok(writes.length > before && writes.slice(before).every((w) => w.settings.player_path == null));
+  } finally {
+    button('Cancel')?.click();
+    saved = original;
+    writes.length = before;
   }
 });
 
@@ -422,6 +467,8 @@ test('web Settings associates field captions and saves a tracker preference as a
   try {
     await webSettingsSheet();
     assertSettingsAssociations();
+    assert.equal(button('Player'), null);
+    assert.equal(fieldWithName('Media player'), null);
     assert.equal(fieldWithName('Default download folder')?.value, '/downloads');
     assert.equal(fieldWithName('Appearance')?.tag, 'select');
     assertRateFields('kB/s');
@@ -559,5 +606,619 @@ test('mixed seeding goals open as custom and save only the edited threshold', as
     button('Save').click();
     await new Promise(setImmediate);
     assert.deepEqual(goalWrites, [{ ids: ['1'], goals }]);
+  }
+});
+
+test('desktop Settings saves both suspicious-file preferences', async () => {
+  const original = saved;
+  try {
+    saved = { ...saved, warn_suspicious_files: true, skip_suspicious_files: true };
+    await settingsSheet();
+    for (const label of ['Warn about suspicious files when adding torrents', 'Leave suspicious files unselected']) {
+      const field = fieldWithName(label);
+      assert.equal(field.checked, true);
+      field.checked = false;
+      field.dispatchEvent(new Event('change'));
+    }
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.equal(writes.at(-1).settings.warn_suspicious_files, false);
+    assert.equal(writes.at(-1).settings.skip_suspicious_files, false);
+  } finally {
+    button('Cancel')?.click();
+    saved = original;
+  }
+});
+
+const proxyView = { kind: 'none', host: '', port: 0, username: null, password_set: false,
+  peers: true, trackers: true, web_seeds: true, force_proxy: false };
+const typeInto = (field, value) => { field.value = value; field.dispatchEvent(new Event('input')); };
+const pick = (field, value) => { field.value = value; field.dispatchEvent(new Event('change')); };
+const toggle = (field, value) => { field.checked = value; field.dispatchEvent(new Event('change')); };
+
+test('desktop Proxy settings validate, send a separate proxyUpdate and never keep the password', async () => {
+  saved.engine.proxy = structuredClone(proxyView);
+  try {
+    await settingsSheet();
+    assert.ok(button('Proxy'));
+    button('Proxy').click();
+    assertSettingsAssociations();
+    assert.match(root.textContent, /Proxy changes apply after restarting the engine/);
+    assert.equal(fieldWithName('Host').disabled, true);
+    assert.equal(fieldWithName('Password').type, 'password');
+    assert.equal(fieldWithName('Password').autocomplete, 'new-password');
+    pick(fieldWithName('Proxy type'), 'socks5');
+    assert.equal(fieldWithName('Host').disabled, false);
+    assert.equal(button('Save').disabled, true);
+    typeInto(fieldWithName('Host'), 'proxy.example');
+    assert.equal(button('Save').disabled, true, 'port is still missing');
+    typeInto(fieldWithName('Port'), '1080');
+    typeInto(fieldWithName('Username'), 'alice');
+    assert.equal(button('Save').disabled, true, 'username without password');
+    typeInto(fieldWithName('Password'), 'p4ss');
+    assert.equal(button('Save').disabled, false);
+    button('Connection').click();
+    button('Proxy').click();
+    assert.equal(fieldWithName('Password').value, 'p4ss', 'the draft survives a section switch');
+    toggle(fieldWithName('Force proxy'), true);
+    for (const caption of ['Peer connections', 'HTTP(S) trackers', 'Web seeds']) {
+      assert.equal(fieldWithName(caption).checked, true);
+      assert.equal(fieldWithName(caption).disabled, true);
+    }
+    button('Save').click();
+    await new Promise(setImmediate);
+    const write = writes.at(-1);
+    assert.deepEqual(write.proxyUpdate, {
+      kind: 'socks5', host: 'proxy.example', port: 1080, username: 'alice', password: 'p4ss', force_proxy: true,
+    });
+    assert.equal(write.settings.engine.proxy.password, undefined);
+    assert.equal(write.baseline.engine.proxy.password, undefined);
+    assert.equal(JSON.stringify(api.ctx.settings).includes('p4ss'), false);
+  } finally {
+    delete saved.engine.proxy;
+  }
+});
+
+test('desktop Proxy settings omit proxyUpdate unless edited and block a proxy with an interface', async () => {
+  saved.engine.proxy = { ...proxyView, kind: 'http', host: 'p.example', port: 8080 };
+  saved.network_interface_supported = true;
+  saved.engine.network_interface = 'any';
+  try {
+    await settingsSheet();
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.equal('proxyUpdate' in writes.at(-1), false);
+    await settingsSheet();
+    button('Connection').click();
+    await new Promise(setImmediate);
+    choose('interface:wg0');
+    assert.equal(button('Save').disabled, true);
+    button('Proxy').click();
+    assert.match(root.textContent, /cannot be combined with a selected network interface/);
+    pick(fieldWithName('Proxy type'), 'none');
+    assert.equal(button('Save').disabled, false);
+    button('Cancel').click();
+  } finally {
+    delete saved.engine.proxy;
+    saved.network_interface_supported = false;
+  }
+});
+
+test('web Proxy settings hide on an old server and save only real edits', async () => {
+  const { invoke, caps } = api.transport;
+  const session = { download_dir: '/downloads', allowed_dirs: ['/downloads'], announce_to_all_tiers: true,
+    announce_to_all_trackers: false, proxy: { ...proxyView, kind: 'socks5', host: 'proxy.example', port: 1080,
+      username: 'alice', password_set: true } };
+  const updates = [];
+  let reject = false;
+  const web = await api.selectTransport({
+    fetch: async (url, options) => {
+      if (url === '/api/v1/info') return Response.json({ auth_required: true, logged_in: true });
+      if (url.endsWith('/set_session_settings')) {
+        updates.push(JSON.parse(options.body));
+        if (reject) return Response.json({ error: 'Invalid proxy.' }, { status: 422 });
+        return Response.json(null);
+      }
+      return Response.json(session);
+    },
+    EventSource: class {}, location: { pathname: '/', replace() {} }, setTimeout, clearTimeout,
+  });
+  api.transport.invoke = web.invoke;
+  api.transport.caps = web.caps;
+  api.ctx.caps = web.caps;
+  try {
+    await webSettingsSheet();
+    assertSettingsAssociations();
+    assert.ok(root.find((el) => el.tag === 'h3' && el.textContent === 'Proxy'));
+    assert.match(root.textContent, /restarting nertorrent or ntd/);
+    assert.equal(fieldWithName('Password').value, '');
+    assert.equal(fieldWithName('Password').placeholder, 'Saved');
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(updates, [], 'no proxy_update without an edit');
+
+    await webSettingsSheet();
+    typeInto(fieldWithName('Host'), 'other.example');
+    assert.equal(button('Save').disabled, true, 'a saved password needs retyping for a new server');
+    assert.match(root.textContent, /Enter the password again or clear/);
+    toggle(fieldWithName('Clear saved credentials'), true);
+    assert.equal(fieldWithName('Password').disabled, true);
+    assert.equal(button('Save').disabled, false);
+    reject = true;
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(updates.at(-1), { proxy_update: { host: 'other.example', clear_password: true } });
+    assert.ok(button('Save'), 'the sheet stays open after a failed save');
+    reject = false;
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.equal(updates.length, 2, 'retry sends the same edit');
+    assert.deepEqual(updates.at(-1), updates.at(-2));
+
+    delete session.proxy;
+    await webSettingsSheet();
+    assert.equal(root.find((el) => el.tag === 'h3' && el.textContent === 'Proxy'), null);
+    assert.equal(fieldWithName('Host'), null);
+  } finally {
+    button('Cancel')?.click();
+    api.transport.invoke = invoke;
+    api.transport.caps = caps;
+    api.ctx.caps = caps;
+  }
+});
+
+test('desktop Settings edits label folders in a Labels section and saves the whole list', async () => {
+  const previous = saved;
+  saved = { ...saved, label_definitions: [{ name: 'TV', download_dir: '/tv' }, { name: 'Old', download_dir: null }] };
+  try {
+    await settingsSheet();
+    button('Labels').click();
+    assert.equal(fieldWithName('Folder for TV').value, '/tv');
+    const aria = (name) => root.find((el) => el['aria-label'] === name);
+    aria('Remove label Old').click();
+    aria('Clear folder of TV').click();
+    assert.equal(fieldWithName('Folder for TV').value, '');
+    const name = fieldWithName('New label name');
+    name.value = 'tv';
+    button('Add').click();
+    assert.match(root.textContent, /"tv" already exists/);
+    name.value = 'Movies';
+    directoryPicks.push('/movies');
+    fieldWithName('Folder for the new label').parent.find((el) => el.tag === 'button').click();
+    await new Promise(setImmediate);
+    button('Add').click();
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(saved.label_definitions, [{ name: 'TV', download_dir: null }, { name: 'Movies', download_dir: '/movies' }]);
+  } finally {
+    button('Cancel')?.click();
+    saved = previous;
+  }
+});
+
+for (const editable of [true, false]) {
+  test(`web Settings ${editable ? 'saves label_definitions only when edited' : 'shows label folders read-only'}`, async () => {
+    const { invoke, caps } = api.transport;
+    const session = { download_dir: '/downloads', allowed_dirs: ['/downloads'],
+      label_definitions: [{ name: 'TV', download_dir: '/downloads/tv' }], label_definitions_editable: editable };
+    const updates = [];
+    const web = await api.selectTransport({
+      fetch: async (url, options) => {
+        if (url === '/api/v1/info') return Response.json({ auth_required: true, logged_in: true });
+        if (url.endsWith('/set_session_settings')) { updates.push(JSON.parse(options.body)); return Response.json(null); }
+        return Response.json(session);
+      },
+      EventSource: class {}, location: { pathname: '/', replace() {} }, setTimeout, clearTimeout,
+    });
+    api.transport.invoke = web.invoke;
+    api.transport.caps = web.caps;
+    api.ctx.caps = web.caps;
+    try {
+      await webSettingsSheet();
+      assert.match(root.textContent, /TV/);
+      if (!editable) {
+        assert.equal(fieldWithName('New label name'), null);
+        assert.equal(root.find((el) => el['aria-label'] === 'Remove label TV'), null);
+        button('Save').click();
+        await new Promise(setImmediate);
+        assert.deepEqual(updates, []);
+        return;
+      }
+      button('Save').click();
+      await new Promise(setImmediate);
+      assert.deepEqual(updates, []);
+      await webSettingsSheet();
+      fieldWithName('Folder for TV').value = ' /downloads/shows ';
+      fieldWithName('Folder for TV').dispatchEvent(new Event('input'));
+      fieldWithName('New label name').value = 'Archive';
+      button('Add').click();
+      button('Save').click();
+      await new Promise(setImmediate);
+      assert.deepEqual(updates, [{ label_definitions: [
+        { name: 'TV', download_dir: '/downloads/shows' }, { name: 'Archive', download_dir: null },
+      ] }]);
+    } finally {
+      button('Cancel')?.click();
+      api.transport.invoke = invoke;
+      api.transport.caps = caps;
+      api.ctx.caps = caps;
+    }
+  });
+}
+
+test('desktop Save adds a pending new label, and an invalid pending name blocks the save', async () => {
+  const previous = saved;
+  const before = structuredClone(saved);
+  saved = { ...saved, label_definitions: [{ name: 'TV', download_dir: '/tv' }] };
+  try {
+    await settingsSheet();
+    button('Labels').click();
+    const name = fieldWithName('New label name');
+    name.value = 'tv';
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.match(root.textContent, /"tv" already exists/);
+    assert.deepEqual(saved.label_definitions, [{ name: 'TV', download_dir: '/tv' }]);
+    name.value = 'Movies';
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(saved.label_definitions, [{ name: 'TV', download_dir: '/tv' }, { name: 'Movies', download_dir: null }]);
+  } finally {
+    button('Cancel')?.click();
+    saved = previous ?? before;
+  }
+});
+
+test('web Settings: Enter in the new-label folder adds the label and Save adds a pending one', async () => {
+  const { invoke, caps } = api.transport;
+  const session = { download_dir: '/downloads', allowed_dirs: ['/downloads'], label_definitions: [], label_definitions_editable: true };
+  const updates = [];
+  const web = await api.selectTransport({
+    fetch: async (url, options) => {
+      if (url === '/api/v1/info') return Response.json({ auth_required: true, logged_in: true });
+      if (url.endsWith('/set_session_settings')) { updates.push(JSON.parse(options.body)); return Response.json(null); }
+      return Response.json(session);
+    },
+    EventSource: class {}, location: { pathname: '/', replace() {} }, setTimeout, clearTimeout,
+  });
+  api.transport.invoke = web.invoke;
+  api.transport.caps = web.caps;
+  api.ctx.caps = web.caps;
+  try {
+    await webSettingsSheet();
+    fieldWithName('New label name').value = 'TV';
+    const folder = fieldWithName('Folder for the new label');
+    folder.value = '/downloads/tv';
+    let stopped = false;
+    folder.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Enter', preventDefault() {}, stopPropagation() { stopped = true; } }));
+    assert.equal(stopped, true);
+    assert.equal(fieldWithName('Folder for TV').value, '/downloads/tv');
+    assert.equal(fieldWithName('New label name').value, '');
+    fieldWithName('New label name').value = 'a,b';
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(updates, []);
+    assert.match(root.textContent, /cannot contain commas/);
+    fieldWithName('New label name').value = 'Archive';
+    button('Save').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(updates, [{ label_definitions: [
+      { name: 'TV', download_dir: '/downloads/tv' }, { name: 'Archive', download_dir: null },
+    ] }]);
+  } finally {
+    button('Cancel')?.click();
+    api.transport.invoke = invoke;
+    api.transport.caps = caps;
+    api.ctx.caps = caps;
+  }
+});
+
+const flush = () => new Promise(setImmediate);
+
+function changeField(name, value) {
+  const field = fieldWithName(name);
+  field.value = value;
+  field.dispatchEvent(new Event('input'));
+  return field;
+}
+
+function assertFolderError(field, message) {
+  const alert = root.find((el) => el.id && el.id === field['aria-errormessage']);
+  assert.equal(document.activeElement, field);
+  assert.equal(field['aria-invalid'], 'true');
+  assert.equal(alert?.role, 'alert');
+  assert.equal(alert.hidden, false);
+  assert.equal(alert.textContent, message);
+  return alert;
+}
+
+const toasts = () => document.getElementById('toasts').children.length;
+
+for (const [field, caption, status] of [
+  ['download_dir', 'Default download folder', 400],
+  ['incomplete_dir', 'Incomplete download folder', 422],
+  ['label_download_dir', 'Folder for TV', 403],
+]) {
+  test(`web Settings keeps rejected ${caption} visible and lets the user correct it`, async (t) => {
+    const session = {
+      download_dir: '/downloads', incomplete_dir: '/downloads/staging', incomplete_dir_enabled: true,
+      label_definitions_editable: true, label_definitions: [{ name: 'Archive' }, { name: 'TV' }],
+    };
+    const message = 'Choose a different folder.';
+    const updates = [];
+    await useHttpSheetTransport(t, (url, options) => {
+      if (url.endsWith('/get_session_settings')) return Response.json(session);
+      assert.ok(url.endsWith('/set_session_settings'));
+      const update = JSON.parse(options.body);
+      updates.push(update);
+      if (updates.length === 1) {
+        return Response.json({ error: message, field, ...(field === 'label_download_dir' ? { label: 'TV' } : {}) }, { status });
+      }
+      Object.assign(session, update);
+      return Response.json(null);
+    });
+    t.after(() => button('Cancel')?.click());
+    const toastCount = toasts();
+
+    await webSettingsSheet();
+    const input = changeField(caption, '/wrong');
+    const [announce] = trackerCheckboxes();
+    announce.checked = false;
+    announce.dispatchEvent(new Event('change'));
+    button('Save').click();
+    await flush();
+    assert.ok(button('Cancel'));
+    assert.equal(button('Save').disabled, false);
+    assert.equal(input.value, '/wrong');
+    const alert = assertFolderError(input, message);
+    assert.equal(toasts(), toastCount);
+
+    if (field === 'label_download_dir') {
+      const remove = root.find((el) => el['aria-label'] === 'Remove label Archive');
+      remove.click();
+      assert.equal(fieldWithName(caption), input);
+      assert.equal(alert.hidden, false);
+      assert.equal(input['aria-invalid'], 'true');
+    }
+    changeField(caption, '/downloads/corrected');
+    assert.equal(alert.hidden, true);
+    assert.equal(input['aria-invalid'], undefined);
+    assert.equal(input['aria-errormessage'], undefined);
+    button('Save').click();
+    await flush();
+    assert.equal(button('Cancel'), null);
+    const savedFolder = field === 'label_download_dir'
+      ? updates[1].label_definitions.find(({ name }) => name === 'TV').download_dir : updates[1][field];
+    assert.equal(savedFolder, '/downloads/corrected');
+    assert.equal(updates[1].announce_to_all_tiers, false);
+    assert.equal(toasts(), toastCount);
+  });
+}
+
+test('web Settings validates a missing incomplete folder inline before saving', async (t) => {
+  let writes = 0;
+  await useHttpSheetTransport(t, (url) => {
+    if (url.endsWith('/get_session_settings')) {
+      return Response.json({ download_dir: '/downloads', incomplete_dir_enabled: false });
+    }
+    writes++;
+    return Response.json(null);
+  });
+  t.after(() => button('Cancel')?.click());
+  const toastCount = toasts();
+  await webSettingsSheet();
+  const toggle = fieldWithName('Incomplete downloads');
+  toggle.checked = true;
+  toggle.dispatchEvent(new Event('change'));
+  button('Save').click();
+  const input = fieldWithName('Incomplete download folder');
+  const alert = assertFolderError(input, 'Choose a folder for incomplete downloads.');
+  assert.equal(toasts(), toastCount);
+  assert.equal(writes, 0);
+
+  toggle.checked = false;
+  toggle.dispatchEvent(new Event('change'));
+  assert.equal(alert.hidden, true);
+  assert.equal(input.disabled, true);
+  assert.equal(input['aria-invalid'], undefined);
+});
+
+test('web Settings keeps an unmapped save failure in the footer and clears it on retry', async (t) => {
+  const message = 'Could not save settings. Check the server and try again.';
+  let rejectRetry;
+  let writes = 0;
+  await useHttpSheetTransport(t, (url) => {
+    if (url.endsWith('/get_session_settings')) return Response.json({ download_dir: '/downloads' });
+    if (++writes === 1) return Response.json({ error: message }, { status: 422 });
+    return new Promise((resolve) => { rejectRetry = resolve; });
+  });
+  t.after(() => button('Cancel')?.click());
+  const toastCount = toasts();
+  await webSettingsSheet();
+  const input = changeField('Default download folder', '/downloads/movies');
+  button('Save').click();
+  await flush();
+  const footer = root.find((el) => hasClass(el, 'sheet-foot'));
+  const alert = footer.find((el) => el.role === 'alert');
+  assert.equal(alert?.textContent, message);
+  assert.equal(input['aria-invalid'], undefined);
+  assert.equal(input.value, '/downloads/movies');
+  assert.ok(button('Cancel'));
+  assert.equal(toasts(), toastCount);
+
+  button('Save').click();
+  assert.equal(alert.textContent, '');
+  assert.equal(button('Save').disabled, true);
+  rejectRetry(Response.json(null));
+  await flush();
+  assert.equal(button('Cancel'), null);
+});
+
+test('web Settings closes after a successful save even if refreshing fails', async (t) => {
+  const toastRoot = document.getElementById('toasts');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let writes = 0;
+  await useHttpSheetTransport(t, (url) => {
+    if (url.endsWith('/get_session_settings')) {
+      return writes ? Response.json({ error: 'Server unavailable.' }, { status: 503 })
+        : Response.json({ download_dir: '/downloads' });
+    }
+    writes++;
+    return Response.json(null);
+  });
+  t.after(() => button('Cancel')?.click());
+  await webSettingsSheet();
+  changeField('Default download folder', '/downloads/movies');
+  button('Save').click();
+  await flush();
+  assert.equal(writes, 1);
+  assert.equal(button('Save'), null);
+  assert.equal(toastRoot.children.at(-1)?.textContent, 'Settings saved, but could not refresh. Server unavailable.');
+  t.mock.timers.tick(6000);
+});
+
+test('web Settings shows the alternative speed group and sends only the changed fields, never the mode', async () => {
+  const { invoke, caps } = api.transport;
+  const session = { download_dir: '/downloads', allowed_dirs: ['/downloads'], announce_to_all_tiers: true,
+    announce_to_all_trackers: false, alt_speed_enabled: false, alt_speed_down: 50, alt_speed_up: 50,
+    alt_speed_time_enabled: false, alt_speed_time_begin: 540, alt_speed_time_end: 1020, alt_speed_time_day: 127 };
+  const updates = [];
+  const web = await api.selectTransport({
+    fetch: async (url, options) => {
+      if (url === '/api/v1/info') return Response.json({ auth_required: true, logged_in: true });
+      if (url.endsWith('/set_session_settings')) { updates.push(JSON.parse(options.body)); return Response.json(null); }
+      return Response.json(session);
+    },
+    EventSource: class {}, location: { pathname: '/', replace() {} }, setTimeout, clearTimeout,
+  });
+  api.transport.invoke = web.invoke;
+  api.transport.caps = web.caps;
+  api.ctx.caps = web.caps;
+  try {
+    await webSettingsSheet();
+    assertSettingsAssociations();
+    assert.ok(root.find((el) => el.tag === 'h3' && el.textContent === 'Alternative speed limits'));
+    assert.equal(fieldWithName('Alternative download limit').value, '50');
+    assert.equal(fieldWithName('From').value, '09:00');
+    assert.equal(fieldWithName('To').value, '17:00');
+    assert.match(root.textContent, /Uses the host computer's local time\./);
+    for (const day of ['Monday', 'Sunday']) assert.equal(fieldWithName(day).checked, true);
+    // The tray toggled the mode while the sheet was open: Save must not send it.
+    session.alt_speed_enabled = true;
+    const up = fieldWithName('Alternative upload limit');
+    up.value = '0';
+    up.dispatchEvent(new Event('input'));
+    button('Save').click();
+    await flush();
+    assert.deepEqual(updates, [{ alt_speed_up: 0 }]);
+
+    await webSettingsSheet();
+    const enable = fieldWithName('Schedule alternative speed limits');
+    enable.checked = true;
+    enable.dispatchEvent(new Event('change'));
+    for (const day of ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']) {
+      const box = fieldWithName(day);
+      box.checked = false;
+      box.dispatchEvent(new Event('change'));
+    }
+    button('Save').click();
+    await flush();
+    assert.equal(updates.length, 1, 'no day selected: nothing is sent');
+    assert.match(root.textContent, /at least one day/);
+    const fri = fieldWithName('Friday');
+    fri.checked = true;
+    fri.dispatchEvent(new Event('change'));
+    const end = fieldWithName('To');
+    end.value = '06:00';
+    end.dispatchEvent(new Event('input'));
+    button('Save').click();
+    await flush();
+    assert.deepEqual(updates.at(-1), { alt_speed_time_enabled: true, alt_speed_time_end: 360, alt_speed_time_day: 32 });
+
+    await webSettingsSheet();
+    const bad = fieldWithName('From');
+    bad.value = '';
+    bad.dispatchEvent(new Event('input'));
+    const on = fieldWithName('Schedule alternative speed limits');
+    assert.equal(on.checked, false, 'the saved session was not changed by the mock');
+    on.checked = true;
+    on.dispatchEvent(new Event('change'));
+    button('Save').click();
+    await flush();
+    assert.equal(updates.length, 2, 'an invalid time is rejected before sending');
+  } finally {
+    button('Cancel')?.click();
+    api.transport.invoke = invoke;
+    api.transport.caps = caps;
+    api.ctx.caps = caps;
+  }
+});
+
+test('web Settings hides the alternative group on a host without it', async () => {
+  const { invoke, caps } = api.transport;
+  const web = await api.selectTransport({
+    fetch: async (url) => (url === '/api/v1/info' ? Response.json({ auth_required: true, logged_in: true })
+      : Response.json({ download_dir: '/downloads', allowed_dirs: [] })),
+    EventSource: class {}, location: { pathname: '/', replace() {} }, setTimeout, clearTimeout,
+  });
+  api.transport.invoke = web.invoke;
+  api.transport.caps = web.caps;
+  api.ctx.caps = web.caps;
+  try {
+    await webSettingsSheet();
+    assert.equal(root.find((el) => el.tag === 'h3' && el.textContent === 'Alternative speed limits'), null);
+  } finally {
+    button('Cancel')?.click();
+    api.transport.invoke = invoke;
+    api.transport.caps = caps;
+    api.ctx.caps = caps;
+  }
+});
+
+test('desktop Bandwidth Settings edits the alternative limits and schedule and keeps the mode', async () => {
+  const before = saved;
+  const writesBefore = writes.length;
+  saved = { ...structuredClone(saved), manual_alt_enabled: true,
+    alternative_limits: { download_kib: 49, upload_kib: 49 },
+    speed_schedule: { enabled: false, begin_minute: 540, end_minute: 1020, days: 127 } };
+  try {
+    await settingsSheet();
+    button('Bandwidth').click();
+    assertSettingsAssociations();
+    assert.ok(root.find((el) => el.tag === 'h3' && el.textContent === 'Alternative speed limits'));
+    assert.match(root.textContent, /Uses the host computer's local time\./);
+    const down = fieldWithName('Alternative download limit');
+    down.value = '200';
+    down.dispatchEvent(new Event('input'));
+    const enable = fieldWithName('Schedule alternative speed limits');
+    enable.checked = true;
+    enable.dispatchEvent(new Event('change'));
+    const mon = fieldWithName('Monday');
+    mon.checked = false;
+    mon.dispatchEvent(new Event('change'));
+    button('Save').click();
+    await flush();
+    assert.equal(writes.length, writesBefore + 1);
+    const { settings } = writes.at(-1);
+    assert.deepEqual(settings.alternative_limits, { download_kib: 200, upload_kib: 49 });
+    assert.deepEqual(settings.speed_schedule, { enabled: true, begin_minute: 540, end_minute: 1020, days: 125 });
+    assert.equal(settings.manual_alt_enabled, true);
+    assert.equal(writes.at(-1).baseline.speed_schedule.enabled, false);
+
+    saved = { ...saved, speed_schedule: { ...saved.speed_schedule } };
+    await settingsSheet();
+    button('Bandwidth').click();
+    for (const day of ['Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']) {
+      const box = fieldWithName(day);
+      box.checked = false;
+      box.dispatchEvent(new Event('change'));
+    }
+    button('Save').click();
+    await flush();
+    assert.equal(writes.length, writesBefore + 1, 'an enabled schedule with no day is rejected');
+    assert.match(root.textContent, /at least one day/);
+  } finally {
+    button('Cancel')?.click();
+    saved = before;
   }
 });

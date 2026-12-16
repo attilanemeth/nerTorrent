@@ -132,6 +132,63 @@ async fn torrent_add_follows_a_magnet_redirect() {
 }
 
 #[tokio::test]
+async fn url_add_preserves_label_destination() {
+    let daemon = daemon_allowing_local_urls();
+    let rpc = daemon.rpc();
+    let label_dir = daemon.download_dir().join("tv");
+    crate::rpc::session::apply(
+        daemon.context(),
+        ntweb::SessionSettings {
+            label_definitions: Some(vec![ntops::LabelDefinition {
+                name: "TV".into(),
+                download_dir: Some(label_dir.clone()),
+            }]),
+            ..ntweb::SessionSettings::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    for (redirect, manual) in [
+        (false, None),
+        (true, Some(daemon.download_dir().join("manual"))),
+    ] {
+        let (listener, url) = listener().await;
+        let server = async {
+            let (mut stream, _) = receive_request(&listener).await;
+            if redirect {
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: magnet:?xt=urn:btih:{MAGNET_HASH}\r\nContent-Length: 0\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            } else {
+                send_torrent(&mut stream).await;
+            }
+        };
+        let mut args = json!({"filename": url, "labels": ["tv"], "paused": true});
+        if let Some(path) = &manual {
+            args["download-dir"] = json!(path);
+        }
+        let add = rpc.handle(json!({"method": "torrent-add", "arguments": args}));
+        let (reply, ()) = timeout(WATCHDOG, async { tokio::join!(add, server) })
+            .await
+            .unwrap();
+        assert_eq!(reply["result"], "success", "{reply}");
+        let reply = rpc.handle(json!({"method": "torrent-get", "arguments": {
+            "ids": [reply["arguments"]["torrent-added"]["id"]], "fields": ["downloadDir", "labels"]
+        }})).await;
+        assert_eq!(reply["result"], "success", "{reply}");
+        assert_eq!(
+            reply["arguments"]["torrents"][0],
+            json!({
+                "downloadDir": manual.as_ref().unwrap_or(&label_dir), "labels": ["tv"]
+            })
+        );
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn torrent_add_keeps_the_edit_worker_available_during_a_stalled_fetch() {
     let (listener, url) = listener().await;
     let daemon = daemon_allowing_local_urls();

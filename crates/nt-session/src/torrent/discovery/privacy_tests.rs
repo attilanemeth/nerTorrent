@@ -128,6 +128,7 @@ fn actor_for_magnet(session: &Session, root: &Path, magnet: Magnet) -> Actor {
             confirmed_magnet_start_paused: None,
             defer_check_for_move: false,
             tracker_override: None,
+            pending_added_at: None,
         },
         root.to_path_buf(),
         events,
@@ -175,7 +176,10 @@ async fn cached_private_magnet_does_not_dial_x_pe_or_manual_peers() {
     );
 
     let saved = (info.clone(), nt_hash::sha1(&info), nt_hash::sha256(&info));
-    actor.on_io(IoEvent::SavedMetadata(Some(saved)));
+    actor.on_io(IoEvent::SavedMetadata {
+        info: Some(saved),
+        added_at: None,
+    });
     assert!(actor.private);
     assert!(actor.known.get(&x_pe).is_none());
     actor.paused = false;
@@ -206,7 +210,10 @@ async fn finishing_the_cache_check_starts_trackers_if_live_metadata_won_the_race
     actor.start_trackers();
     assert!(!actor.trackers_started);
 
-    actor.on_io(IoEvent::SavedMetadata(None));
+    actor.on_io(IoEvent::SavedMetadata {
+        info: None,
+        added_at: None,
+    });
     assert!(actor.trackers_started);
     assert_eq!(actor.ctl_tx.borrow().private, Some(true));
 }
@@ -258,7 +265,10 @@ async fn deferred_v2_magnet_tracker_registration_keeps_its_original_key_after_hy
     actor.enable_private_discovery();
     actor.join_hybrid_swarm(InfoHash::Hybrid { v1, v2 });
     actor.state = TorrentState::Downloading;
-    actor.on_io(IoEvent::SavedMetadata(None));
+    actor.on_io(IoEvent::SavedMetadata {
+        info: None,
+        added_at: None,
+    });
 
     let details = driver.query(key).await;
     assert_eq!(details.len(), 1, "registration must use the original v2 ID");

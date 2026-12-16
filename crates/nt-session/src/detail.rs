@@ -18,6 +18,8 @@ pub const MAX_DETAIL_PEERS: usize = 500;
 pub const MAX_CLIENT_LEN: usize = 64;
 /// Longest tracker error message (bytes of UTF-8).
 pub(crate) const MAX_ERROR_LEN: usize = 256;
+/// Maximum indices in one file status query.
+pub const MAX_FILE_STATUS_INDICES: usize = 1_000;
 
 /// Which parts of the detail to compute. Unrequested parts stay empty.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +200,17 @@ impl std::fmt::Debug for TrackerDetail {
             .field("last_announce_ago", &self.last_announce_ago)
             .finish()
     }
+}
+
+/// Verified byte coverage and selection for a content file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStatus {
+    /// Length in bytes.
+    pub size: u64,
+    /// Bytes covered by verified pieces.
+    pub downloaded: u64,
+    /// The file's priority.
+    pub priority: crate::FilePriority,
 }
 
 /// One content file (padding files are left out).

@@ -181,7 +181,7 @@ test('a new browser magnet refreshes Start paused and a held magnet uses its sav
   button('Add').click();
   await new Promise(setImmediate);
   assert.deepEqual(calls.find(({ cmd }) => cmd === 'add_magnet_for_selection'), {
-    cmd: 'add_magnet_for_selection', args: { uri, savePath: '/downloads', paused: false },
+    cmd: 'add_magnet_for_selection', args: { uri, paused: false },
   });
   button('Cancel').click();
   await new Promise(setImmediate);
@@ -203,4 +203,38 @@ test('primary button accent styling applies only while enabled', async () => {
   const enabledAccent = /^\.btn\.primary:not\(:disabled\)\s*\{[^}]*background:\s*var\(--accent\)/m;
   const unconditionalAccent = /^\.btn\.primary\s*\{[^}]*background:\s*var\(--accent\)/m;
   assert.ok(enabledAccent.test(css) && !unconditionalAccent.test(css));
+});
+
+test('held-magnet metadata displays a warning and carries the initial skip into confirmation', async () => {
+  const metadataRequested = Promise.withResolvers();
+  send = async (cmd, args) => {
+    if (cmd === 'get_detail') return { detail: { awaiting_file_selection: true, has_metadata: true } };
+    if (cmd === 'get_magnet_files') {
+      metadataRequested.resolve();
+      return {
+      ...page([
+        { index: '0', path: ['movie.mkv'], size: 1023 },
+        { index: '1', path: ['open.lnk'], size: 1, flag: 'shortcut', risk: 'danger' },
+      ]),
+      content_warning: {
+        risk: 'danger', media: true, flagged_files: 1, reasons: ['shortcut'], samples: [
+          { index: '1', path: 'open.lnk', reason: 'shortcut', risk: 'danger' },
+        ], flagged_indices: [[1, 'danger']], danger_files: 1, danger_size: 1,
+      },
+      };
+    }
+    if (cmd === 'confirm_file_selection') assert.deepEqual(args.files, [['1', 'skip']]);
+  };
+  const { ctx } = await import('../api.js');
+  const { addLinkSheet } = await import('../sheets.js');
+  ctx.settings = { download_dir: '/downloads' };
+  const button = (label) => root.find((el) => el.tag === 'button' && el.textContent === label);
+  addLinkSheet('', undefined, { id: '4', save_path: '/downloads' });
+  assert.equal(root.find((el) => el.className === 'content-warning'), null);
+  await metadataRequested.promise;
+  await new Promise(setImmediate);
+  assert.match(root.find((el) => el.className === 'content-warning').textContent, /Windows shortcut \(\.lnk\)/);
+  button('Add').click();
+  await new Promise(setImmediate);
+  assert.equal(root.children.length, 0);
 });

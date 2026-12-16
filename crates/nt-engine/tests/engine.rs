@@ -536,7 +536,7 @@ fn row_carries_the_info_hash_and_times_that_survive_a_restart_while_paused() {
     else {
         panic!("expected Added");
     };
-    // The times are known once the first check has finished.
+    // Wait for the first check to find the completed payload.
     let live = wait_for(&engine, id, "times", |r| {
         r.state == TorrentState::Seeding && r.added_at.is_some() && r.completed_at.is_some()
     });

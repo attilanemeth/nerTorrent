@@ -8,9 +8,10 @@ use nt_api::command::{
     QueueMove, SeedingGoalAction, SeedingGoals, SessionSettings, StreamingRange,
 };
 use nt_api::snapshot::{
-    FileSnapshot, PeerFlags, PeerRow, PeerSnapshot, PeerSource, PeerTransport, PieceMap, Progress,
-    RateHistory, RateSample, SeedingGoalsSource, SeedingGoalsView, Snapshot, SymlinkCounts,
-    TorrentDetail, TorrentRow, TorrentSnapshot, TorrentState, TrackerSnapshot, TrackerStatus,
+    ContentReason, ContentRisk, ContentWarning, FileSnapshot, FlaggedFile, PeerFlags, PeerRow,
+    PeerSnapshot, PeerSource, PeerTransport, PieceMap, Progress, RateHistory, RateSample,
+    SeedingGoalsSource, SeedingGoalsView, Snapshot, SymlinkCounts, TorrentDetail, TorrentRow,
+    TorrentSnapshot, TorrentState, TrackerSnapshot, TrackerStatus,
 };
 use nt_api::{FileIndex, PeerId, TorrentId, TrackerRevision};
 use serde::{Serialize, de::DeserializeOwned};
@@ -518,6 +519,7 @@ fn detail_rows_and_result_round_trip() {
             downloaded: 1,
             progress: Progress::ZERO,
             priority: FilePriority::Skip,
+            flag: Some(ContentReason::ProgramInMedia),
         },
         FileSnapshot {
             index: FileIndex(0),
@@ -526,6 +528,7 @@ fn detail_rows_and_result_round_trip() {
             downloaded: 0,
             progress: Progress::COMPLETE,
             priority: FilePriority::Normal,
+            flag: None,
         },
     ];
     for peer in &peers {
@@ -555,6 +558,18 @@ fn detail_rows_and_result_round_trip() {
             skipped: 2,
             errors: 3,
         },
+        content_warning: Some(ContentWarning {
+            media: true,
+            risk: ContentRisk::Danger,
+            flagged_files: 1,
+            reasons: vec![ContentReason::ProgramInMedia],
+            samples: vec![FlaggedFile {
+                index: FileIndex(u64::MAX),
+                reason: ContentReason::ProgramInMedia,
+                risk: ContentRisk::Danger,
+                path: "movie.exe".into(),
+            }],
+        }),
         peers,
         trackers,
         files,
@@ -576,6 +591,23 @@ fn detail_rows_and_result_round_trip() {
     };
     round_trip(&detail);
     let json = serde_json::to_value(&detail).unwrap();
+    assert_eq!(
+        json["content_warning"],
+        json!({
+            "risk": "danger",
+            "flagged_files": 1,
+            "media": true,
+            "reasons": ["program_in_media"],
+            "samples": [{
+                "index": u64::MAX.to_string(),
+                "reason": "program_in_media",
+                "risk": "danger",
+                "path": "movie.exe"
+            }]
+        })
+    );
+    assert_eq!(json["files"][0]["flag"], "program_in_media");
+    assert!(json["files"][1].get("flag").is_none());
     assert_eq!(json["pieces"], json!({"piece_count": 5, "packed": "5AI="}));
     assert_eq!(
         json["rate_history"]["ten_seconds"],
@@ -595,6 +627,7 @@ fn detail_rows_and_result_round_trip() {
         limits: Limits::default(),
         seeding_goals: SeedingGoalsView::default(),
         symlinks: SymlinkCounts::default(),
+        content_warning: None,
         peers: vec![],
         trackers: vec![],
         files: vec![],
@@ -607,12 +640,29 @@ fn detail_rows_and_result_round_trip() {
     );
     round_trip(&empty);
     let empty_json = serde_json::to_value(&empty).unwrap();
+    assert!(empty_json.get("content_warning").is_none());
     assert!(empty_json.get("pieces").is_none());
     assert!(empty_json.get("rate_history").is_none());
     assert_eq!(
         serde_json::from_value::<TorrentDetail>(json!({"id": "0", "peers": []})).unwrap(),
         empty
     );
+}
+
+#[test]
+fn suspicious_content_alert_and_risks_round_trip() {
+    let alert = Alert::SuspiciousContent {
+        id: TorrentId(42),
+        risk: ContentRisk::Caution,
+    };
+    round_trip(&alert);
+    assert_eq!(
+        serde_json::to_value(alert).unwrap(),
+        json!({"suspicious_content": {"id": "42", "risk": "caution"}})
+    );
+    round_trip(&ContentRisk::None);
+    assert!(ContentRisk::None < ContentRisk::Caution);
+    assert!(ContentRisk::Caution < ContentRisk::Danger);
 }
 
 #[test]

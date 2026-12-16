@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { filterBarState, NO_FILTER } from '../filter.js';
 import { PHONE_QUERY, dispatchToolbarShortcut, emptyText, isPhoneWidth, listViewMenuItems, tidyMenu, watchPhone } from '../layout.js';
+import { COLUMNS, defaultColumns } from '../torrent-columns.js';
 
 test('phone mode is up to 640 px wide', () => {
   assert.equal(isPhoneWidth(390), true);
@@ -56,38 +57,32 @@ test('tidyMenu drops leading, doubled and trailing separators', () => {
   assert.equal(input.length, 2);
 });
 
-const columns = [
-  { key: 'name', label: 'Name' }, { key: 'labels', label: 'Labels' }, { key: 'size', label: 'Size' },
-  { key: 'progress', label: 'Progress' }, { key: 'state', label: 'State' }, { key: 'down', label: 'Down' },
-  { key: 'up', label: 'Up' }, { key: 'peers', label: 'Peers' }, { key: 'eta', label: 'ETA' },
-];
-
 test('phone sort offers every column and routes picks, including the active column', () => {
   const picked = [];
   const sortMenu = (sortKey, sortDir) => listViewMenuItems({
-    columns, labels: [], sortKey, sortDir, label: '', sortBy: (key) => picked.push(key),
+    labels: [], sortKey, sortDir, label: '', sortBy: (key) => picked.push(key),
   })[0];
   const initial = sortMenu('name', 1);
   assert.equal(initial.label, 'Sort by');
   assert.equal(initial.on, true);
-  assert.deepEqual(initial.sub.map((item) => item.label), ['Name (ascending)', ...columns.slice(1).map((c) => c.label)]);
+  assert.deepEqual(initial.sub.map((item) => item.label), ['Name (ascending)', ...COLUMNS.slice(1).map((c) => c.label)]);
   assert.ok(initial.sub.every((item) => item.on));
   assert.deepEqual(initial.sub.filter((item) => item.check), [initial.sub[0]]);
   initial.sub.forEach((item) => item.run());
-  assert.deepEqual(picked, columns.map((c) => c.key));
+  assert.deepEqual(picked, COLUMNS.map((c) => c.key));
 
-  const size = sortMenu('size', 1).sub.find((item) => item.check);
-  assert.equal(size.label, 'Size (ascending)');
-  size.run();
-  assert.equal(picked.at(-1), 'size');
-  assert.deepEqual(sortMenu('size', -1).sub.filter((item) => item.check).map((item) => item.label), ['Size (descending)']);
+  assert.ok(defaultColumns().hidden.includes('completed'));
+  const completed = sortMenu('completed', -1).sub.find((item) => item.check);
+  assert.equal(completed.label, 'Completed (descending)');
+  completed.run();
+  assert.equal(picked.at(-1), 'completed');
 });
 
 test('phone label filter offers All labels and one checked choice for case-equivalent labels', () => {
   const picked = [];
   const rows = [{ labels: ['Linux'] }, { labels: ['LINUX', 'Video'] }, {}];
   const labelMenu = (label) => listViewMenuItems({
-    columns, ...filterBarState(rows, { ...NO_FILTER, label }), setLabelFilter: (value) => picked.push(value),
+    columns: COLUMNS, ...filterBarState(rows, { ...NO_FILTER, label }), setLabelFilter: (value) => picked.push(value),
   })[1];
   const active = labelMenu('linux');
   assert.equal(active.label, 'Filter by label');

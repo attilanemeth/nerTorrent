@@ -73,6 +73,20 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    Normal(Instant),
+    SeedDeferred(Instant),
+}
+
+impl Retry {
+    fn deadline(self) -> Instant {
+        match self {
+            Self::Normal(at) | Self::SeedDeferred(at) => at,
+        }
+    }
+}
+
 pub(super) struct AddrInfo {
     pub(super) source: Source,
     /// Preferred swarm for the next dial, with one observed alternative on failure.
@@ -82,8 +96,8 @@ pub(super) struct AddrInfo {
     // The two masks follow their respective swarm IDs when a retry swaps them.
     trackers: u32,
     alternate_trackers: u32,
-    pub(super) fails: u32,
-    pub(super) retry_at: Option<Instant>,
+    fails: u32,
+    retry: Option<Retry>,
     pub(super) active: bool,
     /// The peer did not answer an MSE handshake: connect in plaintext from now on.
     pub(super) plaintext_only: bool,
@@ -104,6 +118,10 @@ pub(super) struct AddrInfo {
 }
 
 impl AddrInfo {
+    pub(super) fn retry_at(&self) -> Option<Instant> {
+        self.retry.map(Retry::deadline)
+    }
+
     pub(super) fn note_swarm(&mut self, swarm_id: Id20) {
         if swarm_id != self.swarm_id && self.alternate_swarm != Some(swarm_id) {
             self.alternate_swarm = Some(swarm_id);
@@ -155,6 +173,12 @@ impl AddrInfo {
         self.fails >= MAX_CONNECT_FAILS
     }
 
+    /// Failed connection attempts since the last success (read-only for tests).
+    #[cfg(test)]
+    pub(super) fn fails(&self) -> u32 {
+        self.fails
+    }
+
     /// Let a transient failure recover quickly while honouring a shorter configured delay.
     pub(super) fn retry_delay(&self, base: Duration) -> Duration {
         match self.fails {
@@ -192,9 +216,15 @@ pub(super) struct AddrBook {
     queues: [SourceQueue; SOURCES],
     retries: BinaryHeap<Reverse<(Instant, SocketAddr)>>,
     next_seq: u64,
+    dead_count: usize,
 }
 
 impl AddrBook {
+    /// Distinct retained peer addresses that have not been marked dead.
+    pub(super) fn known_count(&self) -> usize {
+        self.map.len() - self.dead_count
+    }
+
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.map.len()
@@ -256,7 +286,7 @@ impl AddrBook {
             trackers: 0,
             alternate_trackers: 0,
             fails: 0,
-            retry_at: None,
+            retry: None,
             active: false,
             plaintext_only: false,
             transport: None,
@@ -288,26 +318,24 @@ impl AddrBook {
 
     /// Frees one slot of `source`: a dead entry, else the stalest one without a connection.
     fn evict(&mut self, source: Source) -> bool {
-        let q = &mut self.queues[source.idx()];
-        while let Some((addr, seq)) = q.dead.pop_front() {
+        let idx = source.idx();
+        while let Some((addr, seq)) = self.queues[idx].dead.pop_front() {
             if self
                 .map
                 .get(&addr)
                 .is_some_and(|i| i.seq == seq && i.is_dead() && !i.active)
             {
-                self.map.remove(&addr);
-                q.count -= 1;
+                self.remove_entry(&addr);
                 return true;
             }
         }
         let mut kept = Vec::new();
         let mut freed = false;
-        while let Some((addr, seq)) = q.order.pop_front() {
+        while let Some((addr, seq)) = self.queues[idx].order.pop_front() {
             match self.map.get(&addr) {
                 Some(i) if i.seq == seq && i.active => kept.push((addr, seq)),
                 Some(i) if i.seq == seq => {
-                    self.map.remove(&addr);
-                    q.count -= 1;
+                    self.remove_entry(&addr);
                     freed = true;
                     break;
                 }
@@ -315,15 +343,33 @@ impl AddrBook {
             }
         }
         for item in kept.into_iter().rev() {
-            q.order.push_front(item);
+            self.queues[idx].order.push_front(item);
         }
         freed
     }
 
     pub(super) fn remove(&mut self, addr: &SocketAddr) -> Option<AddrInfo> {
-        let info = self.map.remove(addr)?;
-        self.queues[info.source.idx()].count -= 1;
+        let info = self.remove_entry(addr)?;
         Self::compact(&self.map, info.source, &mut self.queues);
+        Some(info)
+    }
+
+    fn remove_entry(&mut self, addr: &SocketAddr) -> Option<AddrInfo> {
+        let info = self.map.remove(addr)?;
+        Self::account_removal(&mut self.queues, &mut self.dead_count, &info);
+        Some(info)
+    }
+
+    fn account_removal(queues: &mut [SourceQueue], dead_count: &mut usize, info: &AddrInfo) {
+        queues[info.source.idx()].count -= 1;
+        *dead_count -= usize::from(info.is_dead());
+    }
+
+    /// Resets the failure count on a successful connection and returns the address record.
+    pub(super) fn record_success(&mut self, addr: &SocketAddr) -> Option<&mut AddrInfo> {
+        let info = self.map.get_mut(addr)?;
+        self.dead_count -= usize::from(info.is_dead());
+        info.fails = 0;
         Some(info)
     }
 
@@ -343,13 +389,19 @@ impl AddrBook {
                 std::mem::swap(&mut info.trackers, &mut info.alternate_trackers);
             }
             if info.is_dead() && !was_dead {
-                Self::bury(&mut self.queues, *addr, info);
+                Self::bury(&mut self.queues, &mut self.dead_count, *addr, info);
             }
         }
     }
 
-    fn bury(queues: &mut [SourceQueue], addr: SocketAddr, info: &mut AddrInfo) {
-        info.retry_at = None;
+    fn bury(
+        queues: &mut [SourceQueue],
+        dead_count: &mut usize,
+        addr: SocketAddr,
+        info: &mut AddrInfo,
+    ) {
+        *dead_count += 1;
+        info.retry = None;
         queues[info.source.idx()].dead.push_back((addr, info.seq));
     }
 
@@ -360,19 +412,41 @@ impl AddrBook {
                 let was_dead = info.is_dead();
                 info.fails = MAX_CONNECT_FAILS;
                 if !was_dead {
-                    Self::bury(&mut self.queues, *addr, info);
+                    Self::bury(&mut self.queues, &mut self.dead_count, *addr, info);
                 }
-                info.retry_at = None;
+                info.retry = None;
             }
         }
     }
 
     /// Schedules another attempt at `at`.
     pub(super) fn set_retry(&mut self, addr: &SocketAddr, at: Instant) {
+        self.schedule_retry(addr, Retry::Normal(at));
+    }
+
+    /// Skips a known seed while the torrent has nothing left to download.
+    pub(super) fn defer_seed(&mut self, addr: &SocketAddr, at: Instant) {
+        self.schedule_retry(addr, Retry::SeedDeferred(at));
+    }
+
+    fn schedule_retry(&mut self, addr: &SocketAddr, retry: Retry) {
         if let Some(info) = self.map.get_mut(addr) {
-            info.retry_at = Some(at);
-            self.retries.push(Reverse((at, *addr)));
+            info.retry = Some(retry);
+            self.retries.push(Reverse((retry.deadline(), *addr)));
         }
+    }
+
+    /// Releases the idle seeds skipped while the torrent was finished.
+    pub(super) fn take_deferred_seeds(&mut self) -> Vec<SocketAddr> {
+        let mut out = Vec::new();
+        for (addr, info) in &mut self.map {
+            if !info.active && !info.is_dead() && matches!(info.retry, Some(Retry::SeedDeferred(_)))
+            {
+                info.retry = None;
+                out.push(*addr);
+            }
+        }
+        out
     }
 
     /// Lets a resumed torrent redial idle addresses. Addresses backing off after an
@@ -380,8 +454,8 @@ impl AddrBook {
     pub(super) fn take_idle(&mut self) -> Vec<SocketAddr> {
         let mut out = Vec::new();
         for (addr, info) in &mut self.map {
-            if !info.active && !info.is_dead() && (info.fails == 0 || info.retry_at.is_none()) {
-                info.retry_at = None;
+            if !info.active && !info.is_dead() && (info.fails == 0 || info.retry.is_none()) {
+                info.retry = None;
                 out.push(*addr);
             }
         }
@@ -393,12 +467,12 @@ impl AddrBook {
     pub(super) fn retry_deadline(&mut self) -> Option<Instant> {
         while let Some(&Reverse((at, addr))) = self.retries.peek() {
             if let Some(info) = self.map.get_mut(&addr)
-                && info.retry_at == Some(at)
+                && info.retry_at() == Some(at)
             {
                 if !info.active && !info.is_dead() {
                     return Some(at);
                 }
-                info.retry_at = None;
+                info.retry = None;
             }
             self.retries.pop();
         }
@@ -414,9 +488,9 @@ impl AddrBook {
             }
             self.retries.pop();
             if let Some(info) = self.map.get_mut(&addr)
-                && info.retry_at == Some(at)
+                && info.retry_at() == Some(at)
             {
-                info.retry_at = None;
+                info.retry = None;
                 if !info.active && !info.is_dead() {
                     out.push(addr);
                 }
@@ -440,7 +514,7 @@ impl AddrBook {
             if tracker.is_some_and(|id| info.restrict_to(id)) {
                 true
             } else {
-                self.queues[info.source.idx()].count -= 1;
+                Self::account_removal(&mut self.queues, &mut self.dead_count, info);
                 false
             }
         });
@@ -456,7 +530,9 @@ impl AddrBook {
         }
         self.retries.retain(|entry| {
             let (at, addr) = entry.0;
-            self.map.get(&addr).is_some_and(|i| i.retry_at == Some(at))
+            self.map
+                .get(&addr)
+                .is_some_and(|i| i.retry_at() == Some(at))
         });
     }
 }
@@ -465,6 +541,7 @@ impl AddrBook {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
+    use super::super::SEED_RECHECK;
     use super::*;
 
     const TRACKER: TrackerId = TrackerId::new(0).unwrap();
@@ -474,16 +551,35 @@ mod tests {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)), 6881)
     }
 
+    fn assert_known_count(book: &AddrBook, expected: usize) {
+        assert_eq!(book.known_count(), expected);
+        assert_eq!(
+            book.known_count(),
+            book.map.values().filter(|info| !info.is_dead()).count()
+        );
+    }
+
     #[test]
     fn duplicate_address_keeps_one_slot_and_can_retry_in_the_other_swarm() {
         let mut b = AddrBook::default();
         let alternate = Id20([2; 20]);
         let addr = a(1);
+        assert_known_count(&b, 0);
         assert_eq!(b.insert(addr, Source::Tracker(TRACKER), SWARM), Insert::New);
+        assert_known_count(&b, 1);
+        for tracker in [TRACKER, TrackerId::new(1).unwrap()] {
+            assert_eq!(
+                b.insert(addr, Source::Tracker(tracker), SWARM),
+                Insert::Known
+            );
+            assert_known_count(&b, 1);
+        }
         assert_eq!(b.insert(addr, Source::Dht, alternate), Insert::Known);
+        assert_known_count(&b, 1);
         assert_eq!(b.len(), 1);
         assert_eq!(b.get(&addr).unwrap().swarm_id, SWARM);
         b.fail(&addr);
+        assert_known_count(&b, 1);
         assert_eq!(b.get(&addr).unwrap().swarm_id, alternate);
         assert_eq!(b.get(&addr).unwrap().source, Source::Tracker(TRACKER));
     }
@@ -547,7 +643,9 @@ mod tests {
         for n in 0..cap {
             b.insert(a(n), Source::Dht, SWARM);
         }
+        assert_known_count(&b, cap as usize);
         assert_eq!(b.insert(a(cap), Source::Dht, SWARM), Insert::New);
+        assert_known_count(&b, cap as usize);
         assert!(b.get(&a(0)).is_none(), "the stalest address is evicted");
         assert!(b.get(&a(cap)).is_some() && b.get(&a(1)).is_some());
         assert_eq!(b.count(Source::Dht), cap as usize);
@@ -577,7 +675,9 @@ mod tests {
             b.fail(&a(7));
         }
         assert!(b.get(&a(7)).unwrap().is_dead());
+        assert_known_count(&b, cap as usize - 1);
         b.insert(a(cap), Source::Tracker(TRACKER), SWARM);
+        assert_known_count(&b, cap as usize);
         assert!(b.get(&a(7)).is_none(), "the dead address is evicted");
         assert!(b.get(&a(0)).is_some(), "the stalest one stays");
     }
@@ -594,6 +694,41 @@ mod tests {
             Insert::Known
         );
         assert!(b.get(&a(1)).unwrap().is_dead());
+        assert_known_count(&b, 0);
+    }
+
+    #[test]
+    fn connection_success_restores_a_dead_address_to_the_known_count() {
+        let mut b = AddrBook::default();
+        let addr = a(1);
+        assert!(b.record_success(&addr).is_none());
+        assert_known_count(&b, 0);
+        b.insert(addr, Source::Manual, SWARM);
+        assert_known_count(&b, 1);
+        for failures in 1..=MAX_CONNECT_FAILS + 2 {
+            b.fail(&addr);
+            assert_known_count(&b, usize::from(failures < MAX_CONNECT_FAILS));
+        }
+        assert_eq!(b.record_success(&addr).unwrap().fails, 0);
+        assert_known_count(&b, 1);
+        b.record_success(&addr);
+        assert_known_count(&b, 1);
+    }
+
+    #[test]
+    fn removing_live_and_dead_addresses_accounts_for_each_once() {
+        let mut b = AddrBook::default();
+        b.insert(a(1), Source::Manual, SWARM);
+        b.insert(a(2), Source::Manual, SWARM);
+        assert_known_count(&b, 2);
+        b.kill_matching(|addr| *addr == a(2));
+        assert_known_count(&b, 1);
+        assert!(b.remove(&a(2)).unwrap().is_dead());
+        assert_known_count(&b, 1);
+        assert!(!b.remove(&a(1)).unwrap().is_dead());
+        assert_known_count(&b, 0);
+        assert!(b.remove(&a(2)).is_none());
+        assert_known_count(&b, 0);
     }
 
     #[test]
@@ -635,9 +770,13 @@ mod tests {
             b.insert(a(n), Source::Incoming, SWARM);
             b.get_mut(&a(n)).unwrap().active = true;
         }
+        assert_known_count(&b, cap as usize);
         assert_eq!(b.insert(a(cap), Source::Incoming, SWARM), Insert::Full);
+        assert_known_count(&b, cap as usize);
         b.get_mut(&a(3)).unwrap().active = false;
+        assert_known_count(&b, cap as usize);
         assert_eq!(b.insert(a(cap), Source::Incoming, SWARM), Insert::New);
+        assert_known_count(&b, cap as usize);
         assert!(b.get(&a(3)).is_none() && b.get(&a(0)).is_some());
     }
 
@@ -648,17 +787,84 @@ mod tests {
         for n in 0..3 {
             b.insert(a(n), Source::Manual, SWARM);
         }
+        assert_known_count(&b, 3);
         b.set_retry(&a(0), t0 + Duration::from_secs(5));
         b.set_retry(&a(1), t0 + Duration::from_secs(1));
         b.set_retry(&a(2), t0 + Duration::from_secs(9));
+        assert_known_count(&b, 3);
         assert!(b.due(t0).is_empty());
         assert_eq!(b.due(t0 + Duration::from_secs(5)), vec![a(1), a(0)]);
-        assert!(b.get(&a(0)).unwrap().retry_at.is_none());
+        assert_known_count(&b, 3);
+        assert!(b.get(&a(0)).unwrap().retry_at().is_none());
         // A rescheduled retry supersedes the earlier one; dead and busy addresses are skipped.
         b.set_retry(&a(2), t0 + Duration::from_secs(20));
+        assert_known_count(&b, 3);
         assert!(b.due(t0 + Duration::from_secs(10)).is_empty());
         b.get_mut(&a(2)).unwrap().active = true;
+        assert_known_count(&b, 3);
         assert!(b.due(t0 + Duration::from_secs(20)).is_empty());
+        assert_known_count(&b, 3);
+    }
+
+    #[test]
+    fn released_seed_leaves_no_live_retry() {
+        let mut book = AddrBook::default();
+        let deadline = Instant::now() + SEED_RECHECK;
+        book.insert(a(0), Source::Manual, SWARM);
+        book.defer_seed(&a(0), deadline);
+        assert_eq!(book.retry_deadline(), Some(deadline));
+
+        assert_eq!(book.take_deferred_seeds(), [a(0)]);
+        assert!(book.get(&a(0)).unwrap().retry_at().is_none());
+        assert!(book.retry_deadline().is_none());
+        assert!(book.due(deadline).is_empty());
+
+        // The due path may run before the next deadline lookup.
+        book.defer_seed(&a(0), deadline);
+        assert_eq!(book.take_deferred_seeds(), [a(0)]);
+        assert!(book.due(deadline).is_empty());
+    }
+
+    #[test]
+    fn normal_retry_supersedes_seed_deferral() {
+        let mut book = AddrBook::default();
+        let t0 = Instant::now();
+        let deferred = t0 + SEED_RECHECK;
+        let normal = t0 + Duration::from_secs(60);
+        book.insert(a(0), Source::Manual, SWARM);
+        book.defer_seed(&a(0), deferred);
+        book.set_retry(&a(0), normal);
+
+        assert!(book.take_deferred_seeds().is_empty());
+        assert_eq!(book.retry_deadline(), Some(normal));
+        assert!(book.due(t0).is_empty());
+        assert_eq!(book.due(normal), [a(0)]);
+        assert!(book.due(deferred).is_empty());
+    }
+
+    #[test]
+    fn seed_release_skips_busy_and_dead_addresses() {
+        let mut book = AddrBook::default();
+        let deadline = Instant::now() + SEED_RECHECK;
+        let [busy, banned, dead, idle] = [a(0), a(1), a(2), a(3)];
+        for addr in [busy, banned, dead, idle] {
+            book.insert(addr, Source::Manual, SWARM);
+            book.defer_seed(&addr, deadline);
+        }
+        book.get_mut(&busy).unwrap().active = true;
+        book.kill_matching(|addr| *addr == banned);
+        for _ in 0..MAX_CONNECT_FAILS {
+            book.fail(&dead);
+        }
+        // Even a retry entry left on a dead address cannot revive it.
+        book.defer_seed(&dead, deadline);
+
+        assert_eq!(book.take_deferred_seeds(), [idle]);
+        assert_eq!(book.get(&busy).unwrap().retry_at(), Some(deadline));
+        assert!(book.get(&banned).unwrap().retry_at().is_none());
+        assert!(book.get(&banned).unwrap().is_dead());
+        assert!(book.get(&dead).unwrap().is_dead());
+        assert!(book.due(deadline).is_empty());
     }
 
     #[test]
@@ -667,7 +873,10 @@ mod tests {
         b.insert(a(1), Source::Tracker(TRACKER), SWARM);
         b.insert(a(2), Source::Tracker(TRACKER), SWARM);
         b.set_retry(&a(1), Instant::now());
-        b.kill_matching(|x| *x == a(1));
+        for _ in 0..2 {
+            b.kill_matching(|x| *x == a(1));
+            assert_known_count(&b, 1);
+        }
         assert!(b.get(&a(1)).unwrap().is_dead() && !b.get(&a(2)).unwrap().is_dead());
         assert!(b.due(Instant::now() + Duration::from_secs(1)).is_empty());
     }
@@ -681,11 +890,19 @@ mod tests {
         b.insert(a(2), Source::Pex, SWARM);
         b.insert(a(3), Source::Tracker(TrackerId::new(1).unwrap()), SWARM);
         b.insert(a(4), Source::Manual, SWARM);
+        b.insert(a(5), Source::Tracker(TRACKER), SWARM);
+        b.kill_matching(|addr| [a(4), a(5)].contains(addr));
+        assert_known_count(&b, 3);
         b.restrict_to_tracker(Some(TRACKER));
-        assert_eq!(b.len(), 1);
+        assert_eq!(b.len(), 2);
+        assert!(b.get(&a(5)).unwrap().is_dead());
+        assert_known_count(&b, 1);
         let info = b.get(&a(1)).unwrap();
         assert_eq!(info.swarm_id, other_swarm);
         assert!(info.alternate_swarm.is_none());
+        b.restrict_to_tracker(None);
+        assert_eq!(b.len(), 0);
+        assert_known_count(&b, 0);
     }
 
     #[test]

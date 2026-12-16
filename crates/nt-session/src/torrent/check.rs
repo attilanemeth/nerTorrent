@@ -335,7 +335,7 @@ struct Waiter {
     _task: ReservationTask,
 }
 
-struct ReservationTask(JoinHandle<()>);
+pub(super) struct ReservationTask(pub(super) JoinHandle<()>);
 
 impl Drop for ReservationTask {
     fn drop(&mut self) {

@@ -36,6 +36,7 @@ use url::Url;
 
 use crate::addr::url_is_local;
 use crate::detail::{TrackerDetail, TrackerState};
+use crate::queue::SwarmCounts;
 use crate::session::TorrentStopped;
 use crate::session::network::GenerationTasks;
 use crate::torrent::{Control, TorrentMsg};
@@ -43,6 +44,7 @@ use crate::util::random_u64;
 
 mod edit;
 mod failure;
+pub(crate) mod swarm;
 pub use edit::{MAX_EDITED_TRACKERS, MAX_TRACKER_URL_BYTES, validate_tracker_tiers};
 pub(crate) use failure::Issues;
 pub use failure::TrackerIssue;
@@ -115,6 +117,8 @@ pub(crate) struct Registration {
     pub active_tracker: watch::Sender<Option<ActiveTracker>>,
     /// Current user-actionable rejections, shared with the torrent handle.
     pub issues: watch::Sender<Issues>,
+    /// Recent counts for queue policy, independent of peer delivery.
+    pub swarm: watch::Sender<swarm::Snapshot>,
     /// The torrent has everything already: no `completed` event is due.
     pub complete: bool,
 }
@@ -583,6 +587,19 @@ fn merge_announces(
     Ok((resp, local))
 }
 
+fn announce_swarm_counts(results: &[Option<AnnounceResult>; 2]) -> Option<SwarmCounts> {
+    // Merge only complete pairs for queueing. Two partial replies cannot make
+    // one valid observation, even if they happen to supply complementary fields.
+    results
+        .iter()
+        .flatten()
+        .filter_map(|result| {
+            let (response, _) = result.as_ref().ok()?;
+            swarm::counts(response.complete, response.incomplete)
+        })
+        .reduce(swarm::max_counts)
+}
+
 fn parse_tiers(tiers: &[Vec<String>]) -> Vec<Vec<Url>> {
     tiers
         .iter()
@@ -601,13 +618,9 @@ struct Flight {
     cancel: CancellationToken,
 }
 
-enum AnnounceOutcome {
-    Cancelled,
-    Finished(Done),
-}
-
 struct Done {
     result: AnnounceResult,
+    swarm: Option<SwarmCounts>,
     extra_failures: [Option<TrackerError>; 2],
     /// Space reserved by the announce task before it releases its scheduler slot.
     delivery: Option<mpsc::OwnedPermit<TorrentMsg>>,
@@ -643,6 +656,7 @@ struct Live {
     privacy: Option<bool>,
     active_tracker: watch::Sender<Option<ActiveTracker>>,
     active_url: Option<Arc<Url>>,
+    swarm: swarm::Observations,
     generation: u64,
     tiers: watch::Receiver<(u64, Vec<Vec<String>>)>,
     tracker_epoch: u64,
@@ -662,6 +676,9 @@ impl Live {
             return false;
         }
         self.privacy = Some(private);
+        if private {
+            self.swarm.clear();
+        }
         scheduler.set_privacy(id, private, control.preferred_tracker.map(TrackerId::index));
         true
     }
@@ -679,6 +696,9 @@ impl Live {
         }
         self.generation = self.generation.wrapping_add(1).max(1);
         let generation = self.generation;
+        if self.active_url.as_ref() != Some(url) {
+            self.swarm.clear();
+        }
         self.active_url = Some(Arc::clone(url));
         self.active_tracker.send_replace(Some(ActiveTracker {
             tracker,
@@ -695,7 +715,7 @@ struct Driver {
     live: HashMap<Id20, Live>,
     /// Torrents re-added while their previous run's `stopped` jobs still drain.
     deferred: HashMap<Id20, Registration>,
-    announces: JoinSet<AnnounceOutcome>,
+    announces: JoinSet<Option<Done>>,
     flights: HashMap<Id, Flight>,
     edits: HashMap<Id20, PendingEdit>,
     announce_task_failed: bool,
@@ -773,8 +793,8 @@ impl Driver {
                         let now = Instant::now();
                         closing_since = Some(now);
                         scrapes.abort_all();
-                        let ids: Vec<Id20> = self.live.keys().copied().collect();
-                        for id in ids {
+                        for (&id, live) in &mut self.live {
+                            live.swarm.clear();
                             self.sched.remove_torrent(id, now);
                         }
                     }
@@ -793,7 +813,7 @@ impl Driver {
                         let Some((job, sent_at)) = active_scrapes.remove(&id) else {
                             continue;
                         };
-                        self.on_scrape_done(job, sent_at, result);
+                        self.on_scrape_done(job, sent_at, result, Instant::now());
                     }
                 }
                 r = self.port.changed(), if port_alive => {
@@ -869,7 +889,8 @@ impl Driver {
                 }) {
                     flight.cancel.cancel();
                 }
-                if self.live.contains_key(&id) {
+                if let Some(live) = self.live.get_mut(&id) {
+                    live.swarm.clear();
                     let entry = self.stopping.entry(id).or_insert_with(|| {
                         (Vec::new(), now + STOP_TIMEOUT + Duration::from_millis(500))
                     });
@@ -923,6 +944,7 @@ impl Driver {
                 privacy: private,
                 active_tracker: reg.active_tracker,
                 active_url: None,
+                swarm: swarm::Observations::new(reg.swarm),
                 generation: 0,
                 tiers: reg.tiers,
                 tracker_epoch,
@@ -1008,6 +1030,7 @@ impl Driver {
         if let Some(seen) = self.seen.get_mut(&id) {
             seen.retain(|(_, url), _| !removed.contains(url));
         }
+        live.swarm.retain_urls(|url| !removed.contains(url));
         self.failures.remove_issues(&live.issues, &removed);
         retained
     }
@@ -1134,13 +1157,14 @@ impl Driver {
         }
     }
 
-    fn on_join(&mut self, joined: Result<(Id, AnnounceOutcome), JoinError>, now: Instant) {
+    fn on_join(&mut self, joined: Result<(Id, Option<Done>), JoinError>, now: Instant) {
         let (task, outcome, failed) = match joined {
             Ok((task, outcome)) => (task, outcome, false),
             Err(error) => {
                 self.announce_task_failed = true;
-                let outcome = AnnounceOutcome::Finished(Done {
+                let outcome = Some(Done {
                     result: Err(TrackerError::Network("announce task failed".into())),
+                    swarm: None,
                     extra_failures: [None, None],
                     delivery: None,
                 });
@@ -1167,7 +1191,7 @@ impl Driver {
         }
     }
 
-    fn on_done(&mut self, flight: Flight, outcome: AnnounceOutcome, now: Instant) {
+    fn on_done(&mut self, flight: Flight, outcome: Option<Done>, now: Instant) {
         if self.transport.cancel.is_cancelled() {
             return;
         }
@@ -1178,9 +1202,7 @@ impl Driver {
             cancel,
         } = flight;
         let done = match outcome {
-            AnnounceOutcome::Finished(done) if !cancel.is_cancelled() || done.result.is_ok() => {
-                done
-            }
+            Some(done) if !cancel.is_cancelled() || done.result.is_ok() => done,
             _ => {
                 if job.event == Some(Event::Stopped) {
                     self.sched.on_response(
@@ -1265,6 +1287,14 @@ impl Driver {
             // The scheduler accepted this reply from the selected tracker. An announce
             // sent before privacy was known can establish the first private generation.
             let generation = generation.or_else(|| live.select_tracker(tracker, &url));
+            if let Some(counts) = done.swarm
+                && (live.privacy != Some(true)
+                    || (live.active_url.as_ref() == Some(&url)
+                        && live.active_tracker.borrow().map(|active| active.generation)
+                            == generation))
+            {
+                live.swarm.record(swarm_id, &url, counts, now);
+            }
             if let Ok((resp, local)) = done.result
                 && let Some(delivery) = done.delivery
             {
@@ -1286,11 +1316,11 @@ impl Driver {
         job: ScrapeJob,
         sent_at: Instant,
         result: Result<ScrapeResponse, TrackerError>,
+        now: Instant,
     ) {
         if self.transport.cancel.is_cancelled() {
             return;
         }
-        let now = Instant::now();
         if let Err(error) = &result {
             self.failures
                 .log(Operation::Scrape, &job.url, &job.info_hashes, error, now);
@@ -1313,7 +1343,7 @@ impl Driver {
             }
         }
         for (id, hash, url) in self.sched.scrape_subscribers(&job, sent_at) {
-            if let Some(live) = self.live.get(&id) {
+            if let Some(live) = self.live.get_mut(&id) {
                 self.failures.update_issues(
                     &live.issues,
                     Operation::Scrape,
@@ -1321,6 +1351,18 @@ impl Driver {
                     hash,
                     result.as_ref().err(),
                 );
+                if !self.stopping.contains_key(&id)
+                    && (live.ctl.borrow().private != Some(true)
+                        || live.active_url.as_ref() == Some(url))
+                    && let Ok(response) = &result
+                    && let Some((_, entry)) = response
+                        .entries
+                        .iter()
+                        .rfind(|(received, _)| *received == hash)
+                    && let Some(counts) = swarm::counts(entry.complete, entry.incomplete)
+                {
+                    live.swarm.record(hash, url, counts, now);
+                }
             }
         }
         self.sched.on_scrape_response(
@@ -1466,7 +1508,7 @@ async fn announce_task(
     req: AnnounceRequest,
     events: mpsc::Sender<TorrentMsg>,
     cancel: CancellationToken,
-) -> AnnounceOutcome {
+) -> Option<Done> {
     let limit = job.deadline.map_or(ANNOUNCE_TIMEOUT, |d| {
         d.saturating_duration_since(Instant::now())
     });
@@ -1488,7 +1530,7 @@ async fn announce_task(
     let results = families.map(|family| family.result);
     let known_success = results.iter().flatten().any(Result::is_ok);
     if cancel.is_cancelled() && !known_success {
-        return AnnounceOutcome::Cancelled;
+        return None;
     }
     let extra_failures = results.each_ref().map(|result| {
         result
@@ -1498,18 +1540,20 @@ async fn announce_task(
             .filter(|error| **error != TrackerError::NoAddressForFamily)
             .cloned()
     });
+    let swarm = announce_swarm_counts(&results);
     let [first, second] = results;
     let outcome = if completed || known_success {
         merge_announces(first, second)
     } else {
         Err(TrackerError::Timeout)
     };
-    AnnounceOutcome::Finished(finish_announce(&job, outcome, extra_failures, events, &cancel).await)
+    Some(finish_announce(&job, outcome, swarm, extra_failures, events, &cancel).await)
 }
 
 async fn finish_announce(
     job: &AnnounceJob,
     outcome: AnnounceResult,
+    swarm: Option<SwarmCounts>,
     mut extra_failures: [Option<TrackerError>; 2],
     events: mpsc::Sender<TorrentMsg>,
     cancel: &CancellationToken,
@@ -1563,6 +1607,7 @@ async fn finish_announce(
     };
     Done {
         result,
+        swarm,
         extra_failures,
         delivery,
     }
@@ -1582,6 +1627,8 @@ mod tests {
 
     use super::*;
 
+    mod swarm_queue;
+
     #[test]
     fn private_tracker_turn_includes_endpoint_identity_at_the_same_index() {
         let swarm = InfoHash::V1(Id20([1; 20]));
@@ -1596,6 +1643,8 @@ mod tests {
         let (events, _) = mpsc::channel(1);
         let (issues, _) = watch::channel(Issues::default());
         let (active_tracker, active) = watch::channel(None);
+        let (samples, receiver) = watch::channel(Default::default());
+        let source = swarm::Source::new(receiver, CancellationToken::new());
         let mut live = Live {
             info_hash: swarm,
             peer_id: Id20([2; 20]),
@@ -1605,6 +1654,7 @@ mod tests {
             privacy: Some(true),
             active_tracker,
             active_url: None,
+            swarm: swarm::Observations::new(samples),
             generation: 0,
             tiers: watch::channel((0, Vec::new())).1,
             tracker_epoch: 0,
@@ -1614,8 +1664,16 @@ mod tests {
             Arc::new(Url::parse("https://primary.example/announce").expect("primary URL"));
         let backup = Arc::new(Url::parse("https://backup.example/announce").expect("backup URL"));
         assert_eq!(live.select_tracker(index, &primary), Some(1));
+        let now = Instant::now();
+        let counts = SwarmCounts {
+            seeders: 6,
+            leechers: 7,
+        };
+        live.swarm.record(swarm.wire_id(), &primary, counts, now);
         assert_eq!(live.select_tracker(index, &primary), Some(1));
+        assert_eq!(source.counts_at(now), Some(counts));
         assert_eq!(live.select_tracker(index, &backup), Some(2));
+        assert_eq!(source.counts_at(now), None);
         assert_eq!(
             *active.borrow(),
             Some(ActiveTracker {
@@ -1651,6 +1709,7 @@ mod tests {
                 events: events.clone(),
                 active_tracker,
                 issues: issues.clone(),
+                swarm: watch::channel(Default::default()).0,
                 complete: false,
             },
             now,
@@ -1668,8 +1727,9 @@ mod tests {
                 issues,
                 cancel: CancellationToken::new(),
             },
-            AnnounceOutcome::Finished(Done {
+            Some(Done {
                 result: Ok((response, false)),
+                swarm: None,
                 extra_failures: [None, None],
                 delivery: Some(events.try_reserve_owned().expect("mailbox permit")),
             }),
@@ -1747,6 +1807,7 @@ mod tests {
             events,
             issues,
             active_tracker: watch::channel(None).0,
+            swarm: watch::channel(Default::default()).0,
             complete: false,
         }
     }
@@ -1816,7 +1877,7 @@ mod tests {
         let (settle, gate) = oneshot::channel();
         let task = driver.announces.spawn(async move {
             gate.await.expect("release cancelled flight");
-            AnnounceOutcome::Cancelled
+            None
         });
         let cancel = driver.transport.cancel.child_token();
         driver.flights.insert(
@@ -1898,6 +1959,7 @@ mod tests {
                     events,
                     issues,
                     active_tracker: watch::channel(None).0,
+                    swarm: watch::channel(Default::default()).0,
                     complete: false,
                 },
                 now,
@@ -1932,6 +1994,7 @@ mod tests {
                         let mut done = std::pin::pin!(finish_announce(
                             &job,
                             Ok((response, false)),
+                            None,
                             [None, None],
                             events,
                             &cancel
@@ -1950,12 +2013,12 @@ mod tests {
                             panic!("edit must interrupt delivery to a full mailbox");
                         };
                         assert!(done.delivery.is_none());
-                        AnnounceOutcome::Finished(done)
+                        Some(done)
                     })
                 } else {
                     driver.announces.spawn(async move {
                         gate.await.expect("release cancelled flight");
-                        AnnounceOutcome::Cancelled
+                        None
                     })
                 }
             } else {
@@ -2075,6 +2138,7 @@ mod tests {
                 events,
                 active_tracker: selection,
                 issues: issues.clone(),
+                swarm: watch::channel(Default::default()).0,
                 complete: false,
             },
             now,
@@ -2088,8 +2152,9 @@ mod tests {
                     issues: issues.clone(),
                     cancel: CancellationToken::new(),
                 },
-                AnnounceOutcome::Finished(Done {
+                Some(Done {
                     result: Ok((resp(600, &[]), false)),
+                    swarm: None,
                     extra_failures: [None, None],
                     delivery: None,
                 }),
@@ -2198,6 +2263,7 @@ mod tests {
                     events: events.clone(),
                     active_tracker: selection,
                     issues: issues.clone(),
+                    swarm: watch::channel(Default::default()).0,
                     complete: false,
                 },
                 now,
@@ -2212,8 +2278,9 @@ mod tests {
                     issues: issues.clone(),
                     cancel: cancel.child_token(),
                 },
-                AnnounceOutcome::Finished(Done {
+                Some(Done {
                     result: Ok((response, true)),
+                    swarm: None,
                     extra_failures: [None, None],
                     delivery: None,
                 }),
@@ -2256,6 +2323,7 @@ mod tests {
                     )],
                     min_request_interval: None,
                 }),
+                due,
             );
             let mut response = resp(300, &["93.184.216.34:6881"]);
             response.complete = Some(99);
@@ -2266,8 +2334,9 @@ mod tests {
                     issues,
                     cancel: cancel.child_token(),
                 },
-                AnnounceOutcome::Finished(Done {
+                Some(Done {
                     result: Ok((response, true)),
+                    swarm: None,
                     extra_failures: [None, None],
                     delivery: Some(events.try_reserve_owned().unwrap()),
                 }),

@@ -1,6 +1,155 @@
 use super::*;
+use crate::actor::tests::content_warnings::{content_alerts, detail, media_torrent};
 use crate::actor::tests::removal::torrent;
 use crate::{RemovalSavePhase, SaveMatch};
+use nt_api::snapshot::{ContentReason, ContentRisk};
+
+#[tokio::test]
+async fn policy_install_evaluates_a_restored_all_danger_magnet_once() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("download");
+    let meta = Metainfo::from_bytes(&torrent("movie.mkv.exe", 42)).unwrap();
+    cache_metadata(&state, &meta);
+    let mut actor = start_goals_actor(&state, None).await;
+    let CommandOutcome::Added { id } = actor
+        .command_scoped(magnet_add(&meta, &root, true), None, true)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    wait_for_metadata(&actor, id).await;
+    actor.sample_entries();
+    assert!(actor.entries[0].meta.is_some());
+    actor.stop().await;
+
+    let mut restored = start_goals_actor(&state, None).await;
+    wait_for_metadata(&restored, id).await;
+    restored.sample_entries();
+    assert!(restored.entries[0].meta.is_some());
+    let info_hash = meta.info_hash;
+    restored.set_magnet_selection_policy(Some(Arc::new(move |meta| {
+        assert_eq!(meta.info_hash, info_hash);
+        None
+    })));
+    assert!(restored.auto_confirmation.ready.contains(&id));
+    restored.on_tick().await;
+    let result = restored.auto_confirmation.jobs.join_next().await.unwrap();
+    assert_eq!(result.as_ref().unwrap(), &(id, None));
+    restored.finish_auto_confirmation(result).await;
+
+    for _ in 0..3 {
+        restored.on_tick().await;
+        assert!(restored.auto_confirmation.jobs.is_empty());
+    }
+    let row = &restored.shared.snapshot().torrents[&id].row;
+    assert_eq!(row.content_risk, ContentRisk::Danger);
+    assert!(row.awaiting_file_selection);
+    assert!(!root.exists());
+    restored.stop().await;
+}
+
+#[tokio::test]
+async fn content_warning_appears_when_held_magnet_receives_metadata() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let meta = Metainfo::from_bytes(&media_torrent(&["exercise.js"])).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    let id = add(
+        &mut actor,
+        magnet_add(&meta, &work.path().join("download"), true),
+    )
+    .await;
+    actor.publish_command_effects();
+    assert_eq!(
+        actor.shared.snapshot().torrents[&id].row.content_risk,
+        ContentRisk::None
+    );
+    assert!(detail(&actor, id).await.content_warning.is_none());
+    assert!(content_alerts(&mut actor).is_empty());
+
+    // Let the session deliver verified metadata from its cache to a fresh handle
+    // for the same engine entry. The normal observer sees the arrival without peers.
+    let entry = &mut actor.entries[0];
+    entry.stop().await;
+    assert!(entry.meta.is_none());
+    cache_metadata(&state, &meta);
+    entry
+        .start(&actor.session, Arc::clone(&actor.outputs), None)
+        .await
+        .unwrap();
+    wait_for_metadata(&actor, id).await;
+    actor.publish_command_effects();
+    assert_eq!(
+        actor.shared.snapshot().torrents[&id].row.content_risk,
+        ContentRisk::Caution
+    );
+    let detail = detail(&actor, id).await;
+    assert_eq!(detail.content_warning.unwrap().risk, ContentRisk::Caution);
+    assert_eq!(detail.files[1].flag, Some(ContentReason::ScriptInMedia));
+    assert_eq!(
+        content_alerts(&mut actor),
+        [Alert::SuspiciousContent {
+            id,
+            risk: ContentRisk::Caution
+        }]
+    );
+    actor.publish_command_effects();
+    assert!(content_alerts(&mut actor).is_empty());
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn paused_magnet_with_cached_metadata_warns_only_on_add() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let meta = Metainfo::from_bytes(&media_torrent(&["setup.exe"])).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    cache_metadata(&state, &meta);
+    let mut command = magnet_add(&meta, &work.path().join("download"), false);
+    if let Command::AddMagnet { paused, .. } = &mut command {
+        *paused = true;
+    }
+    let id = add(&mut actor, command).await;
+    actor.publish_command_effects();
+    assert_eq!(
+        content_alerts(&mut actor),
+        [Alert::SuspiciousContent {
+            id,
+            risk: ContentRisk::Danger
+        }]
+    );
+    assert_eq!(
+        detail(&actor, id).await.content_warning.unwrap().risk,
+        ContentRisk::Danger
+    );
+    assert!(actor.entries[0].handle.is_none());
+    let content_size = Some(meta.content_length());
+    assert_eq!(
+        actor.shared.snapshot().torrents[&id].row.content_size,
+        content_size
+    );
+    actor.stop().await;
+
+    let mut restored = start_goals_actor(&state, None).await;
+    assert_eq!(
+        restored.shared.snapshot().torrents[&id].row.content_size,
+        content_size
+    );
+    assert_eq!(
+        restored.shared.snapshot().torrents[&id].row.content_risk,
+        ContentRisk::Danger
+    );
+    let detail = detail(&restored, id).await;
+    assert_eq!(detail.content_warning.unwrap().risk, ContentRisk::Danger);
+    assert_eq!(
+        detail.files[1].flag,
+        Some(ContentReason::InstallerNextToMedia)
+    );
+    assert!(content_alerts(&mut restored).is_empty());
+    restored.stop().await;
+}
 
 async fn held_metainfo_request(
     actor: &mut Actor,

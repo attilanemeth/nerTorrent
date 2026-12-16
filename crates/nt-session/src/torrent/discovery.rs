@@ -29,6 +29,7 @@ impl Actor {
             _ => {}
         }
         self.network = network;
+        self.swarm_source.send_replace(None);
         self.dht_tracked = false;
         self.lsd_tracked = false;
         self.trackers_started = false;
@@ -256,7 +257,7 @@ impl Actor {
             peer.retired = true;
             if let Some(info) = self.known.get_mut(&peer.addr) {
                 info.active = false;
-                if !info.is_dead() && info.retry_at.is_none() {
+                if !info.is_dead() && info.retry_at().is_none() {
                     self.candidates.push_back(peer.addr);
                 }
             }
@@ -416,10 +417,10 @@ impl Actor {
     /// Registers once with the tracker driver. A magnet without saved info registers
     /// while fetching metadata.
     pub(super) fn start_trackers(&mut self) {
-        let (Some(client), Some(issues)) = (
-            self.network.as_ref().and_then(|n| n.trackers.as_ref()),
-            &self.tracker_issues,
-        ) else {
+        let Some(network) = &self.network else {
+            return;
+        };
+        let (Some(client), Some(issues)) = (&network.trackers, &self.tracker_issues) else {
             return;
         };
         if self.trackers_started || self.saved_metadata_pending {
@@ -430,6 +431,12 @@ impl Actor {
         self.tracker_selection = Some(selection);
         let (config, tiers) = watch::channel((self.tracker_epoch, self.trackers.clone()));
         self.tracker_config = Some(config);
+        let (swarm, receiver) = watch::channel(Default::default());
+        self.swarm_source
+            .send_replace(Some(crate::trackers::swarm::Source::new(
+                receiver,
+                network.cancel.clone(),
+            )));
         let complete = self.meta.is_some() && self.picker.is_complete();
         self.tracker_completed = complete;
         // Keep the original handle if a single-topic magnet resolved before its first
@@ -442,6 +449,7 @@ impl Actor {
             events: self.ctx.events.clone(),
             active_tracker,
             issues: issues.clone(),
+            swarm,
             complete,
         });
     }

@@ -66,6 +66,7 @@ mod metadata;
 pub(crate) use metadata::info_hash_variant;
 mod pex;
 mod rates;
+mod readers;
 mod rebind;
 mod relocate;
 mod removal;
@@ -84,14 +85,17 @@ use check::{CheckProgress, CheckRead, RangePermit, ReadKey, Reads};
 use layers::{LayerFetch, ServerBuild};
 use metadata::{MetaFetch, PeerMeta};
 use rates::TransferRates;
+pub(crate) use readers::ReaderCmd;
+use readers::{ChunkDone, ChunkReaders, Reader};
+pub use readers::{MAX_READ_CHUNK, MAX_READ_RANGE, ReaderError, SessionReader};
 use relocate::MoveJob;
 pub(crate) use relocate::{Bound, DestinationBinding, MoveApproval, MoveOutcome};
 pub use relocate::{MoveError, PendingStorageMove};
 pub(crate) use selection::{Change, initial_priorities, select_only, validate_initial};
 pub use selection::{FileSelectionAction, FileSelectionEdit, FileSelectionResult};
 use selection::{Reply, SelectJob, SelectState};
-pub use streaming::{MAX_READ_RANGE, StreamError};
-use streaming::{PeerPieces, Reader, Streaming, Window};
+pub use streaming::StreamError;
+use streaming::{PeerPieces, Streaming, Window};
 pub(crate) use streaming::{StreamCmd, StreamReply};
 use web::Web;
 
@@ -166,6 +170,8 @@ pub(crate) enum TorrentMsg {
     },
     /// Sequential mode, a streaming window or a ranged read (see `streaming.rs`).
     Stream(StreamCmd, StreamReply),
+    /// Open or pull a bounded file reader, or refresh its playback lease.
+    Reader(ReaderCmd),
     /// Move the torrent's files to another save directory (see `relocate.rs`).
     MoveStorage {
         dir: PathBuf,
@@ -186,6 +192,10 @@ pub(crate) enum TorrentMsg {
         oneshot::Sender<(TorrentDetailData, usize)>,
     ),
     FileTable(crate::FileTableRequest, oneshot::Sender<crate::FileTable>),
+    FileStatus(
+        Box<[usize]>,
+        oneshot::Sender<Result<Vec<crate::FileStatus>, crate::FilePriorityError>>,
+    ),
     #[cfg(test)]
     MetadataIdentity(Arc<Metainfo>, oneshot::Sender<(bool, bool)>),
     Shutdown(ShutdownRequest),
@@ -314,7 +324,11 @@ pub(crate) enum PeerEvent {
     Pex(Vec<(SocketAddr, nt_wire::pex::PeerFlags)>, ByteCharge),
     /// A BEP 55 message from the peer.
     Holepunch(nt_wire::holepunch::HolepunchMessage),
+    /// The connection ended with an error or before it was established.
     Disconnected,
+    /// The connection ended cleanly: we closed it, or the peer closed the stream without an
+    /// error (a seed does that to a finished torrent it has nothing to trade with).
+    Closed,
     /// Local network generation retired. Retry without recording a remote failure.
     NetworkLost,
 }
@@ -413,8 +427,11 @@ pub(crate) enum IoEvent {
         job: SelectJob,
         result: Result<(), DiskErr>,
     },
-    /// The `info` dictionary saved by an earlier run of a magnet torrent, with its digests.
-    SavedMetadata(Option<(Bytes, Id20, Id32)>),
+    /// A magnet's cached `info` dictionary with digests, and the resolved standalone add time.
+    SavedMetadata {
+        info: Option<(Bytes, Id20, Id32)>,
+        added_at: Option<i64>,
+    },
     /// What the saved-metadata check learned about privacy, sent before `SavedMetadata`:
     /// `private` (an earlier run confirmed it) or `unknown` (the cache or marker cannot be
     /// trusted or is lost, so privacy is unknown).
@@ -422,8 +439,8 @@ pub(crate) enum IoEvent {
         private: bool,
         unknown: bool,
     },
-    /// The drained storage was rebound for a full recheck after a writeback failure.
-    RecheckStorage(Result<Arc<BoundFileStorage>, DiskErr>),
+    /// Fresh file identities and reservations for an explicit recheck.
+    RecheckStorage(Result<Box<rebind::Probed>, DiskErr>),
     /// A recheck's attempt to replace the resume record finished.
     RecordInvalidated,
     /// A deferred move's attempt to replace the resume record finished.
@@ -433,10 +450,25 @@ pub(crate) enum IoEvent {
     },
     /// A checkpoint finished syncing the payload and writing the record, or failed.
     Checkpointed(Result<(), resume::CheckpointError>),
-    /// One disk read of a `read_range` call finished (whatever its result).
+    /// The store budget granted a verified reader its disk reservation.
+    ReadGranted {
+        id: u64,
+        permit: nt_storage::Permit,
+    },
+    /// The disk worker finished the one-piece extent of a verified pull.
+    ChunkDone(ChunkDone),
+    /// A range segment failed and the disk worker checked the save location.
+    RangeReadFailed {
+        generation: u64,
+        error: DiskErr,
+    },
+    /// All disk reads for a range finished and the result is ready for delivery.
     RangeReadDone {
         generation: u64,
-        error: Option<DiskErr>,
+        file: usize,
+        result: Result<Bytes, StreamError>,
+        reply: oneshot::Sender<Result<Bytes, StreamError>>,
+        permit: Permit,
     },
     /// The flush started at completion finished for this storage binding.
     CompleteSynced {
@@ -885,6 +917,8 @@ struct PeerEntry {
     /// We asked the peer task to close; the entry stays until it reports `Disconnected`, but
     /// it no longer counts toward the peer cap, the per-IP rule or duplicate detection.
     closing: bool,
+    /// `closing` was set by `close_redundant`: a seed we have nothing to trade with.
+    redundant_close: bool,
     /// This dial no longer owns its address after a private discovery reset.
     retired: bool,
     /// Redial at once when it drops: a PMTU reset, not a failure.
@@ -1011,6 +1045,7 @@ struct Actor {
     meta_tx: watch::Sender<Option<Arc<Metainfo>>>,
     /// Discovery waits for a magnet's saved info dictionary to be checked.
     saved_metadata_pending: bool,
+    pending_magnet_added_at: Option<i64>,
     /// An adopted magnet is still binding its output on a blocking worker.
     metadata_binding: bool,
     /// The saved metadata cache is unreadable, corrupt or lost and no marker says the torrent
@@ -1069,8 +1104,8 @@ struct Actor {
     disk_errors: u32,
     /// No new connections and no retries of descriptor-starved work before this.
     fd_backoff_until: Option<Instant>,
-    /// Disk reads submitted for `read_range` calls and not finished yet. A storage move
-    /// waits for them (see `relocate.rs`), and no new one starts while it runs.
+    /// Issued `read_range` calls awaiting completion. A storage move waits for them
+    /// (see `relocate.rs`), and no new one starts while it runs.
     range_reads: usize,
     reads: Reads,
     /// Advances for each completion, even if an earlier flush is still running.
@@ -1133,6 +1168,8 @@ struct Actor {
     counted_downloading: bool,
     /// The recheck drained and is reopening storage or invalidating the resume record.
     recheck_invalidating: bool,
+    /// The new reservations are installed, even if selection replay still has to drain.
+    recheck_storage_fresh: bool,
     /// When a waiting recheck last warned that in-flight work has not drained.
     recheck_warned: Instant,
     /// An explicit recheck reads every piece from disk, even outside the selection.
@@ -1162,6 +1199,7 @@ struct Actor {
     /// The current driver's Add may still be waiting for command queue capacity.
     tracker_add_pending: Option<tokio::task::JoinHandle<()>>,
     tracker_issues: Option<watch::Sender<crate::trackers::Issues>>,
+    swarm_source: watch::Sender<Option<crate::trackers::swarm::Source>>,
     /// The driver knows the torrent is complete (it was at registration, or was told).
     tracker_completed: bool,
     rates: TransferRates,
@@ -1190,6 +1228,8 @@ struct Actor {
     select: SelectState,
     /// Priority of every layout file; empty until the metadata is known.
     file_prio: Vec<Priority>,
+    /// Lazily maps v2 metainfo indices to layout indices for indexed reads.
+    file_status_layout: Option<Vec<usize>>,
     /// Pieces the file selection skips (the picker's `Skip` set), for the interest counts.
     skip_mask: Bitfield,
     /// Byte counters for the current picker selection, in piece space.
@@ -1208,6 +1248,7 @@ struct Actor {
     deferred_window: Option<Window>,
     /// `read_range` calls waiting for their pieces.
     readers: Vec<Reader>,
+    chunks: ChunkReaders,
     /// The concrete storage and its guard (`None` until the metadata is known).
     bound: Option<Bound>,
     /// A storage move in progress (see `relocate.rs`).
@@ -1328,6 +1369,7 @@ pub(crate) enum Origin {
         confirmed_magnet_start_paused: Option<bool>,
         defer_check_for_move: bool,
         tracker_override: Option<Vec<Vec<String>>>,
+        pending_added_at: Option<i64>,
     },
 }
 
@@ -1408,10 +1450,12 @@ pub(crate) fn spawn(
     let queue_stats = actor.queue_stats.subscribe();
     let queue_registration = queue_stats.clone();
     let register = move |actor: &Actor| {
-        actor
-            .shared
-            .queue
-            .register(actor.ctx.info_hash, tx, queue_registration);
+        actor.shared.queue.register(
+            actor.ctx.info_hash,
+            tx,
+            queue_registration,
+            actor.swarm_source.subscribe(),
+        );
     };
     if let Some(mut start) = start {
         tokio::spawn(async move {
@@ -1545,6 +1589,12 @@ fn make_actor(
         Origin::Magnet { save_location, .. } => std::mem::take(save_location),
         Origin::Torrent { .. } => crate::SaveLocation::Unspecified,
     };
+    let pending_magnet_added_at = match &origin {
+        Origin::Magnet {
+            pending_added_at, ..
+        } => *pending_added_at,
+        Origin::Torrent { .. } => None,
+    };
     let start_binding;
     let (meta, swarm_hash, storage, stat, fetch, trackers, magnet_peers, web_urls, released, bound) =
         match origin {
@@ -1651,7 +1701,10 @@ fn make_actor(
             .is_some_and(|network| network.trackers.is_some()))
     .then(|| watch::channel(crate::trackers::Issues::default()))
     .unzip();
-    let queue_stats = shared.queue.actor_stats(&stats_tx.borrow());
+    let (queue_stats, added_at) = {
+        let stats = stats_tx.borrow();
+        (shared.queue.actor_stats(&stats), stats.added_at)
+    };
     let mut actor = Actor {
         network,
         swarm_hash,
@@ -1687,6 +1740,7 @@ fn make_actor(
         server_build: None,
         meta_tx,
         saved_metadata_pending,
+        pending_magnet_added_at,
         metadata_binding: false,
         privacy_unknown: false,
         upgrade_peers: false,
@@ -1757,6 +1811,7 @@ fn make_actor(
         upload_only_sent: false,
         counted_downloading: true,
         recheck_invalidating: false,
+        recheck_storage_fresh: false,
         recheck_warned: now,
         full_recheck: false,
         resume_pending: false,
@@ -1771,7 +1826,10 @@ fn make_actor(
             seq: 0,
             written: Arc::new(Mutex::new(0)),
             unreadable_warned: Arc::new(AtomicBool::new(false)),
-            base: nt_resume::Stats::default(),
+            base: nt_resume::Stats {
+                added_at,
+                ..nt_resume::Stats::default()
+            },
             checkpointed_secs: (0, 0),
             downloading: TransferClock::default(),
         },
@@ -1789,6 +1847,7 @@ fn make_actor(
         trackers_started: false,
         tracker_add_pending: None,
         tracker_issues,
+        swarm_source: watch::channel(None).0,
         tracker_completed: false,
         rates: TransferRates::new(now),
         maintenance: maintenance::PassCounts::default(),
@@ -1806,6 +1865,7 @@ fn make_actor(
             ..SelectState::default()
         },
         file_prio: Vec::new(),
+        file_status_layout: None,
         skip_mask: Bitfield::new(0),
         wanted_bytes: 0,
         wanted_left: 0,
@@ -1815,6 +1875,7 @@ fn make_actor(
         stream: None,
         deferred_window: None,
         readers: Vec::new(),
+        chunks: ChunkReaders::default(),
         bound,
         mv: None,
         stuck_shadow: None,
@@ -1891,6 +1952,7 @@ impl Actor {
             .expect("new context")
             .storage_generation = self.storage_generation;
         self.ctx = ctx;
+        self.file_status_layout = None;
         self.flush_pending = None;
         self.disk_stall.completion = None;
         self.flush_retry = false;
@@ -1999,6 +2061,11 @@ impl Actor {
                     let _ = reply.send(self.file_table(request));
                 }
             }
+            TorrentMsg::FileStatus(indices, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.file_status(&indices));
+                }
+            }
             #[cfg(test)]
             TorrentMsg::MetadataIdentity(expected, reply) => {
                 let same_meta = self
@@ -2063,6 +2130,7 @@ impl Actor {
                 let _ = reply.send(self.bound.as_ref().map(|bound| Arc::clone(&bound.storage)));
             }
             TorrentMsg::Stream(cmd, reply) => self.on_stream(cmd, reply),
+            TorrentMsg::Reader(cmd) => self.on_reader(cmd),
             TorrentMsg::Shutdown(_) => {}
         }
     }
@@ -2245,6 +2313,7 @@ impl Actor {
                 connected: false,
                 peer_id,
                 closing: false,
+                redundant_close: false,
                 retired: false,
                 pmtu_reset: false,
                 connected_at: None,
@@ -2292,8 +2361,15 @@ impl Actor {
     }
 
     fn on_peer(&mut self, key: u32, ev: PeerEvent) {
-        if matches!(ev, PeerEvent::Disconnected | PeerEvent::NetworkLost) {
-            self.drop_peer(key, matches!(ev, PeerEvent::NetworkLost));
+        if matches!(
+            ev,
+            PeerEvent::Disconnected | PeerEvent::Closed | PeerEvent::NetworkLost
+        ) {
+            self.drop_peer(
+                key,
+                matches!(ev, PeerEvent::NetworkLost),
+                matches!(ev, PeerEvent::Closed),
+            );
             return;
         }
         if matches!(ev, PeerEvent::PmtuReset) {
@@ -2396,8 +2472,7 @@ impl Actor {
                 if transport_fell_back {
                     self.transport_fallbacks += 1;
                 }
-                if let Some(a) = self.known.get_mut(&p.addr) {
-                    a.fails = 0;
+                if let Some(a) = self.known.record_success(&p.addr) {
                     if fell_back {
                         a.plaintext_only = true;
                     }
@@ -2639,6 +2714,7 @@ impl Actor {
             | PeerEvent::Holepunch(_)
             | PeerEvent::PmtuReset
             | PeerEvent::Disconnected
+            | PeerEvent::Closed
             | PeerEvent::NetworkLost => {}
         }
     }
@@ -2704,7 +2780,8 @@ impl Actor {
         self.leaves.remove(&piece);
     }
 
-    fn drop_peer(&mut self, key: u32, network_lost: bool) {
+    /// `clean`: the connection ended without a failure (`PeerEvent::Closed`).
+    fn drop_peer(&mut self, key: u32, network_lost: bool, clean: bool) {
         let Some(p) = self.peers.remove(&key) else {
             return;
         };
@@ -2746,6 +2823,16 @@ impl Actor {
         // an incoming peer told us (never its ephemeral source port). Peers we closed
         // ourselves (rotation) are not called back at once.
         let redial = dialable.filter(|_| p.outgoing || (p.connected && !p.closing));
+        // A seed that left only because neither side needs the other (we closed it as
+        // redundant, or it closed on us cleanly) is no failure: while we are finished it waits
+        // like any known seed and comes back as soon as we want data again (#633).
+        let seed_close = clean
+            && p.connected
+            && !network_lost
+            && !p.pmtu_reset
+            && (p.redundant_close || !p.closing)
+            && self.is_seed_peer(&p);
+        let finished = self.is_finished();
         if let Some(addr) = redial {
             let failed_dial = !network_lost && p.outgoing && !p.connected && !p.closing;
             if failed_dial {
@@ -2753,13 +2840,21 @@ impl Actor {
             }
             if let Some(a) = self.known.get_mut(&addr) {
                 a.active = false;
-                if !a.is_dead() {
-                    // Retry immediately after a local dial cancellation or a PMTU reset of
-                    // a working connection (the uTP driver grants the latter once per address).
+                if a.is_dead() {
+                    // Leave it alone.
+                } else if seed_close && finished {
+                    self.known.defer_seed(&addr, now + SEED_RECHECK);
+                } else {
+                    // Retry immediately after a local dial cancellation, a PMTU reset of a
+                    // working connection (the uTP driver grants the latter once per address),
+                    // or a seed we closed as redundant just before we wanted data again.
                     let base = self.shared.cfg.reconnect_backoff;
                     let backoff = if failed_dial {
                         a.retry_delay(base)
-                    } else if network_lost || (p.outgoing && (p.pmtu_reset || !p.connected)) {
+                    } else if network_lost
+                        || (p.outgoing && (p.pmtu_reset || !p.connected))
+                        || (seed_close && p.redundant_close)
+                    {
                         Duration::ZERO
                     } else {
                         base
@@ -3137,8 +3232,9 @@ impl Actor {
                     }
                 }
             }
-            IoEvent::SavedMetadata(saved) => {
-                if let Some((info, sha1, sha256)) = saved {
+            IoEvent::SavedMetadata { info, added_at } => {
+                self.ckpt.base.added_at = self.ckpt.base.added_at.or(added_at);
+                if let Some((info, sha1, sha256)) = info {
                     self.adopt_saved_metadata(info, sha1, sha256);
                 }
                 self.saved_metadata_pending = false;
@@ -3213,11 +3309,27 @@ impl Actor {
             IoEvent::MoveResumeInvalidated { result, sequential } => {
                 self.on_move_resume_invalidated(result, sequential);
             }
-            IoEvent::RangeReadDone { generation, error } => {
+            IoEvent::ReadGranted { id, permit } => self.on_chunk_granted(id, permit),
+            IoEvent::ChunkDone(done) => self.on_chunk_done(done),
+            IoEvent::RangeReadFailed { generation, error } => {
+                self.on_payload_read_error(generation, &error);
+            }
+            IoEvent::RangeReadDone {
+                generation,
+                file,
+                mut result,
+                reply,
+                permit,
+            } => {
+                debug_assert!(self.range_reads > 0);
                 self.range_reads = self.range_reads.saturating_sub(1);
-                if let Some(error) = error {
-                    self.on_payload_read_error(generation, &error);
+                if generation != self.storage_generation || self.storage_lost.is_some() {
+                    result = Err(StreamError::storage_unavailable());
+                } else if self.file_prio.get(file) == Some(&Priority::Skip) {
+                    result = Err(StreamError::Skipped);
                 }
+                drop(permit);
+                let _ = reply.send(result);
                 self.advance_move();
             }
             IoEvent::Checkpointed(result) => self.on_checkpointed(result),
@@ -4066,9 +4178,12 @@ impl Actor {
     }
 
     fn fail(&mut self, msg: String) {
+        self.fail_with_storage_loss(msg, None);
+    }
+
+    fn fail_with_storage_loss(&mut self, msg: String, loss: Option<rebind::StorageLost>) {
         warn!(error = %msg, "torrent stopped");
-        // Any other failure ends the wait for the save location (it re-arms it afterwards).
-        self.storage_lost = None;
+        self.storage_lost = loss;
         self.rebind_known = None;
         self.revalidate_resume = false;
         self.pending_incoming.clear();
@@ -4205,7 +4320,10 @@ impl Actor {
             self.pieces_resumed = r.trusted.count_ones();
             self.banned.restore(r.bans);
             self.ckpt.checkpointed_secs = (r.stats.active_secs, r.stats.seeding_secs);
-            self.ckpt.base = r.stats;
+            self.ckpt.base = nt_resume::Stats {
+                added_at: self.ckpt.base.added_at.or(r.stats.added_at),
+                ..r.stats
+            };
             info!(
                 resumed = self.pieces_resumed,
                 total = self.ctx.num_pieces,
@@ -4357,9 +4475,9 @@ impl Actor {
         self.revalidate_resume = false;
         self.restore_partials();
         self.stream_resync();
-        self.pump_readers();
         self.ckpt.dirty = true;
         self.ckpt.last = now;
+        // Legacy records may have no saved add time.
         self.ckpt.base.added_at.get_or_insert_with(resume::unix_now);
         let complete = self.picker.is_complete();
         // A checking grant must never authorize a managed download, even if the actor
@@ -4398,6 +4516,7 @@ impl Actor {
             self.apply_pause();
         }
         self.activate_deferred_window();
+        self.pump_readers();
         // The check changed what we have: recount what each peer can give us.
         let keys: Vec<u32> = self.peers.keys().copied().collect();
         for k in keys {
@@ -4473,6 +4592,7 @@ impl Actor {
         self.advance_move();
         self.drop_stalled_peers();
         self.sync_upload_only();
+        self.pump_readers();
         if self.state == TorrentState::Checking {
             if self.recheck_drain && self.removal.is_none() {
                 self.restart_check();
@@ -4567,6 +4687,9 @@ impl Actor {
             .map(|(&k, _)| k)
             .collect();
         for key in seeds {
+            if let Some(p) = self.peers.get_mut(&key) {
+                p.redundant_close = true;
+            }
             self.mark_closing_with(key, AvailabilityWithdrawal::OnDisconnect);
         }
     }
@@ -4646,7 +4769,7 @@ impl Actor {
             let Some(info) = self.known.get_mut(&addr) else {
                 continue;
             };
-            if info.active || info.is_dead() || info.retry_at.is_some() {
+            if info.active || info.is_dead() || info.retry_at().is_some() {
                 continue;
             }
             if self.private && !tracker.is_some_and(|id| info.supplied_by(id, info.swarm_id)) {
@@ -4654,7 +4777,7 @@ impl Actor {
             }
             // Nothing to upload to a seed; look again later (the torrent may want data again).
             if finished && info.known_seed {
-                self.known.set_retry(&addr, now + SEED_RECHECK);
+                self.known.defer_seed(&addr, now + SEED_RECHECK);
                 continue;
             }
             // One connection per IP address: try this one again later, when the peer that
@@ -4855,6 +4978,7 @@ impl Actor {
                 .count(),
             connecting: self.peers.values().filter(|p| !p.connected).count(),
             candidates: self.candidates.len(),
+            known_peers: self.known.known_count(),
             hash_failures: self.hash_failures,
             pieces_admitted_memory: self.pieces_admitted_memory,
             pieces_spilled: self.pieces_spilled,
@@ -4887,6 +5011,7 @@ impl Actor {
             webseeds_active: self.web.active(),
             webseed_downloaded: self.ctx.webseed_downloaded.load(Ordering::Relaxed),
             error: self.error.clone(),
+            waiting_for_storage: self.storage_lost.is_some(),
             invalid_file_index: self.invalid_file_index,
             durable: self.durable,
             moving: self.mv.is_some(),
@@ -4961,7 +5086,7 @@ impl Actor {
     }
 
     fn reopening_for_recheck(&self) -> bool {
-        self.recheck_invalidating && self.writeback_failed()
+        self.recheck_invalidating && !self.recheck_storage_fresh
     }
 
     async fn stop_checkpoint(
@@ -5283,8 +5408,24 @@ impl Actor {
         let swarm = self.swarm_hash;
         let max = self.shared.cfg.max_metadata_size;
         let io = self.ctx.io.clone();
+        let captured = self.pending_magnet_added_at.take();
         tokio::task::spawn_blocking(move || {
             let saved = resume::load_info(&dir, wire_id, swarm, max);
+            let added_at = captured.and_then(|captured| {
+                let hash = saved
+                    .info
+                    .as_ref()
+                    .filter(|(_, sha1, sha256)| {
+                        nt_wire::ut_metadata::MetadataHash::All(swarm)
+                            .matches_digests(*sha1, *sha256)
+                    })
+                    .and_then(|(info, sha1, sha256)| info_hash_variant(info, *sha1, *sha256))
+                    .unwrap_or(swarm);
+                nt_resume::load(&dir, hash)
+                    .ok()
+                    .flatten()
+                    .map_or(Some(captured), |data| data.stats.added_at)
+            });
             // Only sent when it matters, so the usual cache check stays one event.
             if saved.private || saved.unknown {
                 let _ = io.send(IoEvent::SavedPrivacy {
@@ -5292,7 +5433,10 @@ impl Actor {
                     unknown: saved.unknown,
                 });
             }
-            let _ = io.send(IoEvent::SavedMetadata(saved.info));
+            let _ = io.send(IoEvent::SavedMetadata {
+                info: saved.info,
+                added_at,
+            });
         });
     }
 }

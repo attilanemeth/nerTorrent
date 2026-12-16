@@ -19,7 +19,8 @@ pub enum TorrentState {
     /// has. It turns `Seeding` if every piece is there after all, and `Downloading` again as
     /// soon as a skipped file is wanted. See [`TorrentStats::durable`] for the final disk flush.
     Finished,
-    /// Stopped after an unrecoverable error (see [`TorrentStats::error`]).
+    /// Stopped after an error (see [`TorrentStats::error`]). The actor can recover
+    /// automatically while [`TorrentStats::waiting_for_storage`] is set.
     Error,
 }
 
@@ -118,8 +119,12 @@ pub struct TorrentStats {
     pub transport_fallbacks: u64,
     /// Outgoing connection attempts in progress.
     pub connecting: usize,
-    /// Known, not yet connected peer addresses.
+    /// Raw number of entries in the pending dial queue.
+    /// May include stale entries and excludes addresses waiting for retry.
     pub candidates: usize,
+    /// Distinct retained, non-dead peer addresses, including active addresses
+    /// and addresses waiting for retry.
+    pub known_peers: usize,
     /// Payload bytes received but not needed (duplicate or late blocks), part of `downloaded`.
     pub wasted_bytes: u64,
     /// Pieces that failed the hash check.
@@ -161,6 +166,8 @@ pub struct TorrentStats {
     pub webseed_downloaded: u64,
     /// Last error, if any.
     pub error: Option<String>,
+    /// The actor is waiting for the save location to return and will retry it automatically.
+    pub waiting_for_storage: bool,
     /// An initial priority index rejected after magnet metadata arrived.
     pub invalid_file_index: Option<usize>,
     /// Every verified piece was `fdatasync`ed (a resume checkpoint is only part of it). A
@@ -191,7 +198,8 @@ pub struct TorrentStats {
     /// that also accounts for subsequent observation gaps, use
     /// [`crate::TorrentHandle::transfer_seconds_at`].
     pub seeding_clock: TransferClock,
-    /// Unix seconds when the torrent was first added, once known (after its first check).
+    /// Unix seconds when the torrent was first added. An older checkpoint without
+    /// an add time gets one when its first check finishes.
     pub added_at: Option<i64>,
     /// Unix seconds when the torrent first completed, if it did.
     pub completed_at: Option<i64>,
@@ -239,6 +247,7 @@ impl TorrentStats {
             transport_fallbacks: 0,
             connecting: 0,
             candidates: 0,
+            known_peers: 0,
             hash_failures: 0,
             pieces_admitted_memory: 0,
             pieces_spilled: 0,
@@ -257,6 +266,7 @@ impl TorrentStats {
             webseeds_active: 0,
             webseed_downloaded: 0,
             error: None,
+            waiting_for_storage: false,
             invalid_file_index: None,
             durable: false,
             moving: false,
@@ -275,6 +285,13 @@ impl TorrentStats {
             symlinks_skipped: 0,
             symlink_errors: 0,
         }
+    }
+
+    /// Whether the torrent stopped with an error that has no automatic recovery.
+    /// An explicit recheck may still repair some file errors.
+    #[must_use]
+    pub fn is_terminal_error(&self) -> bool {
+        self.state == TorrentState::Error && !self.waiting_for_storage
     }
 
     /// Fraction verified, `0.0..=1.0`.
@@ -318,5 +335,23 @@ impl TorrentStats {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.state != TorrentState::FetchingMetadata && self.pieces_have == self.pieces_total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_error_uses_storage_state_not_message() {
+        let mut stats = TorrentStats::new(TorrentState::Error, 1, 1);
+        stats.error = Some("Save location unavailable".to_owned());
+        assert!(stats.is_terminal_error());
+        stats.waiting_for_storage = true;
+        assert!(!stats.is_terminal_error());
+        stats.waiting_for_storage = false;
+        assert!(stats.is_terminal_error());
+        stats.state = TorrentState::Checking;
+        assert!(!stats.is_terminal_error());
     }
 }

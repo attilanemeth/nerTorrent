@@ -288,8 +288,8 @@ fn missing_http_entries_keep_announce_counts_and_only_retry_the_missing_hash() {
     let job = scheduler.poll_scrape(sent_at).expect("scrape both hashes");
     assert_eq!(job.info_hashes, [hash(0), hash(1)]);
     let entry = ScrapeEntry {
-        complete: 1,
-        incomplete: 2,
+        complete: Some(1),
+        incomplete: Some(2),
         downloaded: 10,
     };
     let reply = ScrapeResponse {

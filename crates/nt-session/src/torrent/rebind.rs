@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 use nt_core::Bitfield;
 use nt_metainfo::Metainfo;
 use nt_resume::SaveVolume;
-use nt_storage::bound::{BoundFileStorage, OutputPathKey};
+use nt_storage::Storage;
+use nt_storage::bound::{BoundFileStorage, OutputPathKey, PreparedLayout};
 use tracing::{debug, info, warn};
 
 use super::{Actor, IoEvent, maintenance};
@@ -109,6 +110,31 @@ pub(crate) struct Probed {
     volume: SaveVolume,
 }
 
+impl Probed {
+    pub(super) fn new(
+        shared: &crate::session::Shared,
+        prepared: PreparedLayout,
+        preallocation: nt_storage::Preallocation,
+        volume: SaveVolume,
+    ) -> Self {
+        Self {
+            keys: prepared.keys().cloned().collect(),
+            storage: shared.bound_storage(prepared, preallocation),
+            volume,
+        }
+    }
+
+    /// An explicit recheck accepts missing files, but no other inspection errors.
+    pub(super) fn check_readable(&self) -> io::Result<()> {
+        for (i, file) in self.storage.layout().files().iter().enumerate() {
+            if !file.pad {
+                self.storage.file_stat(i)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl std::fmt::Debug for Probed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Probed")
@@ -163,13 +189,16 @@ impl Actor {
         };
         let hash = meta.info_hash;
         let pieces = meta.num_pieces();
+        let added_at = self.ckpt.base.added_at;
         let path = resume::absolute(&self.save_dir);
         let write = self.ckpt.next_write();
         self.state_writes.retain(|job| !job.is_finished());
         self.state_writes.push(tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             super::write_gate::pass(super::write_gate::Point::RecordBinding, hash.wire_id());
-            done(write.commit(|| resume::write_binding(&dir, hash, path, volume, pieces)));
+            done(
+                write.commit(|| resume::write_binding(&dir, hash, path, volume, pieces, added_at)),
+            );
         }));
     }
 
@@ -255,23 +284,24 @@ impl Actor {
         self.fail_queued_selection(&msg);
         self.durable = false;
         self.flush_retry = false;
-        self.fail(msg);
         // Only a torrent with a bound storage and metadata can recover.
-        if self.bound.is_some() && self.meta.is_some() {
-            self.storage_lost = Some(StorageLost {
-                next_probe: maintenance::now() + FIRST_PROBE,
-                interval: FIRST_PROBE,
-                probing: false,
-                probe_now: false,
-                lenient: full_recheck,
-                create_missing: false,
-                record_binding: false,
-                full_recheck,
-                resume,
-                marker: LossMarker::Pending,
-                ready: None,
-                released: false,
-            });
+        let loss = (self.bound.is_some() && self.meta.is_some()).then(|| StorageLost {
+            next_probe: maintenance::now() + FIRST_PROBE,
+            interval: FIRST_PROBE,
+            probing: false,
+            probe_now: false,
+            lenient: full_recheck,
+            create_missing: false,
+            record_binding: false,
+            full_recheck,
+            resume,
+            marker: LossMarker::Pending,
+            ready: None,
+            released: false,
+        });
+        // The first error snapshot must already include the recovery state.
+        self.fail_with_storage_loss(msg, loss);
+        if self.storage_lost.is_some() {
             self.record_storage_loss();
             self.pump_readers();
             self.release_lost_storage();
@@ -541,27 +571,17 @@ impl Actor {
             self.storage_lost = Some(lost);
             return;
         };
-        let owner = self.ctx.info_hash;
-        let reserved = self
-            .shared
-            .outputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(owner, &probed.keys);
-        if let Err(other) = reserved {
+        let Some(old) = self.bound.clone() else {
+            return;
+        };
+        let volume = probed.volume.clone();
+        if let Err(other) = self.install_probed(&old, probed) {
             warn!(name = %self.name(), %other, "the save location is back, but another torrent holds its paths");
             lost.interval = (lost.interval * 2).min(MAX_PROBE);
             lost.next_probe = maintenance::now() + lost.interval;
             self.storage_lost = Some(lost);
             return;
         }
-        let Some(old) = self.bound.clone() else {
-            return;
-        };
-        let dir = self.save_dir.clone();
-        self.save_volume = Some(probed.volume.clone());
-        self.swap_storage(&old, probed.storage, dir);
-        self.stage_merge_replay();
         self.reset_check_state();
         self.set_state(TorrentState::Checking);
         self.full_recheck = lost.full_recheck;
@@ -575,13 +595,31 @@ impl Actor {
         self.error = None;
         self.start_save_binding(
             if lost.record_binding && self.ckpt.dir.is_some() {
-                SaveBinding::Unrecorded(probed.volume)
+                SaveBinding::Unrecorded(volume)
             } else {
-                SaveBinding::Ready(probed.volume)
+                SaveBinding::Ready(volume)
             },
             BindingStart::Recovery,
         );
         self.publish();
+    }
+
+    /// Commit the new file identities before any I/O can use them. A conflict
+    /// leaves both the previous reservation and the actor's binding unchanged.
+    pub(super) fn install_probed(
+        &mut self,
+        old: &super::Bound,
+        probed: Probed,
+    ) -> Result<(), nt_core::Id20> {
+        self.shared
+            .outputs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(self.ctx.info_hash, &probed.keys)?;
+        self.save_volume = Some(probed.volume);
+        self.swap_storage(old, probed.storage, self.save_dir.clone());
+        self.stage_merge_replay();
+        Ok(())
     }
 
     /// Nothing can touch the old storage any more (the drain a recheck waits for).
@@ -651,6 +689,7 @@ impl ProbeJob {
             Some(path) => root.stat(path),
             None => Err(io::ErrorKind::InvalidInput.into()),
         });
+        let probed = Probed::new(&self.shared, prepared, self.preallocation, volume.clone());
         if self.expected.is_none() {
             let state = self
                 .shared
@@ -676,26 +715,15 @@ impl ProbeJob {
                 return Err(io::Error::other(resume::NO_LEGACY_PAYLOAD));
             }
         } else if self.lenient {
-            // Every file must be readable (or absent); which ones exist does not matter.
-            for (i, f) in layout.files().iter().enumerate() {
-                if !f.pad {
-                    stat(i)?;
-                }
-            }
+            probed.check_readable()?;
         } else {
             resume::trustworthy_file_states(&layout, &stat, &self.have)?;
         }
-        let keys: Vec<OutputPathKey> = prepared.keys().cloned().collect();
-        let storage = self.shared.bound_storage(prepared, self.preallocation);
         if wants_links(&self.meta, self.symlinks) {
             self.shared
-                .import_links(&storage, self.meta.info_hash.wire_id());
+                .import_links(&probed.storage, self.meta.info_hash.wire_id());
         }
-        Ok(Probed {
-            storage,
-            keys,
-            volume,
-        })
+        Ok(probed)
     }
 }
 

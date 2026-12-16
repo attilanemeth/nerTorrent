@@ -27,6 +27,7 @@ const PATHS = {
   'plus': '<path d="M5 12h14"/><path d="M12 5v14"/>',
   'ellipsis': '<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
   'chevron-left': '<path d="m15 18-6-6 6-6"/>',
+  'triangle-alert': '<path d="M21.7 18 13.7 4a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3Z"/><path d="M12 9v4m0 4h.01"/>',
   'minus': '<path d="M5 12h14"/>',
 };
 

@@ -10,17 +10,23 @@
 //! This file is quoted in `docs/ENGINE_API.md`; keep the two in sync.
 //! Integration tests can hold a library save with `Engine::gate_label_save` or
 //! `Engine::gate_removal_save` with the `nt-engine/test-util` feature.
+//! A host choosing files after metadata arrives can start with
+//! `Engine::start_with_magnet_selection` and submit a held magnet through
+//! `Engine::add_auto_confirm_magnet`. Its policy can return `None` to keep the torrent
+//! held for manual selection.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use nt_engine::create::parse_tiers;
+use nt_engine::nt_api::FileIndex;
 use nt_engine::nt_api::alert::Alert;
 use nt_engine::nt_api::command::{
     Command, CommandErrorCode, CommandOutcome, DetailParts, FetchedMetainfo, MetainfoSource,
-    MetainfoUrl,
+    MetainfoUrl, StreamingRange,
 };
+use nt_engine::nt_api::read::ReadMode;
 use nt_engine::nt_api::snapshot::TorrentState;
 use nt_engine::{Engine, EngineConfig, EngineSettings, NetworkInterface};
 
@@ -194,6 +200,22 @@ async fn run(
         Err(error) => return Err(error.into()),
     }
 
+    // Keep metainfo for browsing, and sample only the indices shown in the UI.
+    // An unresolved magnet returns no metainfo until the info dictionary is verified.
+    if let Some(meta) = engine.metainfo(id).await? {
+        let visible = meta
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.pad && !file.is_symlink())
+            .take(3)
+            .map(|(index, _)| FileIndex(index as u64))
+            .collect();
+        for file in engine.file_status(id, visible).await? {
+            println!("File {}: {} verified bytes", file.index.0, file.downloaded);
+        }
+    }
+
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_version = 0;
     let mut previous_issues = HashSet::new();
@@ -213,6 +235,9 @@ async fn run(
                     let snapshot = engine.snapshot();
                     let message = snapshot.torrents.get(&id).and_then(|t| t.row.error.clone());
                     eprintln!("error ({code:?}): {}", message.unwrap_or_default());
+                }
+                Alert::SuspiciousContent { id: flagged, risk } if flagged == id => {
+                    eprintln!("torrent contains suspicious files ({risk:?})");
                 }
                 Alert::NetworkInterfaceUnavailable => {
                     let selection = engine.status().network_binding.and_then(|binding| {
@@ -237,6 +262,7 @@ async fn run(
             && torrent.row.state == TorrentState::Seeding
         {
             println!("finished in {}", torrent.row.save_path.display());
+            read_verified_prefix(engine, id).await?;
             return Ok(());
         }
         if snapshot.version == last_version {
@@ -318,6 +344,52 @@ async fn run(
             r.labels,
         );
     }
+}
+
+// Pick a wanted payload file in metainfo order. This example reads after completion.
+// Applications with a selected file can start the same read while it is downloading.
+async fn read_verified_prefix(
+    engine: &Engine,
+    id: nt_engine::nt_api::TorrentId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table = engine
+        .file_table(
+            id,
+            nt_engine::files::FileTableRequest {
+                max_rows: 1024,
+                max_bytes: 64 * 1024,
+                row_cost: std::mem::size_of::<nt_engine::files::FileTableRow>(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    for (index, file) in table.rows.iter().enumerate() {
+        if file.size == 0 {
+            continue;
+        }
+        let mut reader = match engine
+            .open_reader(id, FileIndex(index as u64), ReadMode::Passive)
+            .await
+        {
+            Ok(reader) => reader,
+            Err(
+                nt_engine::nt_api::read::ReadError::Skipped
+                | nt_engine::nt_api::read::ReadError::InvalidFile,
+            ) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        reader.seek_range(StreamingRange {
+            offset: 0,
+            len: reader.file_len().min(4096),
+        })?;
+        let mut read = 0;
+        while let Some(chunk) = reader.next_chunk().await? {
+            read += chunk.len();
+        }
+        println!("Read {read} verified bytes from file {index}");
+        break;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

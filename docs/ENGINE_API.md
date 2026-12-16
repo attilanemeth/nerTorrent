@@ -67,8 +67,9 @@ login).
 ## A minimal program
 
 This is [`crates/nt-engine/examples/embed.rs`](../crates/nt-engine/examples/embed.rs). It
-adds one torrent from a file, magnet link or HTTP(S) URL, prints its progress and new tracker issues, and stops
-when the download and any completion move finish. Run it from the repository with:
+adds one torrent from a file, magnet link or HTTP(S) URL, prints its progress, content
+warning and new tracker issues, and stops when the download and any completion move finish.
+Run it from the repository with:
 
 ```sh
 cargo run -p nt-engine --example embed -- ~/Downloads/some.torrent ~/Downloads
@@ -93,17 +94,23 @@ Pass `--incomplete-dir <path>` to store the download in a separate directory unt
 //! This file is quoted in `docs/ENGINE_API.md`; keep the two in sync.
 //! Integration tests can hold a library save with `Engine::gate_label_save` or
 //! `Engine::gate_removal_save` with the `nt-engine/test-util` feature.
+//! A host choosing files after metadata arrives can start with
+//! `Engine::start_with_magnet_selection` and submit a held magnet through
+//! `Engine::add_auto_confirm_magnet`. Its policy can return `None` to keep the torrent
+//! held for manual selection.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use nt_engine::create::parse_tiers;
+use nt_engine::nt_api::FileIndex;
 use nt_engine::nt_api::alert::Alert;
 use nt_engine::nt_api::command::{
     Command, CommandErrorCode, CommandOutcome, DetailParts, FetchedMetainfo, MetainfoSource,
-    MetainfoUrl,
+    MetainfoUrl, StreamingRange,
 };
+use nt_engine::nt_api::read::ReadMode;
 use nt_engine::nt_api::snapshot::TorrentState;
 use nt_engine::{Engine, EngineConfig, EngineSettings, NetworkInterface};
 
@@ -277,6 +284,22 @@ async fn run(
         Err(error) => return Err(error.into()),
     }
 
+    // Keep metainfo for browsing, and sample only the indices shown in the UI.
+    // An unresolved magnet returns no metainfo until the info dictionary is verified.
+    if let Some(meta) = engine.metainfo(id).await? {
+        let visible = meta
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| !file.pad && !file.is_symlink())
+            .take(3)
+            .map(|(index, _)| FileIndex(index as u64))
+            .collect();
+        for file in engine.file_status(id, visible).await? {
+            println!("File {}: {} verified bytes", file.index.0, file.downloaded);
+        }
+    }
+
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_version = 0;
     let mut previous_issues = HashSet::new();
@@ -296,6 +319,9 @@ async fn run(
                     let snapshot = engine.snapshot();
                     let message = snapshot.torrents.get(&id).and_then(|t| t.row.error.clone());
                     eprintln!("error ({code:?}): {}", message.unwrap_or_default());
+                }
+                Alert::SuspiciousContent { id: flagged, risk } if flagged == id => {
+                    eprintln!("torrent contains suspicious files ({risk:?})");
                 }
                 Alert::NetworkInterfaceUnavailable => {
                     let selection = engine.status().network_binding.and_then(|binding| {
@@ -320,6 +346,7 @@ async fn run(
             && torrent.row.state == TorrentState::Seeding
         {
             println!("finished in {}", torrent.row.save_path.display());
+            read_verified_prefix(engine, id).await?;
             return Ok(());
         }
         if snapshot.version == last_version {
@@ -401,6 +428,52 @@ async fn run(
             r.labels,
         );
     }
+}
+
+// Pick a wanted payload file in metainfo order. This example reads after completion.
+// Applications with a selected file can start the same read while it is downloading.
+async fn read_verified_prefix(
+    engine: &Engine,
+    id: nt_engine::nt_api::TorrentId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let table = engine
+        .file_table(
+            id,
+            nt_engine::files::FileTableRequest {
+                max_rows: 1024,
+                max_bytes: 64 * 1024,
+                row_cost: std::mem::size_of::<nt_engine::files::FileTableRow>(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    for (index, file) in table.rows.iter().enumerate() {
+        if file.size == 0 {
+            continue;
+        }
+        let mut reader = match engine
+            .open_reader(id, FileIndex(index as u64), ReadMode::Passive)
+            .await
+        {
+            Ok(reader) => reader,
+            Err(
+                nt_engine::nt_api::read::ReadError::Skipped
+                | nt_engine::nt_api::read::ReadError::InvalidFile,
+            ) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        reader.seek_range(StreamingRange {
+            offset: 0,
+            len: reader.file_len().min(4096),
+        })?;
+        let mut read = 0;
+        while let Some(chunk) = reader.next_chunk().await? {
+            read += chunk.len();
+        }
+        println!("Read {read} verified bytes from file {index}");
+        break;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -556,6 +629,12 @@ engine.shutdown().await;                // stop torrents cleanly, write resume d
 `#[serde(default)]`, so a saved JSON file can omit fields and use their defaults. For
 startup-only settings such as the listen port, shut down the engine and start it again with
 the same state directory to restore its torrents.
+
+Set `EngineSettings::initial_global_limits` to an `nt_api::command::Limits` pair to cap
+upload and download traffic before any saved torrent is restored. The values are in bytes
+per second. Each direction defaults to unlimited (`None`), and `Some(0)` stops that
+direction. Send `Command::SetLimits` with `LimitScope::Global` to change the running
+limits. The desktop app and `ntd` supply this pair from their own saved speed settings.
 
 ### Torrent network binding
 
@@ -818,6 +897,19 @@ table exceeds the budget, the reply includes the total count and an empty row ve
 During removal, stopped torrents' file tables stay readable until the torrent leaves the
 library. A table that needs a torrent actor held for payload removal can return `Busy`.
 
+For a paged Files view, read `Engine::metainfo(id)` and keep its immutable `Arc<Metainfo>`
+for navigation. This works for running torrents, held magnets and stopped entries.
+An unresolved magnet returns `Ok(None)`. Match subsequent UI requests against the
+full info hash, and keep original metainfo indices when omitting padding and symlinks.
+
+Poll visible files with `Engine::file_status(id, indices)` and display each
+`nt_api::FileStatus` in the same order as the request. The method reads at most 1,000
+indices, rejects unknown, padding and symlink indices with `InvalidInput`, and uses the
+shared engine mailbox byte budget. It returns verified bytes only, with progress in
+millionths and zero-length files complete. For stopped entries, it uses the same
+priorities and zero-byte baseline as `detail_tables`. Pending metadata, an in-progress
+move or removal, and an exhausted mailbox byte budget return `Busy`.
+
 ### Choose files from a magnet
 
 Set `select_files_before_download: true` on `Command::AddMagnet` and leave
@@ -832,6 +924,18 @@ storage. Project bounded pages on the caller's worker using original indices and
 padding. Unknown IDs return `NotFound`, resolved holds return `InvalidState`, and an ongoing
 removal of the requested torrent can return `Busy`. A previously returned snapshot can
 outlive the hold, so the confirmation command still checks its state.
+
+For host-driven selection, start with `Engine::start_with_magnet_selection(config, policy)`
+and submit the held add through `Engine::add_auto_confirm_magnet(command, scopes)`.
+The engine persists `auto_confirm: true` alongside the ordinary hold in `torrents.json`.
+Older entries without that field remain manual. The engine runs one policy evaluation at a
+time on a blocking worker, with the verified metainfo and no payload access. This includes
+restored holds whose metainfo was already available before shutdown. Have the policy return
+sparse priority overrides to confirm or `None` to leave the entry held for manual selection
+without further evaluation in the same run. The engine checks that the hold is still
+active, claims output paths and saves the selection using the
+stored paused preference before releasing payload work. A successful confirmation clears
+the persisted flag. An engine started without a policy leaves these magnets held.
 
 Send `Command::ConfirmFileSelection { id, files, paused }` to release the hold. The engine
 claims any known output paths and durably saves the selection before acknowledging success.
@@ -954,6 +1058,82 @@ arrives as `Alert::TorrentError` for the removed ID. Adding the same torrent or 
 overlapping output can return `CommandErrorCode::Busy` until cleanup completes, including
 after a cleanup error.
 
+## Reading verified file data
+
+Use `Engine::open_reader(id, file, mode)` with a metainfo-order `FileIndex`. The
+returned `VerifiedReader` starts with the entire file selected. `seek_range`
+replaces that interval and sets the file-relative `position()`.
+`next_chunk().await` returns the next verified piece extent or `None` at EOF.
+The range can be arbitrarily large. A chunk is at most 256 KiB and ends at the
+piece boundary or the end of the range, whichever comes first.
+
+```rust
+use nt_engine::{Engine, nt_api::{
+    FileIndex, TorrentId,
+    command::StreamingRange,
+    read::{ReadError, ReadMode},
+}};
+
+async fn consume_prefix(engine: &Engine, id: TorrentId, file: FileIndex)
+    -> Result<u64, ReadError>
+{
+    let mut reader = engine.open_reader(id, file, ReadMode::Passive).await?;
+    reader.seek_range(StreamingRange { offset: 0, len: reader.file_len().min(64 * 1024) })?;
+    let mut consumed = 0;
+    while let Some(chunk) = reader.next_chunk().await? {
+        // Consume or await your sink's capacity before requesting another chunk.
+        consumed += chunk.len() as u64;
+    }
+    Ok(consumed)
+}
+```
+
+`ReadMode::Passive` keeps the ordinary download order. `ReadMode::Playback {
+bytes_per_sec }` gives the piece under the cursor priority on eligible peers,
+followed by a moving read-ahead window of at most 128 MiB and 1,024 pieces.
+The most recent playback open or seek owns the single automatic window. Its
+previous owner continues as a passive reader. Explicit `SetStreamingRange` and
+`ClearStreaming` supersede the current automatic lease. A user pause during
+playback takes effect immediately. Opening or seeking in playback mode can
+resume a paused torrent through the same persistent command path as the UI,
+subject to the normal download queue. The torrent stays resumed after the
+reader drops. A seek updates the range synchronously. If the command mailbox
+is full, the next pull submits its resume request when space becomes available.
+
+| Situation | Reader behavior |
+|---|---|
+| Piece missing | Wait for the torrent to verify and write the whole piece. V1 boundary pieces include neighboring files, while the result contains only bytes from the selected file. |
+| File skipped | `Skipped`, including when a wanted file shares a verified piece. Reads recheck the applied priority after selection changes and at delivery. |
+| Selection changing | New disk submissions wait for selection to settle. Results are checked against the applied selection before delivery. |
+| Paused or queued live torrent | Verified bytes are available. For missing pieces, a user pause returns `Paused` and a queue hold returns `Queued` to a passive reader. The playback owner waits for a slot after a resume joins the queue. |
+| Inactive torrent | A passive open returns `Stopped`. A playback open can start an inactive, paused entry through Resume. |
+| Checking or rechecking | Wait for current verification before issuing a read. Playback deadlines are suspended during the check. |
+| Magnet | `NoMetadata` while metadata is unavailable, or `Busy` while the torrent is held for file selection. |
+| Removal | New opens return `NotFound` while removal is pending. A committed removal cancels existing readers with `Stopped`, including keep-files removal. A rolled-back removal preserves them. |
+| Storage move | New opens return `Busy`. An existing reader waits for the move to settle and reads against the resulting storage and verification. |
+| Storage loss | `StorageUnavailable` for pending reads and stale completions. Reads after recovery require current verification. |
+| Disk error or short read | `Io` for ordinary read failures. Error messages contain no filesystem paths or OS errors. |
+| Padding and symlinks | Opening an explicit pad or symlink index returns `InvalidFile`. |
+| End of file and overflow | Empty intervals are valid at any position through EOF. Offsets and lengths outside the file return `InvalidRange`. |
+| Engine shutdown | Existing readers and new opens return `EngineStopped`. |
+
+There are 16 readers per engine and four per torrent. Opening beyond either
+limit returns `Busy`. A reader can hold two allocations, up to 512 KiB, and
+the engine can hold up to 8 MiB across all readers. A further pull waits until
+a chunk credit is available. Drop every clone and slice of a chunk to return
+its credit. Dropping the reader releases its playback lease, with admission
+still charged to retained chunks and issued disk jobs. Cancelling a
+`next_chunk()` future leaves the cursor unchanged. Issued jobs drain, and
+their credits are released even if the caller cancelled. Apply a caller-side
+timeout if the consumer has a deadline.
+
+The file is verified according to the torrent actor's current have-set,
+including trusted resume records. This also applies to the aligned tails of
+pure v2 files and the existing verification rules for hybrid torrents.
+Reads do not hash the file again or detect external changes made after
+verification. Webseed-only torrents remain readable as pieces verify. The
+automatic deadline priority applies to peer requests.
+
 ## Reading state
 
 ### The snapshot (torrent list and status bar)
@@ -967,10 +1147,16 @@ for (id, t) in &snapshot.torrents {
 }
 ```
 
-Units: rates in bytes per second, sizes in bytes, `Progress` in millionths
-(`progress.as_ppm() / 10_000` is a percentage), ratios in thousandths. `TorrentRow::progress`
-covers the whole torrent, including skipped files. `wanted_bytes` and
-`wanted_verified_bytes` count the full lengths of wanted pieces, including pieces shared by
+Rates are in bytes per second, sizes in bytes, `Progress` in millionths
+(`progress.as_ppm() / 10_000` is a percentage), and ratios in thousandths.
+
+Use `TorrentRow::content_size` to display and sort by the size of all content files, including
+skipped files and excluding padding. The field is absent until metadata is available.
+For snapshots from older hosts, fall back to `total_bytes`, which counts the entire piece
+space including padding.
+
+`TorrentRow::progress` covers the whole torrent, including skipped files. `wanted_bytes`
+and `wanted_verified_bytes` count the full lengths of wanted pieces, including pieces shared by
 wanted and skipped files. Subtract them to get the bytes still needed for the selection.
 Both counters are zero before metadata arrives. `Seeding` covers torrents that finished
 their selection. `seeding_goal_reached` records a stop caused by a seeding goal and is
@@ -1054,6 +1240,13 @@ is serialized as a decimal string. Keep the keys in memory for that run, as show
   piece size, trackers, comment, …) and counters (`StatsDetail`), with an empty file list.
   Use this for a General or Info tab. Call `engine.detail(id).await` when you need the full
   metainfo file list.
+- `StatsDetail::known_peers` counts distinct retained, non-dead socket addresses, including
+  queued and active addresses and addresses waiting for retry. An incoming connection
+  without a retained listen address only contributes to the connection counts. `peers`,
+  `connecting` and `known_peers` are independent. `candidates` is the raw pending dial queue
+  length, which can include stale entries and excludes addresses waiting for retry. A missing
+  or null `known_peers` in an older response deserializes as `None`. A current engine reports
+  `Some(0)` for an empty address book.
 - `engine.command(Command::GetTorrentDetail { id, include }).await` →
   `CommandOutcome::TorrentDetail(nt_api::snapshot::TorrentDetail)`: select the live peer,
   tracker, file, piece map, and rate history parts with `DetailParts`. The detail also
@@ -1085,6 +1278,32 @@ is serialized as a decimal string. Keep the keys in memory for that run, as show
 Also: `engine.magnet_uri(id).await` (copy a magnet link) and
 `engine.save_torrent(id, path).await` (export the `.torrent`).
 
+### Suspicious content warnings
+
+The engine checks the torrent name, paths and file sizes once when verified metainfo
+becomes available. The warning is a heuristic. Files are never scanned, and an absent
+warning provides no assurance of safety. The check leaves downloads and file selection
+under the caller's control.
+
+- `TorrentRow::content_risk` is the highest risk in the torrent. Its JSON values are
+  `"none"`, `"caution"` and `"danger"`. An omitted value defaults to `None`.
+- `nt_api::snapshot::TorrentDetail::content_warning` is available via
+  `GetTorrentDetail` and `detail_tables`, independently of the requested tables. It is
+  absent while metadata is unknown or when the check finds nothing. The warning contains
+  the highest `risk`, whether the classifier treated it as `media`, the whole-torrent
+  `flagged_files` count, distinct `reasons`, and up to
+  20 `samples` ordered by decreasing risk and size, then increasing file index. A
+  sample contains the original metainfo `index`, its primary `reason`, its `risk`,
+  and a root-relative display `path` (the file name in a single-file torrent).
+  The display path makes directional and zero-width characters visible.
+- `FileSnapshot::flag` contains the primary `ContentReason` for files in the sample.
+  Additional files can contribute to the count and reasons. Reasons serialize as
+  snake_case strings such as `"installer_next_to_media"`.
+- `Alert::SuspiciousContent { id, risk }` is queued once per torrent added in the
+  current run when the engine first sees a `Caution` or `Danger` result. For a magnet
+  this can happen after the add, when metadata arrives. Restored torrents regain their
+  warnings from metainfo and produce no suspicious-content alert.
+
 ### Alerts
 
 ```rust,ignore
@@ -1092,9 +1311,11 @@ for alert in engine.drain_alerts(256).await {
     match alert {
         Alert::TorrentStateChanged { id, state } => { /* also sent for new torrents */ }
         Alert::TorrentFinished { id } => { /* also re-sent after a restart; see below */ }
+        Alert::SuspiciousContent { id, risk } => { /* see the torrent detail for findings */ }
         Alert::TorrentRemoved { id } => {}
         Alert::TorrentError { id, code } => { /* message in the row, if still listed */ }
         Alert::SessionError { code } => { /* e.g. the torrent list could not be saved */ }
+        Alert::NetworkInterfaceUnavailable => {}
     }
 }
 ```

@@ -47,6 +47,7 @@ use crate::queue::{
 use crate::queue_state::{self, Saved};
 use crate::stats::{TorrentState, TorrentStats};
 use crate::torrent::{Ctl, TorrentMsg};
+use crate::trackers::swarm::Source as SwarmSource;
 
 /// Retry pending controls well inside the two-second incoming grant grace.
 const CONTROL_RETRY: Duration = Duration::from_millis(250);
@@ -107,6 +108,7 @@ pub(crate) enum Msg {
         ih: Id20,
         tx: mpsc::Sender<TorrentMsg>,
         stats: watch::Receiver<Snap>,
+        swarm: watch::Receiver<Option<SwarmSource>>,
     },
     Move(Id20, Move, oneshot::Sender<bool>),
     AutoManaged(Id20, bool, oneshot::Sender<bool>),
@@ -160,8 +162,14 @@ impl QueueHandle {
         ih: Id20,
         tx: mpsc::Sender<TorrentMsg>,
         stats: watch::Receiver<Snap>,
+        swarm: watch::Receiver<Option<SwarmSource>>,
     ) {
-        self.lifecycle(Msg::Register { ih, tx, stats });
+        self.lifecycle(Msg::Register {
+            ih,
+            tx,
+            stats,
+            swarm,
+        });
     }
 
     /// A torrent was removed for good: drop what the queue remembers about it.
@@ -268,6 +276,7 @@ struct Entry {
     ih: Id20,
     tx: mpsc::Sender<TorrentMsg>,
     stats: watch::Receiver<Snap>,
+    swarm: watch::Receiver<Option<SwarmSource>>,
     snap: Option<Snap>,
     auto_managed: bool,
     management_dirty: bool,
@@ -460,7 +469,6 @@ pub(crate) struct Snap {
     metadata_handoff: bool,
     down_rate: u64,
     up_rate: u64,
-    peers: usize,
     total_uploaded: u64,
     total_downloaded: u64,
     verified_bytes: u64,
@@ -483,7 +491,6 @@ impl From<&TorrentStats> for Snap {
             metadata_handoff: false,
             down_rate: s.download_rate,
             up_rate: s.upload_rate,
-            peers: s.peers,
             total_uploaded: s.total_uploaded,
             total_downloaded: s.total_downloaded,
             verified_bytes: s.verified_bytes,
@@ -532,7 +539,7 @@ impl Snap {
     }
 
     fn needs_wake(self, next: Self) -> bool {
-        // Rate and peer-count samples are consumed at the next policy evaluation.
+        // Rate samples are consumed at the next policy evaluation.
         self.state != next.state
             || self.queued != next.queued
             || self.generation != next.generation
@@ -553,9 +560,7 @@ impl Snap {
         QStats {
             down_rate: self.down_rate,
             up_rate: self.up_rate,
-            // The session does not know the swarm's seed count; peers stand in.
-            seeds_in_swarm: 0,
-            peers_in_swarm: u32::try_from(self.peers).unwrap_or(u32::MAX),
+            swarm: None,
             total_uploaded: self.total_uploaded,
             total_size: self.total,
             seeding_time: seeded,
@@ -886,7 +891,12 @@ impl Task {
 
     fn on_msg(&mut self, msg: Msg, flushes: &mut Vec<oneshot::Sender<()>>) {
         match msg {
-            Msg::Register { ih, tx, stats } => self.register(ih, tx, stats),
+            Msg::Register {
+                ih,
+                tx,
+                stats,
+                swarm,
+            } => self.register(ih, tx, stats, swarm),
             Msg::Move(ih, mv, reply) => {
                 let ok = self.with_entry(ih, |t, id, e| {
                     t.view_dirty |= match mv {
@@ -971,7 +981,13 @@ impl Task {
         true
     }
 
-    fn register(&mut self, ih: Id20, tx: mpsc::Sender<TorrentMsg>, stats: watch::Receiver<Snap>) {
+    fn register(
+        &mut self,
+        ih: Id20,
+        tx: mpsc::Sender<TorrentMsg>,
+        stats: watch::Receiver<Snap>,
+        swarm: watch::Receiver<Option<SwarmSource>>,
+    ) {
         if let Some(&old) = self.by_hash.get(&ih) {
             // The session never has two live torrents of one hash, so a registration for a
             // known hash is either a repeat of the same one or the successor of one whose
@@ -1007,6 +1023,7 @@ impl Task {
                 ih,
                 tx,
                 stats,
+                swarm,
                 snap: None,
                 auto_managed: saved.auto_managed,
                 management_dirty: false,
@@ -1228,7 +1245,13 @@ impl Task {
                 if let Some(snap) = e.snap
                     && matches!(snap.state, TorrentState::Seeding | TorrentState::Finished)
                 {
-                    self.mgr.set_seeding_time(QId(raw), e.elapsed(seed_now));
+                    let counts = e
+                        .swarm
+                        .borrow()
+                        .as_ref()
+                        .and_then(|source| source.counts_at(now));
+                    self.mgr
+                        .refresh_seed_inputs(QId(raw), e.elapsed(seed_now), counts);
                 }
             }
             for change in self.mgr.evaluate(now) {
@@ -1417,7 +1440,7 @@ impl QueueStepBench {
                 },
                 ..Snap::from(&TorrentStats::new(TorrentState::Seeding, 64, 1 << 24))
             });
-            task.register(Id20(ih), tx, srx);
+            task.register(Id20(ih), tx, srx, watch::channel(None).1);
             stats.push(stx);
             mailboxes.push(rx);
         }

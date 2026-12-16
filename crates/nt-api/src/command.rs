@@ -528,6 +528,10 @@ pub type CommandResult = Result<CommandOutcome, CommandError>;
 /// A successful command result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The public TorrentDetail response is returned by value"
+)]
 pub enum CommandOutcome {
     /// The add was accepted. Magnet metadata and file checks can complete later.
     Added {

@@ -317,13 +317,17 @@ where
     }
 }
 
-struct WriteDeadline<T> {
+/// Async transport adapter that bounds stalled writes, flushes and shutdown.
+/// Idle responses do not start a deadline until the socket reports backpressure.
+#[derive(Debug)]
+pub struct WriteDeadline<T> {
     io: T,
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
 impl<T> WriteDeadline<T> {
-    fn new(io: T) -> Self {
+    /// Wraps an HTTP connection with the shared 15-second write progress deadline.
+    pub fn new(io: T) -> Self {
         Self { io, stalled: None }
     }
 

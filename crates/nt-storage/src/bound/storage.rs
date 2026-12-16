@@ -149,14 +149,37 @@ impl BoundFileStorage {
         self.writeback_error.get().is_some()
     }
 
-    /// Starts fresh I/O state for a full recheck, preserving the verified root, path
-    /// reservations and file ownership. Call on a blocking worker once old I/O is drained
-    /// and the caller has verified that the save path still names this mount.
+    /// Prepare fresh payload reservations on the same verified root for a full recheck.
+    /// Call on a blocking worker after draining I/O. Reserve the returned keys before
+    /// using the new layout. The old binding retains any sticky writeback error.
     ///
     /// # Errors
-    /// A retry on a dirty handle fails, or a previously failed payload cannot be
-    /// reopened or synced.
-    pub fn reopen_for_recheck(&self) -> io::Result<Self> {
+    /// A dirty or previously failed payload cannot be synced, or inspecting the new
+    /// paths fails.
+    pub fn prepare_for_recheck(&self) -> io::Result<PreparedLayout> {
+        self.sync_for_recheck()?;
+        self.close_handles();
+        let mut prepared = self
+            .layout()
+            .clone()
+            .output_path_keys_in(self.save_directory())?;
+        // This is the same directory and layout. Preserve exact ownership evidence
+        // for removal, including links created without a persistent state directory.
+        let old = self
+            .prepared
+            .creation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let fresh = prepared
+            .creation
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        fresh.directories.clone_from(&old.directories);
+        fresh.symlinks.clone_from(&old.symlinks);
+        Ok(prepared)
+    }
+
+    fn sync_for_recheck(&self) -> io::Result<()> {
         self.sync_dirty(
             &mut self.sync.lock().unwrap_or_else(PoisonError::into_inner),
             File::sync_data,
@@ -168,11 +191,25 @@ impl BoundFileStorage {
                 // file to require a successful data sync before clearing the writeback error.
                 match self.prepared.open_file(index, Access::Write) {
                     Ok((file, _)) => file.sync_data()?,
+                    // A deleted file has nothing left to sync. The full recheck that
+                    // follows reads every piece, so none of its data stays trusted.
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Starts fresh I/O state for a full recheck, preserving the verified root, path
+    /// reservations and file ownership. Call on a blocking worker once old I/O is drained
+    /// and the caller has verified that the save path still names this mount.
+    ///
+    /// # Errors
+    /// A retry on a dirty handle fails, or a previously failed payload cannot be
+    /// reopened or synced.
+    pub fn reopen_for_recheck(&self) -> io::Result<Self> {
+        self.sync_for_recheck()?;
         let storage = Self::from_prepared(Arc::clone(&self.prepared), Arc::clone(&self.pool))
             .with_sync_threshold(self.sync_threshold)
             .with_sparse_support(self.sparse_fs)

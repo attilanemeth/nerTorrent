@@ -1,11 +1,15 @@
 // Formatting, file and small DOM helpers.
 
 const UNITS = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
-const MAX_LINK_TEXT_LENGTH = 64 * 1024;
-const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
+const MAX_LINK_TEXT_BYTES = 64 * 1024;
+const MAX_URL_BYTES = 8 * 1024;
+const MAX_LINKS = 100;
+export const MAX_TORRENT_BYTES = 32 * 1024 * 1024;
+const linkPrefix = /^(magnet:\?|https?:\/\/)/i;
+const utf8 = new TextEncoder();
 const fetchedMetainfo = new WeakMap();
 
-export function torrentFile(metainfo, name) {
+export function torrentFile(metainfo, name, { retainMetainfo = true } = {}) {
   if (typeof metainfo !== 'string' || typeof name !== 'string') throw new Error('Invalid torrent download response.');
   if (metainfo.length > Math.ceil(MAX_TORRENT_BYTES / 3) * 4) throw new Error('Torrent body exceeds 32 MiB.');
   const binary = atob(metainfo);
@@ -14,7 +18,7 @@ export function torrentFile(metainfo, name) {
   for (let i = 0; i < bytes.length; i += 1) bytes[i] = binary.charCodeAt(i);
   const file = new File([bytes], name, { type: 'application/x-bittorrent' });
   // Preview and selection can revisit the same file without encoding it again.
-  fetchedMetainfo.set(file, metainfo);
+  if (retainMetainfo) fetchedMetainfo.set(file, metainfo);
   return file;
 }
 
@@ -29,22 +33,42 @@ export async function base64Torrent(file) {
   });
 }
 
-/** Reads plain text or text/uri-list, preferring the first magnet over any HTTP(S) URLs. */
-export function parseDroppedLinks(text) {
-  if (typeof text !== 'string' || text.length > MAX_LINK_TEXT_LENGTH) return null;
-  let url = null;
-  for (const line of text.split(/\r?\n/)) {
-    const value = line.trim();
+/** Reads plain text or text/uri-list. Values retain their original encoding and order. */
+export function parseLinkBatch(text = '') {
+  const rows = [];
+  if (typeof text !== 'string') return { rows, hasLinks: false };
+  const reject = (error) => ({ rows: [], error, hasLinks: /^[^\S\r\n\u2028\u2029]*(magnet:\?|https?:\/\/)/im.test(text) });
+  if (text.length > MAX_LINK_TEXT_BYTES || utf8.encode(text).length > MAX_LINK_TEXT_BYTES) {
+    return reject('Link input exceeds 64 KiB. Split it into smaller batches.');
+  }
+  const lines = text.split(/\r\n|\r|\n/);
+  for (const [index, raw] of lines.entries()) {
+    const value = raw.trim();
     if (!value || value.startsWith('#')) continue;
-    if (/^magnet:\S+$/i.test(value)) return { kind: 'magnet', value };
-    if (!url && /^https?:\/\/\S+$/i.test(value)) {
-      try {
-        new URL(value);
-        url = { kind: 'url', value };
-      } catch { /* malformed URL */ }
+    if (rows.length === MAX_LINKS) return reject('A batch accepts up to 100 links. Split the list into smaller batches.');
+    const line = index + 1;
+    const prefix = linkPrefix.exec(value)?.[0];
+    if (prefix?.toLowerCase() === 'magnet:?') {
+      // The total input limit also bounds each magnet. The host validates its query.
+      rows.push({ line, kind: 'magnet', value });
+    } else if (prefix) {
+      if (utf8.encode(value).length > MAX_URL_BYTES) {
+        return reject(`The URL on line ${line} exceeds 8 KiB. Shorten or remove it and try again.`);
+      }
+      const authority = value.slice(prefix.length).split(/[/?#]/, 1)[0];
+      let url;
+      try { url = new URL(value); } catch { /* invalid syntax */ }
+      if (url && authority && !authority.includes('@') && !url.username && !url.password &&
+          !/[\s\p{Cc}\\]/u.test(value)) {
+        rows.push({ line, kind: 'url', value });
+      } else {
+        rows.push({ line, kind: 'invalid', value, error: 'Enter an HTTP(S) URL without credentials or unescaped spaces.' });
+      }
+    } else {
+      rows.push({ line, kind: 'invalid', value, error: 'Enter a magnet link or an HTTP(S) torrent URL.' });
     }
   }
-  return url;
+  return { rows, hasLinks: rows.some(({ kind }) => kind !== 'invalid') };
 }
 
 export function trackerIssueMessages(row, previous) {
@@ -169,4 +193,9 @@ export function toast(message, error = false, { persistent = false } = {}) {
   const dismiss = () => el.remove();
   if (!persistent) setTimeout(dismiss, error ? 6000 : 3500);
   return dismiss;
+}
+
+export function visibleFilePath(path) {
+  return path.replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g,
+    (char) => `⟨U+${char.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}⟩`);
 }

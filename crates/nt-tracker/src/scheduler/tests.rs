@@ -931,13 +931,13 @@ fn udp_announce_urls_at_the_same_endpoint_share_scrape_batches() {
     assert_eq!(batch.url.as_str(), "udp://a.example:6969/");
     assert_eq!(batch.info_hashes, [hash(0), hash(1)]);
     let first = crate::ScrapeEntry {
-        complete: 3,
-        incomplete: 7,
+        complete: Some(3),
+        incomplete: Some(7),
         downloaded: 11,
     };
     let second = crate::ScrapeEntry {
-        complete: 13,
-        incomplete: 17,
+        complete: Some(13),
+        incomplete: Some(17),
         downloaded: 19,
     };
     let sent_at = now + seconds(3600);
@@ -1019,8 +1019,8 @@ fn reordering_udp_announce_urls_preserves_both_pending_scrape_subscribers() {
     assert_eq!(subscribers, HashSet::from([&a, &b]));
 
     let entry = crate::ScrapeEntry {
-        complete: 3,
-        incomplete: 7,
+        complete: Some(3),
+        incomplete: Some(7),
         downloaded: 11,
     };
     let observed_at = sent_at + seconds(1);

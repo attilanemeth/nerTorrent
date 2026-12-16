@@ -244,6 +244,7 @@ async fn recheck_cancels_pass_two_with_prefetch_buffered_and_hash_still_running(
 
     std::fs::write(dir.path().join("payload"), &data).unwrap();
     actor.restart_check();
+    observe(&mut actor, next(&mut io).await);
     assert!(!actor.recheck_drain);
     drain(&mut actor, &mut io).await;
     assert!(actor.picker.have(PIECE));

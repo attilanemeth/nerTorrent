@@ -83,6 +83,77 @@ pub enum TorrentState {
     Moving,
 }
 
+/// Heuristic severity based on the torrent's name and file list, ordered from
+/// [`None`](Self::None) through [`Caution`](Self::Caution) to [`Danger`](Self::Danger).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentRisk {
+    /// No warning is available. The metadata may be unknown.
+    #[default]
+    None,
+    /// A pattern worth checking that also occurs in legitimate torrents.
+    Caution,
+    /// A pattern commonly used to disguise or deliver malicious files.
+    Danger,
+}
+
+impl ContentRisk {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
+/// Why a file was flagged by the content warning heuristic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentReason {
+    /// Invisible or directional characters in a path component can disguise its name.
+    SpoofedName,
+    /// A media or document extension is followed by a runnable extension.
+    DoubleExtension,
+    /// The file is a shortcut, such as a Windows link or an Internet shortcut.
+    Shortcut,
+    /// A media torrent includes a program.
+    ProgramInMedia,
+    /// A media torrent includes a program with an installer-like name.
+    InstallerNextToMedia,
+    /// A media torrent includes a script.
+    ScriptInMedia,
+    /// A release-like torrent name suggests media, but the largest file is a program or archive.
+    NotMediaDespiteName,
+}
+
+/// A sampled file that triggered a content warning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlaggedFile {
+    /// Original zero-based metainfo index.
+    pub index: FileIndex,
+    /// The primary reason the file was flagged.
+    pub reason: ContentReason,
+    /// Severity of this finding.
+    pub risk: ContentRisk,
+    /// Root-relative display path, with the torrent name for a single-file torrent.
+    /// Older snapshots may omit it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub path: String,
+}
+
+/// A heuristic warning about suspicious file names and types in a torrent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentWarning {
+    /// Whether the classifier treated this torrent as media.
+    #[serde(default)]
+    pub media: bool,
+    /// Highest severity across all flagged files.
+    pub risk: ContentRisk,
+    /// Number of flagged files across the whole torrent.
+    pub flagged_files: u32,
+    /// Distinct reasons across the whole torrent, including findings outside the sample.
+    pub reasons: Vec<ContentReason>,
+    /// Up to 20 files, ordered by descending risk, descending size, then ascending index.
+    pub samples: Vec<FlaggedFile>,
+}
+
 /// The transport of a peer connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -217,7 +288,7 @@ macro_rules! patchable {
         pub struct $patch {
             $(
                 #[doc = concat!("New value of [`", stringify!($row), "::", stringify!($field), "`], if it changed.")]
-                #[serde(skip_serializing_if = "Option::is_none")]
+                #[serde(default, skip_serializing_if = "Option::is_none")]
                 pub $field: Option<$type>,
             )*
             $(
@@ -408,6 +479,9 @@ patchable! {
             /// run during this hold. Payload work waits for confirmation.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             awaiting_file_selection: bool,
+            /// Highest suspicious-content risk, or `None` if no warning is available.
+            #[serde(default, skip_serializing_if = "ContentRisk::is_none")]
+            content_risk: ContentRisk,
             /// Whether a seeding goal stopped this torrent. An explicit resume clears it.
             /// The current selection can become incomplete after the stop.
             #[serde(default)]
@@ -450,6 +524,10 @@ patchable! {
             tracker_issues: Vec<TrackerIssue>,
         }
         optional {
+            /// Total size of all content files in bytes, excluding padding. Absent until
+            /// metadata is available and in snapshots from older engines.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            content_size: u64,
             /// Final payload directory while a completion move is pending.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             complete_path: PathBuf,
@@ -494,9 +572,11 @@ impl TorrentRow {
             pieces_total: 0,
             verified_bytes: 0,
             total_bytes: 0,
+            content_size: None,
             wanted_bytes: 0,
             wanted_verified_bytes: 0,
             awaiting_file_selection: false,
+            content_risk: ContentRisk::None,
             seeding_goal_reached: false,
             auto_managed: false,
             sequential: false,
@@ -582,6 +662,10 @@ pub struct TorrentDetail {
     /// BEP 47 symlink counts.
     #[serde(default)]
     pub symlinks: SymlinkCounts,
+    /// Warning for the whole torrent, independent of the requested tables. Absent while
+    /// metadata is unknown or when the heuristic finds no suspicious files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_warning: Option<ContentWarning>,
     /// Connected peers, if [`DetailParts::peers`](crate::command::DetailParts::peers) was set.
     #[serde(default)]
     pub peers: Vec<PeerSnapshot>,
@@ -820,6 +904,19 @@ pub enum TrackerStatus {
     Disabled,
 }
 
+/// Verified progress and priority for one original metainfo index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStatus {
+    /// Original zero-based metainfo index.
+    pub index: FileIndex,
+    /// Bytes in this file covered by verified pieces.
+    pub downloaded: u64,
+    /// Fraction of the file verified. A zero-length file is complete.
+    pub progress: Progress,
+    /// Download priority.
+    pub priority: FilePriority,
+}
+
 /// A content file in the torrent detail view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileSnapshot {
@@ -835,4 +932,8 @@ pub struct FileSnapshot {
     pub progress: Progress,
     /// Download priority.
     pub priority: FilePriority,
+    /// Primary reason when this file appears in [`ContentWarning::samples`].
+    /// Other files may contribute to the warning count and reasons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<ContentReason>,
 }

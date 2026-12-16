@@ -1,17 +1,24 @@
 // Modal sheets: add torrent, add link, remove, create torrent, limits, seeding goals, labels, settings.
 
 import { formatTrackerTiers, trackerDraft } from './tracker-editor.js';
-import { addFileTree, addPagedFileTable, fileCount, textButton } from './add-file-tree.js';
-import { magnetAdd } from './add-magnet.js';
+import { addPreviewFiles, fileCount, textButton } from './add-file-tree.js';
+import { addHeldMagnet, magnetAdd } from './add-magnet.js';
+import { addLinkBatch } from './add-links.js';
+import { linkBatchSheet } from './add-links-sheet.js';
 import { addTorrent, applyTheme, ctx, dialog, errText, fetchTorrentUrl, invoke, listen, previewTorrent, torrentSelectionSummary, transport } from './api.js';
-import { previewSelection, selectionSubmission } from './file-selection.js';
+import { batchFileSelection, batchFileSelectionSubmission, selectionSubmission } from './file-selection.js';
 import { addLabels, labelChips, planLabelEdits } from './filter.js';
 import { icon } from './icons.js';
+import { createDestination, definitionsEditable, definitionsOf, definitionsUpdate, labelSuggestions, validateName, withDefinition, withFolder, withoutDefinition } from './label-defaults.js';
+import { contentBanner } from './suspicious-files.js';
 import { previewChanged } from './preview-pagination.js';
 import { networkInterfacePicker, networkStatus } from './network-interface.js';
+import { playback } from './playback.js';
+import { proxyDraft, proxySection, proxyUpdate, validateProxy, wipeProxyPassword } from './proxy.js';
 import { NO_TLS_HINT, addDir, buildPayload, canEnable, draftFromState, enableHint, isDirty, parsePort, removeDir, statusOf, validate } from './remote.js';
-import { basename, dirname, fmtBytes, fmtGoals, h, seedTimeParts, toast } from './util.js';
-import { goalsFromSession, goalsToSession, loadWebSettings, pathChoices, readAppearance, rememberPath, saveAppearance } from './webprefs.js';
+import { DAYS, altFromDesktop, altFromSession, altSessionPatch, altToDesktop, dayMaskHas, dayMaskSet, minutesToTime, timeToMinutes, validateAlt } from './speed-limits.js';
+import { basename, dirname, fmtBytes, fmtGoals, h, parseLinkBatch, seedTimeParts, toast, visibleFilePath } from './util.js';
+import { goalsFromSession, goalsToSession, loadWebSettings, pathChoices, readAppearance, readContentPreferences, rememberPath, saveAppearance, saveContentPreferences } from './webprefs.js';
 
 const root = document.getElementById('sheet-root');
 const app = document.getElementById('app');
@@ -137,21 +144,126 @@ function folderField(initial, label = 'Save to') {
   return { input, browse, node: h('div', { class: 'fld' }, h('label', {}, label), h('div', { class: 'hrow' }, input, browse, choices)) };
 }
 
+let folderErrorSeq = 0;
+
+function folderFeedback(input) {
+  const node = h('div', { class: 'err-text folder-error', id: `folder-error-${++folderErrorSeq}`, role: 'alert', hidden: true });
+  const clear = () => {
+    node.hidden = true;
+    node.textContent = '';
+    input.removeAttribute('aria-invalid');
+    input.removeAttribute('aria-errormessage');
+  };
+  input.addEventListener('input', clear);
+  input.addEventListener('change', clear);
+  return {
+    node, clear,
+    show(message) {
+      node.hidden = false;
+      node.textContent = message;
+      input.setAttribute('aria-invalid', 'true');
+      input.setAttribute('aria-errormessage', node.id);
+      input.focus();
+      node.scrollIntoView({ block: 'nearest' });
+    },
+  };
+}
+
+let labelListSeq = 0;
+
+/**
+ * The folder and label fields of an add sheet. The folder follows the labels (automatic) until the
+ * user picks one; "Use label default" goes back. `savePath` starts a manual choice (a folder carried
+ * over from another sheet). `onFolder` runs when the shown folder changes (free-space display).
+ */
+function destinationFields({ labels = [], savePath, onFolder } = {}) {
+  const definitions = definitionsOf(ctx.settings);
+  const state = createDestination({ definitions, fallback: ctx.settings.download_dir, labels, savePath });
+  const folder = folderField(state.folder);
+  const chips = h('div', { class: 'chips', role: 'list', 'aria-label': 'Labels' });
+  const listId = `add-labels-${++labelListSeq}`;
+  const datalist = h('datalist', { id: listId });
+  const input = h('input', { class: 'field', 'aria-label': 'Add label', placeholder: 'Add a label', maxLength: 128, autocomplete: 'off', spellcheck: false });
+  input.setAttribute('list', listId);
+  const reset = h('button', { class: 'btn', type: 'button', hidden: true, onclick: () => { state.useDefault(); sync(); } }, 'Use label default');
+  const note = h('small', { class: 'muted dest-note' });
+  let disabled = false;
+
+  function sync(notify = true) {
+    if (folder.input.value !== state.folder) folder.input.value = state.folder;
+    reset.hidden = !state.manual;
+    note.textContent = !state.manual && state.labelFolder ? 'Chosen by the first label with a folder.' : '';
+    const have = new Set(state.labels.map((l) => l.toLowerCase()));
+    datalist.replaceChildren(...labelSuggestions(definitions, ctx.knownLabels ?? [])
+      .filter((l) => !have.has(l.toLowerCase())).map((l) => h('option', { value: l })));
+    renderChips();
+    if (notify) onFolder?.();
+  }
+  function renderChips() {
+    chips.replaceChildren(...state.labels.map((label) => h('span', { class: 'chip', role: 'listitem' },
+      h('span', { class: 'chip-text', title: label }, label),
+      h('button', { class: 'chip-x', type: 'button', disabled, 'aria-label': `Remove ${label}`, html: icon('x', 'sm'),
+        onclick: () => { state.removeLabel(label); sync(); input.focus(); } }))));
+  }
+  const commit = () => {
+    if (!input.value.trim()) return false;
+    state.addLabels(input.value);
+    input.value = '';
+    sync();
+    return true;
+  };
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && commit()) { e.preventDefault(); e.stopPropagation(); } });
+  input.addEventListener('change', commit);
+  const edited = (e) => {
+    if (folder.input.value === state.folder) return;
+    // While typing, a blank field keeps the manual choice; leaving it blank means automatic.
+    if (!folder.input.value.trim() && e.type !== 'change') return;
+    state.chooseFolder(folder.input.value);
+    sync();
+  };
+  folder.input.addEventListener('input', edited);
+  folder.input.addEventListener('change', edited);
+  sync(false);
+  const labelNode = h('div', { class: 'fld' }, h('label', {}, 'Labels'), chips, input, datalist);
+  folder.node.querySelector('.hrow').append(reset);
+  folder.node.append(note);
+  return {
+    state, folder, labelNode,
+    nodes: [labelNode, folder.node],
+    /** Add options for the host: labels, and a save path only after a manual folder choice. */
+    submission() { commit(); return state.submission(); },
+    setDisabled(value) {
+      if (disabled === value) return;
+      disabled = value;
+      input.disabled = folder.input.disabled = folder.browse.disabled = reset.disabled = value;
+      renderChips();
+    },
+  };
+}
+
 const nameOf = (item) => (typeof item === 'string' ? item : item.name);
+
+const contentPreferences = [
+  ['warn_suspicious_files', 'Warn about suspicious files when adding torrents'],
+  ['skip_suspicious_files', 'Leave suspicious files unselected'],
+];
 
 function checkbox(label, checked = false) {
   const input = h('input', { type: 'checkbox', checked });
   return { input, node: h('label', { class: 'chk' }, input, h('span', {}, label)) };
 }
 
-async function submitTorrent(file, folder, paused, selection, infoHash) {
-  const savePath = folder.input.value;
+function addOptions(dest, paused) {
+  return { ...dest.submission(), paused: paused.input.checked };
+}
+
+async function submitTorrent(file, options, selection, infoHash) {
   const { files, skipDefault, selectionRules } = selectionSubmission(selection);
-  const opts = {
-    savePath, paused: paused.input.checked, filePriorities: files, skipDefault, selectionRules, previewInfoHash: infoHash,
-  };
-  await addTorrent(file, opts);
-  if (transport.name === 'http') rememberPath(savePath);
+  const added = await addTorrent(file, {
+    ...options, filePriorities: files, skipDefault, selectionRules, previewInfoHash: infoHash,
+  });
+  if (transport.name === 'http' && options.savePath !== undefined) rememberPath(options.savePath);
+  return added;
 }
 
 function trackDiskSpace(folder, getTree) {
@@ -171,9 +283,10 @@ function trackDiskSpace(folder, getTree) {
   return refresh;
 }
 
-function addSingleTorrentSheet(file, onAdded, { savePath = ctx.settings.download_dir, startPaused = ctx.settings.start_paused } = {}) {
+function addSingleTorrentSheet(file, onAdded, { savePath, labels = [], startPaused = ctx.settings.start_paused } = {}) {
   const name = basename(nameOf(file));
-  const folder = folderField(savePath);
+  const dest = destinationFields({ labels, savePath, onFolder: () => refreshDiskSpace() });
+  const folder = dest.folder;
   const paused = checkbox('Start paused', startPaused);
   const preview = h('div');
   const error = h('div', { class: 'err-text add-error', role: 'alert' });
@@ -193,7 +306,7 @@ function addSingleTorrentSheet(file, onAdded, { savePath = ctx.settings.download
 
   const ctl = openSheet({
     title: 'Add Torrent', subtitle: name, width: 'w620',
-    body: [preview, folder.node, paused.node, error],
+    body: [preview, ...dest.nodes, paused.node, error],
     onCancel: cancel,
     buttons: [
       { label: 'Cancel', action: (c) => c.cancel() },
@@ -209,15 +322,17 @@ function addSingleTorrentSheet(file, onAdded, { savePath = ctx.settings.download
   async function submit() {
     if (ctl.busy || !selection?.canAdd) return;
     ctl.busy = true;
-    folder.input.disabled = folder.browse.disabled = paused.input.disabled = cancelButton.disabled = true;
+    dest.setDisabled(true);
+    paused.input.disabled = cancelButton.disabled = true;
     error.textContent = '';
     tree.setBusy(true);
     updateAdd();
     try {
-      await submitTorrent(file, folder, paused, selection, infoHash);
+      await submitTorrent(file, addOptions(dest, paused), selection, infoHash);
     } catch (e) {
       ctl.busy = false;
-      folder.input.disabled = folder.browse.disabled = paused.input.disabled = cancelButton.disabled = false;
+      dest.setDisabled(false);
+      paused.input.disabled = cancelButton.disabled = false;
       if (previewChanged(e)) {
         tree.stop?.();
         invalidate(errText(e));
@@ -255,17 +370,15 @@ function addSingleTorrentSheet(file, onAdded, { savePath = ctx.settings.download
       const page = await fetchPage({}, request.signal);
       if (closed || version !== generation) return;
       infoHash = page.info_hash;
-      selection = previewSelection(page);
-      tree = page.next_cursor == null
-        ? addFileTree(selection, updateAdd)
-        : addPagedFileTable(selection, page, {
-          fetchPage,
-          fetchSummary: (request, signal) => torrentSelectionSummary(file, request, signal),
-          onChange: updateAdd,
-          onInvalid: invalidate,
-        });
-      ctl.setSubtitle(`${page.name} · ${fileCount(page.files_total)} · ${fmtBytes(page.total_size)}`);
-      preview.replaceChildren(tree.node);
+      tree = addPreviewFiles(page, ctx.settings, {
+        fetchPage,
+        fetchSummary: (request, signal) => torrentSelectionSummary(file, request, signal),
+        onChange: updateAdd,
+        onInvalid: invalidate,
+      });
+      selection = tree.selection;
+      ctl.setSubtitle(`${visibleFilePath(page.name)} · ${fileCount(page.files_total)} · ${fmtBytes(page.total_size)}`);
+      preview.replaceChildren(...tree.nodes);
       refreshDiskSpace();
       updateAdd();
     } catch (e) {
@@ -288,59 +401,150 @@ export function addFilesSheet(initialPaths, onAdded) {
 
 function showAddFilesSheet(initialPaths, onAdded) {
   if (initialPaths.length === 1) return addSingleTorrentSheet(initialPaths[0], onAdded);
-  let paths = [...initialPaths];
-  const folder = folderField(ctx.settings.download_dir);
+  const dest = destinationFields();
   const paused = checkbox('Start paused', ctx.settings.start_paused);
   const list = h('ul', { class: 'list' });
-  const error = h('div', { class: 'err-text add-errors', role: 'alert', hidden: true });
-  const renderList = () => {
-    list.replaceChildren(...paths.slice(0, 4).map((p) => h('li', { title: nameOf(p) }, basename(nameOf(p)))),
-      paths.length > 4 ? h('li', {}, `and ${paths.length - 4} more`) : null);
-  };
-  renderList();
+  const warnings = h('div');
+  const error = h('div', { class: 'err-text add-errors', role: 'alert' });
+  const retry = textButton('Retry previews', load);
+  let entries = initialPaths.map((file) => ({ file }));
+  let request;
   const ctl = openSheet({
-    title: `Add ${paths.length} Torrents`,
-    body: [list, folder.node, paused.node, error],
-    buttons: [],
-    focus: '.btn.primary',
+    title: `Add ${entries.length} Torrents`,
+    body: [list, warnings, ...dest.nodes, paused.node, error, retry],
+    onClose: () => request?.abort(),
+    buttons: [
+      { label: 'Cancel', action: (c) => c.cancel() },
+      { label: 'Add', kind: 'primary', disabled: true, action: submit },
+    ],
   });
-  ctl.setButtons([
-    { label: 'Cancel', action: () => ctl.close() },
-    {
-      label: 'Add', kind: 'primary',
-      action: async () => {
-        const failures = [];
-        const remaining = [];
-        for (const p of paths) {
-          try {
-            await submitTorrent(p, folder, paused);
-          } catch (e) { failures.push(`${basename(nameOf(p))}: ${errText(e)}`); remaining.push(p); }
+  const cancel = ctl.foot.querySelector('.btn');
+
+  function render() {
+    list.replaceChildren(...entries.slice(0, 4).map(({ file }) =>
+      h('li', { title: nameOf(file) }, visibleFilePath(basename(nameOf(file))))),
+    ...(entries.length > 4 ? [h('li', {}, `and ${entries.length - 4} more`)] : []));
+    warnings.replaceChildren(...entries.flatMap((entry) => entry.banner ? [entry.banner.node] : []));
+    for (const entry of entries) {
+      entry.banner?.update(entry.warning.flagged_files - (entry.skipDanger ? entry.warning.danger_files : 0), ctl.busy);
+    }
+    error.textContent = entries.flatMap(({ file, error }) => error ? [`${basename(nameOf(file))}: ${error}`] : []).join('\n');
+    retry.hidden = !!request || !entries.some((entry) => !entry.infoHash);
+    retry.disabled = ctl.busy;
+    ctl.defaultBtn.disabled = !!request || ctl.busy || !entries.some((entry) => entry.infoHash);
+  }
+
+  async function load() {
+    const controller = new AbortController();
+    request = controller;
+    ctl.setMessage('Reading file lists…');
+    render();
+    for (const entry of entries) {
+      if (entry.infoHash) continue;
+      try {
+        const { info_hash, content_warning } = await previewTorrent(entry.file, {}, controller.signal);
+        if (controller.signal.aborted) return;
+        Object.assign(entry, batchFileSelection(info_hash, content_warning, ctx.settings));
+        entry.error = undefined;
+        if (!entry.warning) continue;
+        entry.banner = contentBanner(entry.warning, {
+          showSelection: true,
+          name: visibleFilePath(basename(nameOf(entry.file))),
+          selectDanger: entry.skipDanger ? () => { entry.skipDanger = false; render(); } : undefined,
+        });
+      } catch (reason) {
+        if (controller.signal.aborted) return;
+        entry.error = errText(reason);
+      }
+    }
+    request = undefined;
+    ctl.setMessage('');
+    render();
+  }
+
+  async function submit() {
+    if (ctl.busy || request) return;
+    ctl.busy = paused.input.disabled = cancel.disabled = true;
+    dest.setDisabled(true);
+    render();
+    const remaining = [];
+    let added = false;
+    const options = addOptions(dest, paused);
+    for (const entry of entries) {
+      if (entry.infoHash) {
+        const { file, infoHash } = entry;
+        try {
+          await submitTorrent(file, options, batchFileSelectionSubmission(entry), infoHash);
+          added = true;
+          continue;
+        } catch (reason) {
+          entry.error = errText(reason);
+          if (previewChanged(reason)) {
+            entry.infoHash = entry.banner = undefined;
+          }
         }
-        onAdded?.();
-        if (!failures.length) { ctl.close(); return; }
-        paths = remaining;
-        renderList();
-        error.hidden = false;
-        error.textContent = failures.join('\n');
-      },
-    },
-  ]);
-  ctl.el.querySelector('.btn.primary').focus();
+      }
+      remaining.push(entry);
+    }
+    if (added) onAdded?.();
+    if (!remaining.length) { ctl.close(); return; }
+    entries = remaining;
+    ctl.busy = paused.input.disabled = cancel.disabled = false;
+    dest.setDisabled(false);
+    render();
+  }
+
+  void load();
 }
 
 const isTorrentUrl = (value) => /^https?:/i.test(value);
 
 /** Add a link or reopen a held magnet from the library. A dropped or pasted URL starts loading immediately. */
-export function addLinkSheet(prefill = '', onChanged, held) {
-  if (!held && transport.name === 'http') return openWithWebSettings(() => showAddLinkSheet(prefill, onChanged));
-  showAddLinkSheet(prefill, onChanged, held);
+export function addLinkSheet(prefill = '', onChanged, held, onShowTorrent) {
+  const show = () => {
+    const parsed = parseLinkBatch(prefill);
+    if (!held && parsed.rows.length > 1) return showBatchLinkSheet(parsed.rows, onChanged, onShowTorrent);
+    const value = parsed.rows.length === 1 ? parsed.rows[0].value : prefill;
+    showAddLinkSheet(value, onChanged, held, onShowTorrent, parsed.error ?? parsed.rows[0]?.error);
+  };
+  if (!held && transport.name === 'http') return openWithWebSettings(show);
+  show();
 }
 
-function showAddLinkSheet(prefill, onChanged, held) {
-  const input = h('input', { class: 'field', id: 'link-input', value: prefill, spellcheck: false, autocomplete: 'off', 'aria-describedby': 'link-error' });
+function showBatchLinkSheet(rows, onChanged, onShowTorrent, initial = {}) {
+  const dest = destinationFields(initial);
+  const paused = checkbox('Start paused', initial.paused ?? ctx.settings.start_paused);
+  linkBatchSheet({
+    openSheet, dest, paused, autoStart: checkbox('Start magnets when their file list arrives', true), onShowTorrent,
+    makeBatch: (onChange) => addLinkBatch(rows, {
+      fetchUrl: (url, signal) => fetchTorrentUrl({ url }, signal, { retainMetainfo: false }),
+      preview: previewTorrent,
+      addFile: submitTorrent,
+      async addMagnet(uri, options, autoConfirm) {
+        const added = await addHeldMagnet(invoke, uri, options, autoConfirm);
+        if (transport.name === 'http' && options.savePath !== undefined) rememberPath(options.savePath);
+        return added;
+      },
+      refresh: onChanged, settings: ctx.settings, onChange,
+    }),
+  });
+}
+
+function showAddLinkSheet(prefill, onChanged, held, onShowTorrent, inputError) {
+  const multiline = !held && (!prefill || !!inputError);
+  const input = h(multiline ? 'textarea' : 'input', {
+    class: multiline ? 'field link-text' : 'field', id: 'link-input', value: prefill,
+    rows: multiline ? 4 : undefined, spellcheck: false, autocomplete: 'off',
+    'aria-describedby': 'link-error', 'aria-invalid': inputError ? 'true' : undefined,
+  });
   const linkField = h('div', { class: 'fld', hidden: !!held }, h('label', { for: 'link-input' }, 'Magnet link or torrent URL'), input);
-  const error = h('div', { class: 'err-text add-error', id: 'link-error', role: 'alert' });
-  const folder = folderField(held?.complete_path ?? held?.save_path ?? ctx.settings.download_dir);
+  const error = h('div', { class: 'err-text add-error', id: 'link-error', role: 'alert' }, inputError);
+  // A held magnet already has its labels and folder: show them, read-only.
+  const dest = destinationFields({
+    labels: held?.labels ?? [], savePath: held ? (held.complete_path ?? held.save_path) : undefined,
+    onFolder: () => refreshDiskSpace(),
+  });
+  const folder = dest.folder;
   const paused = checkbox('Start paused', held ? held.state === 'paused' : ctx.settings.start_paused);
   const flow = magnetAdd(invoke, held?.id);
   const message = h('span');
@@ -361,8 +565,8 @@ function showAddLinkSheet(prefill, onChanged, held) {
   const refreshDiskSpace = trackDiskSpace(folder, () => tree);
 
   const ctl = openSheet({
-    title: held ? 'Choose Files' : 'Add Link', subtitle: held?.name, width: 'w520',
-    body: [linkField, preview, folder.node, paused.node, error],
+    title: held ? 'Choose Files' : prefill && !inputError ? 'Add Link' : 'Add Links', subtitle: held?.name, width: 'w520',
+    body: [linkField, preview, ...dest.nodes, paused.node, error],
     onCancel: cancel,
     onClose: () => urlRequest?.abort(),
     buttons: [
@@ -372,6 +576,23 @@ function showAddLinkSheet(prefill, onChanged, held) {
     focus: held ? skip : input,
   });
   const cancelButton = ctl.foot.querySelector('.btn');
+
+  input.addEventListener('input', () => {
+    const { rows, error: limit } = parseLinkBatch(input.value);
+    const problem = limit ?? (rows.length === 1 ? rows[0].error : undefined);
+    ctl.defaultBtn.textContent = rows.length > 1 ? 'Continue' : 'Add';
+    error.textContent = problem ?? '';
+    if (problem) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  });
+  input.addEventListener('keydown', (event) => {
+    if (multiline && event.key === 'Enter' && !event.isComposing && !ctl.defaultBtn.disabled &&
+        (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+      ctl.defaultBtn.click();
+    }
+  });
 
   function updateAdd() {
     ctl.defaultBtn.disabled = !!urlRequest || ctl.busy || flow.phase === 'resolved' || (flow.phase !== 'input' && !selection?.canAdd);
@@ -384,7 +605,7 @@ function showAddLinkSheet(prefill, onChanged, held) {
     const busy = ctl.busy || downloading;
     cancelButton.textContent = resolved ? 'Close' : 'Cancel';
     input.readOnly = downloading || !entering;
-    folder.input.disabled = folder.browse.disabled = busy || !entering;
+    dest.setDisabled(busy || !entering);
     cancelButton.disabled = ctl.busy;
     paused.input.disabled = skip.disabled = retry.disabled = busy || resolved;
     preview.hidden = (entering && !downloading) || resolved;
@@ -403,25 +624,23 @@ function showAddLinkSheet(prefill, onChanged, held) {
       error.textContent = 'This magnet has no selectable files.';
       return;
     }
-    selection = previewSelection(page);
-    tree = page.next_cursor == null
-      ? addFileTree(selection, updateAdd)
-      : addPagedFileTable(selection, page, {
-        fetchPage: flow.page,
-        fetchSummary: flow.selectionSummary,
-        onChange: updateAdd,
-        onInvalid(message) {
-          tree = selection = undefined;
-          error.textContent = message;
-          flow.reload();
-          preview.replaceChildren(waiting);
-          render();
-        },
-      });
+    tree = addPreviewFiles(page, ctx.settings, {
+      fetchPage: flow.page,
+      fetchSummary: flow.selectionSummary,
+      onChange: updateAdd,
+      onInvalid(message) {
+        tree = selection = undefined;
+        error.textContent = message;
+        flow.reload();
+        preview.replaceChildren(waiting);
+        render();
+      },
+    });
+    selection = tree.selection;
     ctl.el.classList.replace('w520', 'w620');
-    ctl.setSubtitle(`${page.name} · ${fileCount(page.files_total)} · ${fmtBytes(page.total_size)}`);
+    ctl.setSubtitle(`${visibleFilePath(page.name)} · ${fileCount(page.files_total)} · ${fmtBytes(page.total_size)}`);
     const focus = [skip, retry, cancelButton, input].includes(document.activeElement);
-    preview.replaceChildren(tree.node);
+    preview.replaceChildren(...tree.nodes);
     refreshDiskSpace();
     if (focus) preview.querySelector('.field').focus();
   }
@@ -485,13 +704,13 @@ function showAddLinkSheet(prefill, onChanged, held) {
   function confirm(files) {
     return perform(() => flow.confirm({ paused: paused.input.checked, selection: files }), (confirmed) => {
       if (!confirmed) return;
-      if (!ctx.caps.nativeDialogs) rememberPath(folder.input.value);
+      if (!ctx.caps.nativeDialogs && !held && dest.state.manual) rememberPath(folder.input.value);
       close();
     });
   }
 
   function startMagnet(uri) {
-    return perform(() => flow.start(uri, folder.input.value, paused.input.checked), () => {
+    return perform(() => flow.start(uri, dest.submission(), paused.input.checked), () => {
       onChanged?.();
       cancelButton.focus();
     });
@@ -522,14 +741,28 @@ function showAddLinkSheet(prefill, onChanged, held) {
       input.value = result.uri;
       return startMagnet(result.uri);
     }
-    const defaults = { savePath: folder.input.value, startPaused: paused.input.checked };
+    const { savePath, labels } = dest.submission();
+    const defaults = { savePath, labels, startPaused: paused.input.checked };
     ctl.close(() => addSingleTorrentSheet(result.file, onChanged, defaults));
   }
 
   function submit() {
     if (urlRequest) return;
     if (flow.phase === 'input') {
-      const link = input.value.trim();
+      const { rows, error: limit } = parseLinkBatch(input.value);
+      const problem = limit ?? (rows.length === 1 ? rows[0].error : undefined);
+      if (problem) {
+        error.textContent = problem;
+        input.setAttribute('aria-invalid', 'true');
+        input.focus();
+        return;
+      }
+      if (rows.length > 1) {
+        const initial = addOptions(dest, paused);
+        ctl.close(() => showBatchLinkSheet(rows, onChanged, onShowTorrent, initial));
+        return;
+      }
+      const link = rows[0]?.value ?? input.value.trim();
       return isTorrentUrl(link) ? download(link) : startMagnet(link);
     }
     if (selection?.canAdd) return confirm(selection);
@@ -543,7 +776,7 @@ function showAddLinkSheet(prefill, onChanged, held) {
 
   render();
   if (held) schedulePoll();
-  else if (isTorrentUrl(prefill)) void download(prefill);
+  else if (!inputError && isTorrentUrl(prefill)) void download(prefill);
   else input.select();
 }
 
@@ -700,6 +933,98 @@ export function labelsSheet(rows, known, onDone) {
       },
     },
   ]);
+}
+
+/**
+ * The Labels list of Settings. `getList`/`setList` read and replace the draft definitions. Each row
+ * has a name, an optional folder, Clear folder and Remove; the last row adds a label. Read-only
+ * (names and folders as text) when the host does not allow edits.
+ */
+function labelDefinitionsEditor(getList, setList, editable) {
+  const rows = h('div', { class: 'label-defs' });
+  let folders = new Map();
+  const error = h('div', { class: 'err-text', role: 'alert' });
+  const nameInput = h('input', { class: 'field', 'aria-label': 'New label name', placeholder: 'Label name', maxLength: 128, autocomplete: 'off', spellcheck: false });
+  const folderNew = folderField('', 'Folder for the new label');
+  folderNew.input.placeholder = 'Folder (optional)';
+  const apply = (list) => { setList(list); error.textContent = ''; render(); };
+  const add = () => {
+    const message = validateName(getList(), nameInput.value);
+    error.textContent = message;
+    if (message) { nameInput.setAttribute('aria-invalid', 'true'); nameInput.focus(); return false; }
+    nameInput.removeAttribute('aria-invalid');
+    apply(withDefinition(getList(), nameInput.value, folderNew.input.value.trim()));
+    nameInput.value = folderNew.input.value = '';
+    nameInput.focus();
+    return true;
+  };
+  for (const input of [nameInput, folderNew.input]) {
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); e.stopPropagation(); add(); } });
+  }
+  function render() {
+    const list = getList();
+    const nextFolders = new Map();
+    const body = list.length ? list.map((def, i) => {
+      if (!editable) {
+        return h('div', { class: 'label-def label-def-ro', role: 'listitem' },
+          h('span', { class: 'label-def-name', title: def.name }, def.name),
+          h('span', { class: 'label-def-folder muted', title: def.download_dir ?? '' }, def.download_dir ?? 'No folder'));
+      }
+      let entry = folders.get(def.name);
+      if (!entry) {
+        const folder = folderField(def.download_dir ?? '', `Folder for ${def.name}`);
+        const sync = () => {
+          const current = getList();
+          setList(withFolder(current, current.findIndex((item) => item.name === def.name), folder.input.value));
+        };
+        folder.input.addEventListener('input', sync);
+        folder.input.addEventListener('change', sync);
+        entry = { folder, feedback: folderFeedback(folder.input) };
+      }
+      const { folder, feedback } = entry;
+      if (folder.input.value.trim() !== (def.download_dir ?? '')) {
+        folder.input.value = def.download_dir ?? '';
+        feedback.clear();
+      }
+      folder.input.title = def.download_dir ?? '';
+      nextFolders.set(def.name, entry);
+      return h('div', { class: 'label-def', role: 'listitem' },
+        h('span', { class: 'label-def-name', title: def.name }, def.name),
+        h('div', { class: 'label-def-folder' }, folder.input, folder.browse),
+        h('button', { class: 'btn', type: 'button', 'aria-label': `Clear folder of ${def.name}`, disabled: !def.download_dir,
+          onclick: () => apply(withFolder(getList(), i, '')) }, 'Clear folder'),
+        h('button', { class: 'btn', type: 'button', 'aria-label': `Remove label ${def.name}`,
+          onclick: () => apply(withoutDefinition(getList(), i)) }, 'Remove'),
+        feedback.node);
+    }) : [h('span', { class: 'muted' }, 'No labels have settings yet.')];
+    rows.replaceChildren(...body);
+    folders = nextFolders;
+  }
+  render();
+  const note = editable
+    ? 'A label with a folder selects that folder when you add a torrent with it. Changing labels later never moves files.'
+    : 'This host does not allow editing label folders here. Use the desktop app Settings.';
+  return {
+    nodes: [
+      h('p', { class: 'psec-note' }, note),
+      h('div', { role: 'list', 'aria-label': 'Label folders' }, rows),
+      ...(editable ? [h('div', { class: 'label-def label-def-new' }, nameInput,
+        h('div', { class: 'label-def-folder' }, folderNew.input, folderNew.browse),
+        h('button', { class: 'btn', type: 'button', onclick: add }, 'Add')), error] : []),
+    ],
+    refresh: render,
+    clearFolderErrors() {
+      for (const { feedback } of folders.values()) feedback.clear();
+    },
+    showFolderError(label, path, message) {
+      const entry = folders.get(label);
+      if (!entry || entry.folder.input.value.trim() !== path) return false;
+      entry.feedback.show(message);
+      return true;
+    },
+    /** Adds a pending new-label row as if Add were pressed; false (with the inline error) when invalid. */
+    commitPending: () => !editable || !nameInput.value.trim() || add(),
+  };
 }
 
 const PIECE_SIZES = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
@@ -1119,9 +1444,11 @@ function incompleteFolderRows(draft, note) {
   const toggle = checkbox('Use a separate folder', draft.incomplete_dir_enabled);
   const folder = folderField(draft.incomplete_dir ?? '', 'Incomplete download folder');
   folder.input.removeAttribute('aria-label');
+  const feedback = folderFeedback(folder.input);
   const sync = () => {
     draft.incomplete_dir_enabled = toggle.input.checked;
     folder.input.disabled = folder.browse.disabled = !toggle.input.checked;
+    if (folder.input.disabled) feedback.clear();
   };
   const read = () => {
     const path = folder.input.value;
@@ -1131,17 +1458,14 @@ function incompleteFolderRows(draft, note) {
   folder.input.addEventListener('change', read);
   folder.input.addEventListener('input', read);
   sync();
-  return [
+  const rows = [
     settingsRow('Incomplete downloads', toggle.node, 'Applies to new downloads.', toggle.input),
-    settingsRow('Incomplete download folder', folder.node.querySelector('.hrow'), note, folder.input),
+    settingsRow('Incomplete download folder', h('div', { class: 'fld settings-folder' }, folder.node.querySelector('.hrow'), feedback.node), note, folder.input),
   ];
+  return { rows, folder, feedback };
 }
 
-function missingIncompleteFolder(draft) {
-  if (!draft.incomplete_dir_enabled || draft.incomplete_dir) return false;
-  toast('Choose a folder for incomplete downloads.', true);
-  return true;
-}
+const MISSING_INCOMPLETE_FOLDER = 'Choose a folder for incomplete downloads.';
 
 function settingsLimitRow(label, kib, onChange, unitName) {
   const field = limitField(kib, false, onChange, unitName);
@@ -1151,6 +1475,63 @@ function settingsLimitRow(label, kib, onChange, unitName) {
   qualifySettingsToggle(row, field.toggle);
   row.querySelector('.l').append(field.note);
   return row;
+}
+
+
+/**
+ * The "Alternative speed limits" rows shared by both Settings views: two limits, the schedule
+ * switch, From/To times, weekday boxes and the local-time note. `model` is { down, up, enabled,
+ * begin, end, days } (see speed-limits.js); it is edited in place and `onChange(model)` fires on
+ * every edit. A time that is not valid is null, which `validateAlt` rejects on Save.
+ */
+function altSpeedRows(model, unitName, onChange) {
+  const changed = () => onChange?.(model);
+  const limit = (label, key) => {
+    const input = h('input', { class: 'field num', type: 'number', min: 0, max: MAX_KIB, step: 1, value: model[key], 'aria-label': `Alternative ${label.toLowerCase()}` });
+    const unit = h('span', { class: 'unit' }, `${unitName}/s`);
+    input.addEventListener('input', () => {
+      const v = Number(input.value);
+      model[key] = input.value.trim() !== '' && Number.isInteger(v) ? v : null;
+      changed();
+    });
+    const row = settingsRow(label, [input, unit], 'Zero stops that direction.', input);
+    input.setAttribute('aria-describedby', (unit.id = `${input.id}-unit`));
+    return row;
+  };
+  const schedule = h('div', { class: 'alt-schedule', hidden: !model.enabled });
+  const on = checkbox('Schedule alternative speed limits', model.enabled);
+  on.input.addEventListener('change', () => { model.enabled = on.input.checked; schedule.hidden = !model.enabled; changed(); });
+  const time = (key, label) => {
+    const input = h('input', { class: 'field', type: 'time', value: minutesToTime(model[key]), 'aria-label': label });
+    input.addEventListener('input', () => { model[key] = timeToMinutes(input.value); changed(); });
+    return input;
+  };
+  const from = time('begin', null);
+  const to = time('end', 'To');
+  const days = h('div', { class: 'alt-days', role: 'group', 'aria-label': 'Days' },
+    DAYS.map((d) => {
+      const c = checkbox(d.label, dayMaskHas(model.days, d.bit));
+      c.input.setAttribute('aria-label', d.name);
+      c.input.addEventListener('change', () => { model.days = dayMaskSet(model.days, d.bit, c.input.checked); changed(); });
+      return c.node;
+    }));
+  const error = h('div', { class: 'alt-error', role: 'alert', hidden: true });
+  schedule.append(
+    settingsRow('From', h('div', { class: 'alt-time' }, from, h('span', {}, 'To'), to), null, from),
+    h('div', { class: 'alt-row' }, days),
+    h('p', { class: 'psec-note' }, "Uses the host computer's local time."),
+    error);
+  return {
+    nodes: [limit('Download limit', 'down'), limit('Upload limit', 'up'), h('div', { class: 'alt-row' }, on.node), schedule],
+    /** Shows the validation error (or clears it) and returns it. */
+    check() {
+      const msg = validateAlt(model);
+      error.textContent = msg ?? '';
+      error.hidden = !msg;
+      if (msg) toast(msg, true);
+      return msg;
+    },
+  };
 }
 
 function watchFoldersSection(draft, interval) {
@@ -1366,6 +1747,49 @@ function connectionPicker(options) {
   };
 }
 
+/** A yes/no sheet. Resolves true on the confirm button, false on Cancel, Escape or any other close. */
+export function confirmSheet({ title, message, detail, confirmLabel = 'OK' }) {
+  return new Promise((resolve) => {
+    let answer = false;
+    openSheet({
+      title,
+      body: [h('p', {}, message), detail ? h('p', {}, h('bdi', {}, detail)) : null],
+      buttons: [
+        { label: 'Cancel', action: (ctl) => ctl.close() },
+        { label: confirmLabel, kind: 'primary', action: (ctl) => { answer = true; ctl.close(); } },
+      ],
+      onClose: () => resolve(answer),
+    });
+  });
+}
+
+/** Settings → Player (desktop): the saved player and its Choose and Reset buttons. Applies at once. */
+function playerSection(row) {
+  const path = h('input', { class: 'field ro', readOnly: true, 'aria-label': 'Media player', placeholder: 'Not chosen' });
+  const reset = h('button', { class: 'btn', type: 'button' }, 'Reset');
+  const choose = h('button', { class: 'btn', type: 'button' }, 'Choose…');
+  const show = () => {
+    const value = ctx.settings?.player_path ?? '';
+    path.value = value;
+    path.title = value;
+    reset.disabled = !value;
+  };
+  const guarded = (work) => async () => {
+    choose.disabled = reset.disabled = true;
+    try { await work(); } catch (e) { toast(errText(e), true); } finally { choose.disabled = false; show(); }
+  };
+  choose.addEventListener('click', guarded(() => playback.choosePlayer()));
+  reset.addEventListener('click', guarded(() => playback.resetPlayer()));
+  show();
+  // Label and hint on top at full width, the path and buttons on a line below.
+  const stacked = row('Media player', [path, choose, reset], 'Plays audio and video while they download. The stream address is passed to this app and may stay in its history.', path);
+  stacked.classList.add('stack');
+  return [
+    h('p', { class: 'psec-note' }, 'Changes in this section apply immediately.'),
+    stacked,
+  ];
+}
+
 export async function settingsSheet() {
   if (opening || sheetOpen()) return;
   opening = true;
@@ -1391,19 +1815,31 @@ export async function settingsSheet() {
       options.map(([v, l]) => h('option', { value: v, selected: get(draft, path) === v }, l)));
     return s;
   };
-  const group = (title, note) => [h('h3', { class: 'pgroup' }, title), note ? h('p', { class: 'psec-note' }, note) : null];
+  // Only real nodes: the section is filled with `append`, which would show a null as text.
+  const group = (title, note) => (note ? [h('h3', { class: 'pgroup' }, title), h('p', { class: 'psec-note' }, note)] : [h('h3', { class: 'pgroup' }, title)]);
   const portmap = check('engine.enable_portmap');
   const portmapNote = h('small', { id: 'portmap-note' });
   portmap.setAttribute('aria-describedby', 'portmap-note');
   const portmapRow = settingsRow('Port forwarding', portmap);
   portmapRow.querySelector('.l').append(portmapNote);
   let saveButton;
+  // The proxy form keeps its own draft, so the typed password never enters `ctx` or `draft`.
+  const proxyBaseline = baseline.engine.proxy ? proxyDraft(baseline.engine.proxy) : null;
+  const proxyForm = proxyBaseline && structuredClone(proxyBaseline);
+  let proxyView = null, pickerInvalid = false, pickerRestricted = false;
+  const updateSave = () => {
+    if (!saveButton) return;
+    saveButton.disabled = pickerInvalid
+      || (!!proxyForm && Object.keys(validateProxy(proxyForm, proxyBaseline, pickerRestricted)).length > 0);
+  };
   const picker = connectionPicker({
     binding: baseline.engine.network_interface,
     supported: baseline.network_interface_supported === true,
     editable: true,
     onEdit({ restricted, invalid }) {
-      saveButton.disabled = invalid;
+      pickerInvalid = invalid;
+      pickerRestricted = restricted;
+      if (proxyView) proxyView.refresh(); else updateSave();
       portmap.disabled = restricted;
       const st = ctx.status;
       const mapping = st.mapped_port ? `Router forwards external port ${st.mapped_port} (${st.mapped_via}).`
@@ -1413,9 +1849,10 @@ export async function settingsSheet() {
         : `UPnP, NAT-PMP, PCP. ${mapping}`;
     },
   });
+  const alt = baseline.alternative_limits ? altSpeedRows(altFromDesktop(baseline), 'KiB', (m) => altToDesktop(draft, m)) : null;
   const limitRow = (label, key) => settingsLimitRow(label, draft.limits[key], (v) => { draft.limits[key] = v; });
   const dirInput = h('input', { class: 'field ro', readOnly: true, value: draft.download_dir });
-  const incompleteRows = incompleteFolderRows(draft);
+  const incomplete = incompleteFolderRows(draft);
   const autoUpdates = ctx.updates && check('auto_check_updates');
   const checkUpdates = ctx.updates && h('button', {
     class: 'btn', type: 'button',
@@ -1439,8 +1876,9 @@ export async function settingsSheet() {
         class: 'btn', type: 'button', hidden: !ctx.caps.nativeDialogs,
         onclick: async () => { const p = await dialog.open({ directory: true, defaultPath: draft.download_dir }); if (typeof p === 'string') { draft.download_dir = p; dirInput.value = p; } },
       }, 'Browse…')], null, dirInput),
-      ...incompleteRows,
+      ...incomplete.rows,
       settingsRow('Start torrents paused', check('start_paused')),
+      ...contentPreferences.map(([key, label]) => settingsRow(label, check(key))),
       ...(ctx.caps.appSettings ? [settingsRow('Notify when a download finishes', check('notify_download_finished'))] : []),
       settingsRow('Appearance', sel('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']])),
       settingsRow('State directory', [stateDir,
@@ -1470,12 +1908,21 @@ export async function settingsSheet() {
       ...trackerAnnounceRows(draft.engine, (key, value) => { draft.engine[key] = value; }),
     ];
   };
+  const proxy = () => {
+    proxyView = proxySection({
+      draft: proxyForm, baseline: proxyBaseline, row: settingsRow, restricted: () => pickerRestricted, onChange: updateSave,
+      restartNote: 'Proxy changes apply after restarting the engine.',
+    });
+    return proxyView.nodes;
+  };
   const bandwidth = () => {
     const goals = goalFields(draft.seeding, (v) => { draft.seeding = v; });
     return [
       h('p', { class: 'psec-note' }, 'Changes in this section apply immediately.'),
+      ...group('Speed limits'),
       limitRow('Download limit', 'download_kib'),
       limitRow('Upload limit', 'upload_kib'),
+      ...(alt ? [...group('Alternative speed limits'), ...alt.nodes] : []),
       ...group('Queue', '0 disables that kind of slot.'),
       settingsRow('Active downloads', num('queue.active_downloads', 0, 10000)),
       settingsRow('Active seeds', num('queue.active_seeds', 0, 10000)),
@@ -1497,7 +1944,11 @@ export async function settingsSheet() {
     settingsRow('Network worker threads', autoNum('engine.worker_threads', 1, 16), 'Auto: one per 4 cores, 4–16. Empty uses Auto.'),
     settingsRow('Largest accepted magnet metadata (KiB)', num('engine.max_metadata_kib', 16, 65536)),
   ];
-  const sections = [['General', general], ['Connection', connection], ['Bandwidth', bandwidth], ['Advanced', advanced]];
+  draft.label_definitions = definitionsOf(draft);
+  const labelsView = labelDefinitionsEditor(() => draft.label_definitions, (list) => { draft.label_definitions = list; }, definitionsEditable(draft));
+  const sections = [['General', general], ['Labels', () => labelsView.nodes], ['Connection', connection], ['Bandwidth', bandwidth], ['Advanced', advanced]];
+  if (proxyForm) sections.splice(3, 0, ['Proxy', proxy]);
+  if (ctx.caps.playback) sections.push(['Player', () => playerSection(settingsRow)]);
   if (ctx.caps.nativeDialogs) {
     const watch = watchFoldersSection(draft, num('watch_interval_secs', 1, 3600));
     sections.push(['Watch folders', () => watch]);
@@ -1512,7 +1963,8 @@ export async function settingsSheet() {
   sections.forEach(([name], i) => nav.append(h('button', { type: 'button', onclick: () => show(i) }, name)));
   show(0);
   if (remote) remote.load();
-  const ctl = openSheet({ title: 'Settings', width: 'w560', body: h('div', { class: 'prefs' }, nav, panel), buttons: [], focus: null, onClose: picker.close });
+  const ctl = openSheet({ title: 'Settings', width: 'w560', body: h('div', { class: 'prefs' }, nav, panel), buttons: [], focus: null,
+    onClose: () => { picker.close(); if (proxyForm) wipeProxyPassword(proxyForm); } });
   const restartButtons = () => [
     { label: 'Later', action: () => ctl.close() },
     {
@@ -1528,15 +1980,29 @@ export async function settingsSheet() {
     {
       label: 'Save', kind: 'primary',
       action: async () => {
+        incomplete.feedback.clear();
         const binding = picker.update();
-        if (binding === null || missingIncompleteFolder(draft)) return;
+        if (binding === null) return;
+        if (draft.incomplete_dir_enabled && !draft.incomplete_dir) {
+          show(0);
+          incomplete.feedback.show(MISSING_INCOMPLETE_FOLDER);
+          return;
+        }
+        if (!labelsView.commitPending()) { show(1); return; }
+        if (alt?.check()) { show(sections.findIndex(([name]) => name === 'Bandwidth')); return; }
         const settings = binding === undefined ? draft : { ...draft, engine: { ...draft.engine, network_interface: binding } };
         try {
           let remoteErr = '';
           try { remoteErr = (await remote?.save()) ?? ''; } catch (e) { ctl.setMessage(`Remote access: ${errText(e)}`); show(sections.length - 1); return; }
           if (remoteErr) show(sections.length - 1); // the section re-draws with the new status/error
-          const { restart, warning } = await invoke('set_settings', { baseline, settings });
+          const proxyChange = proxyForm && proxyUpdate(proxyForm, proxyBaseline);
+          const { restart, warning } = await invoke('set_settings', { baseline, settings, ...(proxyChange ? { proxyUpdate: proxyChange } : {}) });
           ctx.settings = await invoke('get_settings');
+          if (proxyForm) {
+            // Start over from what was saved; the typed password is dropped.
+            Object.assign(proxyBaseline, proxyDraft(ctx.settings.engine?.proxy));
+            Object.assign(proxyForm, proxyBaseline);
+          }
           if (warning) toast(`Saved, but not applied to the running engine: ${warning}`, true);
           applyTheme(ctx.settings.appearance);
           window.dispatchEvent(new Event('settings-changed'));
@@ -1598,13 +2064,27 @@ export function webSettingsSheet() {
 function showWebSettingsSheet() {
   const s = ctx.session;
   const editable = s.network_interface_editable === true;
+  // The browser hides the section on a host that does not report a proxy.
+  const proxyBaseline = s.proxy ? proxyDraft(s.proxy) : null;
+  const proxyForm = proxyBaseline && structuredClone(proxyBaseline);
+  let proxyView = null, pickerInvalid = false, pickerRestricted = false;
+  const updateSave = () => {
+    if (!ctl) return;
+    ctl.defaultBtn.disabled = ctl.busy || pickerInvalid
+      || (!!proxyForm && Object.keys(validateProxy(proxyForm, proxyBaseline, pickerRestricted)).length > 0);
+  };
+  let ctl;
   const picker = connectionPicker({
     binding: s.network_interface,
     supported: s.network_interface_supported === true,
     editable,
     note: editable ? 'Changes apply when the engine is restarted from the desktop app.'
       : 'To change this setting, edit [engine].network_interface in the daemon configuration and restart ntd.',
-    onEdit({ invalid }) { ctl.defaultBtn.disabled = invalid; },
+    onEdit({ restricted, invalid }) {
+      pickerInvalid = invalid;
+      pickerRestricted = restricted;
+      if (proxyView) proxyView.refresh(); else updateSave();
+    },
   });
   const draft = {
     download_dir: s.download_dir ?? '',
@@ -1618,13 +2098,24 @@ function showWebSettingsSheet() {
     announce_to_all_trackers: s.announce_to_all_trackers ?? false,
   };
   let goals = goalsFromSession(s);
+  let labelList = definitionsOf(s);
+  const labelsOpened = definitionsOf(s);
+  const labelsView = labelDefinitionsEditor(() => labelList, (list) => { labelList = list; }, s.label_definitions_editable === true);
+  // Hosts without alternative limits do not report them: the group is hidden.
+  const altModel = altFromSession(s);
+  const altOpened = { ...altModel };
+  const alt = typeof s.alt_speed_down === 'number' ? altSpeedRows(altModel, 'kB') : null;
   // What the sheet opened with: Save sends only the settings edited here, so a value another
   // client changed meanwhile is not overwritten with this sheet's stale copy.
   const opened = { ...draft, ...goalsToSession(goals) };
   let appearance = readAppearance();
+  const content = readContentPreferences();
   const dir = folderField(draft.download_dir, 'Default download folder');
   dir.input.removeAttribute('aria-label');
+  const dirFeedback = folderFeedback(dir.input);
   dir.input.addEventListener('input', () => { draft.download_dir = dir.input.value; });
+  const incomplete = typeof s.incomplete_dir_enabled === 'boolean'
+    ? incompleteFolderRows(draft, 'Must be inside an allowed folder.') : null;
   const speed = (label, key) => settingsLimitRow(label, draft[`${key}_enabled`] ? draft[key] : null,
     (v) => {
       draft[`${key}_enabled`] = v != null;
@@ -1649,12 +2140,16 @@ function showWebSettingsSheet() {
   const goalFieldsView = goalFields({ ...goals, action_on_reach: 'pause' }, (v) => { goals = v; });
   const body = [
     h('h3', { class: 'pgroup first' }, 'Downloads'),
-    settingsRow('Default download folder', dir.node.querySelector('.hrow'), 'Must be inside an allowed folder.', dir.input),
-    ...(typeof s.incomplete_dir_enabled === 'boolean'
-      ? incompleteFolderRows(draft, 'Must be inside an allowed folder.') : []),
+    settingsRow('Default download folder', h('div', { class: 'fld settings-folder' }, dir.node.querySelector('.hrow'), dirFeedback.node), 'Must be inside an allowed folder.', dir.input),
+    ...(incomplete?.rows ?? []),
+    ...contentPreferences.map(([key, label]) => settingsRow(label, h('input', {
+      type: 'checkbox', checked: content[key], onchange: (e) => { content[key] = e.target.checked; },
+    }))),
+    ...(Array.isArray(s.label_definitions) ? [h('h3', { class: 'pgroup' }, 'Labels'), ...labelsView.nodes] : []),
     h('h3', { class: 'pgroup' }, 'Speed limits'),
     speed('Download limit', 'speed_limit_down'),
     speed('Upload limit', 'speed_limit_up'),
+    ...(alt ? [h('h3', { class: 'pgroup' }, 'Alternative speed limits'), ...alt.nodes] : []),
     h('h3', { class: 'pgroup' }, 'Queue'),
     queue('Active downloads', 'download_queue'),
     queue('Active seeds', 'seed_queue'),
@@ -1664,21 +2159,56 @@ function showWebSettingsSheet() {
     h('h3', { class: 'pgroup' }, 'Connection'),
     picker.node,
     ...trackerAnnounceRows(draft, (key, value) => { draft[key] = value; }),
+    ...(proxyForm ? [h('h3', { class: 'pgroup' }, 'Proxy'), ...(proxyView = proxySection({
+      draft: proxyForm, baseline: proxyBaseline, row: settingsRow, restricted: () => pickerRestricted, onChange: updateSave,
+      restartNote: 'Proxy changes apply after restarting nertorrent or ntd.',
+      insecure: typeof location !== 'undefined' && location.protocol === 'http:',
+    })).nodes] : []),
     h('h3', { class: 'pgroup' }, 'This browser'),
     settingsRow('Appearance', theme),
     transport?.caps.logout ? settingsRow('Session', h('button', { class: 'btn', type: 'button', onclick: async () => {
       try { await transport.logout(); } catch (e) { toast(errText(e), true); }
     } }, 'Log out'), null, null) : null,
   ];
-  const ctl = openSheet({ title: 'Settings', width: 'w560', body: h('div', { class: 'webprefs' }, body), buttons: [], focus: null,
-    onCancel: (c) => { applyTheme(ctx.settings.appearance); c.close(); }, onClose: picker.close });
+  const form = h('div', { class: 'webprefs' }, body);
+  ctl = openSheet({ title: 'Settings', width: 'w560', body: form, buttons: [], focus: null,
+    onCancel: (c) => { applyTheme(ctx.settings.appearance); c.close(); },
+    onClose: () => { picker.close(); if (proxyForm) wipeProxyPassword(proxyForm); } });
+  ctl.msg.setAttribute('role', 'alert');
+  ctl.msg.classList.add('settings-save-error');
+  const reportSaveError = (error, update) => {
+    const message = errText(error);
+    if (error?.field === 'download_dir' && dir.input.value.trim() === update.download_dir) {
+      dirFeedback.show(message);
+    } else if (error?.field === 'incomplete_dir' && incomplete && !incomplete.folder.input.disabled
+      && incomplete.folder.input.value.trim() === update.incomplete_dir) {
+      incomplete.feedback.show(message);
+    } else if (error?.field === 'label_download_dir'
+      && labelsView.showFolderError(error.label,
+        update.label_definitions?.find((def) => def.name === error.label)?.download_dir, message)) {
+      return;
+    } else {
+      ctl.setMessage(message);
+    }
+  };
   ctl.setButtons([
     { label: 'Cancel', action: (c) => c.cancel() },
     {
       label: 'Save', kind: 'primary',
       action: async () => {
+        if (ctl.busy) return;
+        ctl.setMessage('');
+        dirFeedback.clear();
+        incomplete?.feedback.clear();
+        labelsView.clearFolderErrors();
         const binding = picker.update();
-        if (binding === null || missingIncompleteFolder(draft)) return;
+        if (binding === null) return;
+        if (incomplete && draft.incomplete_dir_enabled && !draft.incomplete_dir) {
+          incomplete.feedback.show(MISSING_INCOMPLETE_FOLDER);
+          return;
+        }
+        if (!labelsView.commitPending()) return;
+        if (alt?.check()) return;
         const next = { ...draft, download_dir: draft.download_dir.trim(), ...goalsToSession(goals) };
         const groups = [['download_dir'], ['incomplete_dir'], ['incomplete_dir_enabled'],
           ['speed_limit_down_enabled', 'speed_limit_down'],
@@ -1692,17 +2222,38 @@ function showWebSettingsSheet() {
         }
         if (!update.download_dir) delete update.download_dir;
         if (!update.incomplete_dir) delete update.incomplete_dir;
+        // Only the alternative fields the user changed; never `alt_speed_enabled` (the mode).
+        if (alt) Object.assign(update, altSessionPatch(altOpened, altModel));
         if (binding !== undefined) update.network_interface = binding;
+        const labelChange = s.label_definitions_editable === true ? definitionsUpdate(labelsOpened, labelList) : undefined;
+        if (labelChange) update.label_definitions = labelChange;
+        const proxyChange = proxyForm && proxyUpdate(proxyForm, proxyBaseline);
+        if (proxyChange) update.proxy_update = proxyChange;
+        ctl.busy = form.inert = true;
+        updateSave();
         try {
           if (Object.keys(update).length) await invoke('set_session_settings', update);
-          saveAppearance(appearance);
-          if (update.download_dir) rememberPath(update.download_dir);
+        } catch (error) {
+          ctl.busy = form.inert = false;
+          updateSave();
+          reportSaveError(error, update);
+          return;
+        }
+        if (proxyForm) wipeProxyPassword(proxyForm);
+        saveAppearance(appearance);
+        saveContentPreferences(content);
+        if (update.download_dir) rememberPath(update.download_dir);
+        let refreshError;
+        try {
           await loadWebSettings(invoke, ctx);
-          ctx.settings.appearance = appearance;
-          applyTheme(appearance);
-          window.dispatchEvent(new Event('settings-changed'));
-          ctl.close();
-        } catch (e) { toast(errText(e), true); }
+        } catch (error) {
+          refreshError = errText(error);
+        }
+        Object.assign(ctx.settings, content, { appearance });
+        applyTheme(appearance);
+        window.dispatchEvent(new Event('settings-changed'));
+        ctl.close();
+        if (refreshError) toast(`Settings saved, but could not refresh. ${refreshError}`, true);
       },
     },
   ]);

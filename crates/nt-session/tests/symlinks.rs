@@ -222,7 +222,9 @@ async fn per_torrent_option_overrides_the_session_default() {
         .unwrap();
     seeding(&h, |s| s.symlinks_created == 1).await;
     assert!(is_link(&link_path(save.path())));
-    // Without a state directory ownership is in memory: removal still works in this run.
+    // A recheck must carry in-memory ownership even without a record to import.
+    h.recheck().await.unwrap();
+    seeding(&h, |s| s.symlinks_skipped == 1).await;
     assert_eq!(h.remove_symlinks().await.unwrap(), 1);
     assert!(std::fs::symlink_metadata(link_path(save.path())).is_err());
     h.shutdown().await;

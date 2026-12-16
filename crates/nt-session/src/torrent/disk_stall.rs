@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::{Actor, DiskErr, IoEvent, maintenance};
 
@@ -21,6 +21,11 @@ pub(super) struct Probe {
     expired: bool,
 }
 
+struct ReportedStall {
+    generation: u64,
+    reported_at: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct DiskStall {
     // Completion order can differ from submission order. The store budget bounds the map.
@@ -32,6 +37,7 @@ pub(super) struct DiskStall {
     pub(super) probe: Option<Probe>,
     next_probe_id: u64,
     next_probe: Option<Instant>,
+    reported: Option<ReportedStall>,
 }
 
 impl DiskStall {
@@ -45,11 +51,11 @@ impl DiskStall {
     /// The oldest pending job of the current storage generation. Writes issued for an
     /// older binding cannot say anything about the current one (they only delay rebind).
     fn oldest(&self, generation: u64) -> Option<(Instant, &'static str)> {
+        // Write IDs follow submission order, so the first match is the oldest write.
         self.writes
             .values()
-            .filter(|&&(_, _, g)| g == generation)
+            .find(|&&(_, _, g)| g == generation)
             .map(|&(at, operation, _)| (at, operation))
-            .min_by_key(|&(at, _)| at)
             .into_iter()
             .chain(self.checkpoint.map(|at| (at, "sync checkpoint")))
             .chain(self.completion.map(|at| (at, "sync completion")))
@@ -62,6 +68,39 @@ impl Actor {
         if self.storage_lost.is_some() || self.removal.is_some() {
             return;
         }
+        let generation = self.storage_generation;
+        let stalled = self
+            .disk_stall
+            .oldest(generation)
+            .map(|(submitted, operation)| (now.saturating_duration_since(submitted), operation))
+            .filter(|&(age, _)| age >= DISK_STALL_PROBE_AFTER);
+
+        // An episode spans consecutive ticks with an overdue job on the same binding.
+        // Sample it even while a root probe is in flight or waiting for its retry interval.
+        if let Some((age, operation)) = stalled {
+            if self
+                .disk_stall
+                .reported
+                .as_ref()
+                .is_none_or(|episode| episode.generation != generation)
+            {
+                let age_secs = age.as_secs();
+                warn!(
+                    name = %self.name(), operation, age_secs,
+                    "disk job slow (no progress for {age_secs}s). The drive may be slow or a large file is being prepared"
+                );
+                self.disk_stall.reported = Some(ReportedStall {
+                    generation,
+                    reported_at: now,
+                });
+            }
+        } else if let Some(episode) = self.disk_stall.reported.take()
+            && episode.generation == generation
+        {
+            let elapsed_secs = now.saturating_duration_since(episode.reported_at).as_secs();
+            info!(name = %self.name(), elapsed_secs, "disk stall cleared after {elapsed_secs}s");
+        }
+
         if let Some(probe) = &mut self.disk_stall.probe {
             // The root check itself can hang on a device that went away, or queue behind
             // writeback on a slow healthy disk. Say so once, keep the slot (no second
@@ -78,14 +117,9 @@ impl Actor {
         if self.disk_stall.next_probe.is_some_and(|at| now < at) {
             return;
         }
-        let Some((submitted, operation)) = self.disk_stall.oldest(self.storage_generation) else {
+        let Some((_, operation)) = stalled else {
             return;
         };
-        let age = now.saturating_duration_since(submitted);
-        if age < DISK_STALL_PROBE_AFTER {
-            return;
-        }
-        warn!(name = %self.name(), operation, age_secs = age.as_secs(), "disk job stalled");
         self.disk_stall.next_probe = Some(now + DISK_STALL_PROBE_AFTER);
         let Some(check) = self.ctx.storage_check.clone() else {
             return;

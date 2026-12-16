@@ -1,9 +1,11 @@
 // Bottom detail pane for the selected torrent.
 
-import { ctx, errText, invoke } from './api.js';
+import { errText, invoke } from './api.js';
+import { FilesView } from './detail-files.js';
+import { Grid, progressCell } from './grid.js';
 import { PieceMapView } from './detail-pieces.js';
 import { DEFAULT_SPEED_RANGE, isSpeedRange, SpeedHistory, SpeedView } from './detail-speed.js';
-import { openMenu } from './menu.js';
+import { contentBanner } from './suspicious-files.js';
 import { editTrackersSheet } from './sheets.js';
 import { STATES, completionMoveText, fmtBytes, fmtDate, fmtEta, fmtGoals, fmtInt, fmtRate, h, setText, toast } from './util.js';
 
@@ -12,14 +14,11 @@ const TABS = [['general', 'General'], ['speed', 'Speed'], ['files', 'Files'], ['
 const DETAIL_REQUEST = {
   general: { general: true, parts: {} },
   speed: { general: false, parts: { rateHistory: true } },
-  files: { general: false, parts: { files: true } },
   trackers: { general: true, parts: { trackers: true } },
   peers: { general: true, parts: { peers: true } },
 };
-const MAX_ROWS = 2000;
 const PIECE_POLL_MS = 2000, HISTORY_POLL_MS = 10_000;
 
-const mod = (e) => (ctx.isMac ? e.metaKey : e.ctrlKey);
 const na = (el, text) => { setText(el, text ?? '—'); el.classList.toggle('na', text == null); };
 const yn = (v) => (v ? 'Yes' : 'No');
 
@@ -46,158 +45,6 @@ class KV {
       }
     }
     for (const [key, , value] of rows) setText(this.cells.get(key), value == null ? '—' : String(value));
-  }
-}
-
-/** A 4px progress bar and a percentage, as in the main table. ppm is in millionths or null. */
-function progressCell() {
-  const fill = h('i');
-  const pct = h('span', { class: 'pct' });
-  const el = h('div', { class: 'dc progress' }, h('div', { class: 'bar' }, fill), pct);
-  return {
-    el,
-    set(ppm) {
-      const known = ppm != null;
-      const w = known ? `${(ppm / 10000).toFixed(1)}%` : '0%';
-      if (fill._w !== w) { fill._w = w; fill.style.width = w; }
-      setText(pct, known ? `${ppm >= 1000000 ? 100 : Math.floor(ppm / 10000)}%` : '—');
-      pct.classList.toggle('muted', !known);
-    },
-  };
-}
-
-let gridSeq = 0;
-
-/**
- * A dense grid with keyed rows: fixed column widths, in-place updates, multi-selection that
- * survives refreshes. `build(key)` returns { el, update(data) } with one `.dc` per column.
- */
-class Grid {
-  constructor({ label, template, minWidth, cols, build, onSort, onMenu, selectable = true }) {
-    this.build = build;
-    this.onSort = onSort;
-    this.onMenu = onMenu;
-    this.template = template;
-    this.uid = `g${++gridSeq}`;
-    this.rows = new Map(); // key -> { el, update }
-    this.domIds = new Map(); // key -> unique DOM id suffix (never reused within this grid)
-    this.selected = new Set();
-    this.anchor = null;
-    this.focused = null;
-    this.order = [];
-    this.head = h('div', { class: 'drow dhead', role: 'row' },
-      cols.map((c) => (c.sort
-        ? h('button', { class: `th${c.r ? ' r' : ''}`, type: 'button', role: 'columnheader', 'data-key': c.key, title: c.title, onclick: () => onSort(c.key) },
-          c.r ? h('span', { class: 'chev', 'aria-hidden': 'true' }) : null, h('span', {}, c.label), c.r ? null : h('span', { class: 'chev', 'aria-hidden': 'true' }))
-        : h('div', { class: `th${c.r ? ' r' : ''}`, role: 'columnheader', title: c.title }, h('span', {}, c.label)))));
-    this.head.style.gridTemplateColumns = template;
-    this.body = h('div', { class: 'dbody', role: 'rowgroup' });
-    this.el = h('div', { class: 'dgrid', role: 'grid', 'aria-label': label, 'aria-multiselectable': selectable ? 'true' : null, tabindex: selectable ? 0 : null },
-      this.head, this.body);
-    this.el.style.minWidth = `${minWidth}px`;
-    if (selectable) {
-      this.body.addEventListener('mousedown', (e) => this.mouse(e));
-      this.el.addEventListener('keydown', (e) => this.key(e));
-      this.el.addEventListener('contextmenu', (e) => {
-        e.preventDefault();
-        const row = e.target.closest('.drow');
-        if (!row || !row.dataset.key || row === this.head) return;
-        if (!this.selected.has(row.dataset.key)) this.only(row.dataset.key);
-        this.paint();
-        this.onMenu?.([...this.selected], e.clientX, e.clientY);
-      });
-    }
-  }
-
-  /** Marks the sorted column. */
-  markSort(key, dir) {
-    for (const b of this.head.children) {
-      const on = b.dataset.key === key;
-      if (on) b.setAttribute('aria-sort', dir > 0 ? 'ascending' : 'descending'); else b.removeAttribute('aria-sort');
-      const chev = b.querySelector('.chev');
-      if (chev) chev.innerHTML = `<svg class="i sm" viewBox="0 0 24 24" aria-hidden="true"><path d="${dir > 0 ? 'm18 15-6-6-6 6' : 'm6 9 6 6 6-6'}"/></svg>`;
-    }
-  }
-
-  /** items: [{ key, data }] in display order. */
-  sync(items) {
-    const seen = new Set(items.map((i) => i.key));
-    for (const [k, r] of this.rows) if (!seen.has(k)) { r.el.remove(); this.rows.delete(k); }
-    let ref = this.body.firstChild;
-    for (const { key, data } of items) {
-      let r = this.rows.get(key);
-      if (!r) {
-        r = this.build(key);
-        r.el.classList.add('drow');
-        r.el.setAttribute('role', 'row');
-        r.el.dataset.key = key;
-        if (!this.domIds.has(key)) this.domIds.set(key, this.domIds.size);
-        r.el.id = `${this.uid}-r${this.domIds.get(key)}`;
-        r.el.style.gridTemplateColumns = this.template;
-        this.rows.set(key, r);
-      }
-      r.update(data);
-      if (r.el === ref) ref = ref.nextSibling; else this.body.insertBefore(r.el, ref);
-    }
-    this.order = items.map((i) => i.key);
-    for (const k of [...this.selected]) if (!seen.has(k)) this.selected.delete(k);
-    if (this.focused != null && !seen.has(this.focused)) this.focused = this.order.find((k) => this.selected.has(k)) ?? this.order[0] ?? null;
-    if (this.anchor != null && !seen.has(this.anchor)) this.anchor = this.focused;
-    this.paint();
-  }
-
-  paint() {
-    for (const [k, r] of this.rows) {
-      r.el.setAttribute('aria-selected', String(this.selected.has(k)));
-      r.el.classList.toggle('focused', k === this.focused);
-    }
-    if (this.focused != null && this.rows.has(this.focused)) this.el.setAttribute('aria-activedescendant', this.rows.get(this.focused).el.id);
-    else this.el.removeAttribute('aria-activedescendant');
-  }
-
-  only(k) { this.selected.clear(); this.selected.add(k); this.anchor = k; this.focused = k; }
-
-  range(to) {
-    const a = this.order.indexOf(this.anchor), b = this.order.indexOf(to);
-    if (a < 0 || b < 0) { this.only(to); return; }
-    this.selected.clear();
-    for (let i = Math.min(a, b); i <= Math.max(a, b); i++) this.selected.add(this.order[i]);
-    this.focused = to;
-  }
-
-  mouse(e) {
-    if (e.button !== 0) return;
-    const el = e.target.closest('.drow');
-    const k = el?.dataset.key;
-    if (k == null || e.target.closest('select')) return;
-    if (mod(e)) { if (this.selected.has(k)) this.selected.delete(k); else this.selected.add(k); this.anchor = k; this.focused = k; }
-    else if (e.shiftKey) this.range(k);
-    else this.only(k);
-    this.paint();
-  }
-
-  key(e) {
-    if (e.target.closest('select, button')) return;
-    const go = (k) => { if (k == null) return; if (e.shiftKey) this.range(k); else this.only(k); this.paint(); this.rows.get(k)?.el.scrollIntoView({ block: 'nearest' }); };
-    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      const i = this.order.indexOf(this.focused);
-      go(this.order[Math.max(0, Math.min(this.order.length - 1, i < 0 ? 0 : i + (e.key === 'ArrowDown' ? 1 : -1)))]);
-    } else if (e.key === 'Home' || e.key === 'End') {
-      e.preventDefault();
-      go(e.key === 'Home' ? this.order[0] : this.order[this.order.length - 1]);
-    } else if (mod(e) && e.key.toLowerCase() === 'a') {
-      e.preventDefault();
-      this.order.forEach((k) => this.selected.add(k));
-      this.anchor = this.order[0] ?? null; this.focused ??= this.anchor;
-      this.paint();
-    } else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
-      e.preventDefault();
-      if (this.focused == null) return;
-      if (!this.selected.has(this.focused)) { this.only(this.focused); this.paint(); }
-      const r = this.rows.get(this.focused)?.el.getBoundingClientRect();
-      this.onMenu?.([...this.selected], r ? r.left + 24 : 24, r ? r.bottom : 60);
-    }
   }
 }
 
@@ -229,7 +76,8 @@ const goalsText = (g) => {
 class GeneralView {
   constructor() {
     this.pieces = new PieceMapView();
-    this.el = h('div', { class: 'view' }, this.pieces.el);
+    this.warning = h('div', { hidden: true });
+    this.el = h('div', { class: 'view' }, this.warning, this.pieces.el);
     this.kv = new KV(this.el);
   }
 
@@ -237,6 +85,14 @@ class GeneralView {
 
   update({ detail: d, api, pieces }, r) {
     this.pieces.update(pieces, d.has_metadata);
+    const warning = api?.content_warning ?? d.content_warning;
+    const warningKey = JSON.stringify(warning);
+    if (this.warningKey !== warningKey) {
+      this.warningKey = warningKey;
+      const banner = contentBanner(warning);
+      this.warning.hidden = !banner;
+      this.warning.replaceChildren(...(banner ? [banner.node] : []));
+    }
     const s = d.stats;
     const rows = [
       ['name', 'Name', d.name, { wide: true }],
@@ -280,89 +136,6 @@ class GeneralView {
     const err = s?.error ?? r?.error;
     if (err) rows.push(['error', 'Error', err, { wide: true, err: true }]);
     this.kv.set(rows);
-  }
-}
-
-const PRIORITIES = [['skip', 'Skip'], ['low', 'Low'], ['normal', 'Normal'], ['high', 'High']];
-
-class FilesView {
-  constructor(pane) {
-    this.pane = pane;
-    this.prio = new Map(); // key -> current priority
-    this.msg = h('div', { class: 'quiet' });
-    this.more = h('div', { class: 'note more', hidden: true });
-    this.grid = new Grid({
-      label: 'Files',
-      template: 'minmax(0, 1fr) 88px 88px 104px',
-      minWidth: 480,
-      cols: [{ label: 'Name' }, { label: 'Size', r: true }, { label: 'Progress' }, { label: 'Priority' }],
-      build: (key) => this.buildRow(key),
-      onMenu: (keys, x, y) => this.menu(keys, x, y),
-    });
-    this.el = h('div', { class: 'view' }, this.msg, this.grid.el, this.more);
-  }
-
-  buildRow(key) {
-    const name = h('div', { class: 'dc' });
-    const size = h('div', { class: 'dc r' });
-    const prog = progressCell();
-    const select = h('select', { 'aria-label': 'Priority', onchange: () => this.apply(key, select.value) },
-      PRIORITIES.map(([v, l]) => h('option', { value: v }, l)));
-    const el = h('div', {}, name, size, prog.el, h('div', { class: 'dc' }, select));
-    (this.selects ??= new Map()).set(key, select);
-    return {
-      el,
-      update: (f) => {
-        if (name._t !== f.path) name.title = f.path;
-        setText(name, f.path);
-        name.classList.toggle('muted', f.priority === 'skip');
-        setText(size, fmtBytes(f.size));
-        prog.set(f.progress);
-        this.prio.set(key, f.priority);
-        select.setAttribute('aria-label', `Priority of ${f.path}`);
-        select.disabled = this.awaitingSelection;
-        if (document.activeElement !== select && select.value !== f.priority) select.value = f.priority;
-      },
-    };
-  }
-
-  /** The files a change applies to: the selection if the row is in it, else just the row. */
-  targets(key) {
-    return this.grid.selected.has(key) && this.grid.selected.size > 1 ? [...this.grid.selected] : [key];
-  }
-
-  async apply(key, priority, keys = this.targets(key)) {
-    try {
-      await invoke('set_file_priorities', { id: this.pane.id, files: keys.map((k) => [k, priority]) });
-    } catch (e) {
-      toast(errText(e), true);
-      // Put the selects back to what the engine last reported.
-      for (const k of keys) {
-        const sel = this.selects?.get(k), p = this.prio.get(k);
-        if (sel && p != null) sel.value = p;
-      }
-    }
-    this.pane.poll();
-  }
-
-  menu(keys, x, y) {
-    if (this.awaitingSelection) return;
-    openMenu(['high', 'normal', 'low', 'skip'].map((p) => ({
-      label: PRIORITIES.find(([v]) => v === p)[1], on: true, check: keys.every((k) => this.prio.get(k) === p), run: () => this.apply(keys[0], p, keys),
-    })), x, y);
-  }
-
-  update({ files, filesTotal }, row) {
-    this.awaitingSelection = !!row?.awaiting_file_selection;
-    const list = files ?? [];
-    const hidden = (filesTotal ?? list.length) - Math.min(list.length, MAX_ROWS);
-    const none = list.length === 0;
-    this.msg.hidden = !none;
-    this.grid.el.hidden = none;
-    if (none) setText(this.msg, row && row.pieces_total === 0 ? 'Waiting for metadata' : 'No files');
-    this.grid.sync(list.slice(0, MAX_ROWS).map((f) => ({ key: String(f.index), data: f })));
-    this.more.hidden = hidden <= 0;
-    setText(this.more, `… ${hidden} more files`);
   }
 }
 
@@ -476,6 +249,7 @@ class PeersView {
     this.sortDir = -1;
     this.last = [];
     this.summary = h('p', { class: 'note' });
+    this.summary.title = 'Known counts distinct retained peer addresses, including active addresses and addresses waiting for retry. Dead addresses are excluded.';
     this.grid = new Grid({
       label: 'Peers',
       template: 'minmax(0, 1fr) 140px 72px 88px 88px 88px 80px',
@@ -531,7 +305,7 @@ class PeersView {
   update({ peers, detail }) {
     const s = detail.stats;
     const v = (n) => (s ? fmtInt(n) : '—');
-    setText(this.summary, `${v(s?.peers)} connected · ${v(s?.connecting)} connecting · ${v(s?.candidates)} known · ${v(s?.peers_encrypted)} encrypted · ${v(s?.peers_utp)} uTP`);
+    setText(this.summary, `${v(s?.peers)} connected · ${v(s?.connecting)} connecting · ${v(s?.known_peers)} known · ${v(s?.peers_encrypted)} encrypted · ${v(s?.peers_utp)} uTP`);
     this.last = peers ?? [];
     this.msg.hidden = this.last.length > 0;
     this.grid.el.hidden = this.last.length === 0;
@@ -672,6 +446,7 @@ export class DetailPane {
       this.render();
       if (this.snapshotPausedAt != null || now - this.historyRequestedAt < HISTORY_POLL_MS) return;
     }
+    if (tab === 'files') { this.view?.poll?.(); return; } // the Files view runs its own requests
     if (this.busy) { this.again = true; return; }
     let request = DETAIL_REQUEST[tab];
     if (tab === 'general' && this.row?.pieces_total > 0 && now - this.piecesRequestedAt >= PIECE_POLL_MS) {
@@ -699,7 +474,6 @@ export class DetailPane {
           data.api = parts;
           if (request.parts.pieces) data.pieces = pieces ?? null;
           if (tab !== 'general') data[tab] = parts[tab];
-          if (tab === 'files') data.filesTotal = reply.files_total;
         }
       }
       if (this.open && !document.hidden && tab === this.tab) this.render();
@@ -712,7 +486,7 @@ export class DetailPane {
     switch (this.tab) {
       case 'general': return !!d.detail;
       case 'speed': return true;
-      case 'files': return d.files !== undefined;
+      case 'files': return true;
       default: return d[this.tab] !== undefined && !!d.detail;
     }
   }

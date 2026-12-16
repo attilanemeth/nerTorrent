@@ -1,4 +1,5 @@
 use nt_api::command::SessionSettings;
+use nt_api::snapshot::TorrentState;
 
 use crate::TorrentSettingsUpdate;
 use crate::store::STATE_FILE;
@@ -16,7 +17,7 @@ fn fail_sync(_: &Path) -> io::Result<()> {
 }
 
 #[tokio::test]
-async fn paused_file_and_unresolved_magnet_commit_the_volume_without_a_checkpoint() {
+async fn paused_file_and_unresolved_magnet_commit_volume_and_add_time_without_a_checkpoint() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
     let mut actor = start_goals_actor(&state, None).await;
@@ -65,9 +66,38 @@ async fn paused_file_and_unresolved_magnet_commit_the_volume_without_a_checkpoin
         );
         assert!(entry.create_save_root);
         assert!(!path.exists());
+        assert!(entry.totals.added_at.is_some());
+        assert_eq!(
+            actor.shared.snapshot().torrents[&entry.id].row.added_at,
+            entry.totals.added_at
+        );
     }
     assert_eq!(count_files(&state.join("resume")), 0);
     actor.stop().await;
+
+    // Use fixed historical times to detect a fresh clock read during restoration.
+    let mut stored = load_state(&state).unwrap();
+    for (entry, added_at) in stored
+        .torrents
+        .iter_mut()
+        .zip([1_700_000_000, 1_700_000_001])
+    {
+        entry.totals.added_at = Some(added_at);
+    }
+    save_state(&state, &stored).unwrap();
+
+    let mut restored = start_goals_actor(&state, None).await;
+    let snapshot = restored.shared.snapshot();
+    for (entry, expected_state) in stored
+        .torrents
+        .iter()
+        .zip([TorrentState::Paused, TorrentState::FetchingMetadata])
+    {
+        let row = &snapshot.torrents[&entry.id].row;
+        assert_eq!(row.state, expected_state);
+        assert_eq!(row.added_at, entry.totals.added_at);
+    }
+    restored.stop().await;
 }
 
 #[tokio::test]

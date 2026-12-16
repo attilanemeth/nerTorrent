@@ -53,6 +53,55 @@ fn assert_matches_full_rebuild(actor: &Actor) {
 }
 
 #[tokio::test]
+async fn known_peer_stats_serialize_in_detail_and_accept_legacy_json() {
+    use crate::StatsDetail;
+
+    let work = tempfile::tempdir().unwrap();
+    let mut actor = offline_actor(work.path().join("state")).await;
+    let (id, _) = add_seeding(&mut actor, work.path(), 121).await;
+    let entry = &actor.entries[actor.find(id).unwrap()];
+    let mut stats = entry.handle.as_ref().unwrap().stats();
+    stats.candidates = 7;
+    for known in [0, 1] {
+        stats.known_peers = known;
+        let detail = StatsDetail::from(&stats);
+        assert_eq!(detail.known_peers, Some(known as u64));
+        assert_eq!(detail.candidates, 7);
+
+        let json = serde_json::to_value(&detail).unwrap();
+        assert_eq!(json["known_peers"], known);
+        assert_eq!(json["candidates"], 7);
+        assert_eq!(serde_json::from_value::<StatsDetail>(json).unwrap(), detail);
+    }
+
+    let mut json = serde_json::to_value(StatsDetail::from(&stats)).unwrap();
+    json.as_object_mut().unwrap().remove("known_peers");
+    let legacy: StatsDetail = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(legacy.known_peers, None);
+    assert_eq!(legacy.candidates, 7);
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("known_peers")
+            .is_none()
+    );
+
+    json["known_peers"] = serde_json::Value::Null;
+    assert_eq!(serde_json::from_value::<StatsDetail>(json).unwrap(), legacy);
+
+    actor.sample_entries();
+    let (engine, task) = run_actor(actor);
+    let summary = engine.detail_summary(id).await.unwrap();
+    assert!(summary.files.is_empty());
+    assert_eq!(
+        serde_json::to_value(summary).unwrap()["stats"]["known_peers"],
+        0
+    );
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn torrent_rate_history_is_opt_in_and_dropped_on_removal() {
     use nt_api::snapshot::{RateHistory, RateSample};
 
@@ -561,6 +610,52 @@ async fn tracker_issues_invalidate_cached_rows_when_set_and_cleared() {
 }
 
 #[tokio::test]
+async fn hybrid_content_size_matches_general_after_add_and_restore() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let bytes =
+        include_bytes!("../../../../nt-metainfo/tests/fixtures/builder/tree-hybrid.torrent");
+    let mut actor = offline_actor(state.clone()).await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(bytes.to_vec()),
+            incomplete_path: None,
+            save_path: work.path().join("downloads"),
+            paused: true,
+            preallocation: None,
+            file_priorities: vec![(FileIndex(0), FilePriority::Skip)],
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let check_size = |actor: &Actor| {
+        let snap = snapshot(actor);
+        let row = &snap.torrents[&id].row;
+        assert_eq!(row.content_size, Some(120_518));
+        assert_eq!(row.total_bytes, 196_608);
+        assert!(row.wanted_bytes < row.total_bytes);
+        assert_eq!(
+            actor.entries[0].detail(false).content_size,
+            row.content_size
+        );
+    };
+    actor.publish();
+    check_size(&actor);
+    actor.stop().await;
+    drop(actor);
+
+    let mut restored = offline_actor(state.clone()).await;
+    let [stored]: [StoredTorrent; 1] = load_state(&state).unwrap().torrents.try_into().unwrap();
+    restored.restore(stored, false).await;
+    restored.publish();
+    check_size(&restored);
+    restored.stop().await;
+}
+
+#[tokio::test]
 async fn acquired_magnet_metadata_updates_the_cached_row() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
@@ -594,6 +689,7 @@ async fn acquired_magnet_metadata_updates_the_cached_row() {
     actor.publish();
     let old = snapshot(&actor);
     assert_eq!(old.torrents[&id].row.name, "unresolved");
+    assert_eq!(old.torrents[&id].row.content_size, None);
     let resume = state.join("resume");
     fs::create_dir_all(&resume).unwrap();
     fs::write(resume.join(format!("{hash}.info")), meta.raw_info()).unwrap();
@@ -606,8 +702,11 @@ async fn acquired_magnet_metadata_updates_the_cached_row() {
         .unwrap()
         .unwrap();
     actor.on_tick().await;
-    assert_eq!(snapshot(&actor).torrents[&id].row.name, "resolved");
+    let current = snapshot(&actor);
+    assert_eq!(current.torrents[&id].row.name, "resolved");
+    assert_eq!(current.torrents[&id].row.content_size, Some(100));
     assert_eq!(old.torrents[&id].row.name, "unresolved");
+    assert_eq!(old.torrents[&id].row.content_size, None);
     assert_matches_full_rebuild(&actor);
     actor.stop().await;
 }

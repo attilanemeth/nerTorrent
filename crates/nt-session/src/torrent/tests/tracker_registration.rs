@@ -62,6 +62,7 @@ pub(super) fn magnet_actor_for(
             confirmed_magnet_start_paused: None,
             defer_check_for_move: false,
             tracker_override: None,
+            pending_added_at: None,
         },
         dir.to_path_buf(),
         tx,

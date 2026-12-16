@@ -1,6 +1,7 @@
 //! Handcrafted torrents and property tests for `Metainfo`.
 
 mod bep47;
+mod content_check;
 
 use nt_bencode::OwnedValue as V;
 use nt_core::{BLOCK_SIZE, Id20, Id32, InfoHash, PieceIndex};

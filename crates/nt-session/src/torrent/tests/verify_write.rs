@@ -289,8 +289,13 @@ async fn failed_first_attempt_keeps_reservation_and_attributes_original_blocks()
     let clean = vec![7; 2 * block];
     let corrupt = Bytes::from(vec![8; block]);
     let meta = single_file(2 * BLOCK_SIZE, &clean);
-    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, dir.path(), meta);
+    let (mut actor, mut mailbox, mut io, _) = actor_with_metainfo(&session, dir.path(), meta);
     start_downloading(&mut actor);
+    let payload = Arc::new(tokio::sync::Semaphore::new(2 * crate::MAX_READ_CHUNK));
+    let reader = open_verified_reader(&mut actor, &mut mailbox, payload, None).await;
+    let mut verified = std::pin::pin!(reader.pull(0, 8));
+    dispatch_reader_request(&mut actor, &mut mailbox, verified.as_mut()).await;
+    assert_eq!(actor.range_reads, 0);
     let (bad, mut bad_mailbox, bad_addr) = peer_mailbox(&mut actor, 7001);
     let (good, mut good_mailbox, good_addr) = peer_mailbox(&mut actor, 7002);
 
@@ -328,6 +333,12 @@ async fn failed_first_attempt_keeps_reservation_and_attributes_original_blocks()
     assert_memory(&session, bytes, bytes, 0);
     actor.on_io(event);
     assert!(actor.smart.tracks(0));
+    assert_eq!(actor.range_reads, 0);
+    tokio::select! {
+        biased;
+        result = &mut verified => panic!("read before the clean write: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
     assert_eq!(actor.hash_failures, 1);
     assert_eq!(actor.write_jobs, 0);
     assert!(!dir.path().join("payload").exists());
@@ -373,9 +384,60 @@ async fn failed_first_attempt_keeps_reservation_and_attributes_original_blocks()
     while actor.smart.tracks(0) || !actor.picker.have(PIECE) {
         actor.on_io(next_io(&mut io).await);
     }
+    // The verified read for the waiting reader starts once the piece is stored. On a slow machine
+    // its completion can already have been handled by the loop above, so it is 1 or 0 here; the
+    // reader's reply below proves that it ran.
+    assert!(
+        actor.range_reads <= 1,
+        "range_reads = {}",
+        actor.range_reads
+    );
+    while actor.range_reads != 0 {
+        actor.on_io(next_io(&mut io).await);
+    }
+    assert_eq!(&verified.await.unwrap()[..], &clean[..8]);
     assert!(actor.banned.contains(&BanKey::of(bad_addr)));
     assert!(!actor.banned.contains(&BanKey::of(good_addr)));
     assert_eq!(std::fs::read(dir.path().join("payload")).unwrap(), clean);
+}
+
+#[tokio::test]
+async fn each_recheck_renews_a_deleted_payload_reservation_before_repair() {
+    for capacity in [1, 0] {
+        let session = Session::new(SessionConfig {
+            max_open_files: capacity,
+            ..session_config()
+        })
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("payload");
+        let (mut actor, _rx, mut io, _) = actor(&session, dir.path());
+        start_downloading(&mut actor);
+        for round in 0..=2 {
+            if round > 0 {
+                assert_eq!(session.shared.bound.open_files(), capacity);
+                std::fs::remove_file(&file).unwrap();
+                let generation = actor.storage_generation;
+                actor.recheck();
+                actor.restart_check();
+                while actor.state == TorrentState::Checking {
+                    actor.on_io(next_io(&mut io).await);
+                }
+                assert_eq!(actor.storage_generation, generation + 1);
+                assert_eq!(actor.state, TorrentState::Downloading);
+                assert!(actor.picker.we_have().none());
+                actor.set_queued(false);
+            }
+            receive_piece(&mut actor, 0, b"x");
+            while !actor.durable {
+                assert_ne!(actor.state, TorrentState::Error, "{:?}", actor.error);
+                actor.on_io(next_io(&mut io).await);
+            }
+            assert_eq!(actor.state, TorrentState::Seeding);
+            assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        }
+    }
 }
 
 #[tokio::test]
@@ -403,6 +465,7 @@ async fn recheck_waits_for_combined_write_and_uses_check_pipeline() {
     );
     assert_memory(&session, 0, 0, 0);
     actor.restart_check();
+    actor.on_io(next_io(&mut io).await);
     assert!(!actor.recheck_drain);
     let read = next_io(&mut io).await;
     assert!(matches!(read, IoEvent::CheckRead { .. }));
@@ -475,8 +538,12 @@ async fn abandoned_write_drains_and_stale_completion_leaves_retry_alone() {
 async fn write_error_uses_piece_written_error_path() {
     let session = single_worker_session().await;
     let dir = tempfile::tempdir().unwrap();
-    let (mut actor, _rx, mut io, _) = actor(&session, dir.path());
+    let (mut actor, mut commands, mut io, _) = actor(&session, dir.path());
     start_downloading(&mut actor);
+    let payload = Arc::new(tokio::sync::Semaphore::new(2 * crate::MAX_READ_CHUNK));
+    let reader = open_verified_reader(&mut actor, &mut commands, payload, None).await;
+    let mut verified = std::pin::pin!(reader.pull(0, 1));
+    dispatch_reader_request(&mut actor, &mut commands, verified.as_mut()).await;
     let (writing, allow_write) =
         gate_next_write(&mut actor, Some(io::ErrorKind::PermissionDenied.into()));
     let (peer, mut mailbox, _) = peer_mailbox(&mut actor, 7001);
@@ -493,6 +560,12 @@ async fn write_error_uses_piece_written_error_path() {
     ));
     actor.on_io(event);
 
+    assert_eq!(actor.range_reads, 0);
+    tokio::select! {
+        biased;
+        result = &mut verified => assert!(result.is_err(), "replied with the failed write"),
+        () = std::future::ready(()) => {}
+    }
     assert_eq!(actor.disk_errors, 1);
     assert_eq!(actor.hash_failures, 0);
     assert!(!actor.smart.tracks(0));

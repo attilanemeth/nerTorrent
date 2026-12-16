@@ -5,14 +5,22 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use nt_engine::Encryption;
-use ntweb::SessionSettings;
+use ntops::speed::system_time;
+use ntops::{
+    LabelDefinition, LabelDefinitionsError, LabelFolderError, ProxyUpdate,
+    validate_label_definitions_detailed,
+};
+use ntweb::{SessionSettings, SessionSettingsError};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::arguments::{opt_bool, opt_f64, opt_str, opt_u64};
+use super::arguments::{invalid, opt_bool, opt_f64, opt_str, opt_u64};
 use super::{Context, RPC_VERSION, RPC_VERSION_MINIMUM, disk_space, version_string};
-use crate::paths::AuthorizedPath;
+use crate::paths::{AuthorizedPath, PathError, authorize_path};
 use crate::state;
+
+mod speed;
+pub(super) use speed::{SpeedScheduler, start_speed_scheduler};
 
 /// `session-get`. An optional `fields` array limits the keys, as in Transmission 4.
 ///
@@ -27,7 +35,7 @@ pub async fn get(ctx: &Context, arguments: &Map<String, Value>) -> Result<Value,
 }
 
 async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value, String> {
-    let live = ctx.live();
+    let (live, speed) = ctx.live_with_speed();
     let settings = &ctx.engine_settings;
     let download_dir = live
         .download_dir
@@ -50,16 +58,14 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         Encryption::Enabled => "preferred",
         Encryption::Disabled => "tolerated",
     };
-    // Remote GUI uses typed lookups for these disabled features. Zero and empty
-    // values represent the absence of alternate rates and a schedule.
     let mut all = json!({
-        "alt-speed-down": 0,
-        "alt-speed-enabled": false,
-        "alt-speed-time-begin": 0,
-        "alt-speed-time-day": 0,
-        "alt-speed-time-enabled": false,
-        "alt-speed-time-end": 0,
-        "alt-speed-up": 0,
+        "alt-speed-down": live.alt_speed_down,
+        "alt-speed-enabled": speed.enabled,
+        "alt-speed-time-begin": live.speed_schedule.begin_minute,
+        "alt-speed-time-day": live.speed_schedule.days,
+        "alt-speed-time-enabled": live.speed_schedule.enabled,
+        "alt-speed-time-end": live.speed_schedule.end_minute,
+        "alt-speed-up": live.alt_speed_up,
         "blocklist-enabled": settings.ip_filter_path.is_some(),
         "blocklist-size": network.blocked_ip_ranges,
         "cache-size-mb": snapshot.session.memory.store_limit_bytes / (1024 * 1024),
@@ -147,14 +153,14 @@ struct IncompleteUpdate {
     enabled: Option<bool>,
 }
 
-/// `session-set`: download directories, speed limits, queue sizes and seeding limits.
-/// Engine settings take effect immediately. Writable settings are saved to `ntd.json`.
-///
-/// # Errors
-/// Changes to read-only values and unknown keys are reported after applying supported
-/// changes. Clients can echo the original read-only values on a preferences save.
-/// Invalid values, a disallowed directory, or engine and persistence failures also return an error.
-pub async fn set(ctx: &Arc<Context>, args: &Map<String, Value>) -> Result<Value, String> {
+struct SessionUpdate<'a> {
+    settings: SessionSettings,
+    incomplete: IncompleteUpdate,
+    unsupported: Vec<&'a str>,
+    has_update: bool,
+}
+
+fn parse_update(args: &Map<String, Value>) -> Result<SessionUpdate<'_>, String> {
     let mut update = SessionSettings::default();
     let mut incomplete = IncompleteUpdate::default();
     let mut unsupported = Vec::new();
@@ -171,6 +177,13 @@ pub async fn set(ctx: &Arc<Context>, args: &Map<String, Value>) -> Result<Value,
                 incomplete.enabled = opt_bool(args, key)?;
                 continue;
             }
+            "alt-speed-enabled" => update.alt_speed_enabled = opt_bool(args, key)?,
+            "alt-speed-down" => update.alt_speed_down = opt_u64(args, key)?,
+            "alt-speed-up" => update.alt_speed_up = opt_u64(args, key)?,
+            "alt-speed-time-enabled" => update.alt_speed_time_enabled = opt_bool(args, key)?,
+            "alt-speed-time-begin" => update.alt_speed_time_begin = opt_speed_integer(args, key)?,
+            "alt-speed-time-end" => update.alt_speed_time_end = opt_speed_integer(args, key)?,
+            "alt-speed-time-day" => update.alt_speed_time_day = opt_speed_integer(args, key)?,
             "speed-limit-down" => update.speed_limit_down = opt_u64(args, key)?,
             "speed-limit-down-enabled" => update.speed_limit_down_enabled = opt_bool(args, key)?,
             "speed-limit-up" => update.speed_limit_up = opt_u64(args, key)?,
@@ -193,19 +206,58 @@ pub async fn set(ctx: &Arc<Context>, args: &Map<String, Value>) -> Result<Value,
         has_update |= !value.is_null();
     }
 
+    update.validate_speed_fields()?;
+    Ok(SessionUpdate {
+        settings: update,
+        incomplete,
+        unsupported,
+        has_update,
+    })
+}
+
+fn opt_speed_integer<T: TryFrom<u64>>(
+    args: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<T>, String> {
+    opt_u64(args, key)?
+        .map(|value| T::try_from(value).map_err(|_| invalid(key)))
+        .transpose()
+}
+
+pub(super) fn parse_untrusted_arguments(arguments: &Value) {
+    if let Some(args) = arguments.as_object()
+        && let Ok(update) = parse_update(args)
+    {
+        let _ = update
+            .settings
+            .merge_speed_schedule(Default::default())
+            .validate();
+    }
+}
+
+/// `session-set`: download directories, speed limits, queue sizes and seeding limits.
+/// Engine settings take effect immediately. Writable settings are saved to `ntd.json`.
+///
+/// # Errors
+/// Changes to read-only values and unknown keys are reported after applying supported
+/// changes. Clients can echo the original read-only values on a preferences save.
+/// Invalid values, a disallowed directory, or engine and persistence failures also return an error.
+pub async fn set(ctx: &Arc<Context>, args: &Map<String, Value>) -> Result<Value, String> {
+    let SessionUpdate {
+        settings: update,
+        incomplete,
+        mut unsupported,
+        has_update,
+    } = parse_update(args)?;
     if !unsupported.is_empty() {
         let current = values(ctx, |key| unsupported.contains(&key)).await?;
         retain_unsupported(&mut unsupported, args, &current);
     }
 
     let applied = if has_update || incomplete.dir.is_some() || incomplete.enabled.is_some() {
-        async {
-            if let Some(dir) = update.download_dir.take() {
-                update.download_dir = Some(ctx.checked_save_path(dir, "download-dir").await?.path);
-            }
-            apply_settings(ctx, has_update.then_some(update), incomplete).await
-        }
-        .await
+        apply_settings(ctx, update, incomplete, None, None)
+            .await
+            .map_err(|error| error.to_string())
     } else {
         Ok(())
     };
@@ -240,31 +292,42 @@ fn retain_unsupported(keys: &mut Vec<&str>, submitted: &Map<String, Value>, curr
 
 /// Applies settings from either transport after the supplied directory has been checked.
 /// Applies a web API update. Its incomplete folder fields take the same path as
-/// `session-set` `incomplete-dir` and `incomplete-dir-enabled`.
-pub(crate) async fn apply(ctx: &Arc<Context>, mut update: SessionSettings) -> Result<(), String> {
+/// `session-set` `incomplete-dir` and `incomplete-dir-enabled`. A proxy update is merged into
+/// the saved proxy and takes effect when ntd restarts.
+pub(crate) async fn apply(
+    ctx: &Arc<Context>,
+    mut update: SessionSettings,
+) -> Result<(), SessionSettingsError> {
     let incomplete = IncompleteUpdate {
         dir: update.incomplete_dir.take(),
         enabled: update.incomplete_dir_enabled.take(),
     };
-    apply_settings(ctx, Some(update), incomplete).await
+    let proxy = update.proxy_update.take();
+    let definitions = update.label_definitions.take();
+    update.label_definitions_editable = None;
+    update.proxy = None;
+    update.validate_speed_fields()?;
+    apply_settings(ctx, update, incomplete, proxy, definitions).await
 }
 
 async fn apply_settings(
     ctx: &Arc<Context>,
-    update: Option<SessionSettings>,
+    update: SessionSettings,
     incomplete: IncompleteUpdate,
-) -> Result<(), String> {
+    proxy: Option<ProxyUpdate>,
+    definitions: Option<Vec<LabelDefinition>>,
+) -> Result<(), SessionSettingsError> {
     let context = Arc::clone(ctx);
     ctx.settings_writes()
-        .run(async move { apply_update(&context, update, incomplete).await })
+        .run(async move { apply_update(&context, update, incomplete, proxy, definitions).await })
         .await
 }
 
 const SETTINGS_WRITES_CLOSED: &str = "live settings writes are closed for shutdown";
 
 struct SettingsWrite {
-    update: Pin<Box<dyn Future<Output = Result<(), String>> + Send>>,
-    reply: oneshot::Sender<Result<(), String>>,
+    update: Pin<Box<dyn Future<Output = Result<(), SessionSettingsError>> + Send>>,
+    reply: oneshot::Sender<Result<(), SessionSettingsError>>,
 }
 
 /// Serializes updates and keeps admitted updates alive through an HTTP disconnect.
@@ -298,10 +361,10 @@ impl SettingsWrites {
 
     async fn run(
         &self,
-        update: impl Future<Output = Result<(), String>> + Send + 'static,
-    ) -> Result<(), String> {
+        update: impl Future<Output = Result<(), SessionSettingsError>> + Send + 'static,
+    ) -> Result<(), SessionSettingsError> {
         if *self.shutdown.borrow() {
-            return Err(SETTINGS_WRITES_CLOSED.into());
+            return Err(SETTINGS_WRITES_CLOSED.to_owned().into());
         }
         let (reply, result) = oneshot::channel();
         self.tx
@@ -313,7 +376,7 @@ impl SettingsWrites {
             .map_err(|_| SETTINGS_WRITES_CLOSED.to_owned())?;
         result
             .await
-            .map_err(|_| SETTINGS_WRITES_CLOSED.to_owned())?
+            .map_err(|_| SessionSettingsError::Other(SETTINGS_WRITES_CLOSED.to_owned()))?
     }
 
     pub(super) async fn drain(&self) {
@@ -331,11 +394,77 @@ async fn create_directory(checked: AuthorizedPath, key: &'static str) -> Result<
 
 async fn apply_update(
     ctx: &Context,
-    update: Option<SessionSettings>,
+    update: SessionSettings,
     incomplete: IncompleteUpdate,
-) -> Result<(), String> {
-    let previous = ctx.live();
+    proxy: Option<ProxyUpdate>,
+    definitions: Option<Vec<LabelDefinition>>,
+) -> Result<(), SessionSettingsError> {
+    let (previous, mut speed, dirty) = {
+        let live = ctx.live_guard();
+        (live.settings.clone(), live.speed, live.dirty)
+    };
     let mut next = previous.clone();
+    if let Some(definitions) = definitions {
+        validate_label_definitions_detailed(&definitions).map_err(|error| match error {
+            LabelDefinitionsError::Folder { label, reason } => SessionSettingsError::LabelPath {
+                label,
+                source: match reason {
+                    LabelFolderError::NotAbsolute => PathError::NotAbsolute,
+                    LabelFolderError::Empty | LabelFolderError::ContainsNul => {
+                        PathError::InvalidComponent
+                    }
+                },
+            },
+            LabelDefinitionsError::Other(error) => SessionSettingsError::Other(error.message),
+        })?;
+        let allowed_dirs = Arc::clone(&ctx.allowed_dirs);
+        next.label_definitions = tokio::task::spawn_blocking(move || {
+            for definition in &definitions {
+                if let Some(dir) = &definition.download_dir {
+                    authorize_path(&allowed_dirs, dir).map_err(|source| {
+                        SessionSettingsError::LabelPath {
+                            label: definition.name.clone(),
+                            source,
+                        }
+                    })?;
+                }
+            }
+            Ok::<_, SessionSettingsError>(definitions)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+    }
+    merge_engine_settings(&mut next, &update);
+    next.speed_schedule = update.merge_speed_schedule(previous.speed_schedule);
+    next.speed_schedule.validate()?;
+    let explicit = update
+        .alt_speed_enabled
+        .filter(|enabled| *enabled != ctx.speed_status.borrow().enabled);
+    let previous_policy = previous.speed_policy();
+    let mut policy = next.speed_policy();
+    let speed_changed = policy != previous_policy || explicit.is_some();
+    if speed_changed {
+        let now = system_time(policy.schedule.enabled).await;
+        speed.edit_policy(previous_policy, &mut policy, explicit, now.as_ref())?;
+        next.manual_alt_enabled = policy.manual_enabled;
+    }
+
+    if let Some(proxy) = proxy {
+        let current = previous.effective_proxy(&ctx.engine_settings);
+        let merged =
+            ntops::apply_proxy_update(&current, proxy, &ctx.engine_settings.network_interface)?;
+        // An update that changes nothing keeps inheriting the configuration file.
+        if merged != current {
+            next.proxy = Some(merged);
+        }
+    }
+    if let Some(dir) = update.download_dir {
+        let checked = ctx.checked_save_path(dir, "download-dir").await?;
+        let dir = create_directory(checked, "download-dir").await?;
+        if dir != ctx.download_dir() {
+            next.download_dir = Some(dir);
+        }
+    }
     if let Some(dir) = incomplete.dir {
         if dir.as_os_str().is_empty() {
             if !next.incomplete_dir().as_os_str().is_empty() {
@@ -353,51 +482,75 @@ async fn apply_update(
     {
         next.incomplete_dir_enabled = Some(enabled);
     }
-    let applied = if let Some(update) = update {
-        apply_engine_update(ctx, update, &mut next, &previous).await?;
-        // Keep the published engine settings current if saving fails. The incomplete
-        // directory overrides take effect once saved, so clients can retry a failed edit.
-        let mut applied = next.clone();
-        applied.incomplete_dir = previous.incomplete_dir;
-        applied.incomplete_dir_enabled = previous.incomplete_dir_enabled;
-        Some(applied)
-    } else if next == previous {
-        return Ok(());
-    } else {
-        None
-    };
 
-    let path = ctx.state_file();
-    let saved = tokio::task::spawn_blocking(move || state::save(&path, &next).map(|()| next))
-        .await
-        .map_err(|e| e.to_string())
-        .and_then(|saved| saved.map_err(|e| e.to_string()));
-    match saved {
-        Ok(saved) => {
-            *ctx.live_guard() = saved;
-            Ok(())
-        }
-        Err(e) => {
-            if let Some(applied) = applied {
-                *ctx.live_guard() = applied;
-                Err(format!("settings applied but not saved: {e}"))
-            } else {
-                Err(format!("cannot save settings: {e}"))
-            }
-        }
+    let before_session = previous.session_settings(&ctx.engine_settings);
+    let after_session = next.session_settings(&ctx.engine_settings);
+    let session_changed = before_session != after_session;
+    if session_changed {
+        state::apply_session_settings(&ctx.engine, after_session).await?;
     }
+    if speed_changed && let Err(error) = speed.apply_limits_if_changed(&ctx.engine, policy).await {
+        if session_changed
+            && let Err(restore) = state::apply_session_settings(&ctx.engine, before_session).await
+        {
+            tracing::warn!(%restore, "cannot restore the previous settings after a failed session-set");
+        }
+        return Err(error.into());
+    }
+
+    let (next, dirty, result) = if next != previous || dirty {
+        // Keep live changes on failure. Incomplete directory and proxy changes take
+        // effect only after a successful save, and can be retried by resending the edit.
+        let mut applied = next.clone();
+        applied.incomplete_dir.clone_from(&previous.incomplete_dir);
+        applied.incomplete_dir_enabled = previous.incomplete_dir_enabled;
+        applied.proxy.clone_from(&previous.proxy);
+        // Label folders become active only once the settings file has been saved.
+        applied
+            .label_definitions
+            .clone_from(&previous.label_definitions);
+        let path = ctx.state_file();
+        let saved = tokio::task::spawn_blocking(move || state::save(&path, &next).map(|()| next))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|saved| saved.map_err(|error| error.to_string()));
+        match saved {
+            Ok(saved) => (saved, false, Ok(())),
+            Err(error) if applied != previous || dirty => (
+                applied,
+                true,
+                Err(format!("settings applied but not saved: {error}")),
+            ),
+            Err(error) => (
+                previous,
+                false,
+                Err(format!("cannot save settings: {error}")),
+            ),
+        }
+    } else {
+        (next, dirty, Ok(()))
+    };
+    {
+        let mut live = ctx.live_guard();
+        live.settings = next;
+        live.speed = speed;
+        live.dirty = dirty;
+    }
+    if speed_changed {
+        speed::publish_speed(ctx, speed, policy);
+    }
+    if let Some(scheduler) = ctx
+        .speed_scheduler
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+    {
+        scheduler.set_enabled(policy.schedule.enabled);
+    }
+    result.map_err(Into::into)
 }
 
-async fn apply_engine_update(
-    ctx: &Context,
-    update: SessionSettings,
-    next: &mut state::LiveSettings,
-    previous: &state::LiveSettings,
-) -> Result<(), String> {
-    if let Some(dir) = update.download_dir {
-        let checked = ctx.checked_save_path(dir, "download-dir").await?;
-        next.download_dir = Some(create_directory(checked, "download-dir").await?);
-    }
+fn merge_engine_settings(next: &mut state::LiveSettings, update: &SessionSettings) {
     macro_rules! assign {
         ($($field:ident),* $(,)?) => {
             $(if let Some(v) = update.$field { next.$field = v; })*
@@ -408,6 +561,8 @@ async fn apply_engine_update(
         speed_limit_down_enabled,
         speed_limit_up,
         speed_limit_up_enabled,
+        alt_speed_down,
+        alt_speed_up,
         download_queue_size,
         download_queue_enabled,
         seed_queue_size,
@@ -421,19 +576,10 @@ async fn apply_engine_update(
     next.announce_to_all_trackers = update
         .announce_to_all_trackers
         .or(next.announce_to_all_trackers);
-
-    if let Err(e) = state::apply(&ctx.engine, next, &ctx.engine_settings).await {
-        // `apply` is two engine commands; if the second failed the first is already in
-        // effect. Put the previous values back so engine, memory and file keep agreeing.
-        if let Err(restore) = state::apply(&ctx.engine, previous, &ctx.engine_settings).await {
-            tracing::warn!(
-                "cannot restore the previous settings after a failed session-set: {restore}"
-            );
-        }
-        return Err(e);
-    }
-    Ok(())
 }
+
+#[cfg(test)]
+mod speed_tests;
 
 #[cfg(test)]
 mod tests {
@@ -445,6 +591,50 @@ mod tests {
     use crate::rpc::version_string;
     use crate::state::LiveSettings;
     use crate::testutil::{TestDaemon, offline_settings};
+
+    #[tokio::test]
+    async fn failed_save_keeps_previous_label_definitions() {
+        let d = TestDaemon::start_without_sockets();
+        let ctx = d.context();
+        let definitions = vec![ntops::LabelDefinition {
+            name: "TV".into(),
+            download_dir: Some(d.download_dir().join("tv")),
+        }];
+        super::apply(
+            ctx,
+            ntweb::SessionSettings {
+                label_definitions: Some(definitions.clone()),
+                ..ntweb::SessionSettings::default()
+            },
+        )
+        .await
+        .unwrap();
+        let path = ctx.state_file();
+        let backup = path.with_extension("previous");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        for rate in [None, Some(250)] {
+            let result = super::apply(
+                ctx,
+                ntweb::SessionSettings {
+                    label_definitions: Some(Vec::new()),
+                    speed_limit_down: rate,
+                    speed_limit_down_enabled: rate.map(|_| true),
+                    ..ntweb::SessionSettings::default()
+                },
+            )
+            .await;
+            assert!(result.unwrap_err().to_string().contains("save"));
+            assert_eq!(ctx.live().label_definitions, definitions);
+            assert_eq!(
+                state::load(&backup).unwrap().unwrap().label_definitions,
+                definitions
+            );
+        }
+        assert_eq!(ctx.live().speed_limit_down, 250);
+        d.stop().await;
+    }
 
     #[tokio::test]
     async fn shutdown_closes_admission_and_drains_cancelled_requests_in_order() {
@@ -516,7 +706,7 @@ mod tests {
         tokio::select! {
             biased;
             result = writes.run(async { panic!("admission reopened during shutdown") }) => {
-                assert_eq!(result.unwrap_err(), SETTINGS_WRITES_CLOSED);
+                assert_eq!(result.unwrap_err().to_string(), SETTINGS_WRITES_CLOSED);
             }
             () = std::future::ready(()) => panic!("new request waited on the active write"),
         }
@@ -596,8 +786,12 @@ mod tests {
         assert_eq!(a["utp-enabled"], true);
         assert_eq!(a["start-added-torrents"], true);
         assert_eq!(a["alt-speed-enabled"], false);
-        assert_eq!(a["alt-speed-down"], 0);
-        assert_eq!(a["alt-speed-time-day"], 0);
+        assert_eq!(a["alt-speed-down"], 50);
+        assert_eq!(a["alt-speed-up"], 50);
+        assert_eq!(a["alt-speed-time-begin"], 540);
+        assert_eq!(a["alt-speed-time-end"], 1020);
+        assert_eq!(a["alt-speed-time-enabled"], false);
+        assert_eq!(a["alt-speed-time-day"], 127);
         assert_eq!(a["queue-stalled-enabled"], false);
         assert_eq!(a["queue-stalled-minutes"], 0);
         assert_eq!(a["incomplete-dir-enabled"], false);
@@ -769,7 +963,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_set_reports_unsupported_keys_and_applies_supported_edits() {
-        let d = TestDaemon::start();
+        let d = TestDaemon::start_without_sockets();
         let rpc = d.rpc();
         let before = rpc.handle(json!({"method": "session-get"})).await;
         let global_peers = before["arguments"]["peer-limit-global"].as_u64().unwrap();
@@ -784,11 +978,11 @@ mod tests {
         assert_eq!(
             r["result"],
             concat!(
-                "unsupported arguments: alt-speed-up, announce_to_all_tiers, ",
+                "unsupported arguments: announce_to_all_tiers, ",
                 "announce_to_all_trackers, peer-limit-global, script-torrent-done-enabled"
             )
         );
-        assert!(!d.context().state_file().exists());
+        assert_eq!(d.context().live().alt_speed_up, 20);
 
         let r = rpc
             .handle(json!({"method": "session-set", "arguments": {
@@ -798,13 +992,13 @@ mod tests {
         assert_eq!(r["result"], "unsupported arguments: cache-size-mb");
         let r = rpc.handle(json!({"method": "session-get"})).await;
         assert_eq!(r["arguments"]["speed-limit-up"], 125);
-        assert_eq!(r["arguments"]["alt-speed-up"], 0);
+        assert_eq!(r["arguments"]["alt-speed-up"], 20);
         d.stop().await;
     }
 
     #[tokio::test]
     async fn remote_gui_can_save_a_speed_limit_with_read_only_preferences() {
-        let d = TestDaemon::start();
+        let d = TestDaemon::start_without_sockets();
         let rpc = d.rpc();
         let fields = [
             "encryption",

@@ -36,14 +36,16 @@ pub mod paths;
 mod request;
 mod sessions;
 
-pub use api::ApiHost;
+pub use api::{ApiHost, ConfirmSheet, SessionSettingsError};
 #[cfg(feature = "test-util")]
 #[doc(hidden)]
 pub use listener::test_util;
 pub use listener::{
-    HEADER_READ_TIMEOUT, MAX_CONNECTIONS, SHUTDOWN_GRACE, mark_authenticated, serve, serve_http,
+    HEADER_READ_TIMEOUT, MAX_CONNECTIONS, SHUTDOWN_GRACE, WriteDeadline, mark_authenticated, serve,
+    serve_http,
 };
 pub use ntops::SessionSettings;
+use ntops::speed::SpeedStatus;
 pub use request::{collect_body, csrf_allowed};
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -103,6 +105,7 @@ pub struct Web {
     hub: Option<Arc<events::Hub>>,
     api: Option<api::Api>,
     release_updates: Option<watch::Receiver<Option<AvailableUpdate>>>,
+    speed_status: Option<watch::Receiver<SpeedStatus>>,
 }
 
 enum Authentication<'a> {
@@ -137,6 +140,7 @@ impl Web {
             hub: None,
             api: None,
             release_updates: None,
+            speed_status: None,
         }
     }
 
@@ -171,6 +175,13 @@ impl Web {
         updates: Option<watch::Receiver<Option<AvailableUpdate>>>,
     ) -> Self {
         self.release_updates = updates;
+        self
+    }
+
+    /// Supplies the current alternative speed mode to every event stream.
+    #[must_use]
+    pub fn with_speed_status(mut self, status: watch::Receiver<SpeedStatus>) -> Self {
+        self.speed_status = Some(status);
         self
     }
 

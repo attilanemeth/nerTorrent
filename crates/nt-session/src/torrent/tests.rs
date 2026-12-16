@@ -13,6 +13,81 @@ mod saved_privacy;
 mod tracker_registration;
 mod verify_write;
 
+#[tokio::test]
+async fn file_status_uses_verified_ranges_and_original_indices() {
+    let session = session().await;
+    let dir = tempfile::tempdir().unwrap();
+    let piece = i64::from(BLOCK_SIZE);
+    let file = |name, length| {
+        OwnedValue::dict()
+            .with("length", length)
+            .with("path", vec![OwnedValue::from(name)])
+    };
+    let info = OwnedValue::dict()
+        .with("name", "indexed-v1")
+        .with("piece length", piece)
+        .with("pieces", vec![0_u8; 40])
+        .with(
+            "files",
+            vec![
+                file("a.bin", 7),
+                file("pad", 3).with("attr", "p"),
+                file("b.bin", piece),
+                file("empty.bin", 0),
+            ],
+        );
+    let bytes = OwnedValue::dict().with("info", info).to_bytes();
+    let meta = Arc::new(Metainfo::from_bytes(&bytes).unwrap());
+    let (mut actor, _, _, _) = actor_with_metainfo(&session, dir.path(), meta);
+    actor.mark_checked_piece(0);
+    let mut held = Bitfield::new(1);
+    held.set(0);
+    actor.restored_partial.insert(PieceIndex(1), held);
+    actor.file_prio[2] = Priority::High;
+    let rows = actor.file_status(&[2, 0, 3, 2]).unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.downloaded).collect::<Vec<_>>(),
+        [u64::from(BLOCK_SIZE) - 10, 7, 0, u64::from(BLOCK_SIZE) - 10],
+    );
+    assert_eq!(rows[0].priority, Priority::High);
+    assert_eq!(rows[2].size, 0);
+    assert_eq!(
+        actor.file_status(&[0, 1]),
+        Err(crate::FilePriorityError::BadIndex)
+    );
+
+    use nt_metainfo::builder::{BuildOptions, BuildPlan, InputFile, PieceSize, TorrentFormat};
+    let plan = BuildPlan::multi(
+        "indexed-v2".into(),
+        [("a.bin", 1), ("b.bin", 3), ("empty.bin", 0)]
+            .into_iter()
+            .map(|(name, len)| InputFile::new(vec![name.into()], len))
+            .collect(),
+        BuildOptions {
+            format: TorrentFormat::V2,
+            piece_size: PieceSize::Bytes(BLOCK_SIZE),
+            ..BuildOptions::default()
+        },
+    )
+    .unwrap();
+    let mut assembler = plan.assembler();
+    assembler.set_v2_piece(0, 0, nt_hash::sha256(b"a")).unwrap();
+    assembler
+        .set_v2_piece(1, 0, nt_hash::sha256(b"bbb"))
+        .unwrap();
+    let meta = Arc::new(assembler.finish().unwrap().metainfo);
+    let (mut actor, _, _, _) = actor_with_metainfo(&session, dir.path(), meta);
+    assert!(actor.file_status_layout.is_none());
+    actor.mark_checked_piece(1);
+    actor.file_prio[2] = Priority::Low;
+    let rows = actor.file_status(&[1, 0, 2]).unwrap();
+    assert_eq!(rows[0].downloaded, 3);
+    assert_eq!(rows[0].priority, Priority::Low);
+    assert_eq!(rows[1].downloaded, 0);
+    assert_eq!(rows[2].size, 0);
+    assert_eq!(actor.file_status_layout.as_deref(), Some(&[0, 2, 4][..]));
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<u8>>>);
 
@@ -49,8 +124,44 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
     }
 }
 
+pub(super) async fn open_verified_reader(
+    actor: &mut Actor,
+    mailbox: &mut mpsc::Receiver<TorrentMsg>,
+    payload: Arc<tokio::sync::Semaphore>,
+    order: Option<u64>,
+) -> crate::SessionReader {
+    let lease = std::array::from_fn(|_| {
+        Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap()
+    });
+    let mut future = std::pin::pin!(crate::SessionReader::open(
+        actor.ctx.events.clone(),
+        0,
+        order.map(|order| (std::num::NonZeroU64::new(1 << 20).unwrap(), order)),
+        lease,
+        payload,
+        2,
+        None,
+    ));
+    dispatch_reader_request(actor, mailbox, future.as_mut()).await;
+    future.await.unwrap()
+}
+
+pub(super) async fn dispatch_reader_request(
+    actor: &mut Actor,
+    mailbox: &mut mpsc::Receiver<TorrentMsg>,
+    future: std::pin::Pin<&mut impl Future>,
+) {
+    tokio::select! {
+        biased;
+        _ = future => panic!("read completed without an actor message"),
+        msg = mailbox.recv() => actor.on_msg(msg.unwrap()).await,
+    }
+}
+
 // Keep the virtual clock fixed while waiting for an OS thread to answer.
-async fn next_disk_event(io: &mut mpsc::UnboundedReceiver<IoEvent>) -> IoEvent {
+pub(super) async fn next_disk_event(io: &mut mpsc::UnboundedReceiver<IoEvent>) -> IoEvent {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match io.try_recv() {
@@ -196,7 +307,12 @@ async fn an_unmanaged_magnet_keeps_running_after_its_check() {
     actor.upgrade_peers = true;
     let queue = &session.shared.queue;
     let ih = actor.ctx.info_hash;
-    queue.register(ih, actor.ctx.events.clone(), actor.queue_stats.subscribe());
+    queue.register(
+        ih,
+        actor.ctx.events.clone(),
+        actor.queue_stats.subscribe(),
+        actor.swarm_source.subscribe(),
+    );
     assert!(
         queue
             .request(|ack| crate::queue_task::Msg::AutoManaged(ih, false, ack))
@@ -489,7 +605,9 @@ async fn metadata_arriving_during_a_staged_move_binds_only_the_selected_root() {
         shared
             .register(meta.info_hash, tx.clone())
             .expect("register");
-        let (stats_tx, _) = watch::channel(TorrentStats::new(TorrentState::FetchingMetadata, 0, 0));
+        let mut stats = TorrentStats::new(TorrentState::FetchingMetadata, 0, 0);
+        stats.added_at = Some(1_700_000_000);
+        let (stats_tx, stats_rx) = watch::channel(stats);
         let (meta_tx, mut bound_meta) = watch::channel(None);
         let (actor, io, _) = make_actor(
             Arc::clone(shared),
@@ -510,6 +628,7 @@ async fn metadata_arriving_during_a_staged_move_binds_only_the_selected_root() {
                 confirmed_magnet_start_paused: None,
                 defer_check_for_move: false,
                 tracker_override: None,
+                pending_added_at: None,
             },
             origin.path().to_path_buf(),
             tx.clone(),
@@ -539,7 +658,10 @@ async fn metadata_arriving_during_a_staged_move_binds_only_the_selected_root() {
         let sha1 = nt_hash::sha1(&info);
         let sha256 = nt_hash::sha256(&info);
         events
-            .send(IoEvent::SavedMetadata(Some((info, sha1, sha256))))
+            .send(IoEvent::SavedMetadata {
+                info: Some((info, sha1, sha256)),
+                added_at: Some(1_700_000_001),
+            })
             .expect("deliver verified metainfo");
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut checked_root)
@@ -594,6 +716,7 @@ async fn metadata_arriving_during_a_staged_move_binds_only_the_selected_root() {
             .expect("shutdown response")
             .expect("shutdown succeeded");
         task.await.expect("join actor");
+        assert_eq!(stats_rx.borrow().added_at, Some(1_700_000_000));
     }
 }
 
@@ -650,6 +773,7 @@ async fn same_root_magnet_move_does_not_allocate_on_the_replacement_volume() {
             confirmed_magnet_start_paused: None,
             defer_check_for_move: false,
             tracker_override: None,
+            pending_added_at: None,
         },
         save_path.clone(),
         tx.clone(),
@@ -685,7 +809,10 @@ async fn same_root_magnet_move_does_not_allocate_on_the_replacement_volume() {
     let sha1 = nt_hash::sha1(&info);
     let sha256 = nt_hash::sha256(&info);
     events
-        .send(IoEvent::SavedMetadata(Some((info, sha1, sha256))))
+        .send(IoEvent::SavedMetadata {
+            info: Some((info, sha1, sha256)),
+            added_at: None,
+        })
         .unwrap();
     let settled = tokio::time::timeout(
         Duration::from_secs(10),
@@ -974,7 +1101,7 @@ async fn wanted_byte_counters_follow_selection_checks_and_short_pieces() {
     actor.mark_closing(keys[1]);
     assert_eq!(actor.desired_available(), 0);
     actor.on_peer(keys[1], PeerEvent::Have(3));
-    actor.drop_peer(keys[1], false);
+    actor.drop_peer(keys[1], false, false);
     assert_eq!(actor.picker.peer_count(), 1);
     assert_eq!(actor.desired_available(), 0);
     actor.on_peer(keys[0], PeerEvent::Have(0));
@@ -1218,7 +1345,12 @@ async fn completion_and_last_upload_wake_the_queue_after_actor_publication() {
     actor.set_queued(false);
     actor.set_state(TorrentState::Downloading);
     actor.publish();
-    queue.register(ih, actor.ctx.events.clone(), actor.queue_stats.subscribe());
+    queue.register(
+        ih,
+        actor.ctx.events.clone(),
+        actor.queue_stats.subscribe(),
+        actor.swarm_source.subscribe(),
+    );
     assert!(
         queue
             .request(|ack| Msg::ShareRatio(ih, Some(1.0), ack))

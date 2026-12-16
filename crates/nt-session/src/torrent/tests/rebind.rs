@@ -194,9 +194,9 @@ async fn seeding_then_lost(
     let before = record(state, meta).expect("record written");
     assert_eq!(before.data.have.count_ones(), 4);
     run.io
-        .send(IoEvent::RangeReadDone {
+        .send(IoEvent::RangeReadFailed {
             generation: 0,
-            error: Some(error),
+            error,
         })
         .unwrap();
     until(&run.stats, "error", |s| s.state == TorrentState::Error).await;
@@ -359,6 +359,44 @@ async fn a_recheck_while_the_location_is_gone_probes_at_once_and_checks_everythi
 }
 
 #[tokio::test(start_paused = true)]
+async fn storage_loss_publishes_waiting_on_first_error() {
+    let (meta, _) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let session = session().await;
+    let (mut actor, _rx, _io, mut stats) = actor_with_metainfo(&session, root.path(), meta);
+    actor.set_state(TorrentState::Seeding);
+    actor.durable = true;
+    actor.publish();
+    assert_eq!(stats.borrow_and_update().state, TorrentState::Seeding);
+
+    actor.fail_storage_unavailable(&lost("flush"));
+
+    assert!(stats.has_changed().unwrap());
+    let stats = stats.borrow_and_update();
+    assert_eq!(stats.state, TorrentState::Error);
+    assert!(stats.waiting_for_storage);
+    assert!(!stats.is_terminal_error());
+    assert!(!stats.durable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn fatal_error_clears_storage_wait() {
+    let (meta, _) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let session = session().await;
+    let (mut actor, _rx, _io, stats) = actor_with_metainfo(&session, root.path(), meta);
+    actor.fail_storage_unavailable(&lost("read"));
+    assert!(stats.borrow().waiting_for_storage);
+    assert!(actor.probe_schedule().is_some());
+
+    actor.fail("payload file is corrupt".to_owned());
+
+    assert!(!stats.borrow().waiting_for_storage);
+    assert!(stats.borrow().is_terminal_error());
+    assert!(actor.probe_schedule().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn probes_back_off_from_five_to_sixty_seconds() {
     let (meta, _) = two_files();
     let root = tempfile::tempdir().unwrap();
@@ -411,9 +449,9 @@ async fn range_reads_fail_while_waiting_even_with_a_pre_loss_have_bit() {
     actor.mark_checked_piece(0);
     actor.set_state(TorrentState::Downloading);
     let error = simulated_loss(&actor);
-    actor.on_io(IoEvent::RangeReadDone {
+    actor.on_io(IoEvent::RangeReadFailed {
         generation: 0,
-        error: Some(error),
+        error,
     });
     assert_eq!(actor.state, TorrentState::Error);
     assert!(actor.storage_lost.is_some());
@@ -425,11 +463,89 @@ async fn range_reads_fail_while_waiting_even_with_a_pre_loss_have_bit() {
             .contains("Waiting for it to come back")
     );
     assert!(actor.picker.have(PieceIndex(0)));
-    assert!(matches!(
+    assert_eq!(
         queue_piece_read(&mut actor, 0).await.await.unwrap(),
-        Err(crate::StreamError::Io(_))
-    ));
+        Err(crate::StreamError::storage_unavailable())
+    );
     assert_eq!(actor.range_reads, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn range_read_refuses_completed_bytes_after_storage_loss() {
+    assert_stale_range_read_rejected(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn range_read_refuses_completed_bytes_from_an_old_storage_generation() {
+    assert_stale_range_read_rejected(false).await;
+}
+
+async fn assert_stale_range_read_rejected(lose_storage: bool) {
+    let (meta, data) = two_files();
+    let dir = tempfile::tempdir().unwrap();
+    write_payload(dir.path(), &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, dir.path(), meta);
+    actor.mark_checked_piece(0);
+    actor.set_state(TorrentState::Downloading);
+
+    let mut read = queue_piece_read(&mut actor, 0).await;
+    let complete = io.recv().await.unwrap();
+    assert!(matches!(
+        &complete,
+        IoEvent::RangeReadDone { result: Ok(bytes), .. } if bytes == &data[0][..8]
+    ));
+    assert_eq!(read.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    if lose_storage {
+        actor.fail_storage_unavailable(&lost("read"));
+        assert!(actor.storage_lost.is_some());
+    } else {
+        // Isolate the generation check from the storage-lost state.
+        actor.storage_generation += 1;
+    }
+    assert_eq!(actor.range_reads, 1);
+    assert_eq!(session.shared.store.reserved_bytes(), 8);
+
+    actor.on_io(complete);
+    assert_eq!(
+        read.try_recv().unwrap(),
+        Err(crate::StreamError::storage_unavailable())
+    );
+    assert_eq!(actor.range_reads, 0);
+    assert_eq!(session.shared.store.reserved_bytes(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn chunk_completions_are_fenced_by_loss_and_storage_generation() {
+    for lose_storage in [false, true] {
+        let (meta, data) = two_files();
+        let dir = tempfile::tempdir().unwrap();
+        write_payload(dir.path(), &data);
+        let session = session().await;
+        let (mut actor, mut mailbox, mut io, _) = actor_with_metainfo(&session, dir.path(), meta);
+        actor.mark_checked_piece(0);
+        actor.set_state(TorrentState::Downloading);
+        let payload = Arc::new(tokio::sync::Semaphore::new(2 * crate::MAX_READ_CHUNK));
+        let reader =
+            open_verified_reader(&mut actor, &mut mailbox, Arc::clone(&payload), None).await;
+        let mut read = std::pin::pin!(reader.pull(0, 8));
+        dispatch_reader_request(&mut actor, &mut mailbox, read.as_mut()).await;
+        let complete = next_disk_event(&mut io).await;
+        assert!(matches!(complete, IoEvent::ChunkDone(_)));
+        assert_eq!(actor.range_reads, 1);
+        assert_eq!(session.shared.store.reserved_bytes(), 8);
+
+        if lose_storage {
+            actor.fail_storage_unavailable(&lost("read"));
+        } else {
+            actor.storage_generation += 1;
+        }
+        actor.on_io(complete);
+        assert_eq!(read.await, Err(crate::ReaderError::StorageUnavailable));
+        assert_eq!(actor.range_reads, 0);
+        assert_eq!(session.shared.store.reserved_bytes(), 0);
+        assert_eq!(payload.available_permits(), 2 * crate::MAX_READ_CHUNK);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -478,6 +594,8 @@ async fn a_missing_save_root_is_not_created_and_rehashes_saved_pieces_on_return(
     }
     let stats = handle.stats();
     assert_eq!(stats.state, TorrentState::Error);
+    assert!(stats.waiting_for_storage);
+    assert!(!stats.is_terminal_error());
     let message = stats.error.unwrap();
     assert!(
         message.starts_with("Save location unavailable: "),
@@ -574,6 +692,33 @@ async fn queue_piece_read(
 }
 
 #[tokio::test(start_paused = true)]
+async fn storage_wait_clears_after_rebind() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    let save = root.path().join("save");
+    write_payload(&save, &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, stats) = actor_with_metainfo(&session, &save, meta);
+    actor.fail_storage_unavailable(&lost("read"));
+    assert!(stats.borrow().waiting_for_storage);
+
+    let (due, _, _) = actor.probe_schedule().unwrap();
+    advance(due.saturating_duration_since(now())).await;
+    actor.storage_tick(now());
+    let probed = probe_reply(&mut io).await;
+    assert!(probed.is_ok());
+    actor.on_io(IoEvent::StorageProbed(Box::new(probed)));
+    assert_eq!(stats.borrow().state, TorrentState::Checking);
+    assert!(!stats.borrow().waiting_for_storage);
+
+    while actor.state == TorrentState::Checking {
+        actor.on_io(io.recv().await.unwrap());
+    }
+    assert_eq!(stats.borrow().state, TorrentState::Seeding);
+    assert!(!stats.borrow().waiting_for_storage);
+}
+
+#[tokio::test(start_paused = true)]
 async fn range_reads_wait_for_new_verdicts_after_the_storage_swap() {
     let (meta, data) = two_files();
     let root = tempfile::tempdir().unwrap();
@@ -608,6 +753,9 @@ async fn range_reads_wait_for_new_verdicts_after_the_storage_swap() {
         actor.on_io(io.recv().await.unwrap());
     }
     assert_rehashed(&stats.borrow());
+    while actor.range_reads != 0 {
+        actor.on_io(io.recv().await.unwrap());
+    }
     assert_eq!(
         &good.await.unwrap().unwrap()[..],
         &data[0][PIECE..PIECE + 8]
@@ -1117,7 +1265,7 @@ async fn save_volume_legacy_boundary_layout_waits_for_positive_payload_evidence(
     })
     .await
     .unwrap();
-    let (mut actor, _rx, mut io, _stats) =
+    let (mut actor, _rx, mut io, stats) =
         actor_with_metainfo(&session, root.path(), Arc::clone(&meta));
     actor.preallocation = Preallocation::Full;
     let add = crate::session::bind_new_add(&session.shared, &meta, root.path(), Default::default())
@@ -1127,6 +1275,9 @@ async fn save_volume_legacy_boundary_layout_waits_for_positive_payload_evidence(
         crate::session::SaveBinding::Waiting { expected: None, .. }
     ));
     actor.start_save_binding(add.binding, super::super::rebind::BindingStart::File);
+    assert_eq!(stats.borrow().state, TorrentState::Error);
+    assert!(stats.borrow().waiting_for_storage);
+    assert!(!stats.borrow().is_terminal_error());
     assert!(marker_reply(&mut actor, &mut io).await);
     checkpoint.needs_revalidation = true;
     actor.recheck();

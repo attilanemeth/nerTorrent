@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-const CAPS = ['nativeDialogs', 'reveal', 'createTorrent', 'appSettings', 'localPaths'];
+const CAPS = ['nativeDialogs', 'reveal', 'openFile', 'createTorrent', 'appSettings', 'localPaths', 'playback'];
 const WEB_CAPS = ['upload', 'download', 'webSettings', 'logout'];
 const calls = [];
 globalThis.__TAURI__ = {
@@ -72,4 +72,25 @@ test('selectTransport picks http without __TAURI__ and reads the caps from /api/
 test('errText formats strings and errors', () => {
   assert.equal(api.errText('x'), 'x');
   assert.equal(api.errText(new Error('boom')), 'boom');
+});
+
+test('Tauri adds expose IDs and normalize structured and legacy failures', async () => {
+  let failure;
+  const args = { uri: 'magnet:?xt=urn:btih:example', paused: true };
+  const id = '9007199254740993';
+  const t = api.createTauriTransport({
+    core: { invoke: async (cmd) => {
+      assert.ok(['add_torrent_bytes', 'add_magnet_for_selection'].includes(cmd));
+      if (failure) throw failure;
+      return { id };
+    } },
+  });
+  assert.deepEqual(await t.invoke('add_torrent_bytes', { metainfo: 'AA==' }), { id });
+  assert.deepEqual(await t.invoke('add_magnet_for_selection', args), { id });
+  failure = { message: 'torrent already added', code: 'duplicate', existing_id: id };
+  await assert.rejects(t.invoke('add_torrent_bytes', { metainfo: 'AA==' }), failure);
+  await assert.rejects(t.invoke('add_magnet_for_selection', args), failure);
+  failure = 'Invalid magnet.';
+  await assert.rejects(t.invoke('add_magnet_for_selection', args), (error) =>
+    error instanceof Error && api.errText(error) === failure && error.code === undefined);
 });

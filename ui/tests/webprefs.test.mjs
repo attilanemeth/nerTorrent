@@ -44,6 +44,17 @@ test('loadWebSettings fills ctx.settings from get_session_settings', async () =>
   assert.deepEqual(ctx.settings.seeding, { ratio_milli: 2000, seed_time_secs: null });
 });
 
+test('loadWebSettings carries label definitions and whether they are editable', async () => {
+  const ctx = {};
+  const definitions = [{ name: 'TV', download_dir: '/dl/tv' }];
+  await w.loadWebSettings(async () => ({ label_definitions: definitions, label_definitions_editable: true }), ctx);
+  assert.deepEqual(ctx.settings.label_definitions, definitions);
+  assert.equal(ctx.settings.label_definitions_editable, true);
+  await w.loadWebSettings(async () => ({}), ctx);
+  assert.deepEqual(ctx.settings.label_definitions, []);
+  assert.equal(ctx.settings.label_definitions_editable, false);
+});
+
 test('loadWebSettings uses the host Start paused default', async () => {
   const ctx = {};
   await w.loadWebSettings(async () => ({ start_paused: true }), ctx);
@@ -58,4 +69,17 @@ test('the configured incomplete folder is suggested even when disabled', async (
   assert.equal(ctx.settings.incomplete_dir, '/d/partial');
   assert.equal(ctx.settings.incomplete_dir_enabled, false);
   assert.deepEqual(w.pathChoices(ctx.settings).slice(0, 2), ['/d', '/d/partial']);
+});
+
+test('suspicious-file preferences default on and persist independently of host settings', async () => {
+  const defaults = { warn_suspicious_files: true, skip_suspicious_files: true };
+  assert.deepEqual(w.readContentPreferences(), defaults);
+  w.saveContentPreferences({ ...defaults, warn_suspicious_files: false });
+  const ctx = {};
+  await w.loadWebSettings(async () => ({ warn_suspicious_files: true }), ctx);
+  assert.equal(ctx.settings.warn_suspicious_files, false);
+  assert.equal(ctx.settings.skip_suspicious_files, true);
+  w.saveContentPreferences({ ...defaults, skip_suspicious_files: false });
+  assert.deepEqual(w.readContentPreferences(), { ...defaults, skip_suspicious_files: false });
+  w.saveContentPreferences(defaults);
 });

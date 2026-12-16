@@ -19,6 +19,7 @@ use crate::file_table::{Coverage, FileTable, FileTableRequest};
 use crate::peer::PeerCounters;
 use crate::select;
 use crate::transport::TransportKind;
+use crate::{FilePriorityError, FileStatus};
 
 /// Smoothed byte rates of one peer, advanced once per actor tick.
 #[derive(Debug)]
@@ -274,6 +275,50 @@ impl Actor {
         }
     }
 
+    pub(super) fn file_status(
+        &mut self,
+        indices: &[usize],
+    ) -> Result<Vec<FileStatus>, FilePriorityError> {
+        let meta = self.meta.as_ref().ok_or(FilePriorityError::NoMetadata)?;
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let layout = self.ctx.storage.layout();
+        let map = if crate::v2::is_v2_only(meta) {
+            Some(
+                self.file_status_layout
+                    .get_or_insert_with(|| select::meta_to_layout(meta, layout)),
+            )
+        } else {
+            None
+        };
+        let have = self.picker.we_have();
+        let (pl, total) = (u64::from(self.ctx.piece_length), layout.total_length());
+        indices
+            .iter()
+            .map(|&index| {
+                let file = meta
+                    .files
+                    .get(index)
+                    .filter(|file| !file.pad && !file.is_symlink())
+                    .ok_or(FilePriorityError::BadIndex)?;
+                let layout_index = match &map {
+                    Some(map) => *map.get(index).ok_or(FilePriorityError::BadIndex)?,
+                    None => index,
+                };
+                Ok(FileStatus {
+                    size: file.length,
+                    downloaded: covered(have, pl, total, file.offset, file.end()),
+                    priority: self
+                        .file_prio
+                        .get(layout_index)
+                        .copied()
+                        .unwrap_or_default(),
+                })
+            })
+            .collect()
+    }
+
     fn file_details(&self, max_files: usize) -> (Vec<FileDetail>, usize) {
         let Some(meta) = self.meta.as_ref() else {
             return (Vec::new(), 0);
@@ -281,7 +326,8 @@ impl Actor {
         let layout = self.ctx.storage.layout();
         let v2_only = crate::v2::is_v2_only(meta);
         let have = self.picker.we_have();
-        let (pl, total) = (u64::from(self.ctx.piece_length), self.ctx.total_length);
+        // The layout includes v2 alignment gaps in its length, just like file offsets.
+        let (pl, total) = (u64::from(self.ctx.piece_length), layout.total_length());
         let mut files = layout
             .files()
             .iter()
@@ -319,8 +365,14 @@ impl Actor {
 
 /// Bytes of `start..end` that lie in pieces of `have`.
 fn covered(have: &Bitfield, pl: u64, total: u64, start: u64, end: u64) -> u64 {
-    if end <= start || pl == 0 {
+    if end <= start || pl == 0 || have.none() {
         return 0;
+    }
+    if have.is_full() {
+        return end
+            .min(total)
+            .min(pl * u64::from(have.len()))
+            .saturating_sub(start);
     }
     let (first, last) = (start / pl, end.div_ceil(pl));
     let mut sum = 0;

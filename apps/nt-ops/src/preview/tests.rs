@@ -34,6 +34,9 @@ fn projects_only_admitted_rows_and_walks_original_indices_across_padding() {
                     index,
                     path: path.to_vec(),
                     size,
+                    display_path: None,
+                    flag: None,
+                    risk: None,
                 }
             },
         )
@@ -81,6 +84,9 @@ fn preflights_exact_byte_budget_before_copying_a_path() {
                     index,
                     path: path.to_vec(),
                     size,
+                    display_path: None,
+                    flag: None,
+                    risk: None,
                 }
             },
         );
@@ -204,6 +210,8 @@ fn folder_summary_counts_unseen_files_and_excludes_padding() {
     let rules = |exceptions: &[FileIndex]| PreviewSelectionRules {
         info_hash: page.info_hash.clone(),
         default_wanted: false,
+        danger_selection: None,
+        include_flagged: false,
         edits: exceptions
             .iter()
             .map(|&index| PreviewSelectionEdit {
@@ -217,6 +225,7 @@ fn folder_summary_counts_unseen_files_and_excludes_padding() {
     assert_eq!(
         summarize_rules(&meta, rules(&[]), None).unwrap(),
         PreviewSelectionSummary {
+            flagged_selected: None,
             selected: 0,
             size: 0,
             folder: None,
@@ -226,6 +235,7 @@ fn folder_summary_counts_unseen_files_and_excludes_padding() {
     assert_eq!(
         summarize_rules(&meta, rules(&[first, last]), folder(first, 1)).unwrap(),
         PreviewSelectionSummary {
+            flagged_selected: None,
             selected: 2,
             size: 1,
             folder: Some(PreviewFolderSummary {
@@ -259,6 +269,8 @@ fn folder_edits_resolve_membership_and_keep_wanted_and_priority_independent() {
             PreviewSelectionRules {
                 info_hash: meta.info_hash.to_string(),
                 default_wanted,
+                danger_selection: None,
+                include_flagged: false,
                 edits,
             },
         )
@@ -374,4 +386,170 @@ fn rejects_a_fifo_without_waiting_for_a_writer() {
         .unwrap_err();
     assert_eq!(error.message, "Select a regular .torrent file.");
     worker.join().unwrap();
+}
+
+#[test]
+fn warning_covers_later_pages_and_filtered_out_files() {
+    let spoof = "extra\u{202e}";
+    let meta = parse(&fixture::files_with_directories(
+        "root",
+        125,
+        ".txt",
+        true,
+        |i| (i >= MAX_PREVIEW_ROWS).then_some(spoof),
+    ))
+    .unwrap();
+    let first = TorrentPreviewPage::project(&meta, PreviewPageArgs::default()).unwrap();
+    assert!(first.files.iter().all(|file| file.flag.is_none()));
+    let json = serde_json::to_value(&first).unwrap();
+    let warning = &json["content_warning"];
+    assert_eq!(warning["risk"], "danger");
+    assert_eq!(warning["flagged_files"], 5);
+    assert_eq!(warning["reasons"], serde_json::json!(["spoofed_name"]));
+    let cursor = first.next_cursor.unwrap().0;
+    assert_eq!(
+        warning["flagged_indices"][0],
+        serde_json::json!([cursor, "danger"])
+    );
+    assert!(
+        warning["samples"][0]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("extra⟨U+202E⟩/")
+    );
+    let later = TorrentPreviewPage::project(
+        &meta,
+        PreviewPageArgs {
+            cursor: Some(cursor.to_string()),
+            info_hash: Some(first.info_hash),
+            filter: Some("⟨U+202E⟩/file-124".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(later.files.len(), 1);
+    let row = &later.files[0];
+    assert_eq!(row.flag, Some(ContentReason::SpoofedName));
+    assert_eq!(row.path, [spoof, "file-124.txt"]);
+    assert_eq!(
+        row.display_path.as_deref().unwrap(),
+        ["extra⟨U+202E⟩", "file-124.txt"]
+    );
+    assert_eq!(
+        serde_json::to_value(later).unwrap()["content_warning"],
+        *warning
+    );
+}
+
+#[test]
+fn preview_budget_includes_warning_indices_samples_and_escaped_row() {
+    let spoof = "\u{202e}\u{200b}".repeat(30);
+    let meta = parse(&fixture::files_with_directories(
+        "root",
+        10_001,
+        ".lnk",
+        false,
+        |_| Some(&spoof),
+    ))
+    .unwrap();
+    let content = PreviewContent::new(&meta);
+    let (index, file) = selectable(&meta).next().unwrap();
+    let fixed = envelope(&meta).unwrap() + content.warning_bytes();
+    let minimum =
+        fixed + row_cost(&file.path, None, ROW_BYTES, content.flag(index), false).unwrap();
+    let project = |budget| {
+        TorrentPreviewPage::project_with(
+            &meta,
+            PreviewPageArgs::default(),
+            budget,
+            |index, path, size| PreviewFile {
+                index,
+                path: path.to_vec(),
+                size,
+                display_path: None,
+                flag: None,
+                risk: None,
+            },
+        )
+    };
+    assert!(
+        project(minimum - 1)
+            .unwrap_err()
+            .message
+            .contains("file path exceeds")
+    );
+    let first = project(minimum).unwrap();
+    assert_eq!(first.files.len(), 1);
+    assert!(serde_json::to_vec(&first).unwrap().len() <= minimum);
+    let page = project(MAX_PREVIEW_BYTES).unwrap();
+    let serialized = serde_json::to_vec(&page).unwrap();
+    assert!(serialized.len() <= MAX_PREVIEW_BYTES);
+    let json: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
+    let warning = &json["content_warning"];
+    assert_eq!(warning["flagged_files"], 10_001);
+    assert_eq!(warning["flagged_indices"].as_array().unwrap().len(), 10_000);
+    assert_eq!(warning["indices_truncated"], true);
+    assert!(page.next_cursor.is_some());
+}
+
+#[test]
+fn held_magnet_and_legacy_torrent_include_warning_and_row_flags() {
+    let meta = parse(&fixture::many_files("root", 2, ".mkv.exe", true)).unwrap();
+    let legacy = serde_json::to_value(magnet_preview(&meta, None).unwrap()).unwrap();
+    let paged =
+        serde_json::to_value(magnet_preview(&meta, Some(PreviewPageArgs::default())).unwrap())
+            .unwrap();
+    let torrent = serde_json::to_value(torrent_preview(&meta, None).unwrap()).unwrap();
+    for reply in [legacy, paged, torrent] {
+        assert_eq!(reply["content_warning"]["flagged_files"], 2);
+        assert_eq!(reply["files"][0]["flag"], "double_extension");
+        assert_eq!(reply["files"][0]["index"], "1");
+    }
+}
+
+#[test]
+fn danger_selection_precedence_and_exact_counts_use_all_findings() {
+    let meta = parse(&fixture::files_with_directories(
+        "Movie.1080p",
+        10_002,
+        ".lnk",
+        false,
+        |i| (i >= 10_000).then_some("extras"),
+    ))
+    .unwrap();
+    let edit = PreviewSelectionEdit {
+        index: FileIndex(10_000),
+        folder_depth: Some(1),
+        wanted: Some(true),
+        priority: None,
+    };
+    let rules = |after_edits, edits| PreviewSelectionRules {
+        info_hash: meta.info_hash.to_string(),
+        default_wanted: true,
+        edits,
+        danger_selection: Some(crate::PreviewDangerSelection {
+            after_edits,
+            wanted: false,
+        }),
+        include_flagged: true,
+    };
+    let summary = summarize_rules(&meta, rules(0, vec![]), None).unwrap();
+    assert_eq!(summary.selected, 0);
+    assert_eq!(summary.flagged_selected, Some(0));
+    // The automatic default may leave zero files selected.
+    assert_eq!(expand_rules(&meta, rules(0, vec![])).unwrap().len(), 10_002);
+    let summary = summarize_rules(&meta, rules(0, vec![edit]), None).unwrap();
+    assert_eq!(summary.selected, 2);
+    assert_eq!(summary.flagged_selected, Some(2));
+    let edit = PreviewSelectionEdit {
+        index: FileIndex(10_000),
+        folder_depth: Some(1),
+        wanted: Some(true),
+        priority: None,
+    };
+    assert_eq!(
+        summarize_rules(&meta, rules(1, vec![edit]), None)
+            .unwrap()
+            .selected,
+        0
+    );
 }

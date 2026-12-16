@@ -111,6 +111,7 @@ impl HttpState {
                 .with_engine(Arc::clone(&ctx.engine))
                 .with_api(Arc::clone(&ctx.engine), Arc::new(Host(Arc::clone(ctx))))
                 .with_release_updates(updates)
+                .with_speed_status(ctx.speed_updates())
         });
         Arc::new(Self {
             rpc,

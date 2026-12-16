@@ -3,6 +3,9 @@
 
 #![allow(clippy::unwrap_used)]
 
+#[path = "common/verified_reader.rs"]
+mod verified_reader;
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -593,6 +596,7 @@ async fn a_range_read_waits_for_a_running_move_and_reads_the_new_files() {
     let h = session.add_torrent(meta(&torrent), a.path()).unwrap();
     wait_state(&h, 30, |s| s.state == TorrentState::Seeding).await;
 
+    let verified = verified_reader::open(&h, 0).await.unwrap();
     let mover = h.clone();
     let dir = target(b.path());
     let moving = tokio::spawn(async move { mover.move_storage(dir).await });
@@ -602,6 +606,17 @@ async fn a_range_read_waits_for_a_running_move_and_reads_the_new_files() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
+    assert_eq!(
+        verified_reader::open(&h, 0).await.unwrap_err(),
+        nt_session::ReaderError::Busy
+    );
+    let chunk = verified.pull(1000, 6000);
+    tokio::pin!(chunk);
+    tokio::select! {
+        biased;
+        result = &mut chunk => panic!("read ran during the move: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
     let reader = h.clone();
     let mut read = tokio::spawn(async move { reader.read_range(0, 1000, 5000).await });
     // Held back for as long as the relocation is pending.
@@ -616,6 +631,13 @@ async fn a_range_read_waits_for_a_running_move_and_reads_the_new_files() {
         .unwrap()
         .unwrap();
     assert!(got[..] == all[0].1[1000..6000]);
+    assert_eq!(
+        &tokio::time::timeout(Duration::from_secs(20), chunk)
+            .await
+            .unwrap()
+            .unwrap()[..],
+        &all[0].1[1000..6000]
+    );
     assert_same(&target(b.path()), &all);
     h.shutdown().await;
 }

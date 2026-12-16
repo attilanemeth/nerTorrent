@@ -11,9 +11,11 @@ import { base64Torrent, torrentFile } from './util.js';
 export const TAURI_CAPS = Object.freeze({
   nativeDialogs: true, // native file/folder pickers
   reveal: true, // show a path in the OS file manager
+  openFile: true, // open a downloaded file with the system's default app
   createTorrent: true, // build a .torrent from local files
   appSettings: true, // edit the engine settings sheet
   localPaths: true, // paths on this machine are meaningful (drops, open requests)
+  playback: true, // play media files while they download, in an external player
   upload: false, // add .torrent files by uploading them (browser)
   download: false, // save a .torrent through the browser
   webSettings: false, // the web Settings sheet
@@ -22,10 +24,24 @@ export const TAURI_CAPS = Object.freeze({
 
 /** Builds the Tauri backend over the `window.__TAURI__` global `T`. */
 export function createTauriTransport(T) {
+  async function invokeAdd(cmd, args) {
+    try {
+      return await T.core.invoke(cmd, args);
+    } catch (failure) {
+      if (failure instanceof Error) throw failure;
+      const error = new Error(errText(failure));
+      if (typeof failure?.code === 'string') error.code = failure.code;
+      if (typeof failure?.existing_id === 'string') error.existing_id = failure.existing_id;
+      throw error;
+    }
+  }
+
   return {
     name: 'tauri',
     caps: { ...TAURI_CAPS },
-    invoke: (cmd, args) => T.core.invoke(cmd, args),
+    invoke: (cmd, args) => cmd === 'add_torrent_bytes' || cmd === 'add_magnet_for_selection'
+      ? invokeAdd(cmd, args)
+      : T.core.invoke(cmd, args),
     async previewTorrent(file, page) {
       return T.core.invoke('preview_torrent_bytes', { metainfo: await base64Torrent(file), page });
     },
@@ -33,7 +49,7 @@ export function createTauriTransport(T) {
       return T.core.invoke('torrent_selection_summary_bytes', { metainfo: await base64Torrent(file), ...selection });
     },
     async uploadTorrent(file, opts) {
-      return T.core.invoke('add_torrent_bytes', { metainfo: await base64Torrent(file), ...opts });
+      return invokeAdd('add_torrent_bytes', { metainfo: await base64Torrent(file), ...opts });
     },
     listen: (name, fn) => T.event.listen(name, fn),
     channel: (onmessage) => new T.core.Channel(onmessage),
@@ -88,10 +104,10 @@ export const torrentSelectionSummary = (file, selection, signal) => typeof file 
   ? invoke('torrent_selection_summary', { path: file, ...selection }, signal)
   : transport.torrentSelectionSummary(file, selection, signal);
 
-export async function fetchTorrentUrl(args, signal) {
+export async function fetchTorrentUrl(args, signal, fileOptions) {
   const result = await invoke('fetch_torrent_url', args, signal);
   signal?.throwIfAborted();
-  if (result?.kind === 'torrent') return { kind: 'torrent', file: torrentFile(result.metainfo, result.name) };
+  if (result?.kind === 'torrent') return { kind: 'torrent', file: torrentFile(result.metainfo, result.name, fileOptions) };
   if (result?.kind === 'magnet' && typeof result.uri === 'string') return result;
   throw new Error('Invalid torrent download response.');
 }
@@ -104,6 +120,7 @@ export const ctx = {
   caps: TAURI_CAPS,
   session: null, // web: the last get_session_settings reply
   updates: null, // desktop updater when configured for this build
+  knownLabels: [], // labels in use on current torrents, for label suggestions
   rowPaths: new Set(), // web: save paths of the current torrents, for folder suggestions
   connection: 'connected', // 'reconnecting' while the HTTP event stream is down
 };

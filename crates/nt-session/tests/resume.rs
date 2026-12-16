@@ -6,6 +6,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use nt_bencode::OwnedValue;
@@ -174,6 +175,99 @@ async fn wait_record(state: &Path, ih: InfoHash, pieces: u32) -> ResumeData {
         assert!(Instant::now() < deadline, "no record with {pieces} pieces");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn added_at_survives_the_first_check_and_resume() {
+    let payload = vec![("seed.bin", b"seed payload".to_vec())];
+    let meta = Metainfo::from_bytes(&make_torrent(&payload)).unwrap();
+    let save = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    write_files(save.path(), &payload);
+    let config = cfg(None, Some(state.path()));
+    let added_at = Some(1_700_000_000);
+
+    let session = Session::new(config.clone()).await.unwrap();
+    let options = AddTorrentOptions {
+        added_at,
+        ..AddTorrentOptions::default()
+    };
+    let (start, ready) = tokio::sync::oneshot::channel();
+    let mut handle = session
+        .add_shared_torrent_gated(Arc::new(meta.clone()), save.path(), options, ready)
+        .await
+        .unwrap();
+    let queued = handle.stats();
+    assert!(queued.queued);
+    assert_eq!(queued.added_at, added_at);
+    let (ack, registered) = tokio::sync::oneshot::channel();
+    start.send(ack).unwrap();
+    registered.await.unwrap();
+    assert_eq!(handle.wait_active_seeding().await.added_at, added_at);
+    session.shutdown().await;
+    let record = read_record(state.path(), meta.info_hash).unwrap();
+    assert_eq!(record.data.stats.added_at, added_at);
+
+    let session = Session::new(config.clone()).await.unwrap();
+    let magnet =
+        Magnet::parse(&format!("magnet:?xt=urn:btih:{}", meta.info_hash.wire_id())).unwrap();
+    let mut handle = session.add_magnet(magnet, save.path()).unwrap();
+    let fetching = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let stats = handle.stats();
+            if stats.added_at.is_some() {
+                break stats;
+            }
+            assert!(handle.changed().await);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fetching.state, TorrentState::FetchingMetadata);
+    assert_eq!(fetching.added_at, added_at);
+    session.shutdown().await;
+
+    let session = Session::new(config).await.unwrap();
+    let mut handle = session.add_torrent_async(meta, save.path()).await.unwrap();
+    assert_eq!(handle.stats().added_at, added_at);
+    assert_eq!(handle.wait_active_seeding().await.added_at, added_at);
+    session.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_resume_fills_missing_added_at_when_the_check_finishes() {
+    let payload = vec![("seed.bin", b"seed payload".to_vec())];
+    let meta = Arc::new(Metainfo::from_bytes(&make_torrent(&payload)).unwrap());
+    let save = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    write_files(save.path(), &payload);
+    let dir = resume_dir(state.path());
+    std::fs::create_dir(&dir).unwrap();
+    let mut record = ResumeData::new(
+        meta.info_hash,
+        std::path::absolute(save.path()).unwrap(),
+        Bitfield::new(meta.num_pieces()),
+        Vec::new(),
+    );
+    record.save_volume = Some(
+        nt_session::capture_save_location(save.path(), None)
+            .unwrap()
+            .0,
+    );
+    nt_resume::write_atomic(&dir, meta.info_hash, &record.encode()).unwrap();
+
+    let session = Session::new(cfg(None, Some(state.path()))).await.unwrap();
+    let (start, ready) = tokio::sync::oneshot::channel();
+    let mut handle = session
+        .add_shared_torrent_gated(meta, save.path(), AddTorrentOptions::default(), ready)
+        .await
+        .unwrap();
+    assert_eq!(handle.stats().added_at, None);
+    let (ack, registered) = tokio::sync::oneshot::channel();
+    start.send(ack).unwrap();
+    registered.await.unwrap();
+    assert!(handle.wait_active_seeding().await.added_at.is_some());
+    session.shutdown().await;
 }
 
 #[tokio::test]

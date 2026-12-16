@@ -122,12 +122,12 @@ impl HttpTrackerSource {
 /// Per-torrent scrape numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct ScrapeEntry {
-    /// Seeders.
-    pub complete: u32,
+    /// Seeders, when explicitly supplied as a valid unsigned count.
+    pub complete: Option<u32>,
     /// Completed downloads ever.
     pub downloaded: u32,
-    /// Leechers.
-    pub incomplete: u32,
+    /// Leechers, when explicitly supplied as a valid unsigned count.
+    pub incomplete: Option<u32>,
 }
 
 /// Result of a multi-scrape, including any request interval advertised by the tracker.

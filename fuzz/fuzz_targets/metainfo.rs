@@ -4,8 +4,8 @@ use libfuzzer_sys::fuzz_target;
 use nt_bencode::OwnedValue as V;
 use nt_core::PieceIndex;
 use nt_metainfo::{
-    MAX_METAINFO_WARNINGS, Metainfo, MetainfoWarning, path::is_sanitized_component,
-    torrent_file_bytes,
+    MAX_METAINFO_WARNINGS, MAX_SAMPLES, Metainfo, MetainfoWarning, check_content,
+    path::is_sanitized_component, torrent_file_bytes,
 };
 use nt_webseed::url::TorrentPaths;
 
@@ -21,6 +21,9 @@ fuzz_target!(|data: &[u8]| {
     .flatten()
     {
         let _ = TorrentPaths::from_metainfo(&m);
+        let check = check_content(&m);
+        assert!(check.samples.len() <= MAX_SAMPLES);
+        assert!(check.samples.iter().all(|f| f.index < m.files.len()));
         // Geometry must be self-consistent for anything we accept.
         let n = m.num_pieces().min(64);
         for p in 0..n {

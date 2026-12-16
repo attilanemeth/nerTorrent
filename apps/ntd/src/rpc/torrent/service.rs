@@ -148,8 +148,8 @@ impl Service {
                 .await?;
         };
         let ctx = self.ctx.upgrade().ok_or(STOPPED)?;
-        let paths = add_paths(&args, &ctx).await?;
         let options = AddOptions::parse(&args)?;
+        let paths = add_paths(&args, &ctx, options.labels.clone()).await?;
         drop(args);
         // Resolve URL sources before admitting the add to the serial edit worker.
         let metainfo = ctx.engine.fetch_metainfo(url).await.map_err(|error| {
@@ -601,8 +601,10 @@ impl State {
     ) -> Reply {
         let (command, scopes) = match request {
             AddRequest::Direct(args) => {
-                let paths = self.during_edit(ctx, inbox, add_paths(&args, ctx)).await?;
                 let options = AddOptions::parse(&args)?;
+                let paths = self
+                    .during_edit(ctx, inbox, add_paths(&args, ctx, options.labels.clone()))
+                    .await?;
                 let metainfo = inline_metainfo(&args)?;
                 let command = options.command(metainfo, paths.save_path, paths.incomplete_path);
                 (command, paths.scopes)
@@ -692,8 +694,10 @@ impl State {
         tracker_ids: &mut trackers::TrackerIds,
         pending_limits: Option<&PendingLimits>,
     ) -> Result<Vec<(&'a TorrentRow, fields::Values)>, String> {
-        let session_goals =
-            seeding::view(ctx.live().seeding_goals(), SeedingGoalsSource::Inherited);
+        let session_goals = seeding::view(
+            ctx.live_guard().settings.seeding_goals(),
+            SeedingGoalsSource::Inherited,
+        );
         let needs_tracker_list = projection.includes(&["trackerList"]);
         let needs_tracker_ids = projection.includes(&["trackers"]);
         let needs_goals = projection.includes(&[

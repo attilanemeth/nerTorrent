@@ -4,9 +4,11 @@ import { createHttpTransport } from '../../transport-http.js';
 class Element extends EventTarget {
   children = [];
   dataset = {};
+  style = { setProperty(name, value) { this[name] = String(value); } };
   checked = false;
   #value = '';
   classList = {
+    add: (name) => this.classList.toggle(name, true),
     replace: (before, after) => { this.className = this.className.replace(before, after); },
     toggle: (name, enabled) => {
       const classes = new Set((this.className ?? '').split(' ').filter(Boolean));
@@ -15,6 +17,16 @@ class Element extends EventTarget {
     },
   };
 
+  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
+  get firstChild() { return this.children[0] ?? null; }
+  get nextSibling() { return this.parent?.children[this.parent.children.indexOf(this) + 1] ?? null; }
+  insertBefore(child, reference) {
+    if (child === reference) return;
+    if (child.parent) child.remove();
+    const index = reference == null ? this.children.length : this.children.indexOf(reference);
+    this.children.splice(index, 0, child);
+    child.parent = this;
+  }
   get firstElementChild() { return this.children.find((child) => child.tag); }
   get value() { return this.#value; }
   set value(value) { this.#value = String(value); }

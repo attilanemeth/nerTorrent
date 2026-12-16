@@ -7,15 +7,19 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use nt_api::TorrentId;
 use nt_engine::Engine;
+use ntops::{ProxyView, apply_proxy_update};
 use ntweb::auth::{Credentials, PasswordHash, SharedThrottle};
-use ntweb::paths::{AuthorizedPath, authorize_path};
-use ntweb::{ApiHost, SessionSettings, Web, WebConfig};
+use ntweb::paths::{AuthorizedPath, PathError, authorize_path};
+use ntweb::{ApiHost, ConfirmSheet, SessionSettings, SessionSettingsError, Web, WebConfig};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, SemaphorePermit, broadcast, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::download_notifications::{SheetConfirmation, SuspiciousNotifications};
+use crate::playback::PlaybackService;
 use crate::settings::{QueueSettings, RemoteAccessSettings, SavedSettings};
 use crate::settings_store::SettingsStore;
 use crate::{Res, lock};
@@ -100,6 +104,7 @@ pub(crate) struct RemoteServer {
     changes: Semaphore,
     runtime: Mutex<Runtime>,
     throttle: SharedThrottle,
+    pub(crate) suspicious_notifications: Arc<Mutex<SuspiciousNotifications>>,
 }
 
 #[derive(Default)]
@@ -114,6 +119,7 @@ impl Default for RemoteServer {
             changes: Semaphore::new(1),
             runtime: Mutex::default(),
             throttle: SharedThrottle::default(),
+            suspicious_notifications: Arc::default(),
         }
     }
 }
@@ -144,13 +150,14 @@ impl RemoteServer {
     pub(crate) async fn restart(
         &self,
         config: &RemoteAccessSettings,
-        engine: Res<Arc<Engine>>,
+        engine: Res<(Arc<Engine>, u64)>,
         settings: Arc<SettingsStore>,
         toasts: broadcast::Sender<String>,
+        playback: PlaybackService,
     ) {
         self.stop().await;
         if config.enabled
-            && let Err(error) = self.start(config, engine, settings, toasts).await
+            && let Err(error) = self.start(config, engine, settings, toasts, playback).await
         {
             tracing::warn!(%error, "cannot start desktop remote access");
             lock(&self.runtime).error = Some(error);
@@ -160,15 +167,16 @@ impl RemoteServer {
     async fn start(
         &self,
         config: &RemoteAccessSettings,
-        engine: Res<Arc<Engine>>,
+        engine: Res<(Arc<Engine>, u64)>,
         settings: Arc<SettingsStore>,
         toasts: broadcast::Sender<String>,
+        playback: PlaybackService,
     ) -> Res<()> {
         let password = config
             .password
             .clone()
             .ok_or("A password is required to enable remote access.")?;
-        let engine = engine?;
+        let (engine, generation) = engine?;
         let ip = if config.allow_lan {
             Ipv4Addr::UNSPECIFIED
         } else {
@@ -184,10 +192,14 @@ impl RemoteServer {
                 "web UI on {addr} without TLS: use it only on a trusted network or behind a TLS proxy"
             );
         }
-        let host = Arc::new(DesktopHost {
+        let speed_updates = settings.speed_updates();
+        let host = Arc::new(DesktopHost::new(
             settings,
-            engine: Arc::clone(&engine),
-        });
+            Arc::clone(&engine),
+            generation,
+            playback,
+            Arc::clone(&self.suspicious_notifications),
+        ));
         let web = Web::with_throttle(
             WebConfig {
                 credentials: Some(Credentials::from_hash(&config.username, password)),
@@ -197,6 +209,7 @@ impl RemoteServer {
         )
         .with_engine(Arc::clone(&engine))
         .with_removal_toasts(toasts)
+        .with_speed_status(speed_updates)
         .with_api(engine, host);
         let (stop, shutdown) = oneshot::channel();
         let task = tokio::spawn(ntweb::serve(listener, Arc::new(web), async {
@@ -296,50 +309,103 @@ fn lan_ipv4_addresses() -> BTreeSet<Ipv4Addr> {
         .collect()
 }
 
-struct DesktopHost {
+pub(crate) struct DesktopHost {
     settings: Arc<SettingsStore>,
     engine: Arc<Engine>,
+    generation: u64,
+    playback: PlaybackService,
+    suspicious_notifications: Arc<Mutex<SuspiciousNotifications>>,
+}
+
+impl DesktopHost {
+    pub(crate) fn new(
+        settings: Arc<SettingsStore>,
+        engine: Arc<Engine>,
+        generation: u64,
+        playback: PlaybackService,
+        suspicious_notifications: Arc<Mutex<SuspiciousNotifications>>,
+    ) -> Self {
+        Self {
+            settings,
+            engine,
+            generation,
+            playback,
+            suspicious_notifications,
+        }
+    }
 }
 
 impl ApiHost for DesktopHost {
-    fn check_save_path(&self, path: &Path) -> Res<AuthorizedPath> {
+    fn pause_torrent<'a>(
+        &'a self,
+        _engine: &'a Engine,
+        id: TorrentId,
+    ) -> Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>> {
+        Box::pin(
+            self.playback
+                .pause(Arc::clone(&self.engine), self.generation, id),
+        )
+    }
+
+    fn remove_torrent<'a>(
+        &'a self,
+        _engine: &'a Engine,
+        id: TorrentId,
+        delete_files: bool,
+    ) -> Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>> {
+        Box::pin(
+            self.playback
+                .remove(Arc::clone(&self.engine), self.generation, id, delete_files),
+        )
+    }
+
+    fn begin_sheet_confirmation(&self) -> Option<ConfirmSheet<'_>> {
+        let confirmation = SheetConfirmation::new(&self.suspicious_notifications, self.generation);
+        Some(Box::new(move |id| confirmation.confirm(id)))
+    }
+
+    fn check_save_path(&self, path: &Path) -> Result<AuthorizedPath, PathError> {
         check_save_path(&self.settings.snapshot(), path)
     }
 
     fn get_session_settings(&self) -> SessionSettings {
-        session_settings(&self.settings.snapshot())
+        session_settings(
+            &self.settings.snapshot(),
+            self.settings.speed_status().enabled,
+        )
     }
 
     fn set_session_settings(
         &self,
         update: SessionSettings,
-    ) -> Pin<Box<dyn Future<Output = Res<()>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionSettingsError>> + Send + '_>> {
         Box::pin(async move {
             let warning = self
                 .settings
                 .update_live(
                     || Some(Arc::clone(&self.engine)),
+                    update.alt_speed_enabled,
                     move |settings| update_session(settings, update),
                 )
                 .await?;
             // The authoritative settings have already been saved, as in desktop IPC.
             warning.map_or(Ok(()), |warning| {
-                Err(format!(
-                    "Settings saved but could not be applied: {warning}"
-                ))
+                Err(format!("Settings saved but could not be applied: {warning}").into())
             })
         })
     }
 }
 
-fn check_save_path(settings: &SavedSettings, path: &Path) -> Res<AuthorizedPath> {
-    authorize_path(settings.allowed_dirs(), path).map_err(|err| err.to_string())
+fn check_save_path(settings: &SavedSettings, path: &Path) -> Result<AuthorizedPath, PathError> {
+    authorize_path(settings.allowed_dirs(), path)
 }
 
-fn session_settings(settings: &SavedSettings) -> SessionSettings {
+fn session_settings(settings: &SavedSettings, alt_enabled: bool) -> SessionSettings {
     let app = &settings.app;
     SessionSettings {
         download_dir: Some(app.download_dir.clone()),
+        label_definitions: Some(app.label_definitions.clone()),
+        label_definitions_editable: Some(false),
         incomplete_dir: app.incomplete_dir.clone(),
         incomplete_dir_enabled: Some(app.incomplete_dir_enabled),
         start_paused: Some(app.start_paused),
@@ -348,6 +414,13 @@ fn session_settings(settings: &SavedSettings) -> SessionSettings {
         speed_limit_down_enabled: Some(app.limits.download_kib.is_some()),
         speed_limit_up: Some(app.limits.upload_kib.map_or(100, kib_to_kb)),
         speed_limit_up_enabled: Some(app.limits.upload_kib.is_some()),
+        alt_speed_enabled: Some(alt_enabled),
+        alt_speed_down: Some(kib_to_kb(app.alternative_limits.download_kib)),
+        alt_speed_up: Some(kib_to_kb(app.alternative_limits.upload_kib)),
+        alt_speed_time_enabled: Some(app.speed_schedule.enabled),
+        alt_speed_time_begin: Some(app.speed_schedule.begin_minute),
+        alt_speed_time_end: Some(app.speed_schedule.end_minute),
+        alt_speed_time_day: Some(app.speed_schedule.days),
         download_queue_size: Some(queue_size(
             app.queue.active_downloads,
             QueueSettings::default().active_downloads,
@@ -376,6 +449,8 @@ fn session_settings(settings: &SavedSettings) -> SessionSettings {
         network_interface: Some(app.engine.network_interface.clone()),
         network_interface_supported: None,
         network_interface_editable: Some(true),
+        proxy: Some(ProxyView::from(&app.engine.proxy)),
+        proxy_update: None,
     }
 }
 
@@ -384,6 +459,9 @@ fn queue_size(slots: u32, default: u32) -> u32 {
 }
 
 fn update_session(settings: &mut SavedSettings, update: SessionSettings) -> Res<()> {
+    update.validate_speed_fields()?;
+    let schedule = update.merge_speed_schedule(settings.app.speed_schedule);
+    schedule.validate()?;
     let incomplete_dir = update
         .incomplete_dir
         .as_ref()
@@ -395,10 +473,11 @@ fn update_session(settings: &mut SavedSettings, update: SessionSettings) -> Res<
                 .filter(|_| update.incomplete_dir_enabled == Some(true))
         })
         .map(|dir| check_save_path(settings, dir))
-        .transpose()?;
+        .transpose()
+        .map_err(|error| error.to_string())?;
     if let Some(dir) = update.download_dir {
         // The API checked the input before queueing the edit. Recheck against current policy.
-        let dir = check_save_path(settings, &dir)?;
+        let dir = check_save_path(settings, &dir).map_err(|error| error.to_string())?;
         dir.scope
             .create_directory()
             .map_err(|e| format!("Cannot create download directory: {e}"))?;
@@ -422,6 +501,11 @@ fn update_session(settings: &mut SavedSettings, update: SessionSettings) -> Res<
     if let Some(network_interface) = update.network_interface {
         app.engine.network_interface = network_interface;
     }
+    if let Some(proxy_update) = update.proxy_update {
+        // Merge after the interface above so the final pair is checked.
+        let engine = &mut app.engine;
+        engine.proxy = apply_proxy_update(&engine.proxy, proxy_update, &engine.network_interface)?;
+    }
     if let Some(enabled) = update.announce_to_all_tiers {
         app.engine.announce_to_all_tiers = enabled;
     }
@@ -444,6 +528,17 @@ fn update_session(settings: &mut SavedSettings, update: SessionSettings) -> Res<
         kib_to_kb,
         kb_to_kib,
     );
+    app.speed_schedule = schedule;
+    if let Some(value) = update.alt_speed_down
+        && value != kib_to_kb(app.alternative_limits.download_kib)
+    {
+        app.alternative_limits.download_kib = kb_to_kib(value).min(u64::MAX / 1024);
+    }
+    if let Some(value) = update.alt_speed_up
+        && value != kib_to_kb(app.alternative_limits.upload_kib)
+    {
+        app.alternative_limits.upload_kib = kb_to_kib(value).min(u64::MAX / 1024);
+    }
     app.queue.active_downloads = update_queue(
         app.queue.active_downloads,
         update.download_queue_size,

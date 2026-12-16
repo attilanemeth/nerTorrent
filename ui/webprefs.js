@@ -20,6 +20,26 @@ export function saveAppearance(value) {
   } catch { /* no storage */ }
 }
 
+const CONTENT_PREFS = ['warn_suspicious_files', 'skip_suspicious_files'];
+
+export function readContentPreferences() {
+  const values = {};
+  for (const key of CONTENT_PREFS) {
+    try { values[key] = localStorage.getItem(key) !== 'false'; }
+    catch { values[key] = true; }
+  }
+  return values;
+}
+
+export function saveContentPreferences(values) {
+  for (const key of CONTENT_PREFS) {
+    try {
+      if (values[key] === false) localStorage.setItem(key, 'false');
+      else localStorage.removeItem(key);
+    } catch { /* no storage */ }
+  }
+}
+
 export function recentPaths() {
   try {
     const list = JSON.parse(localStorage.getItem(RECENT_KEY) ?? '[]');
@@ -72,8 +92,11 @@ export async function loadWebSettings(invoke, ctx) {
     incomplete_dir: session.incomplete_dir ?? null,
     incomplete_dir_enabled: session.incomplete_dir_enabled ?? false,
     allowed_dirs: session.allowed_dirs ?? [],
+    label_definitions: session.label_definitions ?? [],
+    label_definitions_editable: session.label_definitions_editable === true,
     start_paused: session.start_paused ?? false,
     appearance: readAppearance(),
+    ...readContentPreferences(),
     seeding: goalsFromSession(session),
     engine: null,
   };

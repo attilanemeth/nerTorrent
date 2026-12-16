@@ -65,6 +65,7 @@ mod actor;
 pub mod create;
 pub mod detail;
 mod rate_history;
+mod readers;
 mod row;
 pub mod settings;
 /// Metainfo-indexed file projections and ordered file selection edits.
@@ -90,7 +91,7 @@ use nt_api::command::{
     FetchedMetainfo, FilePriority, Limits, MetainfoUrl, SeedingGoals,
 };
 use nt_api::snapshot::{RateHistory, SeedingGoalsView, Snapshot, TorrentDetail as DetailTables};
-use nt_api::{FileIndex, TorrentId};
+use nt_api::{FileIndex, FileStatus, TorrentId};
 use nt_session::{MetainfoDocument, MetainfoFetchError, MetainfoFetcher};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
@@ -101,10 +102,23 @@ pub use detail::{
 /// The engine's data contract (commands, snapshots, alerts), re-exported so a UI can depend
 /// on `nt-engine` alone.
 pub use nt_api;
+pub use readers::{
+    MAX_READ_CHUNK, MAX_READER_BYTES, MAX_READER_CHUNKS, MAX_READER_PAYLOAD_BYTES,
+    MAX_READERS_PER_ENGINE, MAX_READERS_PER_TORRENT, VerifiedReader,
+};
 // Shared validation for frontends preparing tracker edits.
 pub use nt_session::{MAX_EDITED_TRACKERS, MAX_TRACKER_URL_BYTES, validate_tracker_tiers};
 pub use nt_session::{NetworkInterfaceInfo, network_interfaces};
 pub use settings::{Encryption, EngineSettings, NetworkInterface, ProxyKind, ProxySettings, Utp};
+
+/// Host policy for a magnet added with automatic file confirmation enabled.
+///
+/// The engine calls it on a blocking worker with verified metainfo while payload is held.
+/// Return sparse priority overrides (an empty vector wants every selectable file), or
+/// `None` to leave the magnet held for manual selection. The engine serializes policy
+/// evaluations and uses its durable confirmation path with the stored start preference.
+pub type MagnetSelectionPolicy =
+    Arc<dyn Fn(&nt_metainfo::Metainfo) -> Option<Vec<(FileIndex, FilePriority)>> + Send + Sync>;
 
 /// How to start the engine.
 #[derive(Debug, Clone)]
@@ -231,6 +245,7 @@ impl<M> From<M> for QueuedMsg<M> {
 pub(crate) enum Msg {
     Command(Command, oneshot::Sender<CommandResult>),
     ScopedCommand(Command, SaveScopes, oneshot::Sender<CommandResult>),
+    AutoConfirmMagnet(Command, Option<SaveScopes>, oneshot::Sender<CommandResult>),
     EditTorrentSettings(
         TorrentId,
         EditTorrentSettings,
@@ -245,6 +260,10 @@ pub(crate) enum Msg {
         TorrentId,
         PathBuf,
         oneshot::Sender<Result<(), CommandError>>,
+    ),
+    ResumeReader(
+        readers::ResumeReader,
+        oneshot::Sender<Result<nt_session::TorrentHandle, nt_api::read::ReadError>>,
     ),
     Shutdown(oneshot::Sender<()>),
 }
@@ -261,10 +280,25 @@ pub(crate) enum Query {
         TorrentId,
         oneshot::Sender<Result<Option<Arc<nt_metainfo::Metainfo>>, CommandError>>,
     ),
+    Metainfo(
+        TorrentId,
+        oneshot::Sender<Result<Option<Arc<nt_metainfo::Metainfo>>, CommandError>>,
+    ),
+    FileStatus(
+        TorrentId,
+        Box<[FileIndex]>,
+        oneshot::Sender<Result<Vec<FileStatus>, CommandError>>,
+    ),
     FileTable(
         TorrentId,
         files::FileTableRequest,
         oneshot::Sender<Result<files::FileTable, CommandError>>,
+    ),
+    OpenReader(
+        TorrentId,
+        FileIndex,
+        nt_api::read::ReadMode,
+        oneshot::Sender<Result<readers::OpenReader, nt_api::read::ReadError>>,
     ),
     SessionRateHistory(oneshot::Sender<RateHistory>),
     SessionNetworkStatus(oneshot::Sender<SessionNetworkStatus>),
@@ -482,7 +516,25 @@ impl Engine {
     /// Returns [`StartError::Io`] if setup fails, including an unsupported network binding
     /// mode or a listen port that is already in use.
     pub fn start(config: EngineConfig) -> Result<Self, StartError> {
-        Self::start_on(config, |settings| {
+        Self::start_with_selection(config, None)
+    }
+
+    /// Starts the engine with a host policy for new and restored auto-confirming magnets.
+    ///
+    /// # Errors
+    /// Returns the same startup errors as [Self::start].
+    pub fn start_with_magnet_selection(
+        config: EngineConfig,
+        policy: MagnetSelectionPolicy,
+    ) -> Result<Self, StartError> {
+        Self::start_with_selection(config, Some(policy))
+    }
+
+    fn start_with_selection(
+        config: EngineConfig,
+        policy: Option<MagnetSelectionPolicy>,
+    ) -> Result<Self, StartError> {
+        Self::start_on(config, policy, |settings| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(
                     settings
@@ -504,7 +556,7 @@ impl Engine {
     pub fn start_with_test_clock(
         config: EngineConfig,
     ) -> Result<(Self, tokio::runtime::Handle), StartError> {
-        let engine = Self::start_on(config, |_| {
+        let engine = Self::start_on(config, None, |_| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -551,6 +603,7 @@ impl Engine {
 
     fn start_on(
         mut config: EngineConfig,
+        policy: Option<MagnetSelectionPolicy>,
         build_runtime: impl FnOnce(&EngineSettings) -> io::Result<tokio::runtime::Runtime>
         + Send
         + 'static,
@@ -573,8 +626,9 @@ impl Engine {
                     let _state_lock = state_lock::acquire(&config.state_dir)?;
                     let state_dir = config.state_dir.clone();
                     let runtime = build_runtime(&config.settings)?;
-                    let actor =
+                    let mut actor =
                         runtime.block_on(actor::Actor::new(config, actor_shared, query_rx))?;
+                    actor.set_magnet_selection_policy(policy);
                     if ready
                         .send(Ok((state_dir, runtime.handle().clone())))
                         .is_ok()
@@ -776,6 +830,41 @@ impl Engine {
         scopes: SaveScopes,
     ) -> CommandResult {
         self.send_command(cmd, Some(scopes)).await
+    }
+
+    /// Adds a held magnet with a durable request for host-driven confirmation.
+    ///
+    /// Once the file list is ready, the policy installed with [Self::start_with_magnet_selection]
+    /// can select files. Without a policy the magnet stays held. Save scopes, when supplied,
+    /// have the same requirements and lifetime as [Self::command_with_save_scopes].
+    ///
+    /// # Errors
+    /// Requires `Command::AddMagnet` with `select_files_before_download: true`.
+    /// Has the same add and mailbox errors as [Self::command].
+    pub async fn add_auto_confirm_magnet(
+        &self,
+        cmd: Command,
+        scopes: Option<SaveScopes>,
+    ) -> CommandResult {
+        if !matches!(
+            cmd,
+            Command::AddMagnet {
+                select_files_before_download: true,
+                ..
+            }
+        ) {
+            return Err(actor::cmd_err(
+                CommandErrorCode::InvalidInput,
+                "automatic confirmation requires a held magnet",
+            ));
+        }
+        let budget = self.reserve_command_bytes(&cmd)?;
+        Self::ask(&self.tx, |reply| QueuedMsg {
+            msg: Msg::AutoConfirmMagnet(cmd, scopes, reply),
+            _payload_budget: budget,
+        })
+        .await
+        .unwrap_or_else(|| Err(stopped()))
     }
 
     /// Computes and saves an edit in a single actor turn, returning the previous limits.
@@ -1024,6 +1113,54 @@ impl Engine {
         Self::ask(&self.queries, |reply| Query::HeldMagnetMetainfo(id, reply))
             .await
             .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Shares the verified, immutable metainfo of a known torrent, including stopped torrents.
+    /// Returns `Ok(None)` while a magnet's metadata is pending. This query does no disk I/O.
+    ///
+    /// # Errors
+    /// The torrent is unknown or being removed, or the engine has stopped.
+    pub async fn metainfo(
+        &self,
+        id: TorrentId,
+    ) -> Result<Option<Arc<nt_metainfo::Metainfo>>, CommandError> {
+        Self::ask(&self.queries, |reply| Query::Metainfo(id, reply))
+            .await
+            .unwrap_or_else(|| Err(stopped()))
+    }
+
+    /// Samples verified bytes, progress and priority for up to 1,000 original file indices.
+    /// The response preserves the order of the request. Zero-length files are complete.
+    /// Stopped torrents use the same zero-byte baseline and priorities as
+    /// [`Self::detail_tables`]. The query uses no paths or disk I/O.
+    ///
+    /// # Errors
+    /// Oversized requests and unknown, padding and symlink indices return
+    /// [`CommandErrorCode::InvalidInput`]. Pending metadata, a move, removal or a full
+    /// mailbox byte budget returns [`CommandErrorCode::Busy`]. An unknown torrent or a
+    /// stopped engine or torrent actor also returns an error.
+    pub async fn file_status(
+        &self,
+        id: TorrentId,
+        indices: Vec<FileIndex>,
+    ) -> Result<Vec<FileStatus>, CommandError> {
+        if indices.len() > nt_session::MAX_FILE_STATUS_INDICES {
+            return Err(actor::cmd_err(
+                CommandErrorCode::InvalidInput,
+                "file status accepts at most 1,000 indices",
+            ));
+        }
+        let indices = indices.into_boxed_slice();
+        let budget = self.reserve_mailbox_bytes(
+            size_of_val(indices.as_ref()),
+            "a file status request exceeds 16 MiB",
+        )?;
+        Self::ask(&self.queries, |reply| QueuedMsg {
+            msg: Query::FileStatus(id, indices, reply),
+            _payload_budget: budget,
+        })
+        .await
+        .unwrap_or_else(|| Err(stopped()))
     }
 
     /// Reads a bounded table in metainfo order, including explicit padding. A count-only

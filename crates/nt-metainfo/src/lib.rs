@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+mod content_check;
 mod decode;
 mod error;
 mod magnet;
@@ -25,6 +26,10 @@ mod v2;
 
 pub mod builder;
 
+pub use content_check::{
+    ContentCheck, ContentFile, ContentProfile, ContentRisk, Finding, MAX_SAMPLES, Reason,
+    ReasonSet, check_content, check_files, display_path, for_each_finding,
+};
 pub use error::{MagnetError, MetainfoError, PathError, ReadMetainfoError};
 pub use magnet::{
     MAX_MAGNET_SALT_BYTES, MAX_PARAMETER_VALUES, MAX_URI_LEN, Magnet, MagnetLimits, MutableMagnet,

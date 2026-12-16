@@ -19,6 +19,9 @@ tauri-build = { version = "2.7", features = [] }
 [dependencies]
 # Decodes metainfo passed back through the desktop's JSON IPC.
 base64.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rand.workspace = true
 # Engine data, lifecycle and shared UI operations.
 nt-api.workspace = true
 nt-engine.workspace = true
@@ -33,7 +36,7 @@ reqwest.workspace = true
 # Turns file:// URLs from the OS into paths.
 url.workspace = true
 # The 1 s snapshot push ticker.
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 # App shell: window, commands, events, tray icon.
@@ -67,10 +70,12 @@ rfd = { version = "0.17.2", default-features = false }
 store = []
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 # Local HTTPS updater tests and streamed response fixtures.
 rcgen.workspace = true
 tokio-rustls.workspace = true
-hyper.workspace = true
+http-body-util.workspace = true
+proptest.workspace = true
 tauri = { version = "2.12", features = ["test"] }
 
 [lints]

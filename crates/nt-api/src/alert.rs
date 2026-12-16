@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::TorrentId;
 use crate::command::CommandErrorCode;
-use crate::snapshot::TorrentState;
+use crate::snapshot::{ContentRisk, TorrentState};
 
 /// Default capacity of the engine's alert queue.
 pub const DEFAULT_ALERT_CAPACITY: usize = 2_000;
@@ -37,6 +37,14 @@ pub enum Alert {
     TorrentFinished {
         /// The torrent.
         id: TorrentId,
+    },
+    /// Metadata for a torrent added in this engine run triggered a content warning.
+    /// Sent once per add, including when a magnet resolves. Restored torrents are silent.
+    SuspiciousContent {
+        /// The torrent.
+        id: TorrentId,
+        /// Highest risk among the torrent's flagged files.
+        risk: ContentRisk,
     },
     /// A torrent was removed by [`Command::Remove`](crate::command::Command::Remove).
     TorrentRemoved {

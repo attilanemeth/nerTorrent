@@ -42,7 +42,7 @@ pub struct PreviewPageArgs {
 pub struct MagnetFilesArgs {
     /// The held torrent.
     pub id: TorrentId,
-    /// Opt in to the paged format. Omit for the legacy array.
+    /// Opt in to the paged format. Omit for legacy detail rows.
     pub page: Option<PreviewPageArgs>,
 }
 
@@ -64,8 +64,24 @@ pub struct PreviewSelectionRules {
     pub info_hash: String,
     /// Whether files are selected in the absence of an edit.
     pub default_wanted: bool,
+    /// A selection edit affecting all Danger files, even beyond the preview index cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub danger_selection: Option<PreviewDangerSelection>,
+    /// Include the number of selected flagged files in a selection summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_flagged: bool,
     /// Later matching edits override earlier edits to the same property.
     pub edits: Vec<PreviewSelectionEdit>,
+}
+
+/// An ordered selection edit applying to every Danger finding.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewDangerSelection {
+    /// How many ordinary edits precede this edit.
+    pub after_edits: usize,
+    /// Whether to download the matching files.
+    pub wanted: bool,
 }
 
 /// Counts the current file selection for a held magnet.
@@ -89,6 +105,46 @@ pub struct PreviewFolder {
     pub index: FileIndex,
     /// Number of leading path components, zero for the torrent root.
     pub folder_depth: usize,
+}
+
+/// Reads one page of the immediate children of a torrent folder.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GetFileChildrenArgs {
+    /// The torrent to browse.
+    pub id: TorrentId,
+    /// The verified hash from an earlier page, when available.
+    pub info_hash: Option<String>,
+    /// A folder anchor. Omit for the torrent root.
+    pub folder: Option<PreviewFolder>,
+    /// Continuation from the previous page.
+    pub cursor: Option<usize>,
+}
+
+/// Samples progress and priority for visible files.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GetFileStatusArgs {
+    /// The torrent to sample.
+    pub id: TorrentId,
+    /// The verified hash from the file catalog.
+    pub info_hash: String,
+    /// Original metainfo indices, up to 1,000.
+    pub indices: Vec<FileIndex>,
+}
+
+/// Sets the same priority on every selectable descendant of a folder.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetFolderPriorityArgs {
+    /// The torrent whose selection will change.
+    pub id: TorrentId,
+    /// The verified hash from the file catalog.
+    pub info_hash: String,
+    /// A folder anchor.
+    pub folder: PreviewFolder,
+    /// The new priority, including Skip and Normal.
+    pub priority: FilePriority,
 }
 
 /// One edit to a file or one of its parent folders.
@@ -179,11 +235,17 @@ pub struct AddMagnetArgs {
     pub incomplete_path: Option<PathBuf>,
     /// Whether the torrent should start paused.
     pub paused: bool,
+    /// Ask the host to confirm the default selection after metadata arrives, for held adds.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_confirm: bool,
     /// Disk allocation override. An omitted value uses the engine default.
     pub preallocation: Option<Preallocation>,
     /// Initial per-file priorities by zero-based metainfo index.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_priorities: Vec<(FileIndex, FilePriority)>,
+    /// Initial labels, if any.
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// Arguments for removing torrents.

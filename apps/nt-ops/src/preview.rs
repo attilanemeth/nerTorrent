@@ -6,16 +6,21 @@ use std::path::{Path, PathBuf};
 
 use nt_api::FileIndex;
 use nt_api::command::FilePriority;
-use nt_api::snapshot::{FileSnapshot, Progress};
+use nt_api::snapshot::{ContentReason, ContentRisk, FileSnapshot, Progress};
 use nt_engine::Engine;
-use nt_metainfo::{FileEntry, Metainfo};
+use nt_metainfo::{FileEntry, Metainfo, display_path};
 use serde::Serialize;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::{Error, MagnetFilesArgs, PreviewPageArgs, Result};
 
+mod content;
 mod selection;
 
+pub use content::PreviewContentWarning;
+use content::{Flag, PreviewContent};
+
+pub use selection::magnet_selection_policy;
 pub(crate) use selection::{CompactSelection, magnet_priorities};
 pub use selection::{
     PreviewFolderSummary, PreviewSelectionSummary, magnet_selection_summary, prepare_local_torrent,
@@ -37,6 +42,9 @@ pub struct TorrentPreview {
     pub info_hash: String,
     /// Selectable files in metainfo order, excluding padding.
     pub files: Vec<PreviewFile>,
+    /// Warning for the entire torrent, when any file is flagged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_warning: Option<PreviewContentWarning>,
 }
 
 /// One selectable metainfo entry.
@@ -49,6 +57,15 @@ pub struct PreviewFile {
     pub path: Vec<String>,
     /// Length in bytes.
     pub size: u64,
+    /// Original path with spoofing characters made visible, when needed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_path: Option<Vec<String>>,
+    /// Reason this file was flagged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flag: Option<ContentReason>,
+    /// Severity of the finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub risk: Option<ContentRisk>,
 }
 
 /// Maximum file rows returned by a preview.
@@ -80,6 +97,9 @@ pub struct TorrentPreviewPage {
     pub files_total: usize,
     /// This page's selectable entries in metainfo order.
     pub files: Vec<PreviewFile>,
+    /// Warning for the entire torrent, when any file is flagged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_warning: Option<PreviewContentWarning>,
     /// First matching raw metainfo index on the next page, if any.
     pub next_cursor: Option<FileIndex>,
 }
@@ -100,18 +120,30 @@ pub enum TorrentPreviewReply {
 pub enum MagnetFilesReply {
     /// Legacy complete detail rows, when they fit the budget.
     Legacy(Vec<FileSnapshot>),
+    /// Legacy detail rows with an accompanying whole-torrent warning.
+    LegacyWarning {
+        /// Full file list in legacy row format.
+        files: Vec<FileSnapshot>,
+        /// Whole-torrent warning.
+        content_warning: PreviewContentWarning,
+    },
     /// A page of root-relative entries.
     Page(TorrentPreviewPage),
 }
 
-fn escaped_bytes(len: usize) -> Option<usize> {
-    // Conservatively allow for a six-byte JSON escape for each input byte.
-    len.checked_mul(6)
+pub(crate) fn json_string_bytes(part: &str) -> usize {
+    // Quotes plus a conservative six-byte JSON escape for each input byte.
+    part.len().saturating_mul(6).saturating_add(2)
+}
+
+pub(crate) fn file_findings(meta: &Metainfo, mut visit: impl FnMut(FileIndex, ContentReason)) {
+    content::flags(meta, |index, flag| {
+        visit(FileIndex(index as u64), flag.reason)
+    });
 }
 
 fn component_cost(cost: usize, part: &str) -> Option<usize> {
-    // Quotes plus a separator per component.
-    cost.checked_add(escaped_bytes(part.len())?)?.checked_add(3)
+    cost.checked_add(json_string_bytes(part).checked_add(1)?)
 }
 
 fn envelope(meta: &Metainfo) -> Option<usize> {
@@ -123,6 +155,41 @@ fn path_cost(path: &[String], base: usize) -> Option<usize> {
         .try_fold(base, |cost, part| component_cost(cost, part))
 }
 
+fn spoofed(flag: Option<Flag>) -> bool {
+    flag.is_some_and(|flag| flag.reason == ContentReason::SpoofedName)
+}
+
+fn display_components<'a>(
+    path: &'a [String],
+    root: Option<&'a str>,
+) -> impl Iterator<Item = std::borrow::Cow<'a, str>> {
+    root.into_iter()
+        .chain(path.iter().map(String::as_str))
+        .map(display_path)
+}
+
+fn row_cost(
+    path: &[String],
+    root: Option<&str>,
+    base: usize,
+    flag: Option<Flag>,
+    magnet: bool,
+) -> Option<usize> {
+    let extra = usize::from(flag.is_some()) * 72;
+    let base = base.checked_add(extra)?;
+    let base = if spoofed(flag) {
+        display_components(path, root)
+            .try_fold(base + 20, |cost, part| component_cost(cost, &part))?
+    } else {
+        base
+    };
+    if magnet && spoofed(flag) {
+        return Some(base);
+    }
+    let base = root.map_or(Some(base), |name| component_cost(base, name))?;
+    path_cost(path, base)
+}
+
 fn relative_path<'a>(meta: &Metainfo, file: &'a FileEntry) -> &'a [String] {
     if meta.is_single_file() {
         &[]
@@ -131,21 +198,40 @@ fn relative_path<'a>(meta: &Metainfo, file: &'a FileEntry) -> &'a [String] {
     }
 }
 
-fn display_matches(path: &[String], name: &str, query: &str, scratch: &mut String) -> bool {
+fn display_matches(
+    path: &[String],
+    root: Option<&str>,
+    flag: Option<Flag>,
+    query: &str,
+    scratch: &mut String,
+) -> bool {
     if query.is_empty() {
         return true;
     }
-    scratch.clear();
-    if path.is_empty() {
-        scratch.extend(name.chars().flat_map(char::to_lowercase));
-    }
-    for (i, part) in path.iter().enumerate() {
-        if i != 0 {
-            scratch.push('/');
+    for display in [false, true] {
+        if display && !spoofed(flag) {
+            break;
         }
-        scratch.extend(part.chars().flat_map(char::to_lowercase));
+        scratch.clear();
+        for (i, part) in root
+            .into_iter()
+            .chain(path.iter().map(String::as_str))
+            .enumerate()
+        {
+            if i != 0 {
+                scratch.push('/');
+            }
+            if display {
+                scratch.extend(display_path(part).chars().flat_map(char::to_lowercase));
+            } else {
+                scratch.extend(part.chars().flat_map(char::to_lowercase));
+            }
+        }
+        if scratch.contains(query) {
+            return true;
+        }
     }
-    scratch.contains(query)
+    false
 }
 
 fn verify_hash(meta: &Metainfo, hash: &str) -> Result<()> {
@@ -166,6 +252,9 @@ impl TorrentPreviewPage {
                 index,
                 path: path.to_vec(),
                 size,
+                display_path: None,
+                flag: None,
+                risk: None,
             }
         })
     }
@@ -208,8 +297,10 @@ impl TorrentPreviewPage {
             .chars()
             .flat_map(char::to_lowercase)
             .collect::<String>();
+        let content = PreviewContent::new(meta);
         let mut scratch = String::new();
         let mut remaining = envelope(meta)
+            .and_then(|bytes| bytes.checked_add(content.warning_bytes()))
             .and_then(|bytes| budget.checked_sub(bytes))
             .ok_or_else(|| Error::new("Torrent preview name exceeds the page budget."))?;
         let mut files = Vec::with_capacity(MAX_PREVIEW_ROWS.min(meta.files.len() - start));
@@ -219,14 +310,29 @@ impl TorrentPreviewPage {
                 continue;
             }
             let path = relative_path(meta, file);
-            if !display_matches(path, &meta.name, &query, &mut scratch) {
+            let index = FileIndex((start + offset) as u64);
+            let flag = content.flag(index);
+            let root = path.is_empty().then_some(meta.name.as_str());
+            if !display_matches(path, root, flag, &query, &mut scratch) {
                 continue;
             }
-            let index = FileIndex((start + offset) as u64);
-            let room = path_cost(path, ROW_BYTES).and_then(|cost| remaining.checked_sub(cost));
+            let room = row_cost(path, root, ROW_BYTES, flag, false)
+                .and_then(|cost| remaining.checked_sub(cost));
             if let Some(room) = room.filter(|_| files.len() < MAX_PREVIEW_ROWS) {
                 remaining = room;
-                files.push(make_row(index, path, file.length));
+                let mut row = make_row(index, path, file.length);
+                if let Some(flag) = flag {
+                    row.flag = Some(flag.reason);
+                    row.risk = Some(flag.risk);
+                    if spoofed(Some(flag)) {
+                        row.display_path = Some(
+                            display_components(path, root)
+                                .map(|part| part.into_owned())
+                                .collect(),
+                        );
+                    }
+                }
+                files.push(row);
             } else if files.is_empty() {
                 return Err(Error::new(
                     "A file path exceeds the torrent preview page budget.",
@@ -247,6 +353,7 @@ impl TorrentPreviewPage {
             total_size,
             files_total,
             files,
+            content_warning: content.warning,
             next_cursor,
         })
     }
@@ -260,20 +367,31 @@ fn selectable(meta: &Metainfo) -> impl Iterator<Item = (FileIndex, &FileEntry)> 
 }
 
 // Legacy responses repeat the root in every row. Preflight the complete projection.
-fn legacy_count(meta: &Metainfo, row_cost: usize) -> Result<usize> {
+fn legacy_count(meta: &Metainfo, content: &PreviewContent, magnet: bool) -> Result<usize> {
     let overflow = || Error::new(PAGED_REQUIRED);
     let mut remaining = envelope(meta)
+        .and_then(|bytes| bytes.checked_add(content.warning_bytes()))
         .and_then(|bytes| MAX_PREVIEW_BYTES.checked_sub(bytes))
         .ok_or_else(overflow)?;
-    let base = component_cost(row_cost, &meta.name).ok_or_else(overflow)?;
+    let base = if magnet {
+        SNAPSHOT_ROW_BYTES
+    } else {
+        ROW_BYTES
+    };
     let mut count = 0;
-    for (_, file) in selectable(meta) {
+    for (index, file) in selectable(meta) {
         if count == MAX_PREVIEW_ROWS {
             return Err(overflow());
         }
-        remaining = path_cost(relative_path(meta, file), base)
-            .and_then(|bytes| remaining.checked_sub(bytes))
-            .ok_or_else(overflow)?;
+        remaining = row_cost(
+            relative_path(meta, file),
+            Some(&meta.name),
+            base,
+            content.flag(index),
+            magnet,
+        )
+        .and_then(|bytes| remaining.checked_sub(bytes))
+        .ok_or_else(overflow)?;
         count += 1;
     }
     Ok(count)
@@ -283,15 +401,25 @@ fn torrent_preview(meta: &Metainfo, page: Option<PreviewPageArgs>) -> Result<Tor
     if let Some(args) = page {
         return TorrentPreviewPage::project(meta, args).map(TorrentPreviewReply::Page);
     }
-    let count = legacy_count(meta, ROW_BYTES)?;
+    let content = PreviewContent::new(meta);
+    let count = legacy_count(meta, &content, false)?;
     let mut files = Vec::with_capacity(count);
     files.extend(selectable(meta).map(|(index, file)| {
+        let path = relative_path(meta, file);
+        let flag = content.flag(index);
         PreviewFile {
             index,
             path: std::iter::once(meta.name.clone())
-                .chain(relative_path(meta, file).iter().cloned())
+                .chain(path.iter().cloned())
                 .collect(),
             size: file.length,
+            display_path: spoofed(flag).then(|| {
+                display_components(path, Some(&meta.name))
+                    .map(|part| part.into_owned())
+                    .collect()
+            }),
+            flag: flag.map(|flag| flag.reason),
+            risk: flag.map(|flag| flag.risk),
         }
     }));
     Ok(TorrentPreviewReply::Legacy(TorrentPreview {
@@ -299,15 +427,22 @@ fn torrent_preview(meta: &Metainfo, page: Option<PreviewPageArgs>) -> Result<Tor
         total_size: meta.content_length(),
         info_hash: meta.info_hash.wire_id().to_hex(),
         files,
+        content_warning: content.warning,
     }))
 }
 
 fn legacy_magnet(meta: &Metainfo) -> Result<MagnetFilesReply> {
-    let count = legacy_count(meta, SNAPSHOT_ROW_BYTES)?;
+    let content = PreviewContent::new(meta);
+    let count = legacy_count(meta, &content, true)?;
     let mut files = Vec::with_capacity(count);
     files.extend(selectable(meta).map(|(index, file)| FileSnapshot {
         index,
-        path: if meta.is_single_file() {
+        path: if spoofed(content.flag(index)) {
+            display_components(relative_path(meta, file), Some(&meta.name))
+                .map(|part| part.into_owned())
+                .collect::<Vec<_>>()
+                .join("/")
+        } else if meta.is_single_file() {
             meta.name.clone()
         } else {
             format!("{}/{}", meta.name, file.path.join("/"))
@@ -320,8 +455,15 @@ fn legacy_magnet(meta: &Metainfo) -> Result<MagnetFilesReply> {
             Progress::ZERO
         },
         priority: FilePriority::Normal,
+        flag: content.flag(index).map(|flag| flag.reason),
     }));
-    Ok(MagnetFilesReply::Legacy(files))
+    Ok(match content.warning {
+        Some(content_warning) => MagnetFilesReply::LegacyWarning {
+            files,
+            content_warning,
+        },
+        None => MagnetFilesReply::Legacy(files),
+    })
 }
 
 fn too_large() -> Error {
@@ -391,13 +533,13 @@ pub(crate) fn open_preview(path: &Path, _follow_links: bool) -> std::io::Result<
     File::open(path)
 }
 
-fn admit() -> Result<SemaphorePermit<'static>> {
+pub(crate) fn admit() -> Result<SemaphorePermit<'static>> {
     PREVIEW_WORKERS
         .try_acquire()
         .map_err(|_| Error::new("Torrent preview is busy. Try again."))
 }
 
-async fn on_worker<T: Send + 'static>(
+pub(crate) async fn on_worker<T: Send + 'static>(
     permit: SemaphorePermit<'static>,
     task: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -439,11 +581,14 @@ pub async fn get_magnet_files(engine: &Engine, args: MagnetFilesArgs) -> Result<
             Err(Error::new("Magnet metadata is still pending."))
         };
     };
-    on_worker(permit, move || match args.page {
-        Some(args) => TorrentPreviewPage::project(&meta, args).map(MagnetFilesReply::Page),
-        None => legacy_magnet(&meta),
-    })
-    .await
+    on_worker(permit, move || magnet_preview(&meta, args.page)).await
+}
+
+fn magnet_preview(meta: &Metainfo, page: Option<PreviewPageArgs>) -> Result<MagnetFilesReply> {
+    match page {
+        Some(args) => TorrentPreviewPage::project(meta, args).map(MagnetFilesReply::Page),
+        None => legacy_magnet(meta),
+    }
 }
 
 #[cfg(test)]

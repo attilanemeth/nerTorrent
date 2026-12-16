@@ -211,7 +211,7 @@ fn session_settings_use_web_units_and_preserve_native_precision() {
     settings.app.seeding.ratio_milli = Some(1250);
     settings.app.seeding.seed_time_secs = Some(251);
 
-    let web = session_settings(&settings);
+    let web = session_settings(&settings, false);
     assert_eq!(web.speed_limit_down, Some(1024));
     assert_eq!(web.speed_limit_up, Some(0));
     assert_eq!(web.speed_limit_up_enabled, Some(true));
@@ -249,8 +249,66 @@ fn session_settings_use_web_units_and_preserve_native_precision() {
     assert_eq!(settings.app.seeding.seed_time_secs, Some(480));
     assert_eq!(settings.app.queue.active_downloads, 0);
     assert_eq!(settings.app.queue.active_seeds, u32::MAX);
-    assert_eq!(session_settings(&settings).seed_queue_enabled, Some(false));
+    assert_eq!(
+        session_settings(&settings, false).seed_queue_enabled,
+        Some(false)
+    );
     assert!(settings.remote_access.allowed_dirs.is_empty());
+}
+
+#[test]
+fn session_settings_never_expose_the_proxy_password_and_apply_proxy_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = SavedSettings::default();
+    settings.app.download_dir = dir.path().to_owned();
+    settings.app.engine.proxy = ProxySettings {
+        kind: ProxyKind::Socks5,
+        host: "proxy.example".into(),
+        port: 1080,
+        username: Some("alice".into()),
+        password: Some("sentinel-pw-7f3a".into()),
+        ..ProxySettings::default()
+    };
+    let view = serde_json::to_value(session_settings(&settings, false)).unwrap();
+    assert!(!view.to_string().contains("sentinel-pw-7f3a"));
+    assert_eq!(view["proxy"]["password_set"], true);
+    assert!(view.get("proxy_update").is_none());
+
+    let change = |json: &str| SessionSettings {
+        proxy_update: Some(serde_json::from_str(json).unwrap()),
+        ..SessionSettings::default()
+    };
+    // A read-only `proxy` echoed back by a client changes nothing.
+    let mut echo = session_settings(&settings, false);
+    echo.proxy_update = None;
+    update_session(&mut settings, echo).unwrap();
+    assert_eq!(
+        settings.app.engine.proxy.password.as_deref(),
+        Some("sentinel-pw-7f3a")
+    );
+    update_session(&mut settings, change(r#"{"web_seeds":false}"#)).unwrap();
+    assert!(!settings.app.engine.proxy.web_seeds);
+    assert_eq!(
+        settings.app.engine.proxy.password.as_deref(),
+        Some("sentinel-pw-7f3a")
+    );
+    let before = settings.clone();
+    let error = update_session(&mut settings, change(r#"{"host":"other.example"}"#)).unwrap_err();
+    assert!(error.contains("new password"), "{error}");
+    assert!(!error.contains("sentinel"));
+    assert_eq!(settings, before);
+    update_session(
+        &mut settings,
+        change(r#"{"host":"other.example","password":"fresh"}"#),
+    )
+    .unwrap();
+    assert_eq!(settings.app.engine.proxy.host, "other.example");
+    assert_eq!(settings.app.engine.proxy.password.as_deref(), Some("fresh"));
+    // The final interface decides: switching the interface in the same update conflicts.
+    let mut conflict = change(r#"{}"#);
+    conflict.network_interface = Some(nt_engine::NetworkInterface::Interface("wg0".into()));
+    let error = update_session(&mut settings, conflict).unwrap_err();
+    assert!(error.contains("cannot be combined"), "{error}");
 }
 
 fn offline_engine(dir: &Path) -> Arc<Engine> {
@@ -285,6 +343,9 @@ async fn web_add_defaults_follow_committed_desktop_settings() {
     initial.app.preallocation = Preallocation::Sparse;
     let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
+        playback: PlaybackService::new(Some(0), |_| {}),
+        generation: 0,
+        suspicious_notifications: Arc::default(),
         engine: Arc::clone(&engine),
         settings: Arc::clone(&store),
     };
@@ -296,7 +357,7 @@ async fn web_add_defaults_follow_committed_desktop_settings() {
     draft.preallocation = Preallocation::Full;
     assert_eq!(
         store
-            .update_app(|| Some(Arc::clone(&engine)), baseline, draft)
+            .update_app(|| Some(Arc::clone(&engine)), baseline, draft, None)
             .await
             .unwrap(),
         None
@@ -353,7 +414,17 @@ async fn starts_reports_bind_failure_restarts_and_releases_ports() {
         let (engine, settings, toasts) =
             (Arc::clone(&engine), Arc::clone(&settings), toasts.clone());
         let server = &server;
-        async move { server.restart(&config, Ok(engine), settings, toasts).await }
+        async move {
+            server
+                .restart(
+                    &config,
+                    Ok((engine, 0)),
+                    settings,
+                    toasts,
+                    PlaybackService::new(Some(0), |_| {}),
+                )
+                .await
+        }
     };
     restart(config.clone()).await;
     let status = server.status(&config).await;
@@ -429,10 +500,20 @@ async fn host_checks_paths_and_persists_live_updates() {
     let incomplete_dir = root.join("incomplete");
     let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
+        playback: PlaybackService::new(Some(0), |_| {}),
+        generation: 0,
+        suspicious_notifications: Arc::default(),
         engine: Arc::clone(&engine),
         settings: store,
     };
-    assert!(host.check_save_path(dir.path()).is_err());
+    assert!(matches!(
+        host.check_save_path(dir.path()),
+        Err(PathError::OutsideAllowedDirs)
+    ));
+    assert!(matches!(
+        host.check_save_path(Path::new("relative")),
+        Err(PathError::NotAbsolute)
+    ));
     assert_eq!(
         host.check_save_path(&download_dir).unwrap().path,
         download_dir
@@ -466,6 +547,9 @@ async fn host_checks_paths_and_persists_live_updates() {
     assert_eq!(tracker_settings.announce_to_all_trackers, Some(true));
 
     let reloaded_host = DesktopHost {
+        playback: PlaybackService::new(Some(0), |_| {}),
+        generation: 0,
+        suspicious_notifications: Arc::default(),
         engine: Arc::clone(&engine),
         settings: Arc::new(SettingsStore::new(path, Ok(saved))),
     };
@@ -535,6 +619,9 @@ async fn remote_download_dir_link_cannot_extend_the_allowed_root() {
     initial.app.download_dir = root.clone();
     let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
+        playback: PlaybackService::new(Some(0), |_| {}),
+        generation: 0,
+        suspicious_notifications: Arc::default(),
         engine: Arc::clone(&engine),
         settings: Arc::clone(&store),
     };
@@ -552,17 +639,18 @@ async fn remote_download_dir_link_cannot_extend_the_allowed_root() {
     std::os::unix::fs::symlink(&outside, &inbox).unwrap();
     let destination = inbox.join("new");
     let expected_error = ntweb::paths::PathError::OutsideAllowedDirs.to_string();
-    assert_eq!(
-        host.check_save_path(&destination).unwrap_err(),
-        expected_error
-    );
+    assert!(matches!(
+        host.check_save_path(&destination),
+        Err(PathError::OutsideAllowedDirs)
+    ));
     assert_eq!(
         host.set_session_settings(SessionSettings {
             download_dir: Some(destination),
             ..SessionSettings::default()
         })
         .await
-        .unwrap_err(),
+        .unwrap_err()
+        .to_string(),
         expected_error
     );
     assert!(std::fs::read_dir(&outside).unwrap().next().is_none());
@@ -583,6 +671,9 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
     let incomplete_dir = root.join("partial");
     let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
+        playback: PlaybackService::new(Some(0), |_| {}),
+        generation: 0,
+        suspicious_notifications: Arc::default(),
         engine: Arc::clone(&engine),
         settings: Arc::clone(&store),
     };
@@ -609,7 +700,7 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
 
     assert_eq!(
         store
-            .update_app(|| Some(Arc::clone(&engine)), baseline, draft)
+            .update_app(|| Some(Arc::clone(&engine)), baseline, draft, None)
             .await
             .unwrap(),
         None
@@ -635,7 +726,10 @@ async fn desktop_settings_save_preserves_web_edits_made_while_the_sheet_was_open
     std::fs::create_dir(&local_root).unwrap();
     draft.download_dir = local_root.clone();
     assert_eq!(
-        store.update_app(|| None, baseline, draft).await.unwrap(),
+        store
+            .update_app(|| None, baseline, draft, None)
+            .await
+            .unwrap(),
         None
     );
     let saved = settings::load(&path).unwrap();
@@ -664,6 +758,9 @@ async fn clearing_explicit_allowed_dirs_restores_the_original_desktop_root() {
     initial.remote_access.allowed_dirs = vec![explicit.clone()];
     let store = Arc::new(SettingsStore::new(path.clone(), Ok(initial)));
     let host = DesktopHost {
+        playback: PlaybackService::new(Some(0), |_| {}),
+        generation: 0,
+        suspicious_notifications: Arc::default(),
         engine: Arc::clone(&engine),
         settings: Arc::clone(&store),
     };
@@ -687,6 +784,7 @@ async fn clearing_explicit_allowed_dirs_restores_the_original_desktop_root() {
     store
         .update_live(
             || None,
+            None,
             move |next| {
                 next.remote_access = update(local_update).apply(&next.remote_access)?;
                 Ok(())
@@ -739,4 +837,65 @@ fn desktop_draft_merges_individual_fields_into_current_web_settings() {
     assert_eq!(current.app.queue.active_downloads, 8);
     assert_eq!(current.app.seeding.seed_time_secs, Some(420));
     assert_eq!(current.app.seeding.ratio_milli, Some(1800));
+}
+
+#[test]
+fn desktop_remote_settings_ignore_label_definition_edits() {
+    let mut current = SavedSettings::default();
+    current.app.label_definitions = vec![ntops::LabelDefinition {
+        name: "TV".into(),
+        download_dir: None,
+    }];
+    let definitions = current.app.label_definitions.clone();
+    assert_eq!(
+        session_settings(&current, false).label_definitions_editable,
+        Some(false)
+    );
+    update_session(
+        &mut current,
+        SessionSettings {
+            label_definitions: Some(Vec::new()),
+            label_definitions_editable: Some(true),
+            speed_limit_down: Some(500),
+            speed_limit_down_enabled: Some(true),
+            ..SessionSettings::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(current.app.label_definitions, definitions);
+    assert_eq!(current.app.limits.download_kib, Some(488));
+}
+
+#[test]
+fn alt_limits_round_trip_across_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = SavedSettings::default();
+    settings.app.download_dir = dir.path().to_path_buf();
+    let read = session_settings(&settings, false);
+    assert_eq!(read.alt_speed_down, Some(50));
+    assert_eq!(read.alt_speed_up, Some(50));
+
+    update_session(
+        &mut settings,
+        SessionSettings {
+            alt_speed_down: Some(100),
+            alt_speed_up: Some(0),
+            alt_speed_time_enabled: Some(true),
+            alt_speed_time_begin: Some(1320),
+            alt_speed_time_end: Some(360),
+            alt_speed_time_day: Some(32),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(settings.app.alternative_limits.download_kib, 98);
+    assert_eq!(settings.app.alternative_limits.upload_kib, 0);
+    let read = session_settings(&settings, true);
+    assert_eq!(read.alt_speed_down, Some(100));
+    assert_eq!(read.alt_speed_up, Some(0));
+    assert_eq!(read.alt_speed_enabled, Some(true));
+    assert_eq!(read.alt_speed_time_day, Some(32));
+    let before = settings.clone();
+    update_session(&mut settings, read).unwrap();
+    assert_eq!(settings, before);
 }

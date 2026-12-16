@@ -10,3 +10,14 @@
 /fuzz/Cargo.lock
 /.claude/worktrees
 /.claude/settings.local.json
+
+# Local secrets and signing material: never commit these.
+/secrets/
+*.p12
+*.p8
+*.pem
+*.key
+*.cer
+*.certSigningRequest
+*.keychain-db
+.env

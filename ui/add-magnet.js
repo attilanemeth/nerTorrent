@@ -1,5 +1,9 @@
 import { selectionSubmission } from './file-selection.js';
 
+export function addHeldMagnet(invoke, uri, options, autoConfirm = false) {
+  return invoke('add_magnet_for_selection', { uri, ...options, ...(autoConfirm ? { autoConfirm } : {}) });
+}
+
 // Coordinates a persisted magnet selection and ignores polls from before a mutation.
 
 export function magnetAdd(invoke, existingId) {
@@ -32,11 +36,12 @@ export function magnetAdd(invoke, existingId) {
 
   return {
     get phase() { return phase; },
-    async start(uri, savePath, paused) {
+    /** `destination` is `{labels?, savePath?}`: `savePath` is absent when the host should choose it. */
+    async start(uri, destination, paused) {
       if (phase !== 'input') return;
       phase = 'adding';
       try {
-        ({ id } = await invoke('add_magnet_for_selection', { uri, savePath, paused }));
+        ({ id } = await addHeldMagnet(invoke, uri, { ...destination, paused }));
         phase = 'fetching';
       } catch (error) {
         phase = 'input';

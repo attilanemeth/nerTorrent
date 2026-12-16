@@ -6,7 +6,7 @@ mod service;
 pub(super) mod trackers;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
@@ -55,8 +55,21 @@ fn labels(args: &Map<String, Value>) -> Result<Option<Vec<String>>, String> {
     normalize_labels(labels).map(Some).map_err(|e| e.message)
 }
 
-fn add_download_dir(args: &Map<String, Value>, default_dir: PathBuf) -> Result<PathBuf, String> {
-    Ok(opt_str(args, "download-dir")?.map_or(default_dir, PathBuf::from))
+fn add_download_dir(
+    args: &Map<String, Value>,
+    labels: Vec<String>,
+    live: &LiveSettings,
+    default_dir: &Path,
+) -> Result<PathBuf, String> {
+    let explicit = opt_str(args, "download-dir")?.map(PathBuf::from);
+    ntops::resolve_add_destination(
+        explicit,
+        labels,
+        &live.label_definitions,
+        live.download_dir.as_deref().unwrap_or(default_dir),
+    )
+    .map(|destination| destination.save_path)
+    .map_err(|error| error.message)
 }
 
 fn add_file_priorities(
@@ -104,14 +117,10 @@ pub(super) struct AddPaths {
 pub(super) async fn add_paths(
     args: &Map<String, Value>,
     ctx: &Context,
+    labels: Vec<String>,
 ) -> Result<AddPaths, String> {
     let live = ctx.live();
-    let dir = add_download_dir(
-        args,
-        live.download_dir
-            .clone()
-            .unwrap_or_else(|| ctx.default_download_dir.clone()),
-    )?;
+    let dir = add_download_dir(args, labels, &live, &ctx.default_download_dir)?;
     let save = ctx.checked_save_path(dir, "download-dir").await?;
     let incomplete_dir = live.incomplete_dir();
     let incomplete = if live.incomplete_dir_enabled()
@@ -373,8 +382,16 @@ pub fn parse_untrusted_arguments(arguments: &Value) {
     let Some(args) = arguments.as_object() else {
         return;
     };
-    let _ = add_download_dir(args, PathBuf::from("/downloads"));
-    let _ = AddOptions::parse(args);
+    if let Ok(options) = AddOptions::parse(args) {
+        let live = LiveSettings {
+            label_definitions: vec![ntops::LabelDefinition {
+                name: "TV".into(),
+                download_dir: Some(PathBuf::from("/downloads/tv")),
+            }],
+            ..LiveSettings::default()
+        };
+        let _ = add_download_dir(args, options.labels, &live, Path::new("/downloads"));
+    }
     let _ = add_url(args);
     let _ = inline_metainfo(args);
     let _ = Set::parse(args);

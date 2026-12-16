@@ -226,3 +226,7 @@ harness = false
 [[bench]]
 name = "preview"
 harness = false
+
+[[bench]]
+name = "verified_reads"
+harness = false

@@ -77,7 +77,7 @@ pub struct Daemon {
     pub state_dir: PathBuf,
     pub download_dir: PathBuf,
     transport: Transport,
-    engine: Arc<Engine>,
+    ctx: Arc<Context>,
     dir: tempfile::TempDir,
 }
 
@@ -156,16 +156,19 @@ pub async fn start_with_engine(
     let live: LiveSettings = state::load(&state::path(&config.state_dir))
         .unwrap()
         .unwrap_or_default();
-    state::apply(&engine, &live, &config.engine).await.unwrap();
+    state::apply_session_settings(&engine, live.session_settings(&config.engine))
+        .await
+        .unwrap();
     let ctx = Context::new(
-        Arc::clone(&engine),
+        engine,
         config.engine.clone(),
         config.state_dir.clone(),
         config.download_dir.clone(),
         config.web.allowed_dirs.clone(),
         live,
     );
-    let rpc = Rpc::new(ctx);
+    ctx.start_speed_scheduler().await;
+    let rpc = Rpc::new(Arc::clone(&ctx));
     rpc.warm_torrent_cache().await;
     let state = HttpState::from_config(rpc, &config);
     let transport = if in_process {
@@ -187,7 +190,7 @@ pub async fn start_with_engine(
         transport,
         state_dir: config.state_dir,
         download_dir: config.download_dir,
-        engine,
+        ctx,
         dir,
     }
 }
@@ -250,7 +253,9 @@ impl Daemon {
                 .expect("server stops in time")
                 .unwrap();
         }
-        self.engine.shutdown().await;
+        self.ctx.stop_speed_scheduler().await;
+        self.ctx.drain_settings_writes().await;
+        self.ctx.engine.shutdown().await;
         self.dir
     }
 }

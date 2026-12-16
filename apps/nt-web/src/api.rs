@@ -10,7 +10,7 @@ use base64::engine::general_purpose::STANDARD;
 use hyper::body::{Body, Bytes};
 use hyper::header::{CONTENT_DISPOSITION, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Request, StatusCode};
-use nt_api::command::{Command, FilePriority, Preallocation};
+use nt_api::command::{Command, CommandError, FilePriority, Preallocation};
 use nt_api::{FileIndex, TorrentId};
 use nt_engine::{Engine, SavePathScope, SaveScopes};
 use ntops::{
@@ -21,7 +21,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::Semaphore;
 use url::form_urlencoded;
 
-use crate::paths::AuthorizedPath;
+use crate::paths::{AuthorizedPath, PathError};
 use crate::request::{
     BODY_READ_TIMEOUT, MAX_JSON_BYTES, ReadError, read_body, read_json_object, unique_header,
 };
@@ -37,6 +37,9 @@ const COMMAND_PREFIX: &str = "/api/v1/cmd/";
 const MAX_SELECTION_BYTES: usize = 24 * 1024 * 1024;
 const SELECTION_SIZE_ERROR: &str = "File selection body exceeds 24 MiB.";
 
+/// Receives the accepted torrent ID for a file-selection sheet submission.
+pub type ConfirmSheet<'a> = Box<dyn FnOnce(TorrentId) + Send + 'a>;
+
 /// Host policy and persistence for the native HTTP API.
 pub trait ApiHost: Send + Sync {
     /// Returns the checked path to pass to the engine or the reason for rejecting it.
@@ -44,17 +47,40 @@ pub trait ApiHost: Send + Sync {
     ///
     /// # Errors
     /// The path is invalid or outside the host's allowed directories.
-    fn check_save_path(&self, path: &Path) -> Result<AuthorizedPath, String>;
+    fn check_save_path(&self, path: &Path) -> Result<AuthorizedPath, PathError>;
 
-    /// Reads the current live settings.
+    /// Reads the current live settings for add requests, including all label definitions.
+    /// The API filters the definitions it returns to clients of a read-only host.
     fn get_session_settings(&self) -> SessionSettings;
 
     /// Applies and saves the update. Supplied download and incomplete directories
-    /// have already been checked with [`Self::check_save_path`].
+    /// have already been checked with [`Self::check_save_path`]. The host validates
+    /// and authorizes paths in label definitions before saving them.
     fn set_session_settings(
         &self,
         settings: SessionSettings,
-    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), SessionSettingsError>> + Send + '_>>;
+
+    /// Optionally observes adds confirmed through a file-selection sheet. The observer
+    /// is dropped if the command fails.
+    fn begin_sheet_confirmation(&self) -> Option<ConfirmSheet<'_>> {
+        None
+    }
+
+    /// Pauses one torrent, optionally coordinating with a host-owned reader service.
+    fn pause_torrent<'a>(
+        &'a self,
+        engine: &'a Engine,
+        id: TorrentId,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async move {
+            engine
+                .command(Command::Pause { id })
+                .await
+                .map(|_| ())
+                .map_err(|error| error.message)
+        })
+    }
 
     /// Removes one torrent. A host can route this through its own service to track
     /// a confirmed removal.
@@ -71,6 +97,46 @@ pub trait ApiHost: Send + Sync {
                 .map(|_| ())
                 .map_err(|error| error.message)
         })
+    }
+}
+
+/// A failure to apply session settings on the host.
+#[derive(Debug)]
+pub enum SessionSettingsError {
+    /// The host rejected a label's download folder.
+    LabelPath {
+        /// Name of the submitted label.
+        label: String,
+        /// Reason the path was rejected.
+        source: PathError,
+    },
+    /// A validation, apply or persistence failure without a specific path field.
+    Other(String),
+}
+
+impl From<String> for SessionSettingsError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl std::fmt::Display for SessionSettingsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LabelPath { label, source } => {
+                write!(f, "download folder for label '{label}': {source}")
+            }
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SessionSettingsError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::LabelPath { source, .. } => Some(source),
+            Self::Other(_) => None,
+        }
     }
 }
 
@@ -139,27 +205,66 @@ impl Route {
             (Self::Download(id), Some(api)) => api.download(id).await,
             _ => return error(StatusCode::NOT_FOUND, "API unavailable."),
         };
-        result.unwrap_or_else(|ApiError(status, message)| error(status, message))
+        result.unwrap_or_else(ApiError::reply)
     }
 }
 
-struct ApiError(StatusCode, String);
+#[derive(Serialize)]
+#[serde(tag = "field", rename_all = "snake_case")]
+enum PathField {
+    SavePath,
+    DownloadDir,
+    IncompleteDir,
+    LabelDownloadDir { label: String },
+}
+
+struct ApiError(StatusCode, ntops::Error, Option<PathField>);
+
+impl ApiError {
+    fn plain(status: StatusCode, message: String) -> Self {
+        Self(status, message.into(), None)
+    }
+
+    fn reply(self) -> Reply {
+        #[derive(Serialize)]
+        struct ErrorBody {
+            error: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            code: Option<nt_api::command::CommandErrorCode>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            existing_id: Option<TorrentId>,
+            #[serde(flatten, skip_serializing_if = "Option::is_none")]
+            path_field: Option<PathField>,
+        }
+
+        let Self(status, failure, path_field) = self;
+        json_reply(
+            status,
+            ErrorBody {
+                error: failure.message,
+                code: failure.code,
+                existing_id: failure.existing_id,
+                path_field,
+            },
+        )
+    }
+}
 
 impl From<ReadError> for ApiError {
     fn from((status, message): ReadError) -> Self {
-        Self(status, message.to_owned())
+        Self::plain(status, message.to_owned())
     }
 }
 
 impl From<ntops::Error> for ApiError {
     fn from(error: ntops::Error) -> Self {
-        Self(StatusCode::UNPROCESSABLE_ENTITY, error.message)
+        Self(StatusCode::UNPROCESSABLE_ENTITY, error, None)
     }
 }
 
 fn task_failed(error: tokio::task::JoinError) -> ApiError {
     tracing::error!(%error, "web API task failed");
-    ApiError(
+    ApiError::plain(
         StatusCode::INTERNAL_SERVER_ERROR,
         "Request task failed.".into(),
     )
@@ -167,6 +272,13 @@ fn task_failed(error: tokio::task::JoinError) -> ApiError {
 
 fn op_reply(result: ntops::Result<impl Serialize>) -> Result<Reply, ApiError> {
     Ok(json_reply(StatusCode::OK, result?))
+}
+
+fn file_reply(result: Result<impl Serialize, CommandError>) -> Reply {
+    match result {
+        Ok(reply) => json_reply(StatusCode::OK, reply),
+        Err(error) => ApiError::from(ntops::Error::from(error)).reply(),
+    }
 }
 
 fn content_type(headers: &hyper::HeaderMap) -> Option<&str> {
@@ -199,7 +311,7 @@ where
     let (parts, body) = request.into_parts();
     if !content_type(&parts.headers).is_some_and(|ty| ty.eq_ignore_ascii_case(TORRENT_CONTENT_TYPE))
     {
-        return Err(ApiError(
+        return Err(ApiError::plain(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Expected application/x-bittorrent.".into(),
         ));
@@ -218,7 +330,7 @@ where
 
 fn admit_preview_upload() -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
     PREVIEW_UPLOADS.try_acquire().map_err(|_| {
-        ApiError(
+        ApiError::plain(
             StatusCode::SERVICE_UNAVAILABLE,
             "Torrent preview is busy. Try again.".into(),
         )
@@ -240,7 +352,7 @@ where
 {
     let (parts, body) = request.into_parts();
     if !content_type(&parts.headers).is_some_and(|ty| ty.eq_ignore_ascii_case("application/json")) {
-        return Err(ApiError(
+        return Err(ApiError::plain(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Expected application/json.".into(),
         ));
@@ -269,7 +381,7 @@ fn preview_query(query: &str) -> Result<Option<PreviewPageArgs>, ApiError> {
         return Ok(None);
     }
     let invalid = || {
-        ApiError(
+        ApiError::plain(
             StatusCode::BAD_REQUEST,
             "Expected paged=1 with optional cursor, info_hash and filter.".into(),
         )
@@ -309,12 +421,65 @@ impl Api {
         }
     }
 
-    async fn checked_path(&self, path: PathBuf) -> Result<AuthorizedPath, ApiError> {
+    fn path_error(&self, error: PathError, field: PathField) -> ApiError {
+        let (status, message) = match error {
+            PathError::NotAbsolute => (StatusCode::BAD_REQUEST, "Enter an absolute folder path."),
+            PathError::InvalidComponent => (
+                StatusCode::BAD_REQUEST,
+                "Choose a folder with a valid path.",
+            ),
+            PathError::OutsideAllowedDirs => (
+                StatusCode::FORBIDDEN,
+                "Choose a folder inside one of the allowed download folders.",
+            ),
+            PathError::Resolve(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "The server could not access this folder. Check the path and permissions.",
+            ),
+        };
+        let mut message = message.to_owned();
+        if status == StatusCode::FORBIDDEN
+            && let Some(folders) = self.host.get_session_settings().allowed_dirs
+            && !folders.is_empty()
+        {
+            let folders: Vec<_> = folders.iter().map(|path| path.to_string_lossy()).collect();
+            message.push_str(&format!(" Allowed folders: {}.", folders.join(", ")));
+        }
+        ApiError(status, message.into(), Some(field))
+    }
+
+    async fn checked_path(
+        &self,
+        path: PathBuf,
+        field: PathField,
+    ) -> Result<AuthorizedPath, ApiError> {
         let host = Arc::clone(&self.host);
         tokio::task::spawn_blocking(move || host.check_save_path(&path))
             .await
             .map_err(task_failed)?
-            .map_err(|message| ApiError(StatusCode::FORBIDDEN, message))
+            .map_err(|error| self.path_error(error, field))
+    }
+
+    async fn checked_add_path(
+        &self,
+        settings: &SessionSettings,
+        explicit: Option<PathBuf>,
+        labels: Vec<String>,
+    ) -> Result<(AuthorizedPath, Vec<String>), ApiError> {
+        let destination = ntops::resolve_add_destination(
+            explicit,
+            labels,
+            settings.label_definitions.as_deref().unwrap_or_default(),
+            settings
+                .download_dir
+                .as_deref()
+                .unwrap_or_else(|| Path::new("")),
+        )?;
+        Ok((
+            self.checked_path(destination.save_path, PathField::SavePath)
+                .await?,
+            destination.labels,
+        ))
     }
 
     async fn checked_incomplete_path(
@@ -325,7 +490,7 @@ impl Api {
         let Some(path) = settings.incomplete_path_for(&save.path) else {
             return Ok((None, None));
         };
-        let checked = self.checked_path(path).await?;
+        let checked = self.checked_path(path, PathField::IncompleteDir).await?;
         if checked.scope.resolved_path == save.scope.resolved_path {
             return Ok((None, None));
         }
@@ -366,18 +531,29 @@ impl Api {
                 json_reply(StatusCode::OK, ntops::get_snapshot(engine, args!()).await)
             }
             "get_detail" => run!(get_detail),
+            "get_file_children" => file_reply(ntops::get_file_children(engine, args!()).await),
+            "get_file_status" => file_reply(ntops::get_file_status(engine, args!()).await),
             "get_session_rate_history" => run!(get_session_rate_history),
             "get_torrent_settings" => run!(get_torrent_settings),
             "fetch_torrent_url" => run!(fetch_torrent_url),
             "add_magnet" | "add_magnet_for_selection" => {
-                let mut args: AddMagnetArgs = args!();
-                let checked = self.checked_path(args.save_path).await?;
+                let input: MagnetJson = args!();
                 let settings = self.host.get_session_settings();
+                let (checked, labels) = self
+                    .checked_add_path(&settings, input.save_path, input.labels)
+                    .await?;
                 let (incomplete_path, incomplete) =
                     self.checked_incomplete_path(&settings, &checked).await?;
-                args.save_path = checked.path;
-                args.incomplete_path = incomplete_path;
-                args.preallocation = args.preallocation.or(settings.preallocation);
+                let args = AddMagnetArgs {
+                    uri: input.uri,
+                    save_path: checked.path,
+                    incomplete_path,
+                    paused: input.paused,
+                    auto_confirm: input.auto_confirm,
+                    preallocation: input.preallocation.or(settings.preallocation),
+                    file_priorities: input.file_priorities,
+                    labels,
+                };
                 let scopes = Some(SaveScopes {
                     save: checked.scope,
                     incomplete,
@@ -394,9 +570,20 @@ impl Api {
             }
             "get_magnet_files" => run!(get_magnet_files),
             "magnet_selection_summary" => run!(magnet_selection_summary),
-            "confirm_file_selection" => run!(confirm_file_selection),
+            "confirm_file_selection" => {
+                let args: ntops::ConfirmFileSelectionArgs = args!();
+                let id = args.id;
+                let confirmation = self.host.begin_sheet_confirmation();
+                ntops::confirm_file_selection(engine, args).await?;
+                if let Some(confirmation) = confirmation {
+                    confirmation(id);
+                }
+                op_reply(Ok(()))?
+            }
             "cancel_file_selection" => run!(cancel_file_selection),
-            "pause" => run!(pause),
+            "pause" => op_reply(
+                ntops::pause_with(engine, args!(), |id| self.host.pause_torrent(engine, id)).await,
+            )?,
             "resume" => run!(resume),
             "remove" => op_reply(
                 ntops::remove_with(engine, args!(), |id, delete_files| {
@@ -409,7 +596,9 @@ impl Api {
             "replace_trackers" => run!(replace_trackers),
             "move_storage" => {
                 let mut args: MoveStorageArgs = args!();
-                let checked = self.checked_path(args.save_path).await?;
+                let checked = self
+                    .checked_path(args.save_path, PathField::SavePath)
+                    .await?;
                 args.save_path = checked.path;
                 op_reply(ntops::move_storage_with_scope(engine, args, Some(checked.scope)).await)?
             }
@@ -421,12 +610,33 @@ impl Api {
             "set_seeding_goals" => run!(set_seeding_goals),
             "clear_seeding_goals" => run!(clear_seeding_goals),
             "set_file_priorities" => run!(set_file_priorities),
+            "set_folder_priority" => file_reply(ntops::set_folder_priority(engine, args!()).await),
             "magnet_uri" => json_reply(StatusCode::OK, ntops::magnet_uri(engine, args!()).await),
             "get_session_settings" => {
                 let _: SnapshotArgs = args!();
                 let mut settings = self.host.get_session_settings();
                 settings.network_interface_supported =
                     Some(nt_engine::NetworkInterface::is_supported());
+                if settings.label_definitions_editable == Some(false)
+                    && let Some(mut definitions) = settings.label_definitions.take()
+                {
+                    let host = Arc::clone(&self.host);
+                    // This host can store folders selected locally, outside its remote roots.
+                    // Only filter the response. An add must still check the actual mapped folder.
+                    settings.label_definitions = Some(
+                        tokio::task::spawn_blocking(move || {
+                            definitions.retain(|definition| {
+                                definition
+                                    .download_dir
+                                    .as_deref()
+                                    .is_none_or(|path| host.check_save_path(path).is_ok())
+                            });
+                            definitions
+                        })
+                        .await
+                        .map_err(task_failed)?,
+                    );
+                }
                 json_reply(StatusCode::OK, settings)
             }
             "get_network_interfaces" => {
@@ -435,41 +645,68 @@ impl Api {
                     .await
                     .map_err(task_failed)?
                     .map_err(|error| {
-                        ApiError(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                        ApiError::plain(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
                     })?;
                 json_reply(StatusCode::OK, interfaces)
             }
             "set_session_settings" => {
                 let mut settings: SessionSettings = args!();
+                settings.validate_speed_fields().map_err(|message| {
+                    ApiError::plain(StatusCode::UNPROCESSABLE_ENTITY, message)
+                })?;
                 settings.allowed_dirs = None;
                 settings.start_paused = None;
                 settings.preallocation = None;
                 settings.network_interface_supported = None;
                 settings.network_interface_editable = None;
+                settings.label_definitions_editable = None;
+                settings.proxy = None;
+                if settings.label_definitions.is_some()
+                    && self.host.get_session_settings().label_definitions_editable != Some(true)
+                {
+                    settings.label_definitions = None;
+                }
                 if let Some(selection) = &settings.network_interface {
                     selection.validate().map_err(|error| {
-                        ApiError(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
+                        ApiError::plain(StatusCode::UNPROCESSABLE_ENTITY, error.to_string())
                     })?;
                 }
                 if settings.seed_ratio_limit.is_some_and(|ratio| ratio < 0.0) {
-                    return Err(ApiError(
+                    return Err(ApiError::plain(
                         StatusCode::BAD_REQUEST,
                         "Invalid seed_ratio_limit.".into(),
                     ));
                 }
                 if let Some(path) = settings.download_dir.take() {
-                    settings.download_dir = Some(self.checked_path(path).await?.path);
+                    settings.download_dir =
+                        Some(self.checked_path(path, PathField::DownloadDir).await?.path);
                 }
                 if let Some(path) = settings.incomplete_dir.take() {
-                    settings.incomplete_dir = Some(self.checked_path(path).await?.path);
+                    settings.incomplete_dir = Some(
+                        self.checked_path(path, PathField::IncompleteDir)
+                            .await?
+                            .path,
+                    );
                 }
                 self.host
                     .set_session_settings(settings)
                     .await
-                    .map_err(|message| ApiError(StatusCode::UNPROCESSABLE_ENTITY, message))?;
+                    .map_err(|error| match error {
+                        SessionSettingsError::LabelPath { label, source } => {
+                            self.path_error(source, PathField::LabelDownloadDir { label })
+                        }
+                        SessionSettingsError::Other(message) => {
+                            ApiError::plain(StatusCode::UNPROCESSABLE_ENTITY, message)
+                        }
+                    })?;
                 json_reply(StatusCode::OK, ())
             }
-            _ => return Err(ApiError(StatusCode::NOT_FOUND, "Unknown command.".into())),
+            _ => {
+                return Err(ApiError::plain(
+                    StatusCode::NOT_FOUND,
+                    "Unknown command.".into(),
+                ));
+            }
         };
         Ok(reply)
     }
@@ -481,15 +718,22 @@ impl Api {
     {
         let (parts, body) = request.into_parts();
         let content_type = content_type(&parts.headers);
-        let (bytes, checked, paused, preallocation, file_priorities, labels) =
+        let (bytes, explicit, paused, preallocation, file_priorities, labels, from_sheet) =
             if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case(TORRENT_CONTENT_TYPE)) {
                 let args = UploadQuery::parse(parts.uri.query().unwrap_or_default())?;
-                let checked = self.checked_path(args.save_path).await?;
                 let bytes = torrent_body(&parts.headers, body).await?;
-                (bytes, checked, args.paused, None, Vec::new(), args.labels)
+                (
+                    bytes,
+                    args.save_path,
+                    args.paused,
+                    None,
+                    Vec::new(),
+                    args.labels,
+                    false,
+                )
             } else if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case("application/json")) {
                 if parts.uri.query().is_some_and(|query| !query.is_empty()) {
-                    return Err(ApiError(
+                    return Err(ApiError::plain(
                         StatusCode::BAD_REQUEST,
                         "Send upload options in the JSON body.".into(),
                     ));
@@ -502,7 +746,7 @@ impl Api {
                     BODY_READ_TIMEOUT,
                 )
                 .await?;
-                let checked = self.checked_path(args.save_path).await?;
+                let from_sheet = args.preview_info_hash.is_some();
                 let (bytes, file_priorities) = ntops::prepare_torrent_upload(
                     decode_metainfo(&args.metainfo)?,
                     args.preview_info_hash,
@@ -513,19 +757,21 @@ impl Api {
                 .await?;
                 (
                     bytes,
-                    checked,
+                    args.save_path,
                     args.paused,
                     args.preallocation,
                     file_priorities,
                     args.labels,
+                    from_sheet,
                 )
             } else {
-                return Err(ApiError(
+                return Err(ApiError::plain(
                     StatusCode::UNSUPPORTED_MEDIA_TYPE,
                     "Expected application/x-bittorrent or application/json.".into(),
                 ));
             };
         let host = self.host.get_session_settings();
+        let (checked, labels) = self.checked_add_path(&host, explicit, labels).await?;
         let (incomplete_path, incomplete) = self.checked_incomplete_path(&host, &checked).await?;
         let args = AddTorrentFileArgs {
             bytes,
@@ -540,7 +786,15 @@ impl Api {
             save: checked.scope,
             incomplete,
         };
+        let confirmation = if from_sheet {
+            self.host.begin_sheet_confirmation()
+        } else {
+            None
+        };
         let added = ntops::add_torrent_file_with_scope(&self.engine, args, Some(scopes)).await?;
+        if let Some(confirmation) = confirmation {
+            confirmation(added.id);
+        }
         Ok(json_reply(StatusCode::OK, added))
     }
 
@@ -549,7 +803,7 @@ impl Api {
             .acquire_owned()
             .await
             .map_err(|_| {
-                ApiError(
+                ApiError::plain(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "Export unavailable.".into(),
                 )
@@ -585,7 +839,8 @@ impl Api {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UploadJson {
     metainfo: String,
-    save_path: PathBuf,
+    #[serde(default, deserialize_with = "deserialize_save_path")]
+    save_path: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_paused")]
     paused: Option<bool>,
     preallocation: Option<Preallocation>,
@@ -598,6 +853,29 @@ struct UploadJson {
     labels: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MagnetJson {
+    uri: String,
+    #[serde(default, deserialize_with = "deserialize_save_path")]
+    save_path: Option<PathBuf>,
+    paused: bool,
+    #[serde(default)]
+    auto_confirm: bool,
+    preallocation: Option<Preallocation>,
+    #[serde(default)]
+    file_priorities: Vec<(FileIndex, FilePriority)>,
+    #[serde(default)]
+    labels: Vec<String>,
+}
+
+// Omission selects a host default. A supplied path must be a string.
+fn deserialize_save_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PathBuf>, D::Error> {
+    PathBuf::deserialize(deserializer).map(Some)
+}
+
 // Omission inherits the host default; a supplied value must still be a boolean.
 fn deserialize_paused<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -606,13 +884,13 @@ fn deserialize_paused<'de, D: Deserializer<'de>>(
 }
 
 fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
-    let too_large = || ApiError(StatusCode::PAYLOAD_TOO_LARGE, TORRENT_SIZE_ERROR.into());
+    let too_large = || ApiError::plain(StatusCode::PAYLOAD_TOO_LARGE, TORRENT_SIZE_ERROR.into());
     if encoded.len() > MAX_TORRENT_BASE64_BYTES {
         return Err(too_large());
     }
     let bytes = STANDARD
         .decode(encoded)
-        .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "Invalid base64 metainfo.".into()))?;
+        .map_err(|_| ApiError::plain(StatusCode::BAD_REQUEST, "Invalid base64 metainfo.".into()))?;
     if bytes.len() > MAX_TORRENT_BYTES {
         return Err(too_large());
     }
@@ -620,7 +898,7 @@ fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
 }
 
 struct UploadQuery {
-    save_path: PathBuf,
+    save_path: Option<PathBuf>,
     paused: Option<bool>,
     labels: Vec<String>,
 }
@@ -637,7 +915,7 @@ impl UploadQuery {
                 }
                 "paused" if paused.is_none() => {
                     paused = Some(value.parse().map_err(|_| {
-                        ApiError(StatusCode::BAD_REQUEST, "Invalid paused value.".into())
+                        ApiError::plain(StatusCode::BAD_REQUEST, "Invalid paused value.".into())
                     })?)
                 }
                 "labels" if labels.is_none() => {
@@ -651,7 +929,7 @@ impl UploadQuery {
                     )
                 }
                 _ => {
-                    return Err(ApiError(
+                    return Err(ApiError::plain(
                         StatusCode::BAD_REQUEST,
                         "Invalid upload query.".into(),
                     ));
@@ -659,8 +937,7 @@ impl UploadQuery {
             }
         }
         Ok(Self {
-            save_path: save_path
-                .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "Missing save_path.".into()))?,
+            save_path,
             paused,
             labels: labels.unwrap_or_default(),
         })

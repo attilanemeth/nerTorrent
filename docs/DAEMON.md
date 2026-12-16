@@ -151,6 +151,16 @@ effect on daemon restart. Web settings apply live and save per-field overrides i
 `ntd.json`, which take precedence over `[engine]` values on subsequent starts. If
 `ntd.json` exists but cannot be read or parsed, the daemon exits before restoring torrents.
 
+The proxy has its own table, `[engine.proxy]` (`kind = "none" | "socks5" | "http"`, `host`, `port`,
+`username`, `password`, `peers`, `trackers`, `web_seeds`, `force_proxy`). The web Settings sheet edits
+it too. The first web edit saves the whole proxy, with the password it inherited from the config
+file, as a `proxy` override in `ntd.json`; from then on the override replaces `[engine.proxy]` at
+start. Turning the proxy off in the sheet saves an override with `kind = "none"`; it does not fall
+back to the config file. Saves that do not touch the proxy never copy it. A proxy change applies
+after restarting `ntd`. An override that is not valid (for example half a credential pair) stops the
+daemon at start, before any torrent is restored, instead of connecting directly. To inherit
+`[engine.proxy]` again, stop `ntd` and remove the `proxy` key from `ntd.json`.
+
 Validation at start (refuse to run with a clear message):
 - Non-loopback `bind` without a password requires `allow_unauthenticated = true`.
 - `download_dir` must be absolute after `~` expansion; it is created if missing.
@@ -158,10 +168,11 @@ Validation at start (refuse to run with a clear message):
 - `update.interval_hours` must be an integer from 1 through 168, including when checks are off.
 - `state_dir` must not be the desktop app's `nt_engine::default_state_dir()`.
 
-`web.allowed_dirs` applies to `torrent-add` (including adds using the default directory),
+`web.allowed_dirs` applies to `torrent-add` (including adds using a label or the default directory),
 `torrent-set-location`, the configured `incomplete_dir`, and `session-set` changes to
 `download-dir` and `incomplete-dir`. It also applies to
-native API uploads, magnet adds, storage moves, and `set_session_settings.download_dir`.
+native API uploads, magnet adds, storage moves, and session settings for the download,
+incomplete, and label folders.
 It limits remote clients only.
 Paths must be absolute. The daemon resolves `.` and `..` lexically, then compares the
 path with the configured directories and their canonical forms before opening the
@@ -194,10 +205,21 @@ can still be renamed away after verification, and an already open file remains u
 through its handle. Restrict write access to the download directories and their parents
 on shared hosts.
 
-`state_dir/ntd.json` keeps the live download and incomplete folder overrides, global speed limits, queue
-sizes, and default seeding goals from either API. The daemon applies it after every start
-and writes it atomically on change. It loads the file after the engine locks the state directory.
+`state_dir/ntd.json` keeps the live download and incomplete folder overrides, normal and alternative global speed limits, the weekly schedule, queue
+sizes, default seeding goals, label definitions, and the web proxy override. The daemon applies it after
+every start and writes it atomically on change. Because it can hold the proxy password, the file is
+created with mode `0600` on Unix. It loads the file after the engine locks the state directory.
 A single writer applies live updates and saves them in the order they enter its bounded queue.
+
+### Label folders
+
+`ntd.json` stores `label_definitions` as a list of objects such as
+`{"name":"TV","download_dir":"/data/downloads/tv"}`. Use `"download_dir": null` for a
+label without a folder. An older settings file defaults to an empty list. The native
+settings API edits the list, including on an unauthenticated daemon. It checks each
+configured directory against `web.allowed_dirs` before saving, and every new add rechecks
+the chosen path. Missing subfolders can be created when storage uses them. Changes apply
+to the next add after a successful save and take effect without restarting the daemon.
 
 ### Incomplete folder
 
@@ -323,20 +345,24 @@ page, or `null` when there is no update information. The web UI also receives ch
 over its existing server-sent event stream.
 
 Send command arguments as JSON objects with a 1 MiB body limit. Upload raw
-`application/x-bittorrent` bytes with a 32 MiB body limit and a URL-encoded `save_path`.
-Optional query parameters are `paused` (`true` or `false`, default `false`) and
+`application/x-bittorrent` bytes with a 32 MiB body limit. Optional query parameters are
+`save_path` (URL-encoded), `paused` (`true` or `false`, default `false`) and
 `labels` (comma-separated). Downloads return the raw metainfo as an attachment.
 
 `get_session_settings` returns current values. `set_session_settings` accepts a partial
 object and returns JSON `null` on success. The fields are `download_dir`,
-`speed_limit_{up,down}` in kB/s and their `_enabled` flags,
+`speed_limit_{up,down}` in kB/s and their `_enabled` flags, the seven
+[alternative speed fields](WEBUI.md#alternative-speed-settings),
 `{download,seed}_queue_size` and `{download,seed}_queue_enabled`,
 `seed_ratio_limit` and `seed_ratio_limited`,
 `idle_seeding_limit` in minutes and `idle_seeding_limit_enabled`, and
-`announce_to_all_tiers` and `announce_to_all_trackers` (booleans).
-`get_session_settings` also returns the read-only `allowed_dirs` (absolute paths, the
-effective list: `[download_dir]` when `web.allowed_dirs` is empty); `set_session_settings`
-ignores it.
+`announce_to_all_tiers` and `announce_to_all_trackers` (booleans). Omit `label_definitions`
+or pass `null` to keep the current list, or pass `[]` to clear it. The daemon returns
+`label_definitions_editable: true` on reads. The proxy is read as `proxy` (without the
+password) and written as `proxy_update`, see [Proxy settings](WEBUI.md#proxy-settings).
+`get_session_settings` also returns the read-only `allowed_dirs` as absolute paths.
+When `web.allowed_dirs` is empty this list contains the original TOML `download_dir`.
+`set_session_settings` ignores the field.
 See [the web API design](WEBUI.md#3-http-api-apiv1) for the command list.
 
 ### Transmission RPC
@@ -379,13 +405,18 @@ That makes Sonarr's immediate `torrent-set` by hash reliable.
 ### session-get / session-set / session-stats
 
 The keys below are returned by `session-get`. Supplying `fields` selects a subset.
-Each writable setting takes effect immediately and is saved to `ntd.json`.
+Writable settings take effect immediately. The daemon saves policy changes to `ntd.json`. Temporary scheduled mode overrides live in memory.
 
 | Writable keys | Value |
 |---|---|
 | `download-dir` | Default directory for new torrents, from the config or its live override. |
 | `incomplete-dir`, `incomplete-dir-enabled` | Separate folder for incomplete RPC downloads and its enable flag. Defaults to `""` and `false`. |
-| `speed-limit-down`, `speed-limit-down-enabled`, `speed-limit-up`, `speed-limit-up-enabled` | Global speed caps in kB/s (1 kB = 1000 B) and their enabled flags. |
+| `speed-limit-down`, `speed-limit-down-enabled`, `speed-limit-up`, `speed-limit-up-enabled` | Normal global speed caps in kB/s (1 kB = 1000 B) and their enabled flags, valid in either mode. |
+| `alt-speed-enabled` | Effective alternative mode, `false` by default. A changed value requests a manual switch after the rest of the patch. |
+| `alt-speed-down`, `alt-speed-up` | Alternative download and upload caps in kB/s. Each defaults to 50. Zero stops that direction. |
+| `alt-speed-time-enabled` | Weekly schedule enable flag, `false` by default. |
+| `alt-speed-time-begin`, `alt-speed-time-end` | Local minutes since midnight (0–1439). Defaults are 540 (09:00) and 1020 (17:00). The start is inclusive and the end is exclusive. |
+| `alt-speed-time-day` | Start-day bitmask (0–127). Sunday is 1, Monday 2, Tuesday 4, Wednesday 8, Thursday 16, Friday 32, Saturday 64. Defaults to 127 (every day). An enabled schedule requires at least one day. |
 | `download-queue-size`, `download-queue-enabled`, `seed-queue-size`, `seed-queue-enabled` | Download and seeding queue slots and their enabled flags. |
 | `seedRatioLimit`, `seedRatioLimited` | Default seeding ratio and its enabled flag. The engine applies the ratio in thousandths. |
 | `idle-seeding-limit`, `idle-seeding-limit-enabled` | Default active seeding time limit in minutes and its enabled flag. |
@@ -402,7 +433,6 @@ Each writable setting takes effect immediately and is saved to `ntd.json`.
 | `pex-enabled`, `encryption` | Startup peer-exchange and encryption policies. |
 | `blocklist-enabled`, `blocklist-size` | Whether a local IP filter file is configured and the number of merged ranges it blocks. A configured file can have zero ranges. |
 | `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). Payload files use their final names. |
-| `alt-speed-enabled`, `alt-speed-down`, `alt-speed-up`, `alt-speed-time-begin`, `alt-speed-time-day`, `alt-speed-time-enabled`, `alt-speed-time-end` | No alternate rates or schedule. The enable flags are false and all associated numbers are zero. |
 | `queue-stalled-enabled`, `queue-stalled-minutes` | No stalled-torrent exemption or timer (false, 0). |
 
 Other fields are omitted, including `blocklist-url`, `default-trackers`, the `script-torrent-*`
@@ -411,6 +441,25 @@ receives. Transmission Remote GUI reads several values with typed lookups, so th
 includes the connection and cache ceilings and the disabled feature values above.
 [Transmission Web preferences](https://github.com/transmission/transmission/blob/4.0.6/web/src/prefs-dialog.js#L102-L155) ·
 [Transmission Remote GUI preferences](https://github.com/transmission-remote-gui/transgui/blob/master/main.pas#L3496-L3616)
+
+The schedule follows the daemon's local time, including daylight saving changes. An end
+before the start runs into the next day. Equal endpoints define a 24-hour window for
+each selected start day. A manual switch during scheduling lasts until the next scheduled
+mode change. Disabling the schedule preserves the current mode. After restart the schedule
+decides the mode when enabled. Automatic switches leave the settings file untouched.
+
+A Friday 22:00–Saturday 06:00 schedule with 100 kB/s download and 50 kB/s upload can
+be set in one request.
+
+```json
+{"method":"session-set","arguments":{"alt-speed-down":100,"alt-speed-up":50,
+ "alt-speed-time-enabled":true,"alt-speed-time-begin":1320,"alt-speed-time-end":360,
+ "alt-speed-time-day":32}}
+```
+
+The daemon validates the merged alternative speed settings before applying any supported
+changes. Echoing the current mode creates no manual override, and an unchanged settings
+patch leaves the file untouched.
 
 The public tracker announce policy is available in native settings. Transmission has no
 equivalent for `announce_to_all_tiers` or `announce_to_all_trackers`, so `session-get`
@@ -424,7 +473,7 @@ Its stalled-queue timer control displays a minimum of one minute, so the daemon 
 
 If a valid request also changes read-only values or includes unknown keys, the daemon applies
 the supported changes and returns a non-success `result`, for example
-`"unsupported arguments: alt-speed-enabled, cache-size-mb"`. Any request without writable changes
+`"unsupported arguments: cache-size-mb"`. Any request without writable changes
 leaves the settings file untouched. Sonarr and Radarr
 read session settings with `session-get` and write per-torrent goals with `torrent-set`,
 so their regular workflow needs no exception.
@@ -446,7 +495,13 @@ cumulative = current until totals are persisted).
   and local destinations. To allow them, set `[engine] metainfo_url_allow_local = true` and
   restart the daemon. The [fetch policy](DECISIONS.md) covers limits and proxy routing.
 - Network failures return `"Could not download the torrent: …"` in `result`.
-- `download-dir` or the default; `paused`; `labels` (validated as in §7).
+- An explicit `download-dir` takes precedence. If omitted or `null`, the first label
+  with a configured folder wins, using the order in `labels` and a case-insensitive
+  match. The general download directory is the fallback when no label supplies a folder.
+  An empty or invalid path fails the add. This applies to metainfo, magnets, and
+  HTTP(S) downloads, including magnet redirects. The chosen folder is the final
+  destination when a separate incomplete directory is active.
+- `paused`; `labels` (validated as in §7).
 - `files-unwanted` and `files-wanted` take arrays of zero-based file indices. Files in
   both arrays are wanted. `priority-low`, `priority-normal` and `priority-high` use the
   same indices, with high winning over normal and normal over low. Priorities leave
@@ -559,7 +614,7 @@ an elapsed-time condition for these seeds.
 
 ### torrent-set
 
-- `labels` → `SetLabels`.
+- `labels` → `SetLabels`. Relabeling preserves the download directory and the files in it.
 - Seeding: start from the engine’s current goals, apply the given `seedRatioLimit/Mode` and
   `seedIdleLimit/Mode` (mode 0 = follow session, 1 = this value, 2 = unlimited). An omitted
   mode keeps its current setting. If both modes are 0, use `ClearSeedingGoals`. Otherwise

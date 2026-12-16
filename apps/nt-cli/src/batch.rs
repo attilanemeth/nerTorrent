@@ -50,7 +50,7 @@ const TICK: Duration = Duration::from_millis(250);
 /// the gap stays under 1 s (a 750 ms limit could slip to 1.0 s plus scheduling jitter).
 const REPORT_EVERY: Duration = Duration::from_millis(500);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum St {
     Checking,
     Downloading,
@@ -59,6 +59,25 @@ enum St {
 }
 
 impl St {
+    fn from_stats(st: &TorrentStats) -> Self {
+        match st.state {
+            // Seeding is reported before the final flush: wait until it is on disk.
+            TorrentState::Seeding | TorrentState::Finished if st.durable => Self::Complete,
+            TorrentState::Error if st.is_terminal_error() => Self::Error,
+            TorrentState::Checking | TorrentState::FetchingMetadata | TorrentState::Error => {
+                Self::Checking
+            }
+            TorrentState::Seeding
+            | TorrentState::Finished
+            | TorrentState::Downloading
+            | TorrentState::Paused => Self::Downloading,
+        }
+    }
+
+    fn is_terminal(self) -> bool {
+        matches!(self, Self::Complete | Self::Error)
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Checking => "checking",
@@ -77,6 +96,7 @@ struct Slot {
     verified: u64,
     last: Option<Instant>,
     done: bool,
+    waiting_for_storage: bool,
 }
 
 fn escape(s: &str, out: &mut String) {
@@ -153,8 +173,12 @@ pub async fn run<W: Write>(
     let mut slots: Vec<Slot> = Vec::with_capacity(jobs.len());
     for job in jobs {
         let content = job.meta.content_length();
+        let warning = crate::content_warning::line(&job.meta);
         match session.add_torrent_async(job.meta, output).await {
             Ok(handle) => {
+                if let Some(warning) = warning {
+                    eprintln!("{warning}");
+                }
                 // A record that says "paused" (left by a GUI) must not stall a batch.
                 let _ = handle.resume().await;
                 if !job.peers.is_empty() {
@@ -167,6 +191,7 @@ pub async fn run<W: Write>(
                     verified: 0,
                     last: None,
                     done: false,
+                    waiting_for_storage: false,
                 });
             }
             Err(e) => {
@@ -194,19 +219,15 @@ async fn report<W: Write>(
     loop {
         for s in slots.iter_mut().filter(|s| !s.done) {
             let st = s.handle.stats();
-            let state = match st.state {
-                // Seeding is reported before the final flush: wait until it is on disk.
-                TorrentState::Seeding | TorrentState::Finished if st.durable => St::Complete,
-                TorrentState::Seeding | TorrentState::Finished => St::Downloading,
-                TorrentState::Error => St::Error,
-                TorrentState::Downloading | TorrentState::Paused => St::Downloading,
-                TorrentState::Checking | TorrentState::FetchingMetadata => St::Checking,
-            };
+            let state = St::from_stats(&st);
+            if let Some(message) = crate::storage_wait_message(&st, &mut s.waiting_for_storage) {
+                eprintln!("{}: {message}", crate::terminal_text(&s.id));
+            }
             // Pad files are not payload; the count never goes backwards. It stays the measured
             // count at completion: a partial seed (some files skipped) is complete for the files
             // it wants but has not verified the rest.
             s.verified = s.verified.max(st.verified_bytes.min(s.content));
-            let terminal = matches!(state, St::Complete | St::Error);
+            let terminal = state.is_terminal();
             let due = s.last.is_none_or(|t| t.elapsed() >= REPORT_EVERY);
             if terminal || due {
                 emit(out, &s.id, started.elapsed(), s.verified, state, &st)?;
@@ -301,6 +322,36 @@ mod tests {
         let mut s = String::new();
         escape("a\"b\\c\n", &mut s);
         assert_eq!(s, "a\\\"b\\\\c\\u000a");
+    }
+
+    #[tokio::test]
+    async fn storage_wait_is_nonterminal_in_batch() {
+        let mut st = crate::download_tests::stats(TorrentState::Error).await;
+        st.pieces_have = st.pieces_total;
+        st.waiting_for_storage = true;
+
+        let state = St::from_stats(&st);
+        assert_eq!(state, St::Checking);
+        assert!(!state.is_terminal());
+        let mut line = Vec::new();
+        emit(&mut line, "test", Duration::ZERO, 16_384, state, &st).unwrap();
+        assert!(
+            String::from_utf8(line)
+                .unwrap()
+                .contains("\"state\":\"checking\"")
+        );
+
+        st.waiting_for_storage = false;
+        assert_eq!(St::from_stats(&st), St::Error);
+        assert!(St::from_stats(&st).is_terminal());
+
+        st.state = TorrentState::Checking;
+        assert!(!St::from_stats(&st).is_terminal());
+        st.state = TorrentState::Seeding;
+        assert!(!St::from_stats(&st).is_terminal());
+        st.durable = true;
+        assert_eq!(St::from_stats(&st), St::Complete);
+        assert!(St::from_stats(&st).is_terminal());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -477,6 +528,7 @@ mod tests {
             verified: 0,
             last: None,
             done: false,
+            waiting_for_storage: false,
         }];
         let mut buf: Vec<u8> = Vec::new();
         let outcome = tokio::time::timeout(

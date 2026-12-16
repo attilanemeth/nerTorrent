@@ -1,5 +1,50 @@
 use super::*;
 use crate::queue::Change;
+use crate::queue::SwarmCounts;
+use crate::trackers::swarm::{Observation, Snapshot};
+
+#[test]
+fn fresh_counts_reach_policy_and_expire_without_actor_publications() {
+    let mut task = task();
+    task.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::unlimited()
+    });
+    let start = task.clock.borrow().at;
+    let a = register(&mut task, IH, TorrentState::Seeding, false);
+    let b = register(&mut task, Id20([8; 20]), TorrentState::Seeding, true);
+    for (reg, uploaded) in [(&a, 0), (&b, 100)] {
+        reg.stats.send_modify(|s| {
+            s.up_rate = 4096;
+            s.total_uploaded = uploaded;
+        });
+    }
+    task.step_at(start, Duration::ZERO);
+    assert!(task.mgr.is_active(QId(0)));
+
+    for (reg, seeders) in [(&a, 50), (&b, 1)] {
+        let (sender, receiver) = watch::channel(Snapshot::default());
+        reg.swarm
+            .send_replace(Some(SwarmSource::new(receiver, Default::default())));
+        // The driver publishes independently of the torrent stats watch.
+        sender.send_replace(Arc::new([Observation::new(
+            SwarmCounts {
+                seeders,
+                leechers: 10,
+            },
+            start,
+        )]));
+    }
+
+    task.step_at(start + Duration::from_secs(30), Duration::from_secs(30));
+    assert!(!task.mgr.is_active(QId(1)));
+    task.step_at(start + Duration::from_secs(120), Duration::from_secs(120));
+    assert!(task.mgr.is_active(QId(1)));
+    task.step_at(start + Duration::from_secs(4500), Duration::from_secs(125));
+    assert!(task.mgr.is_active(QId(0)));
+    assert!(!task.mgr.is_active(QId(1)));
+    assert_eq!(task.counts.sampled, 0);
+}
 
 struct Replay {
     task: Task,

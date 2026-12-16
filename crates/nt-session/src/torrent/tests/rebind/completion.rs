@@ -13,6 +13,122 @@ const FD_EXHAUSTED: i32 = 24; // EMFILE
 #[cfg(windows)]
 const FD_EXHAUSTED: i32 = 4; // ERROR_TOO_MANY_OPEN_FILES
 
+#[tokio::test]
+async fn paused_recheck_keeps_diverted_boundary_bytes_and_directory_ownership() {
+    let root = tempfile::tempdir().unwrap();
+    let session = session().await;
+    let (mut actor, _rx, mut io, stats) =
+        actor_with_metainfo(&session, root.path(), boundary_files());
+    actor.set_state(TorrentState::Downloading);
+    select_file(&mut actor, &mut io, Priority::Skip)
+        .await
+        .unwrap();
+    actor
+        .ctx
+        .storage
+        .write(PieceIndex(0), 0, &[Bytes::from(vec![1; PIECE])])
+        .unwrap();
+    let directories = actor.bound.as_ref().unwrap().storage.owned_directories();
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+    assert_eq!(actor.state, TorrentState::Seeding);
+    actor.pause();
+    fs::remove_file(root.path().join("boundary/a")).unwrap();
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert_eq!(stats.borrow().state, TorrentState::Paused);
+    assert!(actor.picker.we_have().none());
+    assert!(actor.error.is_none());
+    assert_eq!(actor.file_prio[1], Priority::Skip);
+    assert!(!root.path().join("boundary/b").exists());
+    assert_eq!(
+        actor.bound.as_ref().unwrap().storage.owned_directories(),
+        directories
+    );
+    assert_eq!(
+        actor
+            .ctx
+            .storage
+            .read(PieceIndex(0), (PIECE / 2) as u32, 1)
+            .unwrap()[0],
+        1
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recheck_waits_for_a_missing_or_replaced_save_root() {
+    for replace in [false, true] {
+        let (meta, data) = two_files();
+        let parent = tempfile::tempdir().unwrap();
+        let save = parent.path().join("save");
+        write_payload(&save, &data);
+        let session = session().await;
+        let (mut actor, _rx, mut io, stats) = actor_with_metainfo(&session, &save, meta);
+        set_have_all(&mut actor);
+        actor.set_state(TorrentState::Seeding);
+        fs::rename(&save, parent.path().join("displaced")).unwrap();
+        if replace {
+            fs::create_dir(&save).unwrap();
+        }
+
+        actor.recheck();
+        super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+        assert_eq!(actor.state, TorrentState::Error);
+        assert!(stats.borrow().waiting_for_storage);
+        assert!(actor.probe_schedule().is_some());
+        assert_eq!(save.exists(), replace);
+        assert!(!save.join("pay").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn recheck_rejects_foreign_payloads_and_symlinks_until_explicit_retry() {
+    let (meta, data) = two_files();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = session().await;
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+    assert_eq!(actor.state, TorrentState::Seeding);
+    let generation = actor.storage_generation;
+    let path = root.path().join("pay/a");
+    let other = root.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let foreign = other.join("a");
+    fs::write(&foreign, &data[0]).unwrap();
+    let _owner = session
+        .add_torrent((*named_two_files("other").0).clone(), root.path())
+        .unwrap();
+
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&foreign, &path).unwrap();
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+    assert!(actor.file_error && actor.storage_lost.is_none());
+    assert_eq!(actor.storage_generation, generation);
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(&foreign, &path).unwrap();
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+    assert!(actor.error.as_deref().unwrap().contains("another torrent"));
+    assert!(actor.file_error && !actor.recheck_drain);
+    assert_eq!(actor.storage_generation, generation);
+
+    fs::remove_file(&path).unwrap();
+    actor.pause();
+    actor.resume();
+    assert_eq!(actor.state, TorrentState::Error);
+    actor.recheck();
+    super::checkpoint::finish_recheck(&mut actor, &mut io).await;
+    assert_eq!(actor.state, TorrentState::Downloading);
+    assert_eq!(actor.picker.we_have().count_ones(), 2);
+    assert_eq!(fs::read(foreign).unwrap(), data[0]);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn recheck_recovers_after_repeated_payload_directory_write_errors() {
@@ -144,18 +260,28 @@ async fn stalled_checkpoint_flush_probes_storage_and_retires_on_completion() {
     actor.set_state(TorrentState::Downloading);
     actor.dispatch_checkpoint(now());
     let interval = crate::torrent::disk_stall::DISK_STALL_PROBE_AFTER;
-    advance(interval).await;
     let log = Log::default();
-    log.capture(|| actor.on_tick(now()));
-    let event = next_disk_event(&mut io).await;
-    assert!(matches!(
-        event,
-        IoEvent::DiskStallProbed { error: None, .. }
-    ));
-    actor.on_io(event);
+    for _ in 0..5 {
+        advance(interval).await;
+        log.capture(|| actor.on_tick(now()));
+        let event = next_disk_event(&mut io).await;
+        assert!(matches!(
+            event,
+            IoEvent::DiskStallProbed { error: None, .. }
+        ));
+        actor.on_io(event);
+        assert!(actor.ckpt.in_flight);
+    }
     running.await.unwrap();
-    assert!(log.output().contains("sync checkpoint"));
-    assert!(actor.ckpt.in_flight);
+    let output = log.output();
+    let mut warnings = output.lines().filter(|line| line.contains("disk job slow"));
+    let warning = warnings.next().expect("checkpoint stall warning");
+    assert!(
+        warning.contains(" WARN ") && warning.contains("sync checkpoint"),
+        "{output}"
+    );
+    assert!(warnings.next().is_none(), "{output}");
+    assert!(!output.contains("disk stall cleared"), "{output}");
 
     release.send(()).unwrap();
     let event = next_disk_event(&mut io).await;
@@ -163,6 +289,19 @@ async fn stalled_checkpoint_flush_probes_storage_and_retires_on_completion() {
     actor.on_io(event);
     assert!(!actor.ckpt.in_flight);
     assert!(actor.disk_stall.checkpoint.is_none());
+    log.capture(|| actor.on_tick(now()));
+    advance(interval).await;
+    log.capture(|| actor.on_tick(now()));
+    let output = log.output();
+    let mut cleared = output
+        .lines()
+        .filter(|line| line.contains("disk stall cleared"));
+    assert!(
+        cleared.next().is_some_and(|line| line.contains(" INFO ")),
+        "{output}"
+    );
+    assert!(cleared.next().is_none(), "{output}");
+    assert!(actor.disk_stall.probe.is_none());
 }
 
 struct HeldReadFailure {
@@ -209,7 +348,7 @@ async fn recheck_waiting_on_a_range_read_continues_after_a_file_error() {
     set_have_all(&mut actor);
     actor.set_state(TorrentState::Seeding);
 
-    let read = queue_piece_read(&mut actor, 0).await;
+    let mut read = queue_piece_read(&mut actor, 0).await;
     assert_eq!(actor.range_reads, 1);
     actor.recheck();
     actor.restart_check();
@@ -218,8 +357,17 @@ async fn recheck_waiting_on_a_range_read_continues_after_a_file_error() {
     let event = io.recv().await.unwrap();
     assert!(matches!(
         &event,
-        IoEvent::RangeReadDone { error: Some(error), .. }
+        IoEvent::RangeReadFailed { error, .. }
             if error.checked_root() && !error.unavailable() && !error.transient
+    ));
+    actor.on_io(event);
+    assert_eq!(actor.range_reads, 1);
+    assert_eq!(session.shared.store.reserved_bytes(), 8);
+    assert_eq!(read.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    let event = io.recv().await.unwrap();
+    assert!(matches!(
+        &event,
+        IoEvent::RangeReadDone { result: Err(_), .. }
     ));
     actor.on_io(event);
     assert!(matches!(
@@ -227,6 +375,7 @@ async fn recheck_waiting_on_a_range_read_continues_after_a_file_error() {
         Err(crate::StreamError::Io(_))
     ));
     assert_eq!(actor.range_reads, 0);
+    assert_eq!(session.shared.store.reserved_bytes(), 0);
     assert!(actor.recheck_drain);
     assert_eq!(actor.state, TorrentState::Checking);
 

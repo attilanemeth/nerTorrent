@@ -74,9 +74,9 @@ With `CARGO_TARGET_DIR` set (for example to a build directory on an external vol
 
 The app is unsigned unless `APPLE_SIGNING_IDENTITY` is set: with a Developer ID identity Tauri signs it, and `APPLE_SIGNING_IDENTITY=-` gives an ad-hoc signature.
 
-**TODO** Notarization with `APPLE_API_ISSUER`, `APPLE_API_KEY`, and `APPLE_API_KEY_PATH` (needs an Apple Developer ID). See [Tauri’s macOS signing guide](https://v2.tauri.app/distribute/sign/macos/).
+Published releases are signed with the maintainer's Developer ID, notarized and stapled by the release workflow (`release/public/.github/scripts/sign-macos.sh`). To do the same with a local build, set `SIGN_IDENTITY` (see `security find-identity -v -p codesigning`), `APPLE_TEAM_ID`, `NOTARY_KEY_PATH` (an App Store Connect API key `.p8`), `NOTARY_KEY_ID` and `NOTARY_ISSUER_ID`, archive the app with `COPYFILE_DISABLE=1 tar -czf app.tar.gz -C <bundle>/macos nerTorrent.app`, and run `bash release/public/.github/scripts/sign-macos.sh app.tar.gz <bundle>/dmg/<name>.dmg <version> <out-dir>`.
 
-**Unsigned builds on macOS:** the app isn't notarized yet. On macOS 15 and later, right-click → Open no longer bypasses Gatekeeper. Open the app once, then use **System Settings → Privacy & Security → Open Anyway**, or clear the quarantine flag:
+**Unsigned local builds on macOS:** on macOS 15 and later, right-click → Open no longer bypasses Gatekeeper. Open the app once, then use **System Settings → Privacy & Security → Open Anyway**, or clear the quarantine flag:
 
 ```sh
 xattr -dr com.apple.quarantine /path/to/nerTorrent.app

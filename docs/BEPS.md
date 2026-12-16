@@ -1,7 +1,7 @@
 # Supported BEPs
 
 Which [BitTorrent Enhancement Proposals](https://www.bittorrent.org/beps/bep_0000.html) nerTorrent
-implements, checked against the code as of v0.1.0.
+implements, checked against the code as of v0.1.0. The proxy notes were updated on 2026-12-14.
 
 Status:
 
@@ -73,5 +73,7 @@ Notable BEPs that nerTorrent does not implement:
 - **Message Stream Encryption / Protocol Encryption (MSE/PE)**: supported, with plaintext and RC4
   modes and a plaintext fallback (`nt-wire` `mse`).
 - **Port mapping**: UPnP IGD, NAT-PMP and PCP (`nt-portmap`).
-- **Proxies**: SOCKS5 (TCP and UDP ASSOCIATE) and HTTP CONNECT for peers, trackers and web
-  seeds (`nt-net`).
+- **Proxies**: SOCKS5 and HTTP CONNECT for TCP peer connections, HTTP(S) trackers and web seeds
+  (`nt-session`, `nt-net`). UDP trackers, DHT and uTP are not proxied: without force-proxy mode they
+  run directly, and force-proxy mode turns them off. `nt-net` has a SOCKS5 UDP ASSOCIATE client, but
+  the engine does not use it yet.

@@ -30,7 +30,7 @@ function fake({ existingId, files = [], overrides = {} } = {}) {
 test('polls an uncached magnet until its verified file list becomes available', async () => {
   const updates = [detail(0), detail(3), detail(2, true)];
   const { flow, calls } = fake({ files: [file], overrides: { get_detail: () => updates.shift() } });
-  await flow.start(uri, '/downloads', true);
+  await flow.start(uri, { savePath: '/downloads' }, true);
   assert.equal(flow.phase, 'fetching');
   assert.deepEqual(await flow.poll(), { peers: 0 });
   assert.deepEqual(await flow.poll(), { peers: 3 });
@@ -45,7 +45,7 @@ test('polls an uncached magnet until its verified file list becomes available', 
 
 test('Add without choosing confirms all files before metadata arrives', async () => {
   const { flow, calls } = fake();
-  await flow.start(uri, '/downloads', false);
+  await flow.start(uri, { savePath: '/downloads' }, false);
   assert.equal(await flow.confirm({ paused: false }), true);
   assert.deepEqual(calls.at(-1), { cmd: 'confirm_file_selection', args: { id: '7', files: [], paused: false } });
   assert.equal(flow.phase, 'closed');
@@ -95,7 +95,7 @@ test('a failed file-list read can be retried without adding a duplicate', async 
       return page([file]);
     },
   } });
-  await flow.start(uri, '/downloads', false);
+  await flow.start(uri, { savePath: '/downloads' }, false);
   await assert.rejects(flow.poll(), /disconnected/);
   assert.equal(flow.phase, 'retry');
   flow.retry();

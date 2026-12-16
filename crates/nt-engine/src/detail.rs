@@ -52,8 +52,13 @@ pub struct StatsDetail {
     pub peers: u64,
     /// Outgoing connection attempts in progress.
     pub connecting: u64,
-    /// Known peer addresses that are not connected yet.
+    /// Raw number of entries in the pending dial queue.
+    /// May include stale entries and excludes addresses waiting for retry.
     pub candidates: u64,
+    /// Distinct retained, non-dead peer addresses, including active addresses
+    /// and addresses waiting for retry. `None` when reading data from an older engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_peers: Option<u64>,
     /// Connected peers that currently unchoke us (serve our requests).
     pub unchoked_by_remote: u64,
     /// Block requests sent and not answered yet, over all peers.
@@ -91,6 +96,7 @@ impl From<&TorrentStats> for StatsDetail {
             peers: s.peers as u64,
             connecting: s.connecting as u64,
             candidates: s.candidates as u64,
+            known_peers: Some(s.known_peers as u64),
             unchoked_by_remote: s.unchoked_by_remote as u64,
             requests_outstanding: s.requests_outstanding as u64,
             peers_encrypted: s.peers_encrypted as u64,

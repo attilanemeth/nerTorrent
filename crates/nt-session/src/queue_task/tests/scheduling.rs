@@ -11,6 +11,7 @@ struct LiveReg {
     publisher: ActorStats,
     stats: TorrentStats,
     incoming: bool,
+    swarm: watch::Sender<Option<SwarmSource>>,
 }
 
 impl LiveReg {
@@ -19,15 +20,17 @@ impl LiveReg {
         let mut stats = TorrentStats::new(state, 8, 1 << 20);
         stats.queued = queued;
         let publisher = h.actor_stats(&stats);
+        let (swarm, swarm_rx) = watch::channel(None);
         let mut reg = Self {
             tx,
             rx,
             publisher,
             stats,
             incoming: false,
+            swarm,
         };
         reg.publish();
-        h.register(ih, reg.tx.clone(), reg.publisher.subscribe());
+        h.register(ih, reg.tx.clone(), reg.publisher.subscribe(), swarm_rx);
         reg
     }
 
@@ -80,6 +83,33 @@ async fn advance(by: Duration) {
     for _ in 0..4 {
         tokio::task::yield_now().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn tracker_count_publication_does_not_wake_policy() {
+    use crate::queue::{EVALUATION_INTERVAL, SwarmCounts};
+    use crate::trackers::swarm::{Observation, Snapshot};
+
+    let h = spawn(settings()).await;
+    let reg = LiveReg::new(&h, IH, TorrentState::Seeding, false, 1);
+    until(|| h.view(&IH).is_some()).await;
+    let steps = total(&h);
+    let policies = count(&h, StepCause::Policy);
+    let (sender, receiver) = watch::channel(Snapshot::default());
+    reg.swarm
+        .send_replace(Some(SwarmSource::new(receiver, Default::default())));
+    sender.send_replace(Arc::new([Observation::new(
+        SwarmCounts {
+            seeders: 1,
+            leechers: 20,
+        },
+        tokio::time::Instant::now().into_std(),
+    )]));
+    advance(EVALUATION_INTERVAL - SECOND).await;
+    assert_eq!(total(&h), steps);
+    advance(SECOND + MILLIS).await;
+    assert_eq!(count(&h, StepCause::Policy), policies + 1);
+    h.close().await;
 }
 
 #[tokio::test(start_paused = true)]

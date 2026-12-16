@@ -608,9 +608,9 @@ async fn scrape_batches_wire_hashes_and_preserves_request_order() {
         assert_eq!(
             entry,
             ScrapeEntry {
-                complete: n + 1,
+                complete: Some(n + 1),
                 downloaded: n + 2,
-                incomplete: n + 3,
+                incomplete: Some(n + 3),
             }
         );
     }
@@ -682,8 +682,9 @@ async fn assert_scrape_batches(ip: IpAddr, batch_size: usize, last_count: usize)
                 (
                     hash,
                     ScrapeEntry {
-                        complete: u32::try_from(index).expect("test scrape count fits u32"),
-                        ..Default::default()
+                        complete: Some(u32::try_from(index).expect("test scrape count fits u32")),
+                        downloaded: 0,
+                        incomplete: Some(0),
                     },
                 )
             })

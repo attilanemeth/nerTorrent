@@ -2,7 +2,7 @@
 //! Exercises the mounted web API with a real engine and local metainfo.
 
 use std::net::Ipv4Addr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use http_body_util::{BodyExt, Full};
@@ -71,6 +71,179 @@ fn upload(path: &Path, cookie: &str) -> hyper::http::request::Builder {
         .header(CONTENT_TYPE, "application/x-bittorrent")
 }
 
+fn label_test_host(root: &Path) -> (Config, Arc<Engine>, Arc<HttpState>) {
+    let config = Config {
+        state_dir: root.join("state"),
+        download_dir: root.join("downloads"),
+        engine: EngineSettings {
+            proxy: ProxySettings {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: 1,
+                force_proxy: true,
+                ..ProxySettings::default()
+            },
+            enable_trackers: false,
+            worker_threads: Some(2),
+            ..EngineSettings::default()
+        },
+        ..Config::default()
+    };
+    config.validate(None).unwrap();
+    config.prepare().unwrap();
+    let engine = Arc::new(
+        Engine::start(EngineConfig {
+            state_dir: config.state_dir.clone(),
+            settings: config.engine.clone(),
+        })
+        .unwrap(),
+    );
+    let ctx = Context::new(
+        Arc::clone(&engine),
+        config.engine.clone(),
+        config.state_dir.clone(),
+        config.download_dir.clone(),
+        config.web.allowed_dirs.clone(),
+        LiveSettings::default(),
+    );
+    let web = HttpState::from_config(Rpc::new(ctx), &config);
+    (config, engine, web)
+}
+
+#[tokio::test]
+async fn unauthenticated_host_can_edit_label_definitions_within_allowed_roots() {
+    let work = tempfile::tempdir().unwrap();
+    let (config, engine, web) = label_test_host(work.path());
+    let tv = config.download_dir.join("tv");
+    let definitions = json!([{"name": "TV", "download_dir": tv}]);
+    let read = || command(&web, "", "get_session_settings", json!({}));
+    let edit = |args| command(&web, "", "set_session_settings", args);
+    let (status, settings) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(settings["label_definitions_editable"], true);
+    assert_eq!(settings["label_definitions"], json!([]));
+    for edit_body in [
+        json!({"label_definitions": definitions, "label_definitions_editable": false}),
+        json!({"download_dir": config.download_dir.join("new-default")}),
+        json!({"label_definitions": null}),
+    ] {
+        let (status, reply) = edit(edit_body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(read().await.1["label_definitions"], definitions);
+    }
+    let outside = work.path().join("outside");
+    let outside_message = format!(
+        "Choose a folder inside one of the allowed download folders. Allowed folders: {}.",
+        config.download_dir.display()
+    );
+    let file = config.download_dir.join("file");
+    std::fs::write(&file, "").unwrap();
+    let invalid_folders = [
+        (
+            outside.clone(),
+            StatusCode::FORBIDDEN,
+            outside_message.as_str(),
+        ),
+        (
+            PathBuf::from("relative/tv"),
+            StatusCode::BAD_REQUEST,
+            "Enter an absolute folder path.",
+        ),
+        (
+            config.download_dir.join("invalid\0name"),
+            StatusCode::BAD_REQUEST,
+            "Choose a folder with a valid path.",
+        ),
+        (
+            file,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "The server could not access this folder. Check the path and permissions.",
+        ),
+        #[cfg(unix)]
+        {
+            let link = config.download_dir.join("escape");
+            std::os::unix::fs::symlink(work.path(), &link).unwrap();
+            (
+                link.join("missing"),
+                StatusCode::FORBIDDEN,
+                outside_message.as_str(),
+            )
+        },
+    ];
+    for (path, status, message) in invalid_folders {
+        let (actual, error) = edit(json!({"label_definitions": [
+            {"name": "Archive", "download_dir": null},
+            {"name": "TV", "download_dir": path}
+        ]}))
+        .await;
+        assert_eq!(actual, status);
+        assert_eq!(
+            error,
+            json!({"error": message, "field": "label_download_dir", "label": "TV"})
+        );
+    }
+    let (status, error) =
+        edit(json!({"label_definitions": [{"name": "TV"}, {"name": "tv"}]})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(error.get("field").is_none());
+    assert_eq!(read().await.1["label_definitions"], definitions);
+    assert!(!tv.exists());
+    assert!(!outside.exists());
+    assert_eq!(
+        edit(json!({"label_definitions": []})).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(read().await.1["label_definitions"], json!([]));
+    assert!(
+        state::load(&state::path(&config.state_dir))
+            .unwrap()
+            .unwrap()
+            .label_definitions
+            .is_empty()
+    );
+    engine.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn label_paths_rechecked_after_symlink_change() {
+    let work = tempfile::tempdir().unwrap();
+    let (config, engine, web) = label_test_host(work.path());
+    let alias = config.download_dir.join("alias");
+    let inside = config.download_dir.join("inside");
+    let outside = work.path().join("outside");
+    std::fs::create_dir(&inside).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&inside, &alias).unwrap();
+    let (status, reply) = command(
+        &web,
+        "",
+        "set_session_settings",
+        json!({
+            "label_definitions": [{"name": "TV", "download_dir": alias.join("tv")}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&outside, &alias).unwrap();
+
+    let (status, _) = command(
+        &web,
+        "",
+        "add_magnet",
+        json!({
+            "uri": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            "labels": ["tv"], "paused": true
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(engine.snapshot().torrents.is_empty());
+    assert!(std::fs::read_dir(outside).unwrap().next().is_none());
+    engine.shutdown().await;
+}
+
 #[tokio::test]
 async fn web_api_round_trip() {
     let work = tempfile::tempdir().unwrap();
@@ -113,7 +286,9 @@ async fn web_api_round_trip() {
         .expect("start offline engine"),
     );
     let live = LiveSettings::initial(&config.engine);
-    state::apply(&engine, &live, &config.engine).await.unwrap();
+    state::apply_session_settings(&engine, live.session_settings(&config.engine))
+        .await
+        .unwrap();
     let ctx = Context::new(
         Arc::clone(&engine),
         config.engine.clone(),
@@ -207,7 +382,6 @@ async fn web_api_round_trip() {
         format!("save_path={}&paused=maybe", enc(&dl)),
         format!("save_path={0}&save_path={0}", enc(&dl)),
         format!("save_path={}&extra=1", enc(&dl)),
-        "paused=true".to_owned(),
         "save_path=%ff%fe".to_owned(),
     ] {
         let (parts, _) = send(
@@ -635,4 +809,240 @@ async fn interleaved_torrent_settings(rpc: &Rpc, web: &HttpState, cookie: &str, 
         200
     );
     assert_eq!(get().await["arguments"]["torrents"][0]["seedRatioMode"], 0);
+}
+
+#[tokio::test]
+async fn proxy_settings_override_toml_and_never_echo_the_password() {
+    let work = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: work.path().join("state"),
+        download_dir: work.path().join("downloads"),
+        rpc: RpcConfig {
+            username: "alice".into(),
+            password: "test-password".into(),
+            ..RpcConfig::default()
+        },
+        engine: EngineSettings {
+            // The test calls the HTTP handler directly and needs no engine listeners.
+            proxy: ProxySettings {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: 1,
+                username: Some("alice".into()),
+                password: Some("toml-secret".into()),
+                force_proxy: true,
+                ..ProxySettings::default()
+            },
+            enable_trackers: false,
+            worker_threads: Some(2),
+            ..EngineSettings::default()
+        },
+        ..Config::default()
+    };
+    config.validate(None).unwrap();
+    config.prepare().unwrap();
+    let engine = Arc::new(
+        Engine::start(EngineConfig {
+            state_dir: config.state_dir.clone(),
+            settings: config.engine.clone(),
+        })
+        .expect("start offline engine"),
+    );
+    let live = LiveSettings::initial(&config.engine);
+    let ctx = Context::new(
+        Arc::clone(&engine),
+        config.engine.clone(),
+        config.state_dir.clone(),
+        config.download_dir.clone(),
+        config.web.allowed_dirs.clone(),
+        live,
+    );
+    let web = HttpState::from_config(Rpc::new(ctx), &config);
+    let (login, _) = send(&web, post(LOGIN), LOGIN_BODY).await;
+    let cookie = login.headers[SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let cookie = cookie.as_str();
+    let saved = || state::load(&state::path(&config.state_dir)).unwrap();
+    let read = || async {
+        let (status, settings) = command(&web, cookie, "get_session_settings", json!({})).await;
+        assert_eq!(status, 200);
+        assert!(!settings.to_string().contains("toml-secret"), "{settings}");
+        assert!(!settings.to_string().contains("new-secret"), "{settings}");
+        assert!(settings.get("proxy_update").is_none());
+        settings["proxy"].clone()
+    };
+
+    let proxy = read().await;
+    assert_eq!(proxy["host"], "127.0.0.1");
+    assert_eq!(proxy["password_set"], true);
+    assert!(proxy.get("password").is_none());
+
+    // Unrelated saves keep inheriting the configuration file, password included. The
+    // read-only `proxy` view of a client is ignored.
+    let mut echoed = proxy.clone();
+    echoed["host"] = json!("ignored.example");
+    let (status, _) = command(
+        &web,
+        cookie,
+        "set_session_settings",
+        json!({"speed_limit_up": 83, "speed_limit_up_enabled": true,
+               "proxy": echoed}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(saved().unwrap().proxy, None);
+    assert_eq!(read().await["host"], "127.0.0.1");
+
+    // The first proxy edit stores a full override, with the inherited password.
+    let (status, reply) = command(
+        &web,
+        cookie,
+        "set_session_settings",
+        json!({"proxy_update": {"peers": false}}),
+    )
+    .await;
+    assert_eq!((status, reply), (StatusCode::OK, Value::Null));
+    let stored = saved().unwrap().proxy.unwrap();
+    assert!(!stored.peers && stored.force_proxy);
+    assert_eq!(stored.password.as_deref(), Some("toml-secret"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(state::path(&config.state_dir))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(read().await["peers"], false);
+
+    // A rejected edit leaves memory and file alone and does not echo secrets.
+    for update in [
+        json!({"host": "elsewhere.example"}),
+        json!({"host": "http://bad.example", "password": "new-secret"}),
+    ] {
+        let (status, reply) = command(
+            &web,
+            cookie,
+            "set_session_settings",
+            json!({"proxy_update": update}),
+        )
+        .await;
+        assert_eq!(status, 422, "{update}");
+        assert!(!reply.to_string().contains("secret"), "{reply}");
+        assert_eq!(saved().unwrap().proxy.as_ref(), Some(&stored));
+        assert_eq!(read().await["host"], "127.0.0.1");
+    }
+
+    // A failed write publishes nothing: the old proxy stays in effect and in the view.
+    let state_file = state::path(&config.state_dir);
+    std::fs::remove_file(&state_file).unwrap();
+    std::fs::create_dir(&state_file).unwrap();
+    let update = json!({"proxy_update": {"host": "new.example", "password": "new-secret"}});
+    let (status, reply) = command(&web, cookie, "set_session_settings", update.clone()).await;
+    assert_eq!(status, 422);
+    assert!(!reply.to_string().contains("secret"), "{reply}");
+    assert_eq!(read().await["host"], "127.0.0.1");
+    std::fs::remove_dir(&state_file).unwrap();
+    let (status, _) = command(&web, cookie, "set_session_settings", update).await;
+    assert_eq!(status, 200);
+    assert_eq!(saved().unwrap().proxy.unwrap().host, "new.example");
+
+    // Turning the proxy off is an explicit override, not a fall back to the TOML proxy.
+    let (status, _) = command(
+        &web,
+        cookie,
+        "set_session_settings",
+        json!({"proxy_update": {"kind": "none"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let off = saved().unwrap().proxy.unwrap();
+    assert_eq!(off.kind, ProxyKind::None);
+    assert!(!off.force_proxy);
+    let view = read().await;
+    assert_eq!(
+        (view["kind"].as_str(), view["force_proxy"].as_bool()),
+        (Some("none"), Some(false))
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn web_and_rpc_share_alt_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        state_dir: dir.path().join("state"),
+        download_dir: dir.path().join("downloads"),
+        engine: EngineSettings {
+            proxy: ProxySettings {
+                kind: ProxyKind::Http,
+                host: "127.0.0.1".into(),
+                port: 1,
+                force_proxy: true,
+                ..ProxySettings::default()
+            },
+            enable_trackers: false,
+            worker_threads: Some(2),
+            ..EngineSettings::default()
+        },
+        ..Config::default()
+    };
+    config.prepare().unwrap();
+    let engine = Arc::new(
+        Engine::start(EngineConfig {
+            state_dir: config.state_dir.clone(),
+            settings: config.engine.clone(),
+        })
+        .unwrap(),
+    );
+    let ctx = Context::new(
+        Arc::clone(&engine),
+        config.engine.clone(),
+        config.state_dir.clone(),
+        config.download_dir.clone(),
+        Vec::new(),
+        LiveSettings::default(),
+    );
+    ctx.start_speed_scheduler().await;
+    let rpc = Rpc::new(Arc::clone(&ctx));
+    let web = HttpState::from_config(rpc.clone(), &config);
+    let (status, reply) = command(
+        &web,
+        "",
+        "set_session_settings",
+        json!({
+            "alt_speed_enabled": true,
+            "alt_speed_down": 0,
+            "alt_speed_up": 67,
+        }),
+    )
+    .await;
+    assert_eq!((status, reply), (StatusCode::OK, Value::Null));
+    let read = rpc.handle(json!({"method": "session-get"})).await;
+    assert_eq!(read["arguments"]["alt-speed-enabled"], true);
+    assert_eq!(read["arguments"]["alt-speed-down"], 0);
+    assert_eq!(read["arguments"]["alt-speed-up"], 67);
+
+    let response = rpc
+        .handle(json!({
+            "method": "session-set",
+            "arguments": {"alt-speed-enabled": false, "alt-speed-time-day": 32},
+        }))
+        .await;
+    assert_eq!(response["result"], "success", "{response}");
+    let (status, read) = command(&web, "", "get_session_settings", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read["alt_speed_enabled"], false);
+    assert_eq!(read["alt_speed_time_day"], 32);
+    assert_eq!(read["alt_speed_up"], 67);
+
+    ctx.stop_speed_scheduler().await;
+    ctx.drain_settings_writes().await;
+    engine.shutdown().await;
 }

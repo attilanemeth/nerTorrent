@@ -7,13 +7,35 @@ use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nt_session::queue::{
-    EVALUATION_INTERVAL, QueueConfig, QueueManager, QueueStepBench, TorrentId, TorrentInfo,
-    TorrentState, TorrentStats,
+    EVALUATION_INTERVAL, QueueConfig, QueueManager, QueueStepBench, SwarmCounts, TorrentId,
+    TorrentInfo, TorrentState, TorrentStats,
 };
 
 const TORRENTS: u32 = 2_000;
 
 fn evaluate_queue(c: &mut Criterion) {
+    let mut group = c.benchmark_group("queue");
+    group.throughput(Throughput::Elements(u64::from(TORRENTS)));
+    let populations = [
+        ("evaluate_2000", (|_| true) as fn(u32) -> bool),
+        ("evaluate_2000_unknown", |_| false),
+        ("evaluate_2000_mixed", |id| id % 2 == 0),
+    ];
+    for (name, known) in populations {
+        let (mut queue, mut now) = evaluation_fixture(known);
+        group.bench_function(name, |b| {
+            b.iter(|| {
+                now += EVALUATION_INTERVAL;
+                for change in queue.evaluate(black_box(now)) {
+                    black_box(change);
+                }
+            });
+        });
+    }
+    group.finish();
+}
+
+fn evaluation_fixture(known: impl Fn(u32) -> bool) -> (QueueManager, Instant) {
     let config = QueueConfig::default();
     let mut queue = QueueManager::new(config);
     for id in 0..TORRENTS {
@@ -36,8 +58,10 @@ fn evaluate_queue(c: &mut Criterion) {
             TorrentStats {
                 up_rate: rate,
                 down_rate: rate,
-                seeds_in_swarm: (id * 13) % 37,
-                peers_in_swarm: (id * 29) % 61,
+                swarm: known(id).then_some(SwarmCounts {
+                    seeders: (id * 13) % 37,
+                    leechers: (id * 29) % 61,
+                }),
                 total_uploaded: u64::from(id * 1024 * 1024),
                 total_size: 512 * 1024 * 1024,
                 seeding_time: Duration::from_secs(u64::from(id * 60)),
@@ -52,17 +76,7 @@ fn evaluate_queue(c: &mut Criterion) {
         now += config.slow_grace_period;
         queue.evaluate(now).for_each(drop);
     }
-    let mut group = c.benchmark_group("queue");
-    group.throughput(Throughput::Elements(u64::from(TORRENTS)));
-    group.bench_function("evaluate_2000", |b| {
-        b.iter(|| {
-            now += EVALUATION_INTERVAL;
-            for change in queue.evaluate(black_box(now)) {
-                black_box(change);
-            }
-        });
-    });
-    group.finish();
+    (queue, now)
 }
 
 fn step_queue(c: &mut Criterion) {

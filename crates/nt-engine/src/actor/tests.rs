@@ -9,6 +9,7 @@ use super::*;
 
 mod alerts;
 mod completion;
+mod content_warnings;
 mod durability;
 mod initial_selection;
 mod move_recovery;
@@ -24,7 +25,7 @@ impl Actor {
             self.begin_remove(id, delete_files, reply).await;
             await_command_reply(self, result).await
         } else {
-            self.command_scoped(cmd, None).await
+            self.command_scoped(cmd, None, false).await
         }
     }
 }
@@ -110,6 +111,7 @@ async fn offline_actor_session(
         moves_rx,
         relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
         removal_preparations: JoinSet::new(),
+        auto_confirmation: Default::default(),
         session: Arc::new(session),
         outputs: Arc::default(),
         removals_tx,
@@ -130,6 +132,7 @@ async fn offline_actor_session(
         next_id: 1,
         alerts: AlertQueue::default(),
         shared: Arc::new(Shared::default()),
+        reader_bounds: Default::default(),
         queue: SessionConfig::default().queue,
         startup_seeding_goals: SeedingGoalsView::default(),
         session_seeding_goals: None,
@@ -162,6 +165,82 @@ fn run_actor(mut actor: Actor) -> (crate::Engine, tokio::task::JoinHandle<()>) {
         drop(done);
     });
     (engine, task)
+}
+
+#[tokio::test]
+async fn indexed_file_status_matches_detail_online_and_offline() {
+    let work = tempfile::tempdir().unwrap();
+    let built = data::build(
+        work.path(),
+        "indexed",
+        &Layout::uniform(3, 100),
+        16 * 1024,
+        7,
+    )
+    .unwrap();
+    let (engine, task) = run_actor(offline_actor(work.path().join("state")).await);
+    let CommandOutcome::Added { id } = engine
+        .command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(built.torrent),
+            incomplete_path: None,
+            save_path: work.path().join("download"),
+            paused: true,
+            preallocation: None,
+            file_priorities: vec![
+                (FileIndex(2), FilePriority::Skip),
+                (FileIndex(0), FilePriority::Low),
+                (FileIndex(2), FilePriority::High),
+            ],
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected torrent ID");
+    };
+    let meta = engine.metainfo(id).await.unwrap().unwrap();
+    let indices = [FileIndex(2), FileIndex(0), FileIndex(2)];
+    for offline in [true, false] {
+        if !offline {
+            engine.command(Command::Resume { id }).await.unwrap();
+        }
+        assert!(Arc::ptr_eq(
+            &meta,
+            &engine.metainfo(id).await.unwrap().unwrap()
+        ));
+        let (detail, count) = engine
+            .detail_tables(
+                id,
+                nt_api::command::DetailParts {
+                    files: true,
+                    ..Default::default()
+                },
+                3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            engine.file_status(id, indices.to_vec()).await.unwrap(),
+            indices.map(|index| {
+                let f = &detail.files[index.0 as usize];
+                FileStatus {
+                    index,
+                    downloaded: f.downloaded,
+                    progress: f.progress,
+                    priority: f.priority,
+                }
+            }),
+        );
+        for invalid in [vec![FileIndex(u64::MAX)], vec![FileIndex(0); 1_001]] {
+            assert_eq!(
+                engine.file_status(id, invalid).await.unwrap_err().code,
+                CommandErrorCode::InvalidInput,
+            );
+        }
+    }
+    engine.shutdown().await;
+    task.await.unwrap();
 }
 
 #[tokio::test]
@@ -212,6 +291,47 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
     let export = work.path().join("exported.torrent");
     restored.save_torrent(id, export.clone()).await.unwrap();
     assert_eq!(fs::read(export).unwrap(), built.torrent);
+    restored.stop().await;
+}
+
+#[tokio::test]
+async fn restored_torrent_starts_with_session_global_limits() {
+    let work = tempfile::tempdir().unwrap();
+    let state_dir = work.path().join("state");
+    let mut actor = offline_actor(state_dir.clone()).await;
+    let id = add_empty(&mut actor, work.path(), 71).await;
+    actor.stop().await;
+    drop(actor);
+
+    let limits = Limits {
+        upload: Some(0),
+        download: Some(24_000),
+    };
+    let (_, queries) = mpsc::channel(1);
+    let mut restored = Actor::new(
+        EngineConfig {
+            state_dir,
+            settings: crate::EngineSettings {
+                initial_global_limits: limits,
+                enable_trackers: false,
+                proxy: crate::ProxySettings {
+                    kind: crate::ProxyKind::Socks5,
+                    host: "127.0.0.1".into(),
+                    port: 1080,
+                    force_proxy: true,
+                    ..crate::ProxySettings::default()
+                },
+                ..crate::EngineSettings::default()
+            },
+        },
+        Arc::default(),
+        queries,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.entries[0].id, id);
+    assert!(restored.running_handle(0).is_ok());
+    assert_eq!(restored.session.limits(), (limits.upload, limits.download));
     restored.stop().await;
 }
 
@@ -1067,6 +1187,7 @@ fn detail_conversion_maps_peers_trackers_and_progress() {
         Limits::default(),
         SeedingGoalsView::default(),
         SymlinkCounts::default(),
+        None,
     );
     let p = &d.peers[0];
     assert!(p.flags.incoming && p.flags.am_choking && p.flags.peer_interested && p.flags.snubbed);
@@ -2869,4 +2990,62 @@ async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() 
             .is_empty()
     );
     restored.stop().await;
+}
+
+#[tokio::test]
+async fn playback_open_never_resumes_a_paused_moving_or_failed_entry() {
+    use nt_api::read::{ReadError, ReadMode};
+
+    let work = tempfile::tempdir().unwrap();
+    let mut actor = offline_actor(work.path().join("state")).await;
+    let built = data::build(work.path(), "reader", &Layout::uniform(1, 100), 16384, 15).unwrap();
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(built.torrent),
+            save_path: work.path().to_owned(),
+            incomplete_path: None,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    let playback = ReadMode::Playback {
+        bytes_per_sec: std::num::NonZeroU64::MIN,
+    };
+
+    let open = actor.admit_reader(id, FileIndex(0), playback).unwrap();
+    let request = crate::readers::ResumeReader {
+        id,
+        entry: open.lifetime.removed.clone(),
+        actor: None,
+        order: open.playback.unwrap().1,
+        opening: true,
+    };
+    actor.entries[0].moving = true;
+    assert_eq!(
+        actor.admit_reader(id, FileIndex(0), playback).err(),
+        Some(ReadError::Busy)
+    );
+    assert_eq!(
+        actor.resume_reader(request.clone()).await.unwrap_err(),
+        ReadError::Busy
+    );
+    actor.entries[0].moving = false;
+    actor.entries[0].error = Some("test storage error".into());
+    assert_eq!(
+        actor.admit_reader(id, FileIndex(0), playback).err(),
+        Some(ReadError::StorageUnavailable)
+    );
+    assert_eq!(
+        actor.resume_reader(request).await.unwrap_err(),
+        ReadError::StorageUnavailable
+    );
+    assert!(actor.entries[0].paused);
+    assert!(actor.entries[0].handle.is_none());
+    actor.stop().await;
 }

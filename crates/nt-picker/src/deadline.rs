@@ -171,6 +171,7 @@ pub struct DeadlineScheduler {
     peers: HashMap<PeerKey, Peer>,
     frontier: BinaryHeap<Reverse<(Deadline, usize)>>,
     overdue: Vec<Deadline>,
+    blocking_piece: Option<PieceIndex>,
 }
 
 impl DeadlineScheduler {
@@ -185,6 +186,7 @@ impl DeadlineScheduler {
             peers: HashMap::new(),
             frontier: BinaryHeap::new(),
             overdue: Vec::new(),
+            blocking_piece: None,
         }
     }
 
@@ -206,6 +208,15 @@ impl DeadlineScheduler {
             return;
         }
         self.schedule_piece(piece, self.layout.piece_len(piece.0), deadline);
+    }
+
+    /// Consider this piece first on pulls that start with free slots, even if it is overdue.
+    /// Set its deadline and transfer its block state first, as for any streaming piece.
+    /// Passing `None` or an unscheduled piece clears the override, as does removing the
+    /// deadline or verifying the piece. Its timestamp still governs miss reporting,
+    /// duplicate requests, and full-pipeline preemption.
+    pub fn set_blocking_piece(&mut self, piece: Option<PieceIndex>) {
+        self.blocking_piece = piece.filter(|piece| self.pieces.contains_key(piece));
     }
 
     /// Import the regular picker's received-block bitmap for an active deadline.
@@ -296,6 +307,9 @@ impl DeadlineScheduler {
         &mut self,
         piece: PieceIndex,
     ) -> impl Iterator<Item = (PeerKey, BlockRef)> + use<> {
+        if self.blocking_piece == Some(piece) {
+            self.blocking_piece = None;
+        }
         self.agenda.remove(piece);
         let state = self.pieces.remove(&piece);
         if let Some(state) = &state {
@@ -467,9 +481,10 @@ impl DeadlineScheduler {
     /// Arrival delay is RTT plus (outstanding streaming bytes, other outstanding bytes
     /// and the new block's length) divided by the estimated payload rate.
     /// Promptly poll peers with available slots so each winner can claim its work.
-    /// Expired pieces remain downloadable after all current deadlines. A duplicate is
-    /// issued only while an alternative peer can still meet the original deadline, with
-    /// at most one extra request in flight per block and four per peer per rolling second.
+    /// The optional blocking piece is considered first, followed by current deadlines in
+    /// order, then overdue ones. A duplicate is issued only while an alternative peer can
+    /// still meet the original deadline, with at most one extra request in flight per block
+    /// and four per peer per rolling second.
     ///
     /// Pass the regular picker for this torrent. Skip suppresses new reservations while
     /// existing requests and their arrivals remain valid. Other priorities preserve deadline
@@ -535,15 +550,15 @@ impl DeadlineScheduler {
         max: usize,
     ) -> Vec<BlockRef> {
         if picker.skipped.none() {
-            self.pick_with_priorities::<false, PREEMPT>(&picker.skipped, peer, now, max)
+            self.pick_with_priorities::<false, PREEMPT>(picker, peer, now, max)
         } else {
-            self.pick_with_priorities::<true, PREEMPT>(&picker.skipped, peer, now, max)
+            self.pick_with_priorities::<true, PREEMPT>(picker, peer, now, max)
         }
     }
 
     fn pick_with_priorities<const HAS_SKIPS: bool, const PREEMPT: bool>(
         &mut self,
-        skipped: &Bitfield,
+        picker: &Picker,
         peer: PeerKey,
         now: Instant,
         max: usize,
@@ -556,6 +571,22 @@ impl DeadlineScheduler {
             preference: PeerPreference::new(peer),
             agenda: &self.agenda,
         };
+        let blocking = self.blocking_piece;
+        let skipped = &picker.skipped;
+        if let Some(piece_index) = blocking
+            && !(HAS_SKIPS && skipped.get(piece_index.0))
+            && !picker.have(piece_index)
+            && picker.parole_suspects(piece_index).is_none()
+        {
+            let piece = self
+                .pieces
+                .get_mut(&piece_index)
+                .expect("blocking piece has block state");
+            let deadline = self.agenda.time(piece_index);
+            if pick.piece(&mut self.peers, piece, piece_index, deadline) {
+                return pick.out;
+            }
+        }
         self.overdue.clear();
         let mut ordered = self.agenda.ordered(&mut self.frontier);
         let mut reported = None;
@@ -564,7 +595,7 @@ impl DeadlineScheduler {
                 reported = Some(key);
                 break;
             }
-            if HAS_SKIPS && skipped.get(key.piece.0) {
+            if blocking == Some(key.piece) || (HAS_SKIPS && skipped.get(key.piece.0)) {
                 continue;
             }
             if key.at < now {
@@ -575,7 +606,7 @@ impl DeadlineScheduler {
                 .pieces
                 .get_mut(&key.piece)
                 .expect("agenda entry has block state");
-            if pick.piece(&mut self.peers, piece, key) {
+            if pick.piece(&mut self.peers, piece, key.piece, key.at) {
                 return pick.out;
             }
         }
@@ -587,14 +618,14 @@ impl DeadlineScheduler {
             (_, None) => overdue.next(),
         });
         for key in late {
-            if HAS_SKIPS && skipped.get(key.piece.0) {
+            if blocking == Some(key.piece) || (HAS_SKIPS && skipped.get(key.piece.0)) {
                 continue;
             }
             let piece = self
                 .pieces
                 .get_mut(&key.piece)
                 .expect("agenda entry has block state");
-            if pick.piece(&mut self.peers, piece, key) {
+            if pick.piece(&mut self.peers, piece, key.piece, key.at) {
                 break;
             }
         }
@@ -692,6 +723,9 @@ impl DeadlineScheduler {
             return;
         }
         if ok {
+            if self.blocking_piece == Some(piece) {
+                self.blocking_piece = None;
+            }
             self.verified.set(piece.0);
             self.agenda.remove(piece);
             self.pieces.remove(&piece);
@@ -717,23 +751,24 @@ impl<const PREEMPT: bool> Pick<'_, PREEMPT> {
         &mut self,
         peers: &mut HashMap<PeerKey, Peer>,
         piece: &mut Piece,
-        deadline: Deadline,
+        piece_index: PieceIndex,
+        deadline: Instant,
     ) -> bool {
         if piece.remaining == 0 {
             return false;
         }
         let requester = &peers[&self.peer];
-        if !requester.pieces.get(deadline.piece.0) {
+        if !requester.pieces.get(piece_index.0) {
             return false;
         }
         let now = self.now;
-        let time_left = || deadline.at.saturating_duration_since(now).as_secs_f64();
+        let time_left = || deadline.saturating_duration_since(now).as_secs_f64();
         let mut queue = requester.queue_delay();
         let mut wins = None;
         let mut first_duplicate = None;
         for (index, state) in piece.blocks.iter_mut().enumerate() {
             if let Block::Missing([slot @ None, None]) = state {
-                let block = block_ref(deadline.piece, piece.len, index);
+                let block = block_ref(piece_index, piece.len, index);
                 if wins.is_none_or(|(len, _)| len != block.len) {
                     let delay = queue.new_request_delay(block.len);
                     let wins_slot = self.preference.wins(peers, block, delay, now);
@@ -745,7 +780,7 @@ impl<const PREEMPT: bool> Pick<'_, PREEMPT> {
                                 peers,
                                 self.agenda,
                                 block,
-                                deadline.at,
+                                deadline,
                                 now,
                                 time_left,
                             )
@@ -775,7 +810,7 @@ impl<const PREEMPT: bool> Pick<'_, PREEMPT> {
         }
         for (index, state) in piece.blocks.iter_mut().enumerate().skip(first_duplicate) {
             if let Block::Missing([Some(first), slot @ None]) = state {
-                let block = block_ref(deadline.piece, piece.len, index);
+                let block = block_ref(piece_index, piece.len, index);
                 if first.peer == self.peer {
                     continue;
                 }

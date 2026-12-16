@@ -4,6 +4,16 @@ Status: M1–M4 done; 0.1.0 released 2026-12-01, 0.2.0 on 2026-12-04, 0.2.1 on 2
 2026-12-10. Later work is planned per release in GitHub milestones and issues. The M1–M4 sections are kept as the
 history of the original plan.
 
+## Next: 1.1.0 — everyday features and playback while downloading
+
+Merged on `main`, not released yet: playback of audio and video while they download in the desktop app,
+through an external player such as VLC, IINA or mpv (#587, on top of the engine's file reader #406);
+alternative speed limits with a weekly schedule (#379); default download folders per label (#387); a full
+Files tree for large torrents with folder priority (#367); proxy settings in the desktop app and web UI
+(#348); opening finished files from the Files tab (#578); suspicious-file warnings (#570); the `nt` CLI
+waiting for a missing drive (#553); and a single warning for a stalled slow drive (#552). Proxying UDP
+traffic (UDP trackers, DHT, uTP) is still open (#407).
+
 ## Done: 1.0.0 — Microsoft Store launch
 
 Released 2026-12-10 with the features of 0.3.0 plus a Microsoft Store package for Windows (MSIX, signed by the

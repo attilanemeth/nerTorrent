@@ -433,6 +433,7 @@ pub(crate) fn write_binding(
     path: PathBuf,
     volume: SaveVolume,
     pieces: u32,
+    added_at: Option<i64>,
 ) -> io::Result<()> {
     let mut record = binding_record(dir, hash)?.unwrap_or_else(|| {
         // The caller has already checked the bound volume independently.
@@ -442,6 +443,7 @@ pub(crate) fn write_binding(
         }
     });
     let data = &mut record.data;
+    data.stats.added_at = data.stats.added_at.or(added_at);
     if data.save_path != path
         || data
             .save_volume
@@ -1655,8 +1657,11 @@ mod refused_checkpoint_tests {
             absolute(dir.path()),
             save_volume(&root, dir.path()).unwrap(),
             layout.num_pieces(),
+            Some(1_700_000_000),
         )
         .unwrap();
+        let binding = nt_resume::load(dir.path(), ih).unwrap().unwrap();
+        assert_eq!(binding.stats.added_at, Some(1_700_000_000));
         assert!(nothing_on_disk(Some(dir.path()), ih, &layout, &stat));
         let none: StatFn = Arc::new(|_| Ok(None));
         write(
@@ -1693,11 +1698,21 @@ mod refused_checkpoint_tests {
         record.sequential = true;
         record.file_priorities = vec![3];
         record.save_volume = Some(SaveVolume::Windows(1));
+        record.stats.added_at = Some(1_700_000_000);
         nt_resume::write_atomic(dir.path(), hash, &record.encode()).unwrap();
         let path = absolute(Path::new("new"));
         let volume = SaveVolume::Windows(2);
-        write_binding(dir.path(), hash, path.clone(), volume.clone(), 3).unwrap();
+        write_binding(
+            dir.path(),
+            hash,
+            path.clone(),
+            volume.clone(),
+            3,
+            Some(1_700_000_001),
+        )
+        .unwrap();
         let saved = nt_resume::load(dir.path(), hash).unwrap().unwrap();
+        assert_eq!(saved.stats.added_at, record.stats.added_at);
         assert!(saved.paused);
         assert!(saved.sequential);
         assert_eq!(saved.file_priorities, [3]);

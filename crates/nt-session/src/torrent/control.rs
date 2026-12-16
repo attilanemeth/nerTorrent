@@ -19,7 +19,8 @@
 //! * **Resume** undoes it: trackers `started`, DHT registered again, connections again. The
 //!   state it returns to is the underlying `state`, which pause never touched.
 //! * **Recheck** closes the peers and cancels verification ranges and reservations. It waits
-//!   for issued writes, hashes, reads and the checkpoint to return, then replaces the picker
+//!   for issued writes, hashes, reads and the checkpoint to return, refreshes the file
+//!   reservations on the verified root, then replaces the picker
 //!   and re-runs the full initial check (reading
 //!   every piece, ignoring the resume record, which is first replaced by an empty one that
 //!   keeps only the counters, bans and paused bit, so a crash mid-recheck restarts with a full
@@ -34,9 +35,9 @@
 use std::sync::Arc;
 use std::{io, time::Duration};
 
-use nt_storage::bound::BoundFileStorage;
 use tracing::{info, warn};
 
+use super::rebind::Probed;
 use super::{Actor, AvailabilityWithdrawal, DiskErr, IoEvent, PieceState, make_picker};
 use crate::resume;
 use crate::stats::TorrentState;
@@ -56,6 +57,7 @@ impl Actor {
         self.pending_incoming.clear();
         self.request_checkpoint();
         self.apply_pause();
+        self.pump_chunks();
         // A paused torrent is outside the queue, which would never grant it the slot its
         // check waits for: the (read-only) check runs now, as it always did when paused.
         self.start_deferred_check();
@@ -115,6 +117,7 @@ impl Actor {
             self.start_deferred_check();
         }
         self.apply_pause();
+        self.pump_chunks();
     }
 
     pub(super) fn start_deferred_check(&mut self) {
@@ -163,6 +166,7 @@ impl Actor {
         // Preserve the window if this pause can be rolled back with the removal.
         if self.removal.is_none() {
             self.stream = None;
+            self.forget_streaming_window();
         }
         if !self.metadata_handoff {
             self.close_paused_peers();
@@ -274,6 +278,7 @@ impl Actor {
         info!(name = %self.name(), "recheck requested");
         self.cancel_metadata_handoff();
         self.recheck_drain = true;
+        self.recheck_storage_fresh = false;
         self.flush_retry = false;
         self.cancel_checks();
         self.recheck_warned = super::maintenance::now();
@@ -348,7 +353,9 @@ impl Actor {
             }
             return;
         }
-        if self.writeback_failed() {
+        // An unlinked payload can still verify through a cached descriptor. Even with
+        // caching off, the old identity would prevent creating its replacement.
+        if !self.recheck_storage_fresh {
             if !self.fd_starved(super::maintenance::now()) {
                 self.reopen_recheck_storage();
             }
@@ -368,55 +375,83 @@ impl Actor {
     }
 
     fn reopen_recheck_storage(&mut self) {
-        let Some(bound) = self.bound.as_ref() else {
-            return;
-        };
-        let Some(check) = self.ctx.storage_check.clone() else {
-            self.fail_payload_file("cannot verify the save root for recheck".into());
+        let (Some(bound), Some(check), Some(volume)) = (
+            self.bound.as_ref(),
+            self.ctx.storage_check.clone(),
+            self.save_volume.clone(),
+        ) else {
+            if self.writeback_failed() {
+                self.fail_recheck_storage("cannot verify the save root for recheck".into());
+            } else {
+                // Without a pinned root there is nothing to rebind safely: recheck the
+                // storage as it is. Bound torrents with metadata always have one.
+                warn!(name = %self.name(), "recheck without a verified save root keeps the old storage");
+                self.recheck_storage_fresh = true;
+            }
             return;
         };
         let storage = Arc::clone(&bound.storage);
+        let shared = Arc::clone(&self.shared);
+        let preallocation = self.preallocation;
         let io = self.ctx.io.clone();
         let payload = self.ctx.disk_payload();
         self.recheck_invalidating = true;
         self.state_writes.retain(|job| !job.is_finished());
         self.state_writes.push(tokio::task::spawn_blocking(move || {
-            let result = check
-                .verify()
-                .map_err(|error| DiskErr::root_error("reopen storage for recheck", error))
-                .and_then(|()| {
-                    storage
-                        .reopen_for_recheck()
-                        .map(Arc::new)
-                        .inspect(|_| storage.close_handles())
-                        .map_err(|error| payload.error("resync before recheck", None, &error, true))
+            // verify() opens the path without creating it and compares the live directory
+            // and mount. Prepare on that pinned handle, even if the path changes mid-sync.
+            let verify = || {
+                check
+                    .verify()
+                    .map_err(|error| DiskErr::root_error("reopen storage for recheck", error))
+            };
+            let result = verify().and_then(|()| {
+                let fresh = storage.prepare_for_recheck().and_then(|prepared| {
+                    let probed = Probed::new(&shared, prepared, preallocation, volume);
+                    probed.check_readable()?;
+                    Ok(Box::new(probed))
                 });
+                verify()?;
+                fresh.map_err(|error| {
+                    payload.error("prepare storage for recheck", None, &error, true)
+                })
+            });
             let _ = io.send(IoEvent::RecheckStorage(result));
         }));
     }
 
-    pub(super) fn on_recheck_storage(&mut self, result: Result<Arc<BoundFileStorage>, DiskErr>) {
+    pub(super) fn on_recheck_storage(&mut self, result: Result<Box<Probed>, DiskErr>) {
         self.recheck_invalidating = false;
         if !self.recheck_drain || self.removal.is_some() {
             return;
         }
         match result {
-            Ok(storage) => {
-                if let Some(old) = self.bound.clone() {
-                    self.swap_storage(&old, storage, self.save_dir.clone());
-                    self.stage_merge_replay();
-                    self.restart_check();
+            Ok(probed) => {
+                let Some(old) = self.bound.clone() else {
+                    self.fail_recheck_storage("cannot recheck: the torrent has no storage".into());
+                    return;
+                };
+                if let Err(other) = self.install_probed(&old, *probed) {
+                    self.fail_recheck_storage(format!(
+                        "cannot recheck: another torrent ({other}) owns a payload file"
+                    ));
+                    return;
                 }
+                self.recheck_storage_fresh = true;
+                self.restart_check();
             }
             Err(error) if self.apply_storage_decision(&error) => {}
             Err(error) if error.transient => self.fd_backoff(),
             Err(error) => {
-                let reason = format!("cannot reopen storage for recheck: {error}");
-                self.fail_queued_selection(&reason);
-                self.fail_queued_reads(&reason);
-                self.fail_payload_file(reason);
+                self.fail_recheck_storage(format!("cannot reopen storage for recheck: {error}"))
             }
         }
+    }
+
+    fn fail_recheck_storage(&mut self, reason: String) {
+        self.fail_queued_selection(&reason);
+        self.fail_queued_reads(&reason);
+        self.fail_payload_file(reason);
     }
 
     /// Persists the path, volume and settings of a binding whose data still needs a check.
@@ -482,6 +517,7 @@ impl Actor {
     fn begin_recheck(&mut self) {
         info!(name = %self.name(), "recheck: reading every piece");
         self.recheck_drain = false;
+        self.recheck_storage_fresh = false;
         self.reset_check_state();
         self.full_recheck = true;
         self.pump_select();

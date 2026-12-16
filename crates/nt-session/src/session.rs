@@ -550,6 +550,14 @@ impl Session {
         })
     }
 
+    /// Returns the current session-wide `(upload, download)` limits in bytes per second.
+    /// `None` is unlimited and `Some(0)` stops that direction.
+    #[must_use]
+    pub fn limits(&self) -> (Option<u64>, Option<u64>) {
+        let limits = self.shared.bandwidth.global_limits();
+        (limits.upload, limits.download)
+    }
+
     /// Sets the session-wide rate limits in bytes per second: `None` is unlimited and
     /// `Some(0)` stops that direction. Takes effect within a refill tick (100 ms) on every
     /// connection, TCP and uTP alike. The limits count all bytes on peer connections
@@ -1219,6 +1227,7 @@ impl Session {
             defer_check_for_move,
             allowed_save_root,
             binding,
+            added_at,
         } = bound;
         let stat = stat_fn(&storage);
         let (selection, selective) = self.shared.selective(ih, Arc::clone(&storage));
@@ -1238,6 +1247,7 @@ impl Session {
             TorrentStats::new(TorrentState::Checking, meta.num_pieces(), meta.total_length);
         // The actor starts held back; the queue task compares this with what it wants.
         stats.queued = true;
+        stats.added_at = added_at;
         let (stats_tx, stats_rx) = watch::channel(stats);
         let (meta_tx, meta_rx) = watch::channel(Some(Arc::clone(&meta)));
         let (tracker_issues, queue_stats) = torrent::spawn(
@@ -1395,6 +1405,14 @@ impl Session {
         Metainfo::from_verified_info_buffer(&info, actual).ok()
     }
 
+    /// Reads the add time for this torrent from its checkpoint, if available.
+    /// Call on a blocking worker.
+    #[must_use]
+    pub fn saved_added_at(&self, hash: InfoHash) -> Option<i64> {
+        let dir = crate::resume::dir(self.state_dir()?);
+        nt_resume::load(&dir, hash).ok().flatten()?.stats.added_at
+    }
+
     /// Reads the last durable selection and progress for a stopped torrent. Call on a
     /// blocking worker. This reports what was verified at checkpoint time. Starting the
     /// torrent separately validates the payload against the resume record.
@@ -1493,8 +1511,20 @@ impl Session {
         ));
         let (tx, rx) = mpsc::channel(1024);
         self.shared.register(magnet.info_hash, tx.clone())?;
-        let (stats_tx, stats_rx) =
-            watch::channel(TorrentStats::new(TorrentState::FetchingMetadata, 0, 0));
+        let mut stats = TorrentStats::new(TorrentState::FetchingMetadata, 0, 0);
+        stats.added_at = options.added_at;
+        // A standalone session with a state directory resolves the timestamp
+        // alongside cached metadata so it can publish the saved time on restart.
+        let mut pending_added_at = None;
+        if stats.added_at.is_none() && matches!(options.save_location, SaveLocation::Unspecified) {
+            let captured = crate::resume::unix_now();
+            if self.state_dir().is_some() {
+                pending_added_at = Some(captured);
+            } else {
+                stats.added_at = Some(captured);
+            }
+        }
+        let (stats_tx, stats_rx) = watch::channel(stats);
         let (meta_tx, meta_rx) = watch::channel(None);
         let (tracker_issues, queue_stats) = torrent::spawn(
             Arc::clone(&self.shared),
@@ -1513,6 +1543,7 @@ impl Session {
                 confirmed_magnet_start_paused: options.confirmed_magnet_start_paused,
                 defer_check_for_move: options.defer_check_for_move,
                 tracker_override: options.tracker_override,
+                pending_added_at,
             },
             save_dir.to_path_buf(),
             (tx.clone(), rx),
@@ -1604,6 +1635,7 @@ pub(crate) struct BoundAdd {
     /// The confinement the save path was bound under (re-binding the location later keeps it).
     allowed_save_root: Option<PathBuf>,
     pub(crate) binding: SaveBinding,
+    pub(crate) added_at: Option<i64>,
 }
 
 #[derive(Debug)]
@@ -1818,6 +1850,13 @@ pub(crate) fn bind_add(
         crate::select::add_priorities(meta, storage.layout(), None, &options.file_priorities)
             .or_else(|| Some(vec![FilePriority::Normal; storage.layout().files().len()]))
     };
+    // A standalone add captures the time after binding. A loaded record can
+    // carry an unknown time, which the first completed check will fill in.
+    let added_at = options.added_at.or_else(|| match saved {
+        Some(data) => data.stats.added_at,
+        None if !reopening => Some(resume::unix_now()),
+        None => None,
+    });
     Ok(BoundAdd {
         tracker_override: options.tracker_override,
         defer_check_for_move: options.defer_check_for_move,
@@ -1828,6 +1867,7 @@ pub(crate) fn bind_add(
         symlinks,
         allowed_save_root: options.allowed_save_root,
         binding,
+        added_at,
     })
 }
 
@@ -2560,16 +2600,45 @@ impl TorrentHandle {
             .map_err(|_| TorrentStopped)
     }
 
+    /// Opens the verified-reader capability used by the embedding engine.
+    #[doc(hidden)]
+    pub async fn open_verified_read(
+        &self,
+        file: usize,
+        playback: Option<(std::num::NonZeroU64, u64)>,
+        admission: [OwnedSemaphorePermit; 2],
+        payload: Arc<Semaphore>,
+        slots: usize,
+        entry_removed: Option<watch::Receiver<bool>>,
+    ) -> Result<crate::SessionReader, crate::ReaderError> {
+        crate::SessionReader::open(
+            self.tx.clone(),
+            file,
+            playback,
+            admission,
+            payload,
+            slots,
+            entry_removed,
+        )
+        .await
+    }
+
+    /// Whether both handles address the same torrent actor.
+    #[doc(hidden)]
+    pub fn same_actor(&self, other: &Self) -> bool {
+        self.tx.same_channel(&other.tx)
+    }
+
     /// Reads `len` bytes (at most [`crate::MAX_READ_RANGE`]) of file `file` from `offset`, waiting
     /// until every piece that covers them is verified. The read runs on the disk pool and is
-    /// charged to the store buffer, so a slow consumer cannot make the torrent hold unbounded
-    /// memory. Dropping the future cancels the wait (the actor forgets the request at its next
-    /// tick). The call does not make the pieces arrive sooner: use
+    /// charged to the store buffer until the actor checks the applied file priority and storage
+    /// binding and delivers the result. Dropping the future cancels the wait. Issued reads
+    /// finish and release their reservations. The call does not make the pieces arrive sooner: use
     /// [`set_streaming_range`](Self::set_streaming_range) for that.
     ///
     /// # Errors
     /// [`StreamError`]: the range is invalid, too large or in a skipped file, the torrent
-    /// stopped, or the read failed.
+    /// stopped, storage became unavailable, or the read failed.
     pub async fn read_range(
         &self,
         file: usize,
@@ -3024,6 +3093,28 @@ impl TorrentHandle {
             .await
             .map_err(|_| TorrentStopped)?;
         rx.await.map_err(|_| TorrentStopped)
+    }
+
+    /// Samples verified bytes and priority for up to 1,000 metainfo indices in request order.
+    ///
+    /// # Errors
+    /// Missing metadata, a stopped actor, an oversized request, or an invalid, padding or
+    /// symlink index.
+    pub async fn file_status(
+        &self,
+        indices: Vec<usize>,
+    ) -> Result<Vec<crate::FileStatus>, FilePriorityError> {
+        if indices.len() > crate::detail::MAX_FILE_STATUS_INDICES {
+            return Err(FilePriorityError::BadLength {
+                expected: crate::detail::MAX_FILE_STATUS_INDICES,
+            });
+        }
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(TorrentMsg::FileStatus(indices.into_boxed_slice(), tx))
+            .await
+            .map_err(|_| FilePriorityError::Stopped)?;
+        rx.await.map_err(|_| FilePriorityError::Stopped)?
     }
 
     /// Samples a bounded file table in metainfo order, including files used for padding.

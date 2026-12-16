@@ -72,6 +72,8 @@ toml.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Atomic, owner-only writes of ntd.json, which can hold the proxy password.
+tempfile.workspace = true
 
 [lints]
 workspace = true
@@ -79,6 +81,5 @@ workspace = true
 [dev-dependencies]
 nt-engine = { workspace = true, features = ["test-util"] }
 nt-web = { workspace = true, features = ["test-util"] }
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 url.workspace = true

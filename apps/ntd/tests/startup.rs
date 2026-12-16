@@ -140,3 +140,40 @@ fn rejects_watch_folders_inside_state_dir_before_preparing_directories() {
     assert!(!state.exists());
     assert!(!work.path().join("downloads").exists());
 }
+
+#[test]
+fn invalid_proxy_override_fails_closed() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    fs::create_dir(&state).unwrap();
+    // A proxy with only half a credential pair: the daemon must stop, not go direct.
+    fs::write(
+        state.join("ntd.json"),
+        r#"{"proxy": {"kind": "socks5", "host": "proxy.example", "port": 1080,
+            "username": "alice", "password": null}}"#,
+    )
+    .unwrap();
+    let config = work.path().join("ntd.toml");
+    fs::write(
+        &config,
+        format!(
+            "state_dir = {:?}\ndownload_dir = {:?}\n[engine]\nenable_dht = false\nenable_lsd = false\n\
+             enable_portmap = false\nenable_trackers = false\n",
+            state,
+            work.path().join("downloads")
+        ),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_ntd"))
+        .arg("--config")
+        .arg(config)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("ntd: invalid proxy in ntd.json:"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("alice"), "{stderr}");
+}

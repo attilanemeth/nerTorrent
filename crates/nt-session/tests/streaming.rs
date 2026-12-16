@@ -3,6 +3,8 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+#[path = "common/verified_reader.rs"]
+mod verified_reader;
 #[path = "common/wire.rs"]
 mod wire;
 
@@ -391,6 +393,10 @@ async fn read_range_waits_for_the_piece_and_matches_the_file() {
     h.set_streaming_range(0, off, len, 512 * 1024)
         .await
         .unwrap();
+    let mut verified = tokio::spawn({
+        let reader = verified_reader::open(&h, 0).await.unwrap();
+        async move { reader.pull(off, off + len).await }
+    });
     let reader = {
         let h = h.clone();
         tokio::spawn(async move { h.read_range(0, off, len).await })
@@ -400,7 +406,15 @@ async fn read_range_waits_for_the_piece_and_matches_the_file() {
         !reader.is_finished(),
         "the read cannot finish without peers"
     );
+    assert!(!verified.is_finished());
     h.add_peers(vec![sw.addr]).await;
+    let chunk = tokio::time::timeout(Duration::from_secs(60), &mut verified)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(chunk.len(), PIECE / 2);
+    assert_eq!(&chunk[..], &want[..PIECE / 2]);
     let got = tokio::time::timeout(Duration::from_secs(60), reader)
         .await
         .unwrap()

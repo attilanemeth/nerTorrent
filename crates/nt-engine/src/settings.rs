@@ -10,6 +10,7 @@
 //! The struct is serde-friendly with `#[serde(default)]`, so a UI can store it as JSON and
 //! older files keep loading when fields are added.
 
+use nt_api::command::Limits;
 use serde::{Deserialize, Serialize};
 
 pub use nt_session::NetworkInterface;
@@ -135,6 +136,11 @@ pub struct EngineSettings {
     pub connects_per_second: usize,
     /// Regular upload slots per torrent (plus one optimistic slot under load).
     pub upload_slots: usize,
+    /// Global upload and download limits in bytes per second, applied before any torrent
+    /// is restored. Each direction defaults to unlimited (`None`); `Some(0)` stops it.
+    /// Send [`Command::SetLimits`](nt_api::command::Command::SetLimits) with global scope
+    /// to change the limits after startup.
+    pub initial_global_limits: Limits,
     /// Message stream encryption policy.
     pub encryption: Encryption,
     /// Reduce TCP wakeups while receiving Piece bodies on Linux and Android (default on).
@@ -214,6 +220,7 @@ impl Default for EngineSettings {
             max_peers_per_torrent: d.max_peers_per_torrent,
             connects_per_second: d.connects_per_second,
             upload_slots: d.upload_slots,
+            initial_global_limits: Limits::default(),
             encryption: Encryption::Enabled,
             tcp_recv_lowat: d.tcp_recv_lowat,
             utp: Utp::Enabled,
@@ -337,6 +344,8 @@ impl EngineSettings {
             max_peers_per_torrent: self.max_peers_per_torrent.clamp(1, 5000),
             connects_per_second: self.connects_per_second.clamp(1, 1000),
             upload_slots: self.upload_slots.clamp(1, 100),
+            upload_limit: self.initial_global_limits.upload,
+            download_limit: self.initial_global_limits.download,
             encryption: match self.encryption {
                 Encryption::Disabled => EncryptionPolicy::Disabled,
                 Encryption::Enabled => EncryptionPolicy::Enabled,
@@ -605,6 +614,23 @@ mod tests {
             on.session_config(None).symlinks,
             nt_session::SymlinkPolicy::Create
         );
+    }
+
+    #[test]
+    fn initial_global_limits_default_and_round_trip() {
+        let legacy: EngineSettings = serde_json::from_str(r#"{"listen_port":7000}"#).unwrap();
+        assert_eq!(legacy.initial_global_limits, Limits::default());
+
+        let settings = EngineSettings {
+            initial_global_limits: Limits {
+                upload: Some(0),
+                download: Some(24_000),
+            },
+            ..legacy
+        };
+        let saved = serde_json::to_string(&settings).unwrap();
+        let loaded: EngineSettings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded, settings);
     }
 
     #[test]

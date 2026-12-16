@@ -252,6 +252,8 @@ per tick, and none once the torrent has `2 × upload_slots` live peers that are 
 stays the hard cap). They never report starvation themselves and keep only the minimum fair share when a download
 is starved. They skip addresses known to be seeds (PEX seed flag, or a connection whose peer sent every piece or
 was upload-only; cleared when a later connection shows a leecher) and look at them again after 15 minutes.
+When a file selection makes a finished torrent download again, seeds deferred by this rule become
+eligible immediately and connection failure backoff still applies.
 Paused, queued and errored torrents do not dial.
 
 **Create torrent (`nt create`, app dialog):** `nt-metainfo` holds a sans-IO builder (file list, piece size, trackers,
@@ -411,8 +413,10 @@ discard partial evidence and buffered ranges and drain outstanding callbacks.
   torrent uses its padded v1 geometry for every peer (only the last piece may be short), and
   requests into pad ranges are served as zeros.
 - **Streaming:** Pull from the separate deadline scheduler before the regular picker. It reads
-  the picker's current priorities to exclude `Skip` and keeps deadline order across the other
-  priorities. Existing streaming reservations may finish after a change to `Skip`.
+  the picker's current priorities to exclude `Skip`. Free slots consider the optional blocking
+  piece first, then current deadlines in order, then overdue ones. Verifying the piece or
+  removing its deadline clears the override. Existing streaming reservations may finish after
+  a change to `Skip`.
 - **Request pipelining:** slow start (+1 per piece received, exit when rate gain < 10 kB/s), then
   `rate × 3 s / 16 KiB`, clamped to `[2, min(500, peer reqq)]`. Accept up to 2000 incoming requests.
   One timeout timer per peer, reset on any block; on timeout cancel the most recently requested block.
@@ -654,11 +658,33 @@ discard partial evidence and buffered ranges and drain outstanding callbacks.
   seeding time use the same monotonic clock, which credits at most five seconds per observation gap.
   Ranking checkpoints save whole seconds in `queue.state`. Time goals and live seeding time
   use the lifetime baseline from the torrent's resume record.
+  The tracker driver keeps the latest valid pair of seeder and leecher counts per configured
+  URL and swarm (up to 32 URLs and two swarm identities per registration). It publishes
+  count and timestamp snapshots through a per-registration watch. The queue reads them only
+  during evaluation. It takes the maximum of each count independently across trackers and
+  hybrid swarms, using samples less than 75 minutes old on the uncapped monotonic clock.
+  Both counts must be present in a successful announce or scrape. Partial and failed
+  replies leave the previous sample and its timestamp intact. Holding a torrent suspends
+  both announces and batched scrape enrollment. Held torrents retain samples until expiry.
+  Removed endpoints, retired registrations, retired networks and previous private tracker
+  selections lose their samples. Tracker publications never wake the queue or add requests.
+  Within each protection class (protected, ranked, recently stopped), the baseline order is
+  share ratio, seeding time, incumbent preference, then FIFO. Seeds with fresh counts compete
+  for positions occupied by known candidates, in ascending order of
+  `seeders / max(1, leechers)` with baseline tie-breaking. Unknown seeds keep their baseline
+  positions. An observed zero is a valid count. The existing 120-second default protection
+  applies to newly started and recently displaced seeds.
 
 ### nt-api and UI events
 
 `nt-api` defines the serde data contract (`API_VERSION = 1`) for the engine thread and its clients.
 `nt-engine` maps this runtime-independent contract to `nt-session` on its own runtime.
+`nt_api::read` supplies serde `ReadMode` and sanitized `ReadError` without a runtime or binary
+buffer dependency. The fixed-size `OpenReader` query resolves the entry and takes admission.
+`VerifiedReader` lives in `nt-engine` and awaits the torrent actor outside the engine inbox.
+The returned `Bytes` is an in-process payload. The serialized command and snapshot formats
+remain at API version 1. Playback resume uses the existing persistent engine command path,
+including publishing the normal state and alerts. It honors the queue and entry lifecycle.
 Before restoring persistent state, `Engine::start` resolves the state directory and takes
 an exclusive OS lock on `<state_dir>/.lock` with `File::try_lock`. The engine persists to
 that same canonical directory, exposed by `Engine::state_dir`. The lock must be a regular
@@ -684,8 +710,24 @@ blocked, timed-out and failed HTTP exchanges.
 The underlying `nt-session` torrent stats publish about once a second for active torrents.
 Settled, peerless torrents publish on change and at least every 10 s. Rates use the elapsed
 time between samples, and active and seeding times advance with the published snapshots.
+The torrent actor tracks dead entries in its address book and computes `TorrentStats::known_peers`
+in O(1) from the map length minus that count. `Engine::detail_summary` exposes the result as
+`StatsDetail::known_peers`, separately from the dial queue length (`candidates`). `nt-ops::get_detail`
+passes the summary to both the Tauri and HTTP adapters. The live peer table comes from the
+separate `nt_api::snapshot::TorrentDetail` contract.
 The engine retains a `TorrentHandle::observe()` cursor per running entry and caches
 rows across publications. Stats, metainfo and tracker issues have independent cursors.
+The engine caches `TorrentRow::content_size` in the entry when metadata becomes available.
+The UI displays and sorts by this optional pad-free byte count, with `total_bytes` as a
+fallback for older hosts. `total_bytes` measures the piece space, including padding.
+The engine also caches the one-time `nt-metainfo` content check in the torrent entry.
+It checks file and cached magnet metainfo on the loading worker, and newly acquired
+magnet metainfo on first adoption. `nt-api` owns independent serde types.
+`TorrentRow::content_risk` propagates through snapshot diffs, and
+`TorrentDetail::content_warning` carries the whole-torrent count and reasons plus up
+to 20 samples with bounded display paths. `FileSnapshot::flag` marks those sampled indices. The fixed-size
+`Alert::SuspiciousContent` is queued once for a warning on a torrent added in the
+current run. Warnings are recomputed from metainfo on restore, without an alert.
 Queue fields are checked independently for each row using
 `TorrentHandle::queue_position_and_management()` or the saved settings of a stopped
 torrent. Each one-second tick samples session gauges after alert generation and publishes
@@ -698,6 +740,32 @@ With the `nt-engine/test-util` feature, integration tests can hold a matching la
 removal publication or journal clear on its blocking worker and inspect the last publication
 and occupied command mailbox slots.
 
+Proxy settings stay out of the engine API: `ntops::proxy` defines the client projection `ProxyView` (the password
+is reduced to `password_set`), the partial `ProxyUpdate` and the pure `apply_proxy_update` merge with its validation.
+Each host owns its stored proxy and applies updates inside its serialized settings writer: the desktop in
+`SettingsStore`, `ntd` in the `ntd.json` writer. A proxy change takes effect when the engine restarts.
+Desktop IPC never carries the stored password (`get_settings` sends `ProxyView`).
+
+The desktop and daemon settings stores also own label definitions. At add time, the shared
+`ntops` resolver normalizes the torrent labels and selects the final folder from the explicit
+path, the first label with a folder in torrent-label order, or the host's default download
+folder. Remote adapters authorize the final and incomplete paths separately and pass both
+scopes to the engine. A label definition becomes active after the settings writer saves it.
+The engine receives the chosen paths and initial labels through its existing add commands.
+Subsequent definition edits and torrent relabeling leave the stored destination in place.
+
+The desktop and daemon own alternative bandwidth policy in their existing serialized settings
+writers. `ntops::speed` evaluates the weekly window and the temporary manual override and
+selects one effective pair in B/s. At start each host computes the effective pair (`SpeedState::at_startup`) and passes it as
+`EngineSettings::initial_global_limits`; its scheduler begins with that pair already applied.
+Each writer sends `SetLimits(Global)` when the effective pair
+changes and remembers the pair after the engine confirms it. The timer only requests
+re-evaluation at minute boundaries through a coalescing `watch`. Automatic switches update
+runtime state without writing settings. Each host stops its scheduler before draining or
+replacing the engine. A separate `watch<SpeedStatus>` feeds the Tauri tray and `speed-mode`
+event, and the same-named SSE event on both web hosts. Its delivery is independent of
+engine snapshot versions.
+
 The desktop app calls `ntops` for shared UI operations. Its typed arguments follow the
 desktop IPC field names, and its replies serialize to the existing UI data shapes. The
 desktop adapter owns native file paths, application settings and Tauri event delivery.
@@ -709,6 +777,21 @@ preview admission before requesting the snapshot and projects pages on a blockin
 without a progress sample or storage binding. The same projector bounds local and uploaded
 previews before copying row paths. File indices stay in metainfo order across pages and the
 engine checks the hold again on confirmation.
+The desktop add-bytes adapter returns the assigned ID. Desktop and HTTP add replies
+preserve the engine errors' code and existing torrent ID across `ntops`.
+
+The shared Add Links sheet uses a sheet-scoped controller with the same commands as the
+single-link flow. It groups identical input and verified info hashes, previews downloaded
+metainfo before submission, and matches typed duplicate IDs against the current batch.
+It allows two URL fetches and reserves 32 MiB for each until it receives a file. Retained
+metainfo and in-flight reservations share a 64 MiB limit. Preview and add operations run
+one at a time. When the byte budget fills, adding or removing reviewed entries releases
+capacity and queued reviews resume. The first add captures the destination, labels, pause
+preference and magnet auto-confirm setting for subsequent groups and retries. Every magnet,
+including an HTTP redirect, uses the host's persistent file-selection hold. The default
+URL selection uses the hash-bound Danger rule from the multi-file add sheet. Closing aborts
+reads and waits for an outstanding mutation, preserving its result in the library.
+
 Desktop and SSE read snapshot and status from one publication via `Engine::snapshot_with_status()`.
 They process alerts independently of the version. SSE sends a keepalive every 15 seconds
 during snapshot silence.
@@ -716,6 +799,11 @@ during snapshot silence.
 - `Command` accepts metainfo bytes or a path, magnet URIs, lifecycle commands, file priorities and
   upload/download limits at session, torrent or peer scope. Limits replace both directions.
   A missing limit leaves that scope uncapped, and a zero limit stops transfer in that direction.
+  `EngineSettings::initial_global_limits` uses the same `Limits` type in bytes per second
+  and defaults to unlimited. It initializes the session's bandwidth hub before torrent
+  restore. Later changes use `SetLimits` at global scope. `ntd` loads its saved limits before
+  startup and reapplies live settings under the state directory lock to pick up any edits
+  saved by a daemon that was exiting during the first read.
   `CommandResult` carries the command outcome or a typed error. Adds return their assigned
   ID after durably saving the library. A duplicate info hash returns `CommandErrorCode::Duplicate` with the existing torrent's
   ID in `CommandError::existing_id`. An overlapping output path or filesystem alias returns
@@ -755,6 +843,15 @@ during snapshot silence.
   The permit stays with the command through processing. Oversized vectors return
   `InvalidInput`, and temporary exhaustion returns `Busy`. A separate session-wide byte
   budget covers queued priority vectors until each torrent actor consumes its message.
+  Hosts can opt in with `Engine::add_auto_confirm_magnet`, which saves an optional
+  `auto_confirm` flag in the held library entry. The engine queues held magnets with
+  verified metainfo when the policy is installed or when metainfo becomes available
+  on a new or restored entry. It runs one evaluation at a time on a blocking worker. `ntops`
+  supplies the selection policy using the same Danger findings as the preview. The
+  engine applies the result through its existing confirmation path with the stored
+  paused preference. When the policy leaves zero wanted files, the hold stays available
+  for manual confirmation without retrying on each tick. A successful confirmation
+  clears the flag in the same list save.
 - The engine runs metainfo parsing and hash verification for adds on a blocking worker.
   Adds reserve the session registration before saving, and payload work starts after the save.
   The engine commits proposed library settings before applying them. A failure to publish or
@@ -811,7 +908,7 @@ during snapshot silence.
   journal clear is durable. During removal publication, the journal clear and their
   periodic retries, the engine actor serves a separate 64-slot query inbox and samples
   snapshots and rate history. Heap-backed requests share the 16 MiB mailbox budget.
-  Bounded detail and held-magnet metainfo requests carry only fixed-size fields and
+  Bounded detail and metainfo requests carry only fixed-size fields and
   reply handles, so they also run while the mailbox payload budget is full.
   When a transfer-time selection cannot fit, a fixed-size query samples the library
   clocks and the caller filters the results.
@@ -852,12 +949,25 @@ during snapshot silence.
   snapshot and diff stream. Limits and seeding goals are delivered only this way: the row snapshot
   stream does not carry them, so a client (the desktop app) polls the detail to refresh them.
   `Engine::detail_summary` provides metainfo facts and stats without building a file list.
-  For desktop and web Files tabs, `ntops` uses `Engine::detail_tables` to build at most
-  2,000 file rows before serialization and sends the total file count with the reply.
+  The legacy desktop and web `get_detail` command samples at most 2,000 file rows and
+  sends the total file count with the reply.
   A magnet held for initial file selection applies the preview ceilings of 120 file rows and
   256 KiB of estimated JSON before copying root-prefixed paths. If either ceiling would
   truncate a requested file list, `GetTorrentDetail` returns `InvalidState` and directs the
   caller to `Engine::held_magnet_metainfo` for paging.
+- The desktop and web Files tabs browse the verified `Arc<Metainfo>` shared by
+  `Engine::metainfo`. The catalog is available for running, held and stopped torrents
+  once metadata is known. A bounded blocking worker projects up to 100 children within
+  256 KiB of estimated JSON. Folder rows aggregate descendant file counts and sizes.
+  Folder priority edits resolve metainfo component prefixes on the worker and submit one
+  `SetFilePriorities` batch under the existing 16 MiB mailbox limit.
+- `Engine::file_status` charges index requests against the same mailbox byte budget
+  and returns up to 1,000 `nt_api::FileStatus` rows in request order. The torrent actor
+  measures verified coverage over the selected metainfo byte ranges. It reuses a lazily
+  built v2 metainfo-to-layout index for priorities and clears it when the storage layout
+  changes. Stopped rows use the detail view's zero-byte baseline and saved or add-time
+  priorities. The poll reads the visible file indices without copying paths or accessing
+  storage. Padding and symlinks are excluded from the browser and rejected by the sampler.
 - A torrent actor builds its requested piece map from picker state in one sequential pass,
   with a sparse update for outstanding streaming requests. Its only output allocation is
   two bits per piece, capped by the 2,097,152-piece metainfo limit (512 KiB). JSON encodes
@@ -1112,6 +1222,36 @@ during snapshot silence.
   persist the session's torrent list emits `SessionError` once until a save succeeds. Snapshots and
   command results carry the current state and any available error details.
 
+### Desktop playback adapter
+
+The desktop owns a separate Hyper HTTP/1 listener on `127.0.0.1:0`. It starts with
+the first Play and closes when the token registry is empty. The registry admits four
+streams, one per torrent, and uses 256-bit random tokens tied to the engine generation,
+torrent ID, full metainfo hash, file index, length and media type. A token expires after
+60 seconds before its first valid request, five idle minutes afterward, or 24 hours
+total. The listener accepts up to 16 concurrent connections, with 16 KiB and ten seconds
+for the request head and 15 seconds for a stalled socket write. It requires the exact
+loopback Host and, for absolute-form requests, matching URI authority. The endpoint
+serves GET and HEAD with single byte ranges for GET. Bad tokens return the same empty
+404. Only the native launcher receives the URL.
+
+A bounded FIFO per active torrent orders the GET token and user-pause checks,
+`open_reader` and `seek_range` with desktop user Pause and removal commands.
+The newest ordered open or seek owns the engine's playback window. A Pause from IPC or
+Remote Access revokes the token and cancels GETs before sending the engine command.
+An earlier open or seek therefore has an older engine order even if the engine defers
+that seek's resume until the first pull. Successful removals revoke on commit, and
+the snapshot publisher also reconciles removed torrents. Engine replacement and
+app shutdown revoke tokens and drain the playback listener before stopping the engine.
+
+HEAD returns media metadata without a reader. Each admitted GET opens a
+`VerifiedReader` in Playback mode and waits for a verified first chunk before sending
+the response headers. A first-byte timeout at 25 seconds returns `503` and
+`Retry-After: 2`. A subsequent read error or a 30-second stall waiting for verified
+data aborts the response body. The engine's verified have-set defines which bytes
+can be served. The desktop IPC surface and state events are documented in the
+[desktop design](../apps/nertorrent-desktop/DESIGN.md#desktop-playback-ipc).
+
 ### Session memory accounting
 
 `Session::memory_stats()` samples live gauges from the buffer owners. The engine includes
@@ -1138,6 +1278,23 @@ overhead, kernel socket buffers, OS page cache and backing allocations pinned by
 `Bytes` fall outside these gauges. DHT tables, UDP slabs and engine alerts can remain live
 after a torrent shuts down. DHT peer and BEP 44 item-store bytes need read-only store statistics
 from `nt-dht`.
+
+Verified readers have a separate engine semaphore for up to 8 MiB of payload, with
+two 256 KiB credits per reader and admission limits of 16 readers per engine and four
+per torrent. A disk job, a reply in transit and the consumer's `Bytes::from_owner`
+wrapper transfer the same credit. Clones and slices keep that credit and admission
+alive until the last view drops. The disk-produced allocation is wrapped without
+copying. The session reserves the exact extent from the store buffer while a disk
+job is pending, then releases that reservation on completion. When store capacity
+is contested the torrent actor uses a bounded asynchronous reservation and checks
+eligibility again when the grant arrives.
+
+Desktop playback admits two GETs per stream, so eight concurrent GETs can charge at
+most 4 MiB of reader payload. Each producer reserves the sole body channel slot
+before asking for the next chunk and transfers the engine-owned buffer to Hyper.
+The engine credits also cover chunks retained by Hyper and disk jobs draining
+after cancellation. HTTP buffers and kernel socket buffers have separate connection
+and progress limits. A disconnected player drops its body and cancels the pending pull.
 
 On macOS libmalloc reads `MallocSpaceEfficient` at process startup. LaunchServices sets it to
 `1` from the desktop bundle's `Info.plist`, so the original process handles file and URL open
@@ -1218,6 +1375,10 @@ the current path's directory identity and, on Unix, the mount identity with the 
 An ambiguous location waits for evidence. To choose another location for an ambiguous
 legacy torrent, remove the torrent while keeping its files and add it again.
 
+The torrent actor publishes `TorrentStats::waiting_for_storage` with the first storage-wait
+error snapshot. Both CLI download commands keep waiting while the actor tries to restore the
+binding.
+
 A storage move drains transfers before touching the files. A completed rename carries verification
 for the staged extent when the file identity, length and available modification time still match
 at approval. Other renamed, copied and adopted files require a hash check of their overlapping
@@ -1244,14 +1405,17 @@ verified root leaves the last good record intact and makes the torrent eligible 
 Recheck. This also applies during shutdown. Descriptor exhaustion stays transient,
 and parts-store and resume-record errors stay on their own error paths. Storage decisions
 are logged at WARN with the failing operation, available file context and OS error.
-At a maintenance tick, a payload write or flush pending for at least 20 seconds logs a
-warning and starts a root check on a dedicated thread, independent of the disk pool.
+At a maintenance tick, a payload write or flush pending for at least 20 seconds can
+trigger a root check on a dedicated thread, independent of the disk pool. Consecutive
+ticks with an overdue job in the same storage generation form one stall episode. The
+actor logs one WARN at the start and one INFO on the first tick with no overdue jobs in
+that generation. A healthy probe leaves the episode open while jobs remain overdue.
 Each torrent keeps one stall probe in flight and ignores results from an older storage
 generation. Only a check that returns a failed binding enters the same recovery path. A
-check that has not replied after another 20 seconds only logs a warning: it can hang on a
-removed device, but it can also queue behind writeback on a slow healthy disk, so the delay
-alone never counts as a lost location. It keeps its slot until it replies, so a hung check
-never starts another thread.
+check that has not replied after another 20 seconds logs a separate warning once. It can
+hang on a removed device or queue behind writeback on a slow healthy disk, so the delay
+alone never counts as a lost location. It keeps its slot until it replies, so a hung
+check never starts another thread.
 A healthy binding leaves the torrent running and allows another probe after 20 seconds.
 Writes issued for an older storage generation do not trigger probes.
 Shutdown retries an unrecorded marker. If the retry fails, it atomically moves the
@@ -1314,9 +1478,34 @@ streaming timer, per-block timestamping, allocation or request bookkeeping.
 Windows are transient. Pause, recheck and a metadata change drop them.
 `read_range(file, offset, len)` (at most `MAX_READ_RANGE` = 8 MiB, at most 64 waiting
 per torrent, refused with `StreamError::{Busy, Skipped, ...}`) waits until every covering piece is verified,
-reserves the bytes in the store buffer and reads through the disk pool; dropping the future cancels it. Neither
+reserves the bytes in the store buffer and reads through the disk pool. Admission checks the applied file
+priority, including when a wanted neighbour shares a verified piece. The actor rechecks that priority and
+the storage binding before delivering the result. Dropping the future cancels the wait. Issued reads
+release their store reservation when the actor handles completion. Neither
 call makes pieces arrive sooner: pair `read_range` with `set_streaming_range`. `nt-engine` maps
 `SetSequential`, `SetStreamingRange` and `ClearStreaming` to these calls and reports `TorrentRow.sequential`.
+
+The verified-reader path in `torrent/readers.rs` validates a file-relative cursor and
+submits one disk read within the current piece. Metainfo offsets handle v1 shared
+boundaries, v2 alignment and hybrid padding. A disk completion carries its request
+ID and the storage generation to the owning torrent actor. The actor rechecks the
+generation, storage availability and file priority before handing out the chunk.
+The existing range-read drain counts include issued chunks. Prepared removal,
+recheck and relocation hold new submissions. Committed removal invalidates the
+original entry capability, including for keep-files removal. A rollback keeps it
+live. Reads waiting through a move use the settled binding. Storage loss fails
+waiting reads and rejects obsolete completions.
+
+Playback reuses the explicit scheduler, estimates and 128 MiB byte cap, with a
+further cap of 1,024 pieces. It advances once the cursor reaches half the window,
+preserving overlapping deadlines and reservations. A seek starts a fresh origin,
+and the piece under the cursor is the scheduler's blocking piece until verified
+or abandoned. The newest open or seek owns the automatic window. Older readers
+continue passively, while an explicit range or clear command supersedes the
+current automatic lease. The torrent actor checks reader liveness on input and
+maintenance so a full mailbox cannot hide a released lease. Playback resumes a
+paused torrent through the persistent engine Resume path and holds for queue
+admission. A later manual pause wins until a new playback open or seek.
 
 File selection (`AddTorrentOptions::file_priorities`, `TorrentHandle::{set_file_priorities, set_file_priority}`,
 BEP 53 `so=`, nt-session `select.rs`

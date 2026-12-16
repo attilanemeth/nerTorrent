@@ -157,6 +157,9 @@ pub(crate) struct StoredTorrent {
     pub paused: bool,
     #[serde(default, skip_serializing_if = "MagnetSelection::is_default")]
     pub magnet_selection: MagnetSelection,
+    /// A held magnet should ask the host for a selection once its metadata is ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_confirm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preallocation: Option<Preallocation>,
     /// Selection fallback before the session has written its first resume record.
@@ -829,6 +832,7 @@ mod tests {
                     create_save_root: false,
                     paused: true,
                     magnet_selection: MagnetSelection::Default,
+                    auto_confirm: false,
                     preallocation: Some(Preallocation::Full),
                     file_priorities: Vec::new(),
                     limits: Limits {
@@ -872,6 +876,7 @@ mod tests {
                     create_save_root: false,
                     paused: false,
                     magnet_selection: MagnetSelection::Default,
+                    auto_confirm: false,
                     preallocation: None,
                     file_priorities: Vec::new(),
                     limits: Limits::default(),
@@ -1004,6 +1009,7 @@ mod tests {
                 create_save_root: false,
                 paused: false,
                 magnet_selection: MagnetSelection::Default,
+                auto_confirm: false,
                 preallocation: Some(Preallocation::Full),
                 file_priorities: Vec::new(),
                 limits: Limits::default(),

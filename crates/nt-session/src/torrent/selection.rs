@@ -15,7 +15,7 @@
 //! [`TorrentState::Finished`] otherwise. Wanting a skipped file again moves `Finished` back to
 //! `Downloading`; skipping the rest of what is missing moves `Downloading` to `Finished`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -553,6 +553,7 @@ impl Actor {
             }
         }
         self.pump_select();
+        self.pump_readers();
         // Only a check that is already scanning may continue: one that still waits for its
         // queue slot, its file preparation or its resume record starts itself when ready.
         if self.state == TorrentState::Checking && !self.selecting() && self.check_scanning() {
@@ -677,6 +678,17 @@ impl Actor {
                 self.set_state(TorrentState::Downloading);
                 self.lengths_ok = false;
                 self.durable = false;
+                let mut seeds = self.known.take_deferred_seeds();
+                if !seeds.is_empty() {
+                    // The dial queue can contain evicted addresses or duplicates. Keeping
+                    // only unique address book entries leaves room for every released seed.
+                    let mut queued = HashSet::with_capacity(self.candidates.len());
+                    self.candidates
+                        .retain(|addr| self.known.get(addr).is_some() && queued.insert(*addr));
+                    seeds.retain(|addr| !queued.contains(addr));
+                    crate::util::shuffle(&mut seeds);
+                    self.candidates.extend(seeds);
+                }
                 self.connect_peers(super::maintenance::now());
             }
             TorrentState::Finished if self.have_all() => {

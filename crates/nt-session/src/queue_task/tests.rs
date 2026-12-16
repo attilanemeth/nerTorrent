@@ -34,6 +34,7 @@ struct Reg {
     tx: mpsc::Sender<TorrentMsg>,
     rx: mpsc::Receiver<TorrentMsg>,
     stats: watch::Sender<Snap>,
+    swarm: watch::Sender<Option<SwarmSource>>,
 }
 
 impl Reg {
@@ -46,7 +47,15 @@ impl Reg {
             stats.seed.since = Some(Duration::ZERO);
         }
         let (stats, stats_rx) = watch::channel(stats);
-        (Self { tx, rx, stats }, stats_rx)
+        (
+            Self {
+                tx,
+                rx,
+                stats,
+                swarm: watch::channel(None).0,
+            },
+            stats_rx,
+        )
     }
 }
 
@@ -58,6 +67,7 @@ fn register(task: &mut Task, ih: Id20, state: TorrentState, queued: bool) -> Reg
             ih,
             tx: reg.tx.clone(),
             stats,
+            swarm: reg.swarm.subscribe(),
         },
         &mut Vec::new(),
     );
@@ -315,7 +325,15 @@ fn a_re_registration_replaces_the_dead_one_and_gets_a_grant() {
     );
     // A repeat of the same registration changes nothing.
     let (tx, stats) = (new.tx.clone(), new.stats.subscribe());
-    t.on_msg(Msg::Register { ih: IH, tx, stats }, &mut Vec::new());
+    t.on_msg(
+        Msg::Register {
+            ih: IH,
+            tx,
+            stats,
+            swarm: watch::channel(None).1,
+        },
+        &mut Vec::new(),
+    );
     assert_eq!(t.entries.len(), 1);
     assert_eq!(t.by_hash[&IH], raw);
 }
@@ -567,7 +585,7 @@ async fn a_full_channel_neither_blocks_nor_loses_registrations() {
         let (tx, _rx) = mpsc::channel(1);
         let (_stx, srx) =
             watch::channel(Snap::from(&TorrentStats::new(TorrentState::Checking, 1, 1)));
-        h.register(ih, tx, srx);
+        h.register(ih, tx, srx, watch::channel(None).1);
         h.forget(ih);
     }
     assert_eq!(h.tx.capacity(), 4, "lifecycle messages must not use room");
@@ -633,12 +651,12 @@ fn a_forget_then_a_re_registration_keeps_the_new_torrent() {
         1,
         1,
     )));
-    h.register(IH, tx1, st1);
+    h.register(IH, tx1, st1, watch::channel(None).1);
     t.step();
     h.forget(IH);
     let (tx2, _r2) = mpsc::channel(1);
     let (_s2, st2) = watch::channel(Snap::from(&TorrentStats::new(TorrentState::Checking, 1, 1)));
-    h.register(IH, tx2.clone(), st2);
+    h.register(IH, tx2.clone(), st2, watch::channel(None).1);
     t.step();
     assert_eq!(t.entries.len(), 1);
     assert!(t.entries[&t.by_hash[&IH]].tx.same_channel(&tx2));

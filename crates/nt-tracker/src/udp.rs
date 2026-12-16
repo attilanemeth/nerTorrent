@@ -406,12 +406,14 @@ pub fn decode_response_with_limits(
                 .as_chunks::<12>()
                 .0
                 .iter()
-                .map(|c| ScrapeEntry {
-                    complete: be_u32(c, 0).unwrap_or(0),
-                    downloaded: be_u32(c, 4).unwrap_or(0),
-                    incomplete: be_u32(c, 8).unwrap_or(0),
+                .map(|c| {
+                    Ok(ScrapeEntry {
+                        complete: Some(be_u32(c, 0).ok_or(SHORT)?),
+                        downloaded: be_u32(c, 4).ok_or(SHORT)?,
+                        incomplete: Some(be_u32(c, 8).ok_or(SHORT)?),
+                    })
                 })
-                .collect();
+                .collect::<Result<_, TrackerError>>()?;
             Ok(UdpResponse::Scrape {
                 transaction_id,
                 entries,
@@ -776,14 +778,14 @@ mod tests {
             entries,
             vec![
                 ScrapeEntry {
-                    complete: 1,
+                    complete: Some(1),
                     downloaded: 2,
-                    incomplete: 3
+                    incomplete: Some(3)
                 },
                 ScrapeEntry {
-                    complete: 4,
+                    complete: Some(4),
                     downloaded: 5,
-                    incomplete: 6
+                    incomplete: Some(6)
                 },
             ]
         );
@@ -828,7 +830,11 @@ mod tests {
             decode_response(&packet[..20], false)
                 .unwrap()
                 .into_scrape_entries(1),
-            Ok(vec![ScrapeEntry::default()])
+            Ok(vec![ScrapeEntry {
+                complete: Some(0),
+                downloaded: 0,
+                incomplete: Some(0),
+            }])
         );
     }
 

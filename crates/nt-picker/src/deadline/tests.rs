@@ -5,6 +5,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::Picker;
 
+mod blocking;
 mod scheduling;
 mod simulation;
 

@@ -30,6 +30,9 @@ fn full_preview(meta: Metainfo) -> TorrentPreview {
                 .chain(file.path)
                 .collect(),
             size: file.length,
+            display_path: None,
+            flag: None,
+            risk: None,
         })
         .collect();
     TorrentPreview {
@@ -37,6 +40,7 @@ fn full_preview(meta: Metainfo) -> TorrentPreview {
         total_size,
         info_hash: meta.info_hash.wire_id().to_hex(),
         files,
+        content_warning: None,
     }
 }
 

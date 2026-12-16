@@ -1,12 +1,45 @@
+import { previewSelection } from './file-selection.js';
+import { contentBanner, contentReason, warningGlyph } from './suspicious-files.js';
 import { icon } from './icons.js';
 import { previewPagination, previewSelectionSummary } from './preview-pagination.js';
-import { fmtBytes, fmtInt, h } from './util.js';
+import { fmtBytes, fmtInt, h, visibleFilePath } from './util.js';
 
 const PAGE_SIZE = 120;
 const priorityLabel = { high: 'High', normal: 'Normal', low: 'Low', skip: 'Skip', mixed: 'Mixed' };
 
+/** Shares the warning and selection controls between file, URL and magnet previews. */
+export function addPreviewFiles(first, settings, { fetchPage, fetchSummary, onChange, onInvalid }) {
+  const selection = previewSelection(first, settings);
+  const warning = settings.warn_suspicious_files !== false ? first.content_warning : null;
+  let busy = false;
+  const banner = contentBanner(warning, {
+    showSelection: true,
+    selectDanger: warning?.risk === 'danger' && settings.skip_suspicious_files !== false
+      ? () => tree.selectDanger() : undefined,
+  });
+  const changed = () => {
+    banner?.update(selection.flaggedSelected, busy);
+    onChange();
+  };
+  const tree = first.next_cursor == null
+    ? addFileTree(selection, changed, !!warning)
+    : addPagedFileTable(selection, first, { fetchPage, fetchSummary, onChange: changed, onInvalid, warn: !!warning });
+  banner?.update(selection.flaggedSelected, busy);
+  return {
+    selection,
+    nodes: [banner?.node, tree.node].filter(Boolean),
+    stop: tree.stop,
+    setFreeSpace: tree.setFreeSpace,
+    setBusy(value) {
+      busy = value;
+      tree.setBusy(value);
+      banner?.update(selection.flaggedSelected, busy);
+    },
+  };
+}
+
 /** Renders one bounded page of the expanded file tree. Selection always covers the whole torrent. */
-export function addFileTree(model, onChange) {
+export function addFileTree(model, onChange, warn = false) {
   const expanded = new Set(model.roots.filter((node) => node.children));
   const filter = h('input', { class: 'field', type: 'search', placeholder: 'Filter files…', 'aria-label': 'Filter files' });
   const tree = h('div', { class: 'add-tree-rows', role: 'tree', 'aria-label': 'Files', 'aria-multiselectable': 'true' });
@@ -154,6 +187,7 @@ export function addFileTree(model, onChange) {
       },
     }, h('div', { class: 'add-file-name' }, chevron, check,
       h('span', { class: 'add-file-icon', html: icon(folder ? 'folder' : 'file') }),
+      warn && file.flag ? warningGlyph(contentReason(file.flag, label), file.risk) : null,
       h(folder ? 'strong' : 'span', { class: 'add-file-title', title: label }, label),
       folder && !opened ? h('span', { class: 'add-folder-count', 'aria-hidden': 'true' }, fileCount(count)) : null),
     h('span', { class: 'add-file-size' }, fmtBytes(file.size)), priority);
@@ -188,6 +222,7 @@ export function addFileTree(model, onChange) {
   render();
   return {
     node,
+    selectDanger: () => update(() => model.selectDanger()),
     setBusy(value) {
       if (busy === value) return;
       busy = value;
@@ -213,17 +248,20 @@ function pageFolders({ files, name, single_file: singleFile }) {
     let path = '';
     for (let depth = 1; depth < file.path.length; depth += 1) {
       path += `${depth === 1 ? '' : '/'}${file.path[depth - 1]}`;
-      if (!folders.has(path)) folders.set(path, { ...file, folderDepth: depth, label: path });
+      if (!folders.has(path) || file.display_path) {
+        const label = file.display_path?.slice(0, depth).join('/') ?? path;
+        folders.set(path, { ...file, folderDepth: depth, label });
+      }
     }
   }
   if (!singleFile && files.length) {
-    folders.set('', { ...files[0], folderDepth: 0, label: `${name} (all files)` });
+    folders.set('', { ...files[0], folderDepth: 0, label: `${visibleFilePath(name)} (all files)` });
   }
   return folders;
 }
 
 /** Renders only the fetched rows. The model owns choices across all pages. */
-export function addPagedFileTable(model, first, { fetchPage, fetchSummary, onChange, onInvalid }) {
+export function addPagedFileTable(model, first, { fetchPage, fetchSummary, onChange, onInvalid, warn }) {
   const filter = h('input', { class: 'field', type: 'search', placeholder: 'Filter files…', 'aria-label': 'Filter files' });
   const rows = h('div', { class: 'add-tree-rows', role: 'rowgroup' });
   const range = h('span', { class: 'add-tree-range', role: 'status' });
@@ -341,7 +379,7 @@ export function addPagedFileTable(model, first, { fetchPage, fetchSummary, onCha
   }
 
   function fileRow(file, page) {
-    const label = page.single_file ? page.name : file.path.join('/');
+    const label = file.display_path?.join('/') ?? (page.single_file ? page.name : file.path.join('/'));
     const check = h('input', { type: 'checkbox', disabled: busy, 'aria-label': label,
       onchange: () => { model.setChecked(file, check.checked); update(); } });
     const priority = h('select', {
@@ -351,6 +389,7 @@ export function addPagedFileTable(model, first, { fetchPage, fetchSummary, onCha
       h('option', { value, disabled: value === 'skip' }, priorityLabel[value])));
     const row = h('div', { class: 'add-tree-row', role: 'row' },
       h('div', { class: 'add-file-name', role: 'cell' }, check,
+        warn && file.flag ? warningGlyph(contentReason(file.flag, label), file.risk) : null,
         h('span', { class: 'add-file-title', title: label }, label)),
       h('span', { class: 'add-file-size', role: 'cell' }, fmtBytes(file.size)),
       h('div', { role: 'cell' }, priority));
@@ -405,6 +444,13 @@ export function addPagedFileTable(model, first, { fetchPage, fetchSummary, onCha
   return {
     node,
     stop,
+    selectDanger() {
+      if (busy) return;
+      model.selectDanger();
+      refreshSelection();
+      render();
+      onChange();
+    },
     setBusy(value) {
       if (busy === value) return;
       busy = value;

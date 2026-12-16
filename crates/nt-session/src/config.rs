@@ -139,6 +139,9 @@ pub enum SaveLocation {
 pub struct AddTorrentOptions {
     /// The binding saved alongside the path by the caller's torrent library.
     pub save_location: SaveLocation,
+    /// Unix-second add time supplied by the library. With [`SaveLocation::Library`],
+    /// `None` leaves an older entry's missing time to its first completed check.
+    pub added_at: Option<i64>,
     /// Overrides [`SessionConfig::preallocation`] for this torrent.
     pub preallocation: Option<Preallocation>,
     /// Overrides [`SessionConfig::symlinks`] for this torrent.

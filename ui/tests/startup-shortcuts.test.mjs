@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { installSheetDom } from './fixtures/sheet-dom.js';
 
-installSheetDom(['tbody', 'thead', 'main', 'tabs', 'tabpanel', 'menu-root', 'toolbar', 'filterbar']);
+installSheetDom(['tbody', 'thead', 'main', 'tabs', 'tabpanel', 'menu-root', 'toolbar', 'filterbar', 'alt-speed', 'alt-speed-label']);
 globalThis.window = new EventTarget();
 globalThis.HTMLInputElement = class extends Node {};
 globalThis.HTMLTextAreaElement = class extends Node {};

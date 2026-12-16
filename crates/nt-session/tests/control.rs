@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 use common::{IO_TIMEOUT, wait_for_stats};
 use nt_bencode::OwnedValue;
 use nt_metainfo::Metainfo;
+use nt_metainfo::builder::{PieceSize, TorrentFormat};
 use nt_session::{
-    AddTorrentError, Session, SessionConfig, TorrentHandle, TorrentState, TorrentStats,
+    AddTorrentError, AddTorrentOptions, FilePriority, Session, SessionConfig, TorrentHandle,
+    TorrentState, TorrentStats,
 };
+use nt_storage::create::{BuildInput, BuildOptions, CancellationToken, build_torrent};
 
 const PIECE: usize = 32 * 1024;
 /// Pieces the partial seeder has.
@@ -99,6 +102,7 @@ fn cfg(listen: bool, state: Option<&Path>) -> SessionConfig {
         listen_addr: listen.then(|| "127.0.0.1:0".parse().unwrap()),
         enable_trackers: false,
         enable_dht: false,
+        enable_lsd: false,
         enable_portmap: false,
         store_buffer_bytes: 1024 * 1024,
         state_dir: state.map(Path::to_path_buf),
@@ -308,6 +312,170 @@ async fn recheck_drops_a_corrupted_piece_and_fetches_it_again() {
     );
     assert_same(save.path(), &all);
     h.shutdown().await;
+}
+
+fn build_meta(path: &Path, format: TorrentFormat) -> Metainfo {
+    let mut options = BuildOptions::default();
+    options.metainfo.format = format;
+    options.metainfo.piece_size = PieceSize::Bytes(PIECE as u32);
+    build_torrent(
+        BuildInput::Path(path.to_owned()),
+        options,
+        &CancellationToken::default(),
+        |_| {},
+    )
+    .unwrap()
+    .torrent
+    .metainfo
+}
+
+async fn wait_healthy(h: &TorrentHandle, ready: impl Fn(&TorrentStats) -> bool) -> TorrentStats {
+    wait_for_stats(h, IO_TIMEOUT, "deleted file recovery", |stats| {
+        assert!(stats.error.is_none(), "{stats:?}");
+        ready(stats)
+    })
+    .await
+}
+
+/// The first file occupies exactly two pieces. Keep the second seed undisclosed
+/// until the check has finished so a fast repair cannot hide the missing pieces.
+async fn repair_deleted_file(source: &Path, meta: Metainfo, max_open_files: usize) {
+    let single = meta.is_single_file();
+    let file = if single {
+        "payload"
+    } else {
+        "control-test/a.bin"
+    };
+    let finished = if single {
+        TorrentState::Seeding
+    } else {
+        TorrentState::Finished
+    };
+    let first = Session::new(cfg(true, None)).await.unwrap();
+    let second = Session::new(cfg(true, None)).await.unwrap();
+    for seed in [&first, &second] {
+        let handle = seed.add_torrent(meta.clone(), source).unwrap();
+        wait_healthy(&handle, TorrentStats::is_active_seeding).await;
+    }
+
+    let save = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let leech = Session::new(SessionConfig {
+        max_open_files,
+        ..cfg(false, Some(state.path()))
+    })
+    .await
+    .unwrap();
+    let h = leech
+        .add_torrent_with_options(meta, save.path(), selection(single))
+        .unwrap();
+    h.add_peers(vec![first.local_addr().unwrap()]).await;
+    let before = wait_healthy(&h, TorrentStats::is_active_seeding).await;
+    assert_eq!(before.state, finished);
+    first.try_shutdown().await.unwrap();
+
+    let path = save.path().join(file);
+    std::fs::remove_file(&path).unwrap();
+    h.recheck().await.unwrap();
+    let missing = wait_healthy(&h, |s| s.state == TorrentState::Downloading && !s.queued).await;
+    assert_eq!(missing.pieces_rechecked, before.pieces_total);
+    assert_eq!(missing.pieces_have, if single { 0 } else { 1 });
+    assert_eq!(missing.pieces_remaining, 2);
+    assert_eq!(missing.downloaded, before.downloaded);
+    assert!(!missing.durable);
+
+    h.add_peers(vec![second.local_addr().unwrap()]).await;
+    let after = wait_healthy(&h, TorrentStats::is_active_seeding).await;
+    assert_eq!(after.state, finished);
+    assert_eq!(after.downloaded - before.downloaded, (2 * PIECE) as u64);
+    assert_eq!(after.pieces_have, before.pieces_have);
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        std::fs::read(source.join(file)).unwrap()
+    );
+    if !single {
+        assert!(!save.path().join("control-test/b.bin").exists());
+        assert_eq!(after.wanted_bytes, before.wanted_bytes);
+        let other = "control-test/c.bin";
+        assert_eq!(
+            std::fs::read(save.path().join(other)).unwrap(),
+            std::fs::read(source.join(other)).unwrap()
+        );
+    }
+    h.try_shutdown().await.unwrap();
+    second.try_shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recheck_redownloads_deleted_seed_with_and_without_cached_handles() {
+    let source = tempfile::tempdir().unwrap();
+    let file = source.path().join("payload");
+    std::fs::write(&file, data(2 * PIECE, 51)).unwrap();
+    let meta = build_meta(&file, TorrentFormat::V1);
+    assert!(meta.is_single_file());
+    for capacity in [16, 0] {
+        repair_deleted_file(source.path(), meta.clone(), capacity).await;
+    }
+}
+
+fn selection(single: bool) -> AddTorrentOptions {
+    let mut options = AddTorrentOptions::default();
+    if !single {
+        options.file_priorities.push((1, FilePriority::Skip));
+    }
+    options
+}
+
+fn write_selection_fixture(root: &Path) {
+    // In v1, c shares a piece with the skipped b and needs its retained parts.
+    // Hybrid aligns the files and verifies both sets of hashes.
+    write_files(
+        root,
+        &[
+            ("a.bin", data(2 * PIECE, 61)),
+            ("b.bin", data(PIECE + PIECE / 2, 63)),
+            ("c.bin", data(PIECE / 2, 65)),
+        ],
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recheck_only_redownloads_deleted_selected_file_in_v1_and_hybrid() {
+    let source = tempfile::tempdir().unwrap();
+    write_selection_fixture(source.path());
+    for format in [TorrentFormat::V1, TorrentFormat::Hybrid] {
+        let meta = build_meta(&source.path().join("control-test"), format);
+        repair_deleted_file(source.path(), meta, 16).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recheck_of_deleted_hybrid_payload_stays_paused_with_missing_pieces() {
+    let root = tempfile::tempdir().unwrap();
+    write_selection_fixture(root.path());
+    let dir = root.path().join("control-test");
+    let meta = build_meta(&dir, TorrentFormat::Hybrid);
+    std::fs::remove_file(dir.join("b.bin")).unwrap();
+    let session = Session::new(cfg(false, None)).await.unwrap();
+    let h = session
+        .add_torrent_with_options(meta, root.path(), selection(false))
+        .unwrap();
+    let before = wait_healthy(&h, TorrentStats::is_active_seeding).await;
+    assert_eq!(before.state, TorrentState::Finished);
+    assert_eq!(before.pieces_have, 3);
+    h.pause().await.unwrap();
+    wait_healthy(&h, |s| s.state == TorrentState::Paused).await;
+    std::fs::remove_file(dir.join("a.bin")).unwrap();
+    h.recheck().await.unwrap();
+    let paused = wait_healthy(&h, |s| {
+        s.pieces_have == 1 && s.pieces_rechecked == s.pieces_total
+    })
+    .await;
+    assert_eq!(paused.state, TorrentState::Paused);
+    assert_eq!(paused.pieces_remaining, 2);
+    assert_eq!(paused.downloaded, 0);
+    assert!(!dir.join("b.bin").exists());
+    h.try_shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

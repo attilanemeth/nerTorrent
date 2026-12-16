@@ -195,6 +195,9 @@ enum PreBase {
 #[derive(Debug)]
 enum Exit {
     Closed,
+    /// The peer closed an established stream between messages (a zero-byte read with no
+    /// partial frame buffered).
+    RemoteEof,
     Protocol(&'static str),
     Io(io::Error),
     Timeout(&'static str),
@@ -204,6 +207,7 @@ impl std::fmt::Display for Exit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Closed => f.write_str("closed"),
+            Self::RemoteEof => f.write_str("closed by peer"),
             Self::Protocol(m) => write!(f, "protocol error: {m}"),
             Self::Io(e) => write!(f, "i/o error: {e}"),
             Self::Timeout(m) => write!(f, "{m} timeout"),
@@ -301,7 +305,7 @@ pub(crate) async fn run(
     }
     .await;
     match &res {
-        Err(Exit::Closed) | Ok(()) => trace!(%addr, "peer closed"),
+        Err(Exit::Closed | Exit::RemoteEof) | Ok(()) => trace!(%addr, "peer closed"),
         Err(e) => trace!(%addr, reason = %e, "peer disconnected"),
     }
     if matches!(&res, Err(Exit::Io(e)) if crate::utp::is_pmtu_reset(e)) {
@@ -315,10 +319,19 @@ pub(crate) async fn run(
         .is_some_and(|network| network.cancel.is_cancelled())
     {
         PeerEvent::NetworkLost
+    } else if is_clean_close(&res) {
+        PeerEvent::Closed
     } else {
         PeerEvent::Disconnected
     };
     let _ = ctx.events.send(TorrentMsg::Peer(key, event)).await;
+}
+
+/// The connection ended without a failure: we closed it (`PeerCmd::Close`) or the peer
+/// closed the stream cleanly. Protocol, I/O and timeout exits, truncated frames and local
+/// cancellation are not clean.
+fn is_clean_close(res: &Result<(), Exit>) -> bool {
+    matches!(res, Ok(()) | Err(Exit::RemoteEof))
 }
 
 /// Whether we advertise `ut_holepunch` (BEP 55): the same policy check that admits a punch
@@ -1199,7 +1212,13 @@ impl<S: PeerIo> Peer<S> {
 
     async fn on_socket_read(&mut self, read_from: usize, n: usize) -> Result<(), Exit> {
         if n == 0 {
-            return Err(Exit::Closed);
+            // Bytes of an unfinished frame left in the buffer: the peer cut the stream
+            // mid-message, which is not a clean close.
+            return Err(if self.rbuf.is_empty() {
+                Exit::RemoteEof
+            } else {
+                Exit::Closed
+            });
         }
         self.read_sizing.record_capacity(self.rbuf.capacity());
         self.bw.charge(Direction::Download, n);
@@ -3011,6 +3030,18 @@ mod tests {
 
         assert!(matches!(result, Err(Exit::Protocol("bad handshake"))));
         assert_eq!(attempts, [Utp]);
+    }
+
+    #[test]
+    fn only_our_close_and_a_clean_remote_eof_are_clean() {
+        assert!(super::is_clean_close(&Ok(())));
+        assert!(super::is_clean_close(&Err(Exit::RemoteEof)));
+        assert!(!super::is_clean_close(&Err(Exit::Closed)));
+        assert!(!super::is_clean_close(&Err(Exit::Protocol("bad message"))));
+        assert!(!super::is_clean_close(&Err(Exit::Timeout("inactivity"))));
+        assert!(!super::is_clean_close(&Err(Exit::Io(io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )))));
     }
 }
 
