@@ -9,6 +9,10 @@ on:
         description: Published release tag (vX.Y.Z or vX.Y.Z-rc.N)
         type: string
         required: true
+      store_only:
+        description: Run only the Microsoft Store submission (skip the site, Docker and Homebrew)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -85,6 +89,7 @@ jobs:
 
   build-site:
     needs: resolve
+    if: ${{ !inputs.store_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -119,6 +124,7 @@ jobs:
 
   docker-build:
     needs: resolve
+    if: ${{ !inputs.store_only }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     permissions:
@@ -257,7 +263,7 @@ jobs:
 
   homebrew:
     needs: resolve
-    if: needs.resolve.outputs.prerelease == 'false'
+    if: ${{ !inputs.store_only && needs.resolve.outputs.prerelease == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     environment: release
@@ -364,6 +370,8 @@ jobs:
             --clientId "$CLIENT_ID" --clientSecret "$CLIENT_SECRET"
           msstore settings --enableTelemetry false
           # Starts a new submission from the last published one, adds the package and commits
-          # it for certification.
-          msstore publish dist/store --inputFile "dist/store/nertorrent_${VERSION}_x64.msix" \
+          # it for certification. The installed CLI has no --inputFile (only --inputDirectory,
+          # which needs a recognised project); a plain MSIX is published by passing the file
+          # itself as the path, with --appId (microsoft/setup-msstore-cli#171).
+          msstore publish "dist/store/nertorrent_${VERSION}_x64.msix" \
             --appId "$MS_STORE_PRODUCT_ID"
