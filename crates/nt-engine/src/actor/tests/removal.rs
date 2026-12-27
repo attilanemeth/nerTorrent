@@ -94,6 +94,7 @@ pub(super) fn torrent(name: &str, digest: u8) -> Vec<u8> {
 pub(super) async fn add_paused(actor: &mut Actor, root: &Path, bytes: Vec<u8>) -> CommandResult {
     actor
         .command(Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(bytes),
             incomplete_path: None,
             save_path: root.to_path_buf(),
@@ -127,6 +128,7 @@ fn stored_removal(state: &Path, id: u64, root: &Path, bytes: &[u8]) -> StoredDel
     let path = root.canonicalize().unwrap();
     let meta = Metainfo::from_bytes(bytes).unwrap();
     let mut record = StoredDelete {
+        root_name: None,
         id: TorrentId(id),
         key: meta.info_hash.wire_id().to_hex(),
         other_key: None,
@@ -911,6 +913,7 @@ async fn recovering_a_v2_hybrid_magnet_cleans_only_its_registered_session_files(
     let mut stored = load_state(&state).unwrap();
     let v2_save = v2_root.canonicalize().unwrap();
     let mut record = StoredDelete {
+        root_name: None,
         id: TorrentId(v1_id.0 + 1),
         key: v2_wire.to_hex(),
         other_key: Some(v1.to_hex()),
@@ -986,11 +989,12 @@ async fn recovery_reads_a_kept_byte_add_at_the_parser_limit() {
     let mut stored = load_state(&state).unwrap();
     let path = root.canonicalize().unwrap();
     let entry = stored.torrents.pop().unwrap();
-    let StoredSource::File { path: kept } = entry.source else {
+    let StoredSource::File { path: kept, .. } = entry.source else {
         panic!("expected file");
     };
     let key = kept.file_stem().unwrap().to_str().unwrap().to_owned();
     let mut record = StoredDelete {
+        root_name: None,
         id,
         key,
         other_key: None,
@@ -1121,6 +1125,7 @@ fn pending_delete_records_storage_created_directories_for_restart() {
         let mut actor = start_goals_actor(&state, None).await;
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
+                root_name: None,
                 source: MetainfoSource::Bytes(bytes),
                 incomplete_path: None,
                 save_path: root.clone(),

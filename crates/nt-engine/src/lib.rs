@@ -1483,6 +1483,7 @@ mod tests {
             (
                 Command::AddTorrent {
                     source: nt_api::command::MetainfoSource::Bytes(Vec::new()),
+                    root_name: None,
                     incomplete_path: None,
                     save_path: PathBuf::new(),
                     paused: true,

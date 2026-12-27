@@ -240,6 +240,7 @@ pub async fn add_torrent_file_with_scope(
         engine,
         Command::AddTorrent {
             source: MetainfoSource::Bytes(args.bytes),
+            root_name: args.root_name,
             incomplete_path: args.incomplete_path,
             save_path: args.save_path,
             paused: args.paused,

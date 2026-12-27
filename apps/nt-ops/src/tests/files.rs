@@ -99,6 +99,7 @@ fn nested_torrent() -> Vec<u8> {
 async fn add_nested(engine: &Engine, root: &std::path::Path) -> (TorrentId, String) {
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(nested_torrent()),
             save_path: root.join("downloads"),
             incomplete_path: None,
@@ -315,6 +316,7 @@ async fn playback_candidate_rechecks_index_hash_skip_and_warning() {
     let hash = meta.info_hash.to_string();
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(bytes),
             save_path: dir.path().join("downloads"),
             incomplete_path: None,

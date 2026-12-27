@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const STATE_FILE: &str = "torrents.json";
 pub(crate) const TORRENT_DIR: &str = "torrents";
-const VERSION: u32 = 1;
+// Version 2 makes local root mappings authoritative. Older binaries must reject
+// the list rather than silently use the wire root for payload operations.
+const VERSION: u32 = 2;
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 // Includes paths near the Windows extended-length limit encoded as UTF-8.
 const MAX_DELETE_ROOT_BYTES: usize = 96 * 1024;
@@ -29,6 +31,9 @@ pub(crate) enum StoredSource {
     /// A copy of the `.torrent` file kept under the state directory.
     File {
         path: PathBuf,
+        /// Local multi-file root, independent of the kept metainfo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_name: Option<String>,
     },
     Magnet {
         uri: String,
@@ -249,6 +254,9 @@ pub(crate) struct StoredState {
 pub(crate) struct StoredDelete {
     pub id: TorrentId,
     pub key: String,
+    /// Retained after the library entry is removed, for deletion recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
     /// The other wire ID of a hybrid. Both registrations use the same checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_key: Option<String>,
@@ -281,6 +289,7 @@ impl StoredDelete {
     /// Heap allocations moved into a disk job with this record.
     pub(crate) fn heap_bytes(&self) -> usize {
         let mut bytes = self.key.capacity()
+            + self.root_name.as_ref().map_or(0, String::capacity)
             + self.other_key.as_ref().map_or(0, String::capacity)
             + self.roots.capacity() * size_of::<DeleteRoot>();
         for root in &self.roots {
@@ -516,9 +525,10 @@ pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
                 record.evidence = None;
                 record
             }));
-        if s.version != VERSION {
+        if s.version != 1 && s.version != VERSION {
             return Err(format!("unsupported torrent list version {}", s.version));
         }
+        s.version = VERSION;
         // IDs also identify output claims and the row omitted by a removal.
         let mut ids = HashSet::with_capacity(s.torrents.len());
         if s.torrents
@@ -533,7 +543,7 @@ pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
     }) {
         Ok(mut state) => {
             for torrent in &mut state.torrents {
-                if let StoredSource::File { path } = &mut torrent.source
+                if let StoredSource::File { path, .. } = &mut torrent.source
                     && path.is_relative()
                 {
                     // Legacy entries stored `<relative state_dir>/torrents/<hash>.torrent`.
@@ -693,7 +703,7 @@ pub(crate) fn removal_entries(meta: &Metainfo) -> impl Iterator<Item = (usize, &
 /// Use the same validated metainfo mapping at capture, validation and cleanup.
 pub(crate) fn removal_path(meta: &Metainfo, file: &FileEntry) -> io::Result<PathBuf> {
     let single = meta.is_single_file();
-    if (!single && !is_sanitized_component(&meta.name))
+    if (!single && !is_sanitized_component(meta.storage_root_name()))
         || file.path.is_empty()
         || !file.path.iter().all(|part| is_sanitized_component(part))
     {
@@ -704,7 +714,7 @@ pub(crate) fn removal_path(meta: &Metainfo, file: &FileEntry) -> io::Result<Path
     }
     let mut path = PathBuf::new();
     if !single {
-        path.push(&meta.name);
+        path.push(meta.storage_root_name());
     }
     path.extend(&file.path);
     Ok(path)
@@ -821,6 +831,7 @@ mod tests {
                     id: TorrentId(3),
                     source: StoredSource::File {
                         path: dir.path().join(TORRENT_DIR).join("a.torrent"),
+                        root_name: None,
                     },
                     save_path: "/dl".into(),
                     save_scope: None,
@@ -911,8 +922,32 @@ mod tests {
             load_state(dir.path()).unwrap().torrents[0].source,
             StoredSource::File {
                 path: dir.path().join(TORRENT_DIR).join("a.torrent"),
+                root_name: None,
             }
         );
+    }
+
+    #[test]
+    fn legacy_state_upgrades_to_a_version_that_gates_local_root_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        fs::write(
+            &path,
+            br#"{"version":1,"next_id":2,"torrents":[{"id":"1","source":{"type":"file","path":"torrents/a.torrent"},"save_path":"downloads","paused":true}]}"#,
+        ).unwrap();
+        let state = load_state(dir.path()).unwrap();
+        assert_eq!(state.version, 2);
+        assert!(matches!(
+            &state.torrents[0].source,
+            StoredSource::File {
+                root_name: None,
+                ..
+            }
+        ));
+        save_state(dir.path(), &state).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 2);
+        assert!(saved["torrents"][0]["source"].get("root_name").is_none());
     }
 
     #[test]

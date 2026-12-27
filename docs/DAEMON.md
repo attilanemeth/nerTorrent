@@ -486,6 +486,61 @@ cumulative = current until totals are persisted).
 
 ### torrent-add
 
+#### Importing an existing renamed folder
+
+The ntd extension `nt-root-name` supplies the existing top-level directory name
+for a multi-file torrent. First call `session-get` and require
+`"nt-root-name-supported": true`; older daemons may silently ignore unknown
+`torrent-add` arguments. For example, if the torrent declares
+`Published folder/episode.mkv` but the file is stored at
+`/srv/downloads/Season 1/episode.mkv`, add it with:
+
+```json
+{
+  "method": "torrent-add",
+  "arguments": {
+    "metainfo": "<base64 .torrent bytes>",
+    "download-dir": "/srv/downloads",
+    "nt-root-name": "Season 1",
+    "paused": true
+  }
+}
+```
+
+Use the parent directory as `download-dir`. Disable the separate incomplete
+directory when importing existing data. The parent must be an allowed save
+directory, and the daemon account must have filesystem access.
+
+The mapping survives restart and applies to checking, file lists, playback,
+moves, output-path conflict checks, and payload deletion. List/RPC `name` reports
+the local root, so clients resolving `downloadDir + name` find the existing
+directory. The `torrent-added` and `torrent-duplicate` replies also report the
+local name. The wire metadata name, info hashes, exported `.torrent` bytes, and
+web-seed paths stay unchanged.
+After adding, call `torrent-verify` while paused and inspect the completed bytes
+before starting the torrent.
+
+The name must be one portable directory component, up to 255 UTF-8 bytes.
+Names needing sanitization are rejected. This option supports v1, v2, and
+hybrid multi-file metainfo, including metainfo fetched from an HTTP(S) URL.
+It rejects single-file torrents and magnets, including redirects to magnets.
+Individual file renames and changing the mapping of an already-added torrent
+are not supported. An existing info hash still returns `torrent-duplicate`.
+
+Native HTTP uploads use `rootName` in the JSON body or `root_name` in the raw
+torrent upload query. Desktop commands `add_torrent_file` and `add_torrent_bytes`
+accept `rootName`; embedded engine clients use `Command::AddTorrent::root_name`.
+Omit the option for the original layout.
+This is an ntd extension, not Transmission's `torrent-rename-path` operation.
+
+The torrent library now uses state version 2 and reads version 1 libraries.
+Older binaries reject version 2 rather than use the wrong payload layout.
+Keep a backup before upgrading; an older binary may move the unsupported list
+to `torrents.json.corrupt`. Downgrading requires restoring the matching backup
+with the daemon stopped.
+
+#### Standard arguments
+
 - `metainfo` (base64, standard alphabet, padding optional) → `AddTorrent { Bytes }`.
 - `filename` starting with `magnet:` → `AddMagnet`. An HTTP(S) `filename` downloads the
   `.torrent` before the add enters the edit queue. A redirect to a magnet URI adds the magnet.

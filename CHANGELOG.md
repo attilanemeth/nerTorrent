@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- Import multi-file torrents whose existing top-level folder has been renamed. Set `nt-root-name` through Transmission RPC or `rootName` through native add commands to preserve the local folder name across verification, restart, moves, and deletion without changing torrent metadata.
+
+### Changed
+
+- The torrent library now writes state version 2 and upgrades version 1 on save. Older binaries cannot read version 2; back up the state directory before upgrading if you need to downgrade.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

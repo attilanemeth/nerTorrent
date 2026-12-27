@@ -181,6 +181,51 @@ fn web_with_add_defaults(
 
 const ADD: &str = "/api/v1/torrents";
 
+#[tokio::test]
+async fn renamed_root_native_uploads_preserve_the_mapping() {
+    for json_upload in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let (web, engine, _) = web_with_add_defaults(root, true, Preallocation::Sparse);
+        let cookie = issued_cookie(&web).await;
+        let bytes =
+            preview_fixture::files_with_directories("original", 2, "", false, |_| Some("sub"));
+        let request = if json_upload {
+            json_post(
+                ADD,
+                json!({
+                    "metainfo": STANDARD.encode(&bytes), "savePath": root,
+                    "rootName": "Existing folder", "paused": true
+                }),
+            )
+        } else {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("save_path", root.to_str().unwrap())
+                .append_pair("root_name", "Existing folder")
+                .append_pair("paused", "true")
+                .finish();
+            raw_add_query(&query, Full::new(Bytes::from(bytes)))
+        };
+        let reply = web
+            .handle(PEER, with_cookie(request, &cookie))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let added: Value = serde_json::from_slice(&body(reply).await).unwrap();
+        let id = serde_json::from_value(added["id"].clone()).unwrap();
+        let meta = engine.metainfo(id).await.unwrap().unwrap();
+        assert_eq!(meta.name, "original");
+        assert_eq!(meta.storage_root_name(), "Existing folder");
+        assert_eq!(
+            last_saved_torrent(root)["source"]["root_name"],
+            "Existing folder"
+        );
+        assert_eq!(engine.snapshot().torrents[&id].row.name, "Existing folder");
+        assert!(!root.join("original").exists());
+        engine.shutdown().await;
+    }
+}
+
 fn unique_metainfo(suffix: char) -> Bytes {
     Bytes::from(format!(
         "d4:infod6:lengthi1e4:name5:test{suffix}12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee"
@@ -1199,6 +1244,7 @@ async fn file_browser_commands_round_trip() {
     let bytes = preview_fixture::files_with_directories("browse", 121, "", false, |_| Some("a"));
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(bytes),
             save_path: dir.path().join("downloads"),
             incomplete_path: None,

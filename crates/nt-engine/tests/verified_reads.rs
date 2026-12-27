@@ -72,6 +72,7 @@ async fn add(engine: &Engine, root: &Path, built: &Built, paused: bool) -> Torre
         loop {
             let result = engine
                 .command(Command::AddTorrent {
+                    root_name: None,
                     source: MetainfoSource::Bytes(built.torrent.clone()),
                     save_path: root.to_owned(),
                     incomplete_path: None,

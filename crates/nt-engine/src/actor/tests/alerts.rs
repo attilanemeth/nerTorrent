@@ -89,6 +89,7 @@ async fn observed_torrent_error_is_reported_once() {
     let mut actor = offline_actor(work.path().join("state")).await;
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: src,
