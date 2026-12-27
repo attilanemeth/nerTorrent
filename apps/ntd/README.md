@@ -32,7 +32,7 @@ service requires explicit activation. Edit `/etc/ntd/ntd.toml` if needed, then r
 state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow service logs with
 `sudo journalctl -u ntd -f`.
 
-### Additional download directories
+### Directories outside /var/lib/ntd
 
 These systemd instructions apply only to the packaged Linux service. `ntd` also runs
 on macOS and Windows, where systemd settings do not apply.
@@ -60,44 +60,22 @@ write access through the systemd sandbox.
 The drop-in is saved in `/etc/systemd/system/ntd.service.d/override.conf` and survives
 package upgrades and reboots. `systemctl cat ntd` shows the packaged unit and local overrides.
 
-#### SMB/CIFS and other mounted directories
-
-For a share mounted at `/home/ftp/crash/films`, run `sudo systemctl edit ntd` and add:
-
-```ini
-[Unit]
-RequiresMountsFor=/home/ftp/crash/films
-
-[Service]
-ReadWritePaths=/home/ftp/crash/films
-```
-
-`RequiresMountsFor` orders the service after the mount units needed for that path.
-Configure the share in `/etc/fstab` or a systemd mount unit so systemd can mount it before
-starting `ntd`. The share must be mounted read-write, and its mount options and server-side
-permissions must allow the `ntd` account to write.
-
-Add the path to `[web] allowed_dirs` as above, then apply the changes:
-
-```sh
-sudo systemctl daemon-reload
-sudo systemctl restart ntd
-```
-
 `ReadWritePaths` can grant access to a directory under `/home` even with
 `ProtectHome=read-only`. Keep the stock protections and allow only the directories needed.
 
+#### Symlinked directories
+
 For symlinked paths, use the resolved download directory in the override and
-`web.allowed_dirs`. For example, if `/common` points to `/home/ftp`, check the target with:
+`web.allowed_dirs`. For example, if `/srv/downloads` points to `/srv/media/downloads`,
+check the target with:
 
 ```sh
-readlink -f /common/crash/films
+readlink -f /srv/downloads
 ```
 
-An exception for `/home/ftp/crash/films` also covers access through that symlink, but
-does not cover sibling directories such as `/home/ftp/crash/series`. Add each download
-directory that needs write access. Use the full download path in `RequiresMountsFor` so
-systemd also includes any mounts nested below `/home/ftp`.
+An exception for `/srv/media/downloads` also covers access through that symlink, but
+does not cover sibling directories such as `/srv/media/incomplete`. Add each directory
+that needs write access.
 
 #### "Read-only file system (os error 30)"
 
@@ -118,13 +96,13 @@ If the directory is already allowed, compare the host mount with the service's v
 (replace the example path with the failing directory):
 
 ```sh
-findmnt -T /home/ftp/crash/films -o TARGET,SOURCE,FSTYPE,OPTIONS
+findmnt -T /srv/media/downloads -o TARGET,SOURCE,FSTYPE,OPTIONS
 pid=$(systemctl show ntd -p MainPID --value)
-sudo nsenter --target "$pid" --mount -- findmnt -T /home/ftp/crash/films -o TARGET,SOURCE,FSTYPE,OPTIONS
+sudo nsenter --target "$pid" --mount -- findmnt -T /srv/media/downloads -o TARGET,SOURCE,FSTYPE,OPTIONS
 ```
 
-Run these commands while `ntd` is running. A read-only host filesystem must be fixed at
-the mount or server; `ReadWritePaths` cannot make it writable.
+Run these commands while `ntd` is running. If the host filesystem itself is read-only,
+`ReadWritePaths` cannot make it writable.
 
 ### Removal and purge
 

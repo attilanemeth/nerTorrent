@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
-- Document the systemd write-access override and mount ordering needed for additional `ntd` download directories, including SMB/CIFS shares, and add hints to the Debian package's configuration and service file (#6).
+- Document how to allow writes to directories outside `/var/lib/ntd` with the packaged Linux systemd service, and add hints to the Debian package's configuration and service file (#6).
 
 ## [1.1.0] - 2026-12-16
 

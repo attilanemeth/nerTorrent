@@ -10,7 +10,7 @@ state_dir = "/var/lib/ntd"
 # sudo systemctl edit ntd
 #   [Service]
 #   ReadWritePaths=/srv/media/downloads
-# Then restart ntd. See /usr/share/doc/ntd/README.md for mounted shares and permissions.
+# Then restart ntd. See /usr/share/doc/ntd/README.md for directory setup and permissions.
 download_dir = "/var/lib/ntd/downloads"
 
 [rpc]
