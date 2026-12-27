@@ -14,6 +14,9 @@
 //! `Engine::start_with_magnet_selection` and submit a held magnet through
 //! `Engine::add_auto_confirm_magnet`. Its policy can return `None` to keep the torrent
 //! held for manual selection.
+//! Snapshot rows expose `webseeds_sending`, sampled `activity_date`, and check progress
+//! (`pieces_checked` / `pieces_check_total`). Check progress includes failed or missing
+//! pieces, unlike valid download progress; see `docs/ENGINE_API.md` for their semantics.
 
 use std::collections::HashSet;
 use std::path::PathBuf;

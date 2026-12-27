@@ -7,6 +7,11 @@ The daemon serves the Transmission session, torrent and queue methods described 
 design. Torrent adds accept base64 metainfo, magnet links and HTTP(S) links to `.torrent`
 files. `free-space` and `download-dir-free-space` report the space available to the daemon.
 
+Transmission RPC includes the typed torrent fields used by Tremotesf and
+`transmission-remote`, including magnet links, checking progress, peers, trackers, and web
+seeds. See the [RPC compatibility notes](../../docs/DAEMON.md#torrent-get) for field
+semantics and supported features.
+
 ## Run
 
 ```sh

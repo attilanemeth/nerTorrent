@@ -1207,6 +1207,28 @@ async fn last_peer_disconnect_publishes_zero_rates_and_final_totals_before_the_t
 }
 
 #[tokio::test]
+async fn payload_activity_ignores_polling_and_counter_resets() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, _, stats) = actor(&session, dir.path());
+    for (time, down, up, expected) in [
+        (100, 0, 0, None),
+        (101, 600, 0, Some(101)),
+        (102, 600, 0, Some(101)),
+        (103, 600, 300, Some(103)),
+        (104, 0, 0, Some(103)),
+        (105, 10, 0, Some(105)),
+        (106, 0, 1, Some(106)),
+        (107, u64::MAX, 1, Some(107)),
+        (108, u64::MAX, 2, Some(108)),
+    ] {
+        actor.note_activity(down, up, time);
+        actor.publish();
+        assert_eq!(stats.borrow().last_activity, expected, "sample at {time}");
+    }
+}
+
+#[tokio::test]
 async fn failed_dial_keeps_the_periodic_publication() {
     let session = session().await;
     let dir = tempfile::tempdir().expect("save directory");

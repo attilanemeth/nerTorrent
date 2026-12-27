@@ -1,5 +1,7 @@
 //! Transmission's torrent-get projection over a row and the daemon cache.
 
+pub(super) mod detail;
+
 use nt_api::command::Limits;
 use nt_api::snapshot::{SeedingGoalsSource, SeedingGoalsView, TorrentRow, TorrentState};
 use nt_engine::files::FileTableRow;
@@ -20,6 +22,13 @@ pub(super) struct Values {
     pub files: Vec<FileTableRow>,
     pub tracker_list: String,
     pub trackers: Vec<Value>,
+    pub summary: Option<nt_engine::TorrentDetail>,
+    pub magnet_link: String,
+    pub start_date: i64,
+    pub peers: Vec<Value>,
+    pub peers_from: Option<Value>,
+    pub tracker_stats: Vec<Value>,
+    pub pieces: String,
     download_limit: RateLimit,
     upload_limit: RateLimit,
 }
@@ -35,6 +44,13 @@ impl Values {
             files: Vec::new(),
             tracker_list: String::new(),
             trackers: Vec::new(),
+            summary: None,
+            magnet_link: String::new(),
+            start_date: 0,
+            peers: Vec::new(),
+            peers_from: None,
+            tracker_stats: Vec::new(),
+            pieces: String::new(),
             download_limit: RateLimit::from_engine(limits.download, entry.and_then(|e| e.download)),
             upload_limit: RateLimit::from_engine(limits.upload, entry.and_then(|e| e.upload)),
         }
@@ -140,6 +156,13 @@ fn lookup(name: &str) -> Option<Field> {
         "sizeWhenDone" => |row| json!(size_when_done(row)),
         "leftUntilDone" => |row| json!(left_until_done(row)),
         "haveValid" => |row| json!(row.verified_bytes),
+        "pieceCount" => |row| json!(row.pieces_total),
+        // The engine has no separate counters for these Transmission metrics.
+        "haveUnchecked" | "corruptEver" | "editDate" | "manualAnnounceTime" => |_| json!(0),
+        "etaIdle" => |_| json!(-1),
+        "bandwidthPriority" => |_| json!(0),
+        "group" | "source" | "torrentFile" => |_| json!(""),
+        "isStalled" => |_| json!(false), // No stalled-queue exemption.
         "percentComplete" => |row| json!(fraction(row.verified_bytes, row.total_bytes)),
         "percentDone" => |row| json!(fraction(row.verified_bytes, size_when_done(row))),
         "status" => |row| json!(status(row)),
@@ -186,11 +209,16 @@ fn lookup(name: &str) -> Option<Field> {
         "peersConnected" => |row| json!(row.peers),
         "peersSendingToUs" => |row| json!(row.peers_sending),
         "peersGettingFromUs" => |row| json!(row.peers_receiving),
-        "metadataPercentComplete" => |row| {
-            json!(if row.state == TorrentState::FetchingMetadata {
-                0.0
+        "webseedsSendingToUs" => |row| json!(row.webseeds_sending),
+        "activityDate" => |row| json!(row.activity_date.unwrap_or_default()),
+        "recheckProgress" => |row| {
+            json!(if row.state == TorrentState::Checking {
+                fraction(
+                    u64::from(row.pieces_checked),
+                    u64::from(row.pieces_check_total),
+                )
             } else {
-                1.0
+                0.0
             })
         },
         _ => return lookup_detail(name).map(Field::Detail),
@@ -200,6 +228,65 @@ fn lookup(name: &str) -> Option<Field> {
 
 fn lookup_detail(name: &str) -> Option<RenderDetail> {
     Some(match name {
+        "metadataPercentComplete" => |_, v| {
+            json!(
+                if v.summary.as_ref().is_some_and(|d| d.piece_length.is_some()) {
+                    1.0
+                } else {
+                    0.0
+                }
+            )
+        },
+        "magnetLink" => |_, v| json!(v.magnet_link),
+        "startDate" => |_, v| json!(v.start_date),
+        "comment" => |_, v| {
+            json!(
+                v.summary
+                    .as_ref()
+                    .and_then(|d| d.comment.as_deref())
+                    .unwrap_or_default()
+            )
+        },
+        "creator" => |_, v| {
+            json!(
+                v.summary
+                    .as_ref()
+                    .and_then(|d| d.created_by.as_deref())
+                    .unwrap_or_default()
+            )
+        },
+        "dateCreated" => |_, v| {
+            json!(
+                v.summary
+                    .as_ref()
+                    .and_then(|d| d.creation_date)
+                    .unwrap_or_default()
+            )
+        },
+        "pieceSize" => |_, v| {
+            json!(
+                v.summary
+                    .as_ref()
+                    .and_then(|d| d.piece_length)
+                    .unwrap_or_default()
+            )
+        },
+        "isPrivate" => |_, v| json!(v.summary.as_ref().is_some_and(|d| d.private)),
+        "webseeds" => |_, v| {
+            json!(
+                v.summary
+                    .as_ref()
+                    .map_or(&[][..], |d| d.web_seeds.as_slice())
+            )
+        },
+        "peers" => |_, v| json!(v.peers),
+        "peersFrom" => |_, v| {
+            v.peers_from
+                .clone()
+                .unwrap_or_else(|| detail::peers_from(&[]))
+        },
+        "trackerStats" => |_, v| json!(v.tracker_stats),
+        "pieces" => |_, v| json!(v.pieces),
         "desiredAvailable" => |row, v| json!(v.desired_available.min(left_until_done(row))),
         "downloadLimit" => |_, v| json!(v.download_limit.bytes_per_second / 1000),
         "downloadLimited" => |_, v| json!(v.download_limit.enabled),
@@ -362,17 +449,8 @@ mod tests {
             row.wanted_bytes = 16;
             let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
             let finished = lookup("isFinished").expect("field");
-            let metadata = lookup("metadataPercentComplete").expect("field");
             assert_eq!(status(&row), incomplete, "{state:?}");
             assert_eq!(finished.render(&row, &values), false);
-            assert_eq!(
-                metadata.render(&row, &values),
-                if state == TorrentState::FetchingMetadata {
-                    0.0
-                } else {
-                    1.0
-                }
-            );
             row.progress = Progress::COMPLETE;
             row.wanted_verified_bytes = 16;
             assert_eq!(status(&row), complete, "{state:?}");
@@ -539,7 +617,7 @@ mod tests {
             "uploadLimited": false, "honorsSessionLimits": true,
             "fileCount": 4, "file-count": 4, "labels": ["tv"], "queuePosition": 3,
             "peersConnected": 2, "peersSendingToUs": 1, "peersGettingFromUs": 2,
-            "metadataPercentComplete": 1.0
+            "metadataPercentComplete": 0.0
         })
         .as_object()
         .expect("object")
@@ -607,6 +685,61 @@ mod tests {
             json!({
                 "torrents": [{"name": "episode", "id": 9}]
             })
+        );
+    }
+
+    #[test]
+    fn telemetry_projection_counts_check_decisions_not_valid_pieces() {
+        let mut row = TorrentRow::new(
+            TorrentId(7),
+            "example".into(),
+            "/data".into(),
+            TorrentState::Checking,
+        );
+        row.pieces_have = 0;
+        row.pieces_checked = 3;
+        row.pieces_check_total = 8;
+        row.activity_date = Some(1_700_000_000);
+        let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
+        assert_eq!(
+            lookup("recheckProgress").unwrap().render(&row, &values),
+            json!(0.375)
+        );
+        assert_eq!(
+            lookup("activityDate").unwrap().render(&row, &values),
+            json!(1_700_000_000)
+        );
+        row.pieces_checked = 8;
+        assert_eq!(
+            lookup("recheckProgress").unwrap().render(&row, &values),
+            json!(1.0)
+        );
+        for state in [
+            TorrentState::Downloading,
+            TorrentState::Seeding,
+            TorrentState::Paused,
+            TorrentState::Queued,
+            TorrentState::Moving,
+            TorrentState::FetchingMetadata,
+            TorrentState::Error,
+        ] {
+            row.state = state;
+            assert_eq!(
+                lookup("recheckProgress").unwrap().render(&row, &values),
+                json!(0.0)
+            );
+        }
+        row.state = TorrentState::Downloading;
+        row.webseeds_sending = 2;
+        assert_eq!(
+            lookup("webseedsSendingToUs").unwrap().render(&row, &values),
+            json!(2)
+        );
+        let args = json!({"fields": ["activityDate", "webseedsSendingToUs", "recheckProgress"]});
+        assert!(
+            Projection::parse(args.as_object().unwrap())
+                .unwrap()
+                .is_snapshot_only()
         );
     }
 }

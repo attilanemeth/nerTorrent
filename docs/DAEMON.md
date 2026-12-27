@@ -435,10 +435,12 @@ Writable settings take effect immediately. The daemon saves policy changes to `n
 | `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). Payload files use their final names. |
 | `queue-stalled-enabled`, `queue-stalled-minutes` | No stalled-torrent exemption or timer (false, 0). |
 
-Other fields are omitted, including `blocklist-url`, `default-trackers`, the `script-torrent-*`
-fields and `trash-original-torrent-files`. Transmission Web applies the preference keys it
-receives. Transmission Remote GUI reads several values with typed lookups, so the daemon
-includes the connection and cache ceilings and the disabled feature values above.
+`blocklist-url`, `default-trackers`, and the `script-torrent-*-filename` fields are empty
+strings. The corresponding script enable flags and `trash-original-torrent-files` are
+false. These are read-only descriptions of disabled features; echoing them is accepted,
+but enabling them returns an unsupported-argument error. Transmission remote clients use
+typed lookups for these preferences. `units` contains four labels per category, starting
+at kB, kB/s, or KiB, as required by the Transmission protocol.
 [Transmission Web preferences](https://github.com/transmission/transmission/blob/4.0.6/web/src/prefs-dialog.js#L102-L155) ·
 [Transmission Remote GUI preferences](https://github.com/transmission-remote-gui/transgui/blob/master/main.pas#L3496-L3616)
 
@@ -522,6 +524,35 @@ With `ids: "recently-active"`, `removed` next to `torrents` lists the numeric ID
 in the last 60 seconds. The RPC actor records confirmed removals from both Transmission
 RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldest first.
 
+The supported fields include the required values used by Tremotesf's list, details,
+limits, peer, tracker, and web-seed views and `transmission-remote`'s list and information
+views. Tests replay their required field types in both formats, including paused torrents
+and magnets awaiting metadata. The compatibility target remains Transmission 4.0.6
+(RPC 17); this is not a claim that every Transmission method or setting is implemented.
+Sources: [RPC specification](https://github.com/transmission/transmission/blob/4.0.6/docs/rpc-spec.md),
+[transmission-remote](https://github.com/transmission/transmission/blob/4.0.6/utils/remote.cc),
+and [Tremotesf request schemas](https://github.com/equeim/tremotesf-android/tree/6f8590ccb38c4948ef76a8cfcc806a94b07c66bd/rpc/src/main/kotlin/org/equeim/tremotesf/rpc/requests).
+
+Additional detail fields:
+
+| Field | Value |
+|---|---|
+| `magnetLink` | Engine-generated magnet URI with the current trackers and full v1/v2 identities, including both for hybrid torrents. |
+| `comment`, `creator`, `dateCreated`, `isPrivate`, `pieceSize`, `pieceCount`, `webseeds` | Metainfo values, with empty strings/arrays, zero, or false before metadata arrives. |
+| `recheckProgress` | Fraction of settled check decisions while checking, otherwise zero. Failed/missing checks advance progress, trusted/skipped pieces count as settled, and in-flight checks remain outstanding. |
+| `webseedsSendingToUs` | Web seeds with running download tasks in the latest engine sample; zero while paused or outside downloading. |
+| `activityDate` | Unix seconds when the session last sampled an increase in either payload counter; unknown dates are zero. Polling, labels, rechecking, and counter resets alone do not update it. Unlike Transmission, ntd does not persist this date across restarts. |
+| `startDate` | Unix seconds when this daemon observed a transition into running, or zero until known; not persisted across restarts. |
+| `peers` | Typed connection rows with endpoint, client, choke/interest flags, transport, encryption, rates, and progress. |
+| `peersFrom` | Source counts for the sampled connected peers; the engine does not expose Transmission's full retained peer pool. |
+| `trackerStats` | Rows share IDs with `trackers`. Announce state, error, counts, and relative schedule come from the engine. `host` includes the port. Relative times are converted to Unix seconds at sampling. `lastAnnounceTime` approximates a completed attempt's reply time with its start time; it is zero for an in-flight or unknown attempt. `hasScraped` indicates a retained successful scrape. The latest scrape result, scrape dates, timeout flags, last announce peer counts, and backup selection are unavailable and use neutral values (false, zero, −1, or empty strings). A false `lastScrapeSucceeded` is not a measured failure. |
+| `pieces` | Base64-encoded MSB-first verified-piece bitfield, or an empty string when no piece map is available. |
+| `bandwidthPriority`, `group` | Normal priority (0) and no bandwidth group (`""`). Echoes are accepted; changes return an unsupported-argument error. |
+| `etaIdle` | Unknown (−1); the engine uses active seeding time instead of Transmission's idle timer. |
+| `haveUnchecked`, `corruptEver`, `editDate`, `manualAnnounceTime` | Zero: these separate counters or timestamps are not exposed by the engine. |
+| `isStalled` | False, consistent with the disabled stalled-queue exemption. |
+| `source`, `torrentFile` | Empty strings; no source tag or internal torrent-file path is exported. |
+
 | Field | Value |
 |---|---|
 | `id` | `row.id.0` |
@@ -550,7 +581,7 @@ RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldes
 | `labels` | `row.labels` (new) |
 | `queuePosition` | `queue_position` or −1 |
 | `peersConnected`, `peersSendingToUs`, `peersGettingFromUs` | `peers`, `peers_sending`, `peers_receiving` |
-| `metadataPercentComplete` | 0 while `FetchingMetadata`, else 1 |
+| `metadataPercentComplete` | 1 when metainfo is available, otherwise 0, including paused magnets |
 | `files` | Objects with `name`, `length`, and `bytesCompleted`. Names are relative to the download directory and include the torrent's root directory for multi-file torrents. |
 | `fileStats` | Objects with `bytesCompleted`, boolean `wanted`, and numeric `priority`. |
 | `wanted`, `priorities` | Parallel arrays. `wanted` uses 0/1 in both row formats, as in Transmission 4.0.6. Priorities are −1, 0, and 1 for low, normal, and high. |

@@ -625,3 +625,129 @@ async fn large_piece_torrents_hybrid_and_v2_use_the_hasher_pool() {
         assert_eq!(actor.write_jobs, 0);
     }
 }
+
+#[tokio::test]
+async fn recheck_counts_corrupt_and_missing_verdicts_as_completed_work() {
+    let session = single_worker_session().await;
+    for missing in [false, true] {
+        let source = tempfile::tempdir().unwrap();
+        let size = 2 * BLOCK_SIZE as usize;
+        let good: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let meta = single_file(BLOCK_SIZE, &good);
+        let (mut actor, _, mut io, stats) = actor_with_metainfo(&session, source.path(), meta);
+        if !missing {
+            std::fs::write(source.path().join("payload"), vec![0u8; size]).unwrap();
+        }
+        actor.set_queued(false);
+        actor.slot_pending = false;
+        actor.full_recheck = true;
+        actor.start_check();
+        let mut saw_partial = false;
+        while actor.state == TorrentState::Checking {
+            let sample = actor.stats_snapshot(crate::torrent::maintenance::now());
+            assert_eq!(sample.pieces_check_total, 2);
+            assert!(sample.pieces_checked <= 2);
+            if actor.check_in_flight > 0 {
+                assert!(
+                    sample.pieces_checked < 2,
+                    "submitted work must not look complete"
+                );
+            }
+            saw_partial |= sample.pieces_checked == 1;
+            let event = next_io(&mut io).await;
+            actor.on_io(event);
+            actor.advance_move();
+        }
+        assert!(
+            saw_partial,
+            "two pieces expose partial progress (missing={missing})"
+        );
+        assert_eq!(stats.borrow().pieces_checked, 2);
+        assert_eq!(stats.borrow().pieces_have, 0, "no piece verified");
+        assert_eq!(stats.borrow().pieces_check_total, 0);
+    }
+}
+
+#[tokio::test]
+async fn check_progress_includes_skipped_and_trusted_decisions_with_overlapping_masks() {
+    let session = single_worker_session().await;
+    let source = tempfile::tempdir().unwrap();
+    let meta = single_file(BLOCK_SIZE, &vec![42u8; 6 * BLOCK_SIZE as usize]);
+    let (mut actor, _, mut io, stats) = actor_with_metainfo(&session, source.path(), meta);
+    let mut mask = Bitfield::new(6);
+    mask.set(1);
+    mask.set(2);
+    actor.check_mask = Some(mask);
+    for piece in [0, 1, 4] {
+        actor.skip_mask.set(piece);
+    }
+    let mut candidates = Bitfield::new(6);
+    candidates.set(1); // Candidate overrides a skipped piece.
+    candidates.set(3); // Candidate outside the ordinary check mask.
+    actor.check_candidates = Some(candidates);
+    actor.set_queued(false);
+    actor.slot_pending = false;
+    actor.start_check();
+    let initial = actor.stats_snapshot(crate::torrent::maintenance::now());
+    assert_eq!(initial.pieces_check_total, 6);
+    assert_eq!(
+        initial.pieces_checked, 3,
+        "pieces 0, 4, and 5 settle without I/O"
+    );
+    assert_eq!(actor.check_in_flight, 3);
+    while actor.state == TorrentState::Checking {
+        let sample = actor.stats_snapshot(crate::torrent::maintenance::now());
+        assert_eq!(sample.pieces_check_total, 6);
+        assert!((3..=6).contains(&sample.pieces_checked));
+        let event = next_io(&mut io).await;
+        actor.on_io(event);
+        actor.advance_move();
+    }
+    assert_eq!(stats.borrow().pieces_checked, 6);
+    assert_eq!(
+        stats.borrow().pieces_rechecked,
+        3,
+        "only pieces 1, 2, and 3 need reads"
+    );
+    assert_eq!(stats.borrow().pieces_have, 0);
+}
+
+#[tokio::test]
+async fn recheck_drain_does_not_count_cancelled_checks_as_settled() {
+    let session = single_worker_session().await;
+    let source = tempfile::tempdir().unwrap();
+    let meta = single_file(BLOCK_SIZE, &vec![42u8; 2 * BLOCK_SIZE as usize]);
+    let (mut actor, _, mut io, stats) = actor_with_metainfo(&session, source.path(), meta);
+    actor.set_queued(false);
+    actor.slot_pending = false;
+    actor.full_recheck = true;
+    actor.start_check();
+    assert_eq!(actor.check_next, 2);
+    assert_eq!(actor.check_in_flight, 2);
+    actor.recheck();
+    assert!(actor.recheck_drain);
+    assert_eq!(stats.borrow().pieces_checked, 0);
+    assert_eq!(stats.borrow().pieces_check_total, 2);
+    while !actor.reads.idle() {
+        actor.on_io(next_io(&mut io).await);
+        assert_eq!(
+            actor
+                .stats_snapshot(crate::torrent::maintenance::now())
+                .pieces_checked,
+            0
+        );
+    }
+    actor.restart_check();
+    while actor.state == TorrentState::Checking {
+        actor.on_io(next_io(&mut io).await);
+        if actor.recheck_drain {
+            actor.restart_check();
+        }
+    }
+    assert_eq!(
+        stats.borrow().pieces_checked,
+        2,
+        "only the new generation counts"
+    );
+    assert_eq!(stats.borrow().pieces_have, 0);
+}
