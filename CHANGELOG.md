@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Document how to allow writes to directories outside `/var/lib/ntd` with the packaged Linux systemd service, and add hints to the Debian package's configuration and service file (#6).
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

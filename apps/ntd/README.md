@@ -32,12 +32,22 @@ service requires explicit activation. Edit `/etc/ntd/ntd.toml` if needed, then r
 state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow service logs with
 `sudo journalctl -u ntd -f`.
 
-### Additional download directories
+### Directories outside /var/lib/ntd
+
+These systemd instructions apply only to the packaged Linux service. `ntd` also runs
+on macOS and Windows, where systemd settings do not apply.
+
+The packaged systemd service makes the filesystem read-only with `ProtectSystem=strict`
+and `ProtectHome=read-only`, except for `/var/lib/ntd`. Every additional download,
+incomplete, or watch directory that the daemon writes to needs both filesystem permissions
+and a `ReadWritePaths` entry. `web.allowed_dirs` controls API access; it does not grant
+write access through the systemd sandbox.
 
 1. Give `ntd` write access through the directory's group. If `/srv/media/downloads` is
    shared through the `media` group, run `sudo usermod -aG media ntd`. Ensure that `media`
    can traverse the parent directories and write to the download directory.
-2. Run `sudo systemctl edit ntd` and add the drop-in below.
+2. Run `sudo systemctl edit ntd` and add the drop-in below in the editable area, above
+   the line saying that edits below it will be discarded.
 
    ```ini
    [Service]
@@ -46,6 +56,78 @@ state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow servic
 
 3. In `/etc/ntd/ntd.toml`, set `allowed_dirs = ["/var/lib/ntd/downloads", "/srv/media/downloads"]`
    under `[web]`. Apply the config, drop-in and group membership with `sudo systemctl restart ntd`.
+
+The drop-in is saved in `/etc/systemd/system/ntd.service.d/override.conf` and survives
+package upgrades and reboots. `systemctl cat ntd` shows the packaged unit and local overrides.
+
+`ReadWritePaths` can grant access to a directory under `/home` even with
+`ProtectHome=read-only`. Keep the stock protections and allow only the directories needed.
+
+#### Symlinked directories
+
+For symlinked paths, use the resolved download directory in the override and
+`web.allowed_dirs`. For example, if `/srv/downloads` points to `/srv/media/downloads`,
+check the target with:
+
+```sh
+readlink -f /srv/downloads
+```
+
+An exception for `/srv/media/downloads` also covers access through that symlink, but
+does not cover sibling directories such as `/srv/media/incomplete`. Add each directory
+that needs write access.
+
+#### "Read-only file system (os error 30)"
+
+If another program can write to a directory but `ntd` reports this error, check the
+service's effective settings:
+
+```sh
+systemctl cat ntd
+systemctl show ntd -p ProtectSystem -p ProtectHome -p ReadWritePaths
+```
+
+Add the failing directory to `ReadWritePaths` as shown above and restart the service.
+Changing `web.allowed_dirs`, file ownership, or mode bits alone does not remove a
+read-only mount restriction. A write test with `sudo -u ntd` checks the account's
+permissions on the host, but does not run inside the service's mount namespace.
+
+If the directory is already allowed, compare the host mount with the service's view
+(replace the example path with the failing directory):
+
+```sh
+findmnt -T /srv/media/downloads -o TARGET,SOURCE,FSTYPE,OPTIONS
+pid=$(systemctl show ntd -p MainPID --value)
+sudo nsenter --target "$pid" --mount -- findmnt -T /srv/media/downloads -o TARGET,SOURCE,FSTYPE,OPTIONS
+```
+
+Run these commands while `ntd` is running. If the host filesystem itself is read-only,
+`ReadWritePaths` cannot make it writable.
+
+#### Optional: start after required mounts
+
+If a download directory is on a separate filesystem, you can also make `ntd` wait for
+its mount before starting. `RequiresMountsFor` controls mount dependencies and startup
+ordering; `ReadWritePaths` controls write access inside the service's sandbox.
+
+Configure the filesystem in `/etc/fstab` or a systemd mount unit, then run
+`sudo systemctl edit ntd` and add this section alongside the existing `[Service]` override:
+
+```ini
+[Unit]
+RequiresMountsFor=/srv/media/downloads
+```
+
+Use the full resolved download path so systemd includes any mounts nested below its
+parents. Systemd starts the required mounts before `ntd`; if a required mount fails,
+the service will not start.
+
+Apply the changes:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart ntd
+```
 
 ### Removal and purge
 
