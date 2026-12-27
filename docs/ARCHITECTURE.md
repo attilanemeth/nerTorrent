@@ -715,6 +715,12 @@ in O(1) from the map length minus that count. `Engine::detail_summary` exposes t
 `StatsDetail::known_peers`, separately from the dial queue length (`candidates`). `nt-ops::get_detail`
 passes the summary to both the Tauri and HTTP adapters. The live peer table comes from the
 separate `nt_api::snapshot::TorrentDetail` contract.
+`TorrentRow` also exposes the active web-seed task count (`webseeds_sending`, zero outside
+downloading), sampled payload activity (`activity_date`, not persisted), and checking
+progress (`pieces_checked` / `pieces_check_total`). Check progress counts settled decisions,
+including failed, trusted, and skipped pieces, and excludes in-flight checks. Payload
+activity follows increases in separate run-scoped upload/download counters; resets alone
+do not change it. Older rows deserialize these counters as zero and the date as absent.
 The engine retains a `TorrentHandle::observe()` cursor per running entry and caches
 rows across publications. Stats, metainfo and tracker issues have independent cursors.
 The engine caches `TorrentRow::content_size` in the entry when metadata becomes available.

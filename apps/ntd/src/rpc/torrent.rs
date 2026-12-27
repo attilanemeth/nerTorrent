@@ -243,10 +243,21 @@ struct Set {
     upload: RateUpdate,
     peer_limit: Option<u64>,
     honors_session_limits: Option<bool>,
+    bandwidth_priority: Option<i8>,
+    group: Option<String>,
 }
 
 impl Set {
     fn parse(args: &Map<String, Value>) -> Result<Self, String> {
+        let bandwidth_priority = match args.get("bandwidthPriority") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_f64()
+                    .filter(|value| [-1.0, 0.0, 1.0].contains(value))
+                    .ok_or_else(|| invalid("bandwidthPriority"))? as i8,
+            ),
+        };
         Ok(Self {
             labels: labels(args)?,
             files: files::Edits::parse(args)?,
@@ -255,11 +266,22 @@ impl Set {
             upload: RateUpdate::parse(args, "uploadLimit", "uploadLimited")?,
             peer_limit: opt_u64(args, "peer-limit")?,
             honors_session_limits: opt_bool(args, "honorsSessionLimits")?,
+            bandwidth_priority,
+            group: opt_str(args, "group")?.map(str::to_owned),
         })
     }
 
     fn validate_read_only(&self, peer_limit: Option<usize>) -> Result<(), String> {
         let mut unsupported = Vec::new();
+        if self
+            .bandwidth_priority
+            .is_some_and(|priority| priority != 0)
+        {
+            unsupported.push("bandwidthPriority");
+        }
+        if self.group.as_deref().is_some_and(|group| !group.is_empty()) {
+            unsupported.push("group");
+        }
         if self.honors_session_limits == Some(false) {
             unsupported.push("honorsSessionLimits");
         }
@@ -489,6 +511,11 @@ mod tests {
     fn torrent_set_validates_read_only_peer_and_session_limits() {
         for (args, expected) in [
             (json!({"downloadLimit": 30}), Ok(())),
+            (json!({"bandwidthPriority": 0.0, "group": ""}), Ok(())),
+            (
+                json!({"bandwidthPriority": -1, "group": "example"}),
+                Err("unsupported arguments: bandwidthPriority, group".to_owned()),
+            ),
             (
                 json!({"peer-limit": 64.0, "honorsSessionLimits": true}),
                 Ok(()),
@@ -508,6 +535,13 @@ mod tests {
         ] {
             let update = Set::parse(args.as_object().unwrap()).unwrap();
             assert_eq!(update.validate_read_only(Some(64)), expected, "{args}");
+        }
+        for value in [json!(2), json!(-2), json!(0.5), json!("normal")] {
+            let args = json!({"bandwidthPriority": value});
+            assert_eq!(
+                Set::parse(args.as_object().unwrap()).err().as_deref(),
+                Some("invalid argument: bandwidthPriority")
+            );
         }
     }
 

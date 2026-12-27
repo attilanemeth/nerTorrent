@@ -1203,6 +1203,10 @@ struct Actor {
     /// The driver knows the torrent is complete (it was at registration, or was told).
     tracker_completed: bool,
     rates: TransferRates,
+    /// Most recently sampled payload activity, not persisted across restarts.
+    last_activity: Option<i64>,
+    last_downloaded: u64,
+    last_uploaded: u64,
     maintenance: maintenance::PassCounts,
     /// Fires when the output reservation is released (after the last disk job); `None`
     /// before the storage is guarded (a magnet torrent without metadata).
@@ -1850,6 +1854,9 @@ fn make_actor(
         swarm_source: watch::channel(None).0,
         tracker_completed: false,
         rates: TransferRates::new(now),
+        last_activity: None,
+        last_downloaded: 0,
+        last_uploaded: 0,
         maintenance: maintenance::PassCounts::default(),
         error: None,
         storage_lost: None,
@@ -4874,12 +4881,22 @@ impl Actor {
     }
 
     fn publish_tick(&mut self, now: Instant) {
-        self.rates.sample(
-            now,
-            self.ctx.downloaded.load(Ordering::Relaxed),
-            self.ctx.uploaded.load(Ordering::Relaxed),
-        );
+        let down = self.ctx.downloaded.load(Ordering::Relaxed);
+        let up = self.ctx.uploaded.load(Ordering::Relaxed);
+        self.rates.sample(now, down, up);
+        self.note_activity(down, up, resume::unix_now());
         self.publish_snapshot(self.stats_snapshot(now));
+    }
+
+    fn note_activity(&mut self, down: u64, up: u64, now: i64) {
+        // Independent baselines prevent resets or a saturated sum from hiding a transfer.
+        // A reset alone is not activity.
+        let active = down > self.last_downloaded || up > self.last_uploaded;
+        self.last_downloaded = down;
+        self.last_uploaded = up;
+        if active {
+            self.last_activity = Some(now);
+        }
     }
 
     fn publish(&self) {
@@ -4992,6 +5009,20 @@ impl Actor {
             wasted_bytes: self.wasted + self.ctx.unrequested.load(Ordering::Relaxed),
             pieces_resumed: self.pieces_resumed,
             pieces_rechecked: self.pieces_rechecked,
+            // The scan cursor includes submitted checks and trusted/skipped decisions.
+            // Only checks still in flight have not reached a verdict.
+            pieces_checked: if self.recheck_drain {
+                // Cancellation clears in-flight accounting before the next scan starts.
+                // Its abandoned cursor is not progress in the requested recheck.
+                0
+            } else {
+                self.check_next.saturating_sub(self.check_in_flight as u32)
+            },
+            pieces_check_total: if self.state == TorrentState::Checking {
+                self.ctx.num_pieces
+            } else {
+                0
+            },
             symlinks_created: self.links.created,
             symlinks_skipped: self.links.skipped,
             symlink_errors: self.links.errors,
@@ -5024,6 +5055,7 @@ impl Actor {
             seeding_clock: seeding_clock.with_base(self.ckpt.base.seeding_secs),
             added_at: record.added_at,
             completed_at: record.completed_at,
+            last_activity: self.last_activity,
             sequential: self.sequential,
             streaming: self.stream.is_some() || self.deferred_window.is_some(),
         }

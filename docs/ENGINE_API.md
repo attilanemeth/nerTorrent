@@ -98,6 +98,9 @@ Pass `--incomplete-dir <path>` to store the download in a separate directory unt
 //! `Engine::start_with_magnet_selection` and submit a held magnet through
 //! `Engine::add_auto_confirm_magnet`. Its policy can return `None` to keep the torrent
 //! held for manual selection.
+//! Snapshot rows expose `webseeds_sending`, sampled `activity_date`, and check progress
+//! (`pieces_checked` / `pieces_check_total`). Check progress includes failed or missing
+//! pieces, unlike valid download progress; see `docs/ENGINE_API.md` for their semantics.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -1187,6 +1190,16 @@ time between runs. Seeding time goals and the reported lifetime seeding time sha
 clock that credits at most five seconds per observation gap. `added_at` and
 `completed_at` are Unix seconds, absent until known.
 Paused torrents show the saved values after a restart.
+
+`TorrentRow::activity_date` is the Unix time when a session sample last observed an
+increase in either run-scoped payload counter. Polling, checking, and counter resets
+alone do not update it. It is absent until a transfer is observed and is not persisted.
+`webseeds_sending` counts running web-seed download tasks and is zero outside downloading.
+During checking, `pieces_checked / pieces_check_total` reports settled check decisions:
+failed or missing data counts as examined, trusted or policy-skipped pieces count as
+settled, and in-flight reads/hashes remain outstanding. This differs from
+`pieces_have / pieces_total`, which measures valid data. Older snapshots default the
+three counters to zero and the activity date to absent.
 
 `EngineStatus` includes the listen port, router mapping and search state, uTP connections
 and DHT nodes. `engine.status()` reads the latest status on its own. Use

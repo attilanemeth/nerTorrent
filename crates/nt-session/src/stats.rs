@@ -155,6 +155,10 @@ pub struct TorrentStats {
     /// Pieces submitted by the checker, including relocation verification.
     /// An explicit recheck resets this count.
     pub pieces_rechecked: u32,
+    /// Settled check decisions, including failed, trusted, and skipped pieces.
+    pub pieces_checked: u32,
+    /// Piece space covered by the current check, or zero when not checking.
+    pub pieces_check_total: u32,
     /// High-water mark of this torrent's simultaneously held verification range permits,
     /// including the full slot charge with a zero-byte store.
     pub read_bytes_peak: u64,
@@ -203,6 +207,9 @@ pub struct TorrentStats {
     pub added_at: Option<i64>,
     /// Unix seconds when the torrent first completed, if it did.
     pub completed_at: Option<i64>,
+    /// Unix seconds of the most recently sampled payload transfer, if any.
+    /// Sampled from run-scoped byte counters; not persisted across restarts.
+    pub last_activity: Option<i64>,
     /// Pieces are requested in ascending order ([`crate::TorrentHandle::set_sequential`]).
     pub sequential: bool,
     /// A streaming window is set ([`crate::TorrentHandle::set_streaming_range`]).
@@ -261,6 +268,8 @@ impl TorrentStats {
             wasted_bytes: 0,
             pieces_resumed: 0,
             pieces_rechecked: 0,
+            pieces_checked: 0,
+            pieces_check_total: 0,
             read_bytes_peak: 0,
             dht_peers: 0,
             webseeds_active: 0,
@@ -279,6 +288,7 @@ impl TorrentStats {
             seeding_clock: TransferClock::default(),
             added_at: None,
             completed_at: None,
+            last_activity: None,
             sequential: false,
             streaming: false,
             symlinks_created: 0,

@@ -236,7 +236,11 @@ impl HttpState {
                     );
                 }
                 if !credentials.verify(header(AUTHORIZATION)) {
-                    self.throttle().record_failure(peer, now);
+                    // curl negotiates Basic auth with an unauthenticated probe.
+                    // Only supplied credentials consume the failed-password budget.
+                    if parts.headers.contains_key(AUTHORIZATION) {
+                        self.throttle().record_failure(peer, now);
+                    }
                     let mut response = self.text(StatusCode::UNAUTHORIZED, "Unauthorized User");
                     response.headers_mut().insert(
                         WWW_AUTHENTICATE,
@@ -510,6 +514,13 @@ mod tests {
         assert_eq!(r.headers()[WWW_AUTHENTICATE], "Basic realm=\"ntd\"");
         assert_eq!(session_header(&r), id);
 
+        // Repeated auth challenges are normal for transmission-remote invocations.
+        for _ in 0..12 {
+            let r = s.handle(PEER, with(None, None)).await;
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(s.shared_throttle().lock().unwrap().is_empty());
+
         let good = basic("alice", "s3cret");
         let r = s.handle(PEER, with(Some(&good), None)).await;
         assert_eq!(r.status(), StatusCode::CONFLICT);
@@ -522,12 +533,10 @@ mod tests {
             .insert(HOST, HeaderValue::from_static("anything.example"));
         assert_eq!(s.handle(PEER, r).await.status(), StatusCode::OK);
 
-        // Ten failures from one address block it, even for the right password.
+        // Ten supplied wrong passwords block the address, even for the right password.
         let bad = basic("alice", "wrong");
         let other = IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1));
-        // The failed request above was the first; nine more reach ten and block the address,
-        // even for the right password.
-        for _ in 0..9 {
+        for _ in 0..10 {
             let r = s.handle(PEER, with(Some(&bad), Some(&id))).await;
             assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         }
@@ -535,6 +544,26 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         let r = s.handle(other, with(Some(&good), Some(&id))).await;
         assert_eq!(r.status(), StatusCode::OK, "other addresses are unaffected");
+        // A supplied header that cannot be decoded still consumes the failure budget.
+        let mut malformed = with(None, Some(&id));
+        malformed.headers_mut().insert(
+            AUTHORIZATION,
+            HeaderValue::from_bytes(b"\xff").expect("header bytes"),
+        );
+        assert_eq!(
+            s.handle(other, malformed).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for _ in 0..9 {
+            assert_eq!(
+                s.handle(other, with(Some(&bad), Some(&id))).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            s.handle(other, with(Some(&good), Some(&id))).await.status(),
+            StatusCode::FORBIDDEN
+        );
         d.stop().await;
     }
 
