@@ -46,6 +46,9 @@
           "seeds": 0,
           "peers_sending": 0,
           "peers_receiving": 0,
+          "webseeds_sending": 0,
+          "pieces_checked": 0,
+          "pieces_check_total": 0,
           "pieces_have": 0,
           "pieces_total": 0,
           "verified_bytes": 0,
@@ -66,7 +69,8 @@
           "error": null,
           "queue_position": null,
           "added_at": null,
-          "completed_at": null
+          "completed_at": null,
+          "activity_date": null
         },
         "peers": {},
         "files": {}
@@ -86,6 +90,9 @@
           "seeds": 0,
           "peers_sending": 0,
           "peers_receiving": 0,
+          "webseeds_sending": 0,
+          "pieces_checked": 0,
+          "pieces_check_total": 0,
           "pieces_have": 1,
           "pieces_total": 2,
           "verified_bytes": 16384,
@@ -113,7 +120,8 @@
           "error": "Storage error",
           "queue_position": null,
           "added_at": null,
-          "completed_at": null
+          "completed_at": null,
+          "activity_date": null
         },
         "peers": {},
         "files": {}
@@ -145,6 +153,9 @@
             "seeds": 0,
             "peers_sending": 0,
             "peers_receiving": 0,
+            "webseeds_sending": 0,
+            "pieces_checked": 0,
+            "pieces_check_total": 0,
             "pieces_have": 0,
             "pieces_total": 0,
             "verified_bytes": 0,
@@ -165,7 +176,8 @@
             "error": null,
             "queue_position": null,
             "added_at": null,
-            "completed_at": null
+            "completed_at": null,
+            "activity_date": null
           },
           "peers": {},
           "files": {}
@@ -235,6 +247,9 @@
           "seeds": 0,
           "peers_sending": 0,
           "peers_receiving": 0,
+          "webseeds_sending": 0,
+          "pieces_checked": 0,
+          "pieces_check_total": 0,
           "pieces_have": 0,
           "pieces_total": 0,
           "verified_bytes": 0,
@@ -255,7 +270,8 @@
           "error": null,
           "queue_position": null,
           "added_at": null,
-          "completed_at": null
+          "completed_at": null,
+          "activity_date": null
         },
         "peers": {},
         "files": {}
@@ -275,6 +291,9 @@
           "seeds": 0,
           "peers_sending": 0,
           "peers_receiving": 0,
+          "webseeds_sending": 0,
+          "pieces_checked": 0,
+          "pieces_check_total": 0,
           "pieces_have": 1,
           "pieces_total": 2,
           "verified_bytes": 16384,
@@ -297,7 +316,8 @@
           "error": null,
           "queue_position": null,
           "added_at": null,
-          "completed_at": null
+          "completed_at": null,
+          "activity_date": null
         },
         "peers": {},
         "files": {}
