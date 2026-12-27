@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow Debian package upgrades to reuse existing `ntd` users and groups outside the current system-ID range.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

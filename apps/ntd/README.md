@@ -32,6 +32,9 @@ service requires explicit activation. Edit `/etc/ntd/ntd.toml` if needed, then r
 state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow service logs with
 `sudo journalctl -u ntd -f`.
 
+Installation reuses existing `ntd` users and groups without changing their IDs, home
+directory, or shell. Missing identities are created as system accounts.
+
 ### Additional download directories
 
 1. Give `ntd` write access through the directory's group. If `/srv/media/downloads` is
