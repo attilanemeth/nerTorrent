@@ -707,6 +707,17 @@ either tracker or web seed proxying is enabled. The fetcher allows local destina
 Each generation has a 64 MiB in-flight HTTP budget, a 32 MiB body cap, a 30-second HTTP
 deadline and at most five redirects per fetch. `CommandErrorCode::Network` covers
 blocked, timed-out and failed HTTP exchanges.
+
+`Command::AddTorrent::root_name` optionally maps a multi-file torrent to an existing
+local root directory. The engine validates the portable component and applies it to
+`Metainfo::storage_root_name()` before binding storage or claiming output paths.
+Rows, file lists, moves, and deletion use the local root; wire metadata, info hashes,
+exports, and web-seed paths retain the original name. The library entry and pending
+deletion journal persist the mapping. Library state version 2 reads version 1 and
+upgrades it on save; older binaries reject version 2. The serialized API stays at
+version 1 because the command field is optional. Transmission RPC exposes the option
+as `nt-root-name` and advertises `nt-root-name-supported` in `session-get`.
+
 The underlying `nt-session` torrent stats publish about once a second for active torrents.
 Settled, peerless torrents publish on change and at least every 10 s. Rates use the elapsed
 time between samples, and active and seeding times advance with the published snapshots.

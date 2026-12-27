@@ -368,7 +368,7 @@ pub async fn file_path_for_open(
     let relative_path = if meta.is_single_file() {
         file.path.join("/")
     } else {
-        format!("{}/{}", meta.name, file.path.join("/"))
+        format!("{}/{}", meta.storage_root_name(), file.path.join("/"))
     };
     if !confirmed {
         let permit = file_worker()?;
@@ -545,7 +545,7 @@ fn project_playback(
     let relative_path = if meta.is_single_file() {
         file.path.join("/")
     } else {
-        format!("{}/{}", meta.name, file.path.join("/"))
+        format!("{}/{}", meta.storage_root_name(), file.path.join("/"))
     };
     let candidate = PlaybackCandidate {
         index,

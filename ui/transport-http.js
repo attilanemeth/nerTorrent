@@ -235,17 +235,18 @@ export async function createHttpTransport(deps = {}) {
     },
 
     /** Uploads one .torrent (a File or Blob) to be added. Resolves to `{id}`. */
-    async uploadTorrent(file, { savePath, paused, labels, filePriorities, previewInfoHash, skipDefault, selectionRules } = {}) {
+    async uploadTorrent(file, { savePath, rootName, paused, labels, filePriorities, previewInfoHash, skipDefault, selectionRules } = {}) {
       if (filePriorities?.length || previewInfoHash != null || skipDefault || selectionRules) {
         const reply = await request(`${API}/torrents`, {
           method: 'POST',
           headers: JSON_HEADERS,
-          body: JSON.stringify({ metainfo: await base64Torrent(file), savePath, paused, labels, filePriorities, previewInfoHash, skipDefault, selectionRules }),
+          body: JSON.stringify({ metainfo: await base64Torrent(file), savePath, rootName, paused, labels, filePriorities, previewInfoHash, skipDefault, selectionRules }),
         });
         return reply.json();
       }
       const query = new URLSearchParams();
       if (savePath !== undefined && savePath !== null) query.set('save_path', savePath);
+      if (rootName !== undefined && rootName !== null) query.set('root_name', rootName);
       if (paused !== undefined) query.set('paused', String(!!paused));
       if (labels?.length) query.set('labels', labels.join(','));
       const reply = await request(query.size ? `${API}/torrents?${query}` : `${API}/torrents`, {

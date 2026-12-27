@@ -149,6 +149,7 @@ pub(super) async fn add_paths(
 
 struct AddOptions {
     paused: bool,
+    root_name: Option<String>,
     labels: Vec<String>,
     file_priorities: Vec<(FileIndex, FilePriority)>,
 }
@@ -190,6 +191,7 @@ impl AddOptions {
     fn parse(args: &Map<String, Value>) -> Result<Self, String> {
         Ok(Self {
             paused: opt_bool(args, "paused")?.unwrap_or(false),
+            root_name: opt_str(args, "nt-root-name")?.map(str::to_owned),
             labels: labels(args)?.unwrap_or_default(),
             file_priorities: add_file_priorities(args)?,
         })
@@ -200,15 +202,20 @@ impl AddOptions {
         metainfo: FetchedMetainfo,
         save_path: PathBuf,
         incomplete_path: Option<PathBuf>,
-    ) -> Command {
+    ) -> Result<Command, String> {
         let Self {
             paused,
+            root_name,
             labels,
             file_priorities,
         } = self;
-        match metainfo {
+        if root_name.is_some() && matches!(metainfo, FetchedMetainfo::Magnet(_)) {
+            return Err("nt-root-name requires torrent metainfo, not a magnet".into());
+        }
+        Ok(match metainfo {
             FetchedMetainfo::Torrent(bytes) => Command::AddTorrent {
                 source: MetainfoSource::Bytes(bytes),
+                root_name,
                 incomplete_path,
                 save_path,
                 paused,
@@ -226,7 +233,7 @@ impl AddOptions {
                 file_priorities,
                 labels,
             },
-        }
+        })
     }
 }
 
@@ -552,15 +559,15 @@ mod tests {
             let args = json!({"metainfo": encoded, "paused": true, "labels": ["TV", "tv"]});
             let args = args.as_object().expect("arguments");
             let metainfo = inline_metainfo(args).expect("inline metainfo");
-            let command = AddOptions::parse(args).expect("add options").command(
-                metainfo,
-                directory.clone(),
-                None,
-            );
+            let command = AddOptions::parse(args)
+                .expect("add options")
+                .command(metainfo, directory.clone(), None)
+                .expect("command");
             assert_eq!(
                 command,
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(b"x".to_vec()),
+                    root_name: None,
                     incomplete_path: None,
                     save_path: directory.clone(),
                     paused: true,

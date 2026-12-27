@@ -52,6 +52,7 @@ fn commands_and_results_round_trip() {
     for command in [
         Command::AddTorrent {
             source: MetainfoSource::Bytes(vec![0, 255]),
+            root_name: None,
             incomplete_path: None,
             save_path: "downloads".into(),
             paused: true,
@@ -61,6 +62,7 @@ fn commands_and_results_round_trip() {
         },
         Command::AddTorrent {
             source: MetainfoSource::Path(file.into()),
+            root_name: Some("Existing folder".into()),
             save_path: "downloads".into(),
             incomplete_path: Some("incomplete".into()),
             paused: false,
@@ -200,6 +202,7 @@ fn add_commands_round_trip_all_preallocation_modes() {
                 "add_torrent",
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(vec![0, 255]),
+                    root_name: None,
                     incomplete_path: None,
                     save_path: "downloads".into(),
                     paused: false,
@@ -240,6 +243,7 @@ fn add_commands_round_trip_sparse_file_priorities() {
             "add_torrent",
             Command::AddTorrent {
                 source: MetainfoSource::Path("example.torrent".into()),
+                root_name: None,
                 incomplete_path: None,
                 save_path: "downloads".into(),
                 paused: false,

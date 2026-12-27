@@ -90,7 +90,7 @@ pub(crate) fn layout_v2(meta: &Metainfo) -> Result<StorageLayout, LayoutError> {
     for (i, f) in meta.files.iter().enumerate() {
         let mut path = PathBuf::new();
         if !single {
-            path.push(&meta.name);
+            path.push(meta.storage_root_name());
         }
         for c in &f.path {
             path.push(c);

@@ -161,7 +161,7 @@ impl Service {
                 error.message
             }
         })?;
-        let command = options.command(metainfo, paths.save_path, paths.incomplete_path);
+        let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
         let scopes = paths.scopes;
         Self::call(&self.tx, |reply| {
             Work::Add(AddRequest::Downloaded(Box::new((command, scopes))), reply)
@@ -611,7 +611,7 @@ impl State {
                     .during_edit(ctx, inbox, add_paths(&args, ctx, options.labels.clone()))
                     .await?;
                 let metainfo = inline_metainfo(&args)?;
-                let command = options.command(metainfo, paths.save_path, paths.incomplete_path);
+                let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
                 (command, paths.scopes)
             }
             AddRequest::Downloaded(prepared) => *prepared,
@@ -884,6 +884,9 @@ impl State {
 
 #[cfg(test)]
 mod add_url_tests;
+
+#[cfg(test)]
+mod renamed_root_tests;
 
 #[cfg(test)]
 mod tests {
