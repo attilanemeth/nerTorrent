@@ -318,13 +318,25 @@ fn metainfo_limit() -> u64 {
     nt_metainfo::MetainfoLimits::default().bencode.max_input_len as u64
 }
 
-async fn load_kept_torrent(path: PathBuf) -> Result<(Metainfo, TorrentContent), CommandError> {
+async fn load_kept_torrent(
+    path: PathBuf,
+    root_name: Option<String>,
+) -> Result<(Metainfo, TorrentContent), CommandError> {
     let bytes = blocking(move || read_capped(&path, metainfo_limit()))
         .await
         .map_err(|error| io_err(&error))?;
-    let (_, meta, content) =
+    let (_, mut meta, content) =
         load_torrent(MetainfoSource::Bytes(bytes), TorrentContent::Restored).await?;
+    apply_root_name(&mut meta, root_name)?;
     Ok((meta, content))
+}
+
+fn apply_root_name(meta: &mut Metainfo, root_name: Option<String>) -> Result<(), CommandError> {
+    if let Some(name) = root_name {
+        meta.set_storage_root_name(name)
+            .map_err(|message| cmd_err(CommandErrorCode::InvalidInput, message))?;
+    }
+    Ok(())
 }
 
 fn storage_path<'a>(path: &'a Path, scope: Option<&'a SavePathScope>) -> &'a Path {
@@ -506,7 +518,8 @@ impl Entry {
 
     fn name(&self) -> String {
         if let Some(m) = &self.meta {
-            m.name.clone()
+            // Remote importers and desktop Reveal resolve this name under save_path.
+            m.storage_root_name().to_owned()
         } else if let Some(n) = self.magnet.as_ref().and_then(|m| m.display_name.clone()) {
             n
         } else {
@@ -958,7 +971,7 @@ impl Entry {
                         path: if single {
                             m.name.clone()
                         } else {
-                            format!("{}/{}", m.name, f.path.join("/"))
+                            format!("{}/{}", m.storage_root_name(), f.path.join("/"))
                         },
                         size: f.length,
                     })
@@ -1319,8 +1332,8 @@ impl Actor {
 
     async fn restore(&mut self, t: StoredTorrent, migrate_seed_time: bool) {
         let (meta, magnet, content) = match &t.source {
-            StoredSource::File { path } => {
-                let parsed = load_kept_torrent(path.clone()).await;
+            StoredSource::File { path, root_name } => {
+                let parsed = load_kept_torrent(path.clone(), root_name.clone()).await;
                 match parsed {
                     Ok((m, content)) => (Some(Arc::new(m)), None, content),
                     Err(e) => {
@@ -1985,6 +1998,7 @@ impl Actor {
         match cmd {
             Command::AddTorrent {
                 source,
+                root_name,
                 save_path,
                 incomplete_path,
                 paused,
@@ -1995,6 +2009,7 @@ impl Actor {
                 let (save_scope, incomplete) = completion::split_scopes(scopes, incomplete_path)?;
                 self.add_torrent(
                     source,
+                    root_name,
                     AddSettings {
                         save_path,
                         save_scope,
@@ -3582,6 +3597,7 @@ impl Actor {
     async fn add_torrent(
         &mut self,
         source: MetainfoSource,
+        root_name: Option<String>,
         settings: AddSettings,
     ) -> CommandResult {
         let AddSettings {
@@ -3594,7 +3610,8 @@ impl Actor {
             labels,
         } = settings;
         let labels = normalize_labels(labels)?;
-        let (bytes, meta, content) = load_torrent(source, TorrentContent::New).await?;
+        let (bytes, mut meta, content) = load_torrent(source, TorrentContent::New).await?;
+        apply_root_name(&mut meta, root_name.clone())?;
         validate_file_priorities(meta.files.len(), &file_priorities)?;
         let meta = Arc::new(meta);
         let key = meta.info_hash.wire_id().to_hex();
@@ -3643,7 +3660,10 @@ impl Actor {
         let mut e = Entry {
             id,
             key,
-            source: StoredSource::File { path: file },
+            source: StoredSource::File {
+                path: file,
+                root_name,
+            },
             magnet: None,
             content_size: Some(meta.content_length()),
             meta: Some(meta),
@@ -4002,7 +4022,7 @@ impl Actor {
         let tiers = (e.tracker_override.is_some() || e.magnet.is_some()).then(|| e.tracker_tiers());
         blocking(move || {
             let bytes = match source {
-                StoredSource::File { path } => {
+                StoredSource::File { path, .. } => {
                     let original = std::fs::read(path)?;
                     if let Some(tiers) = tiers {
                         replace_torrent_trackers(&original, &tiers).map_err(io::Error::other)?
@@ -4541,7 +4561,7 @@ fn offline_detail(
                     path: if single {
                         m.name.clone()
                     } else {
-                        format!("{}/{}", m.name, f.path.join("/"))
+                        format!("{}/{}", m.storage_root_name(), f.path.join("/"))
                     },
                     size: f.length,
                     downloaded: 0,
@@ -4573,7 +4593,7 @@ fn held_detail_file_limit(meta: &Metainfo, max_files: usize) -> usize {
     const ROW_OVERHEAD: usize = 160;
     const ARRAY_OVERHEAD: usize = 2;
     let mut remaining = MAX_BYTES - ARRAY_OVERHEAD;
-    let root_cost = ROW_OVERHEAD + meta.name.len().saturating_mul(6);
+    let root_cost = ROW_OVERHEAD + meta.storage_root_name().len().saturating_mul(6);
     meta.files
         .iter()
         .filter(|file| !file.pad)

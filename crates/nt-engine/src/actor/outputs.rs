@@ -29,7 +29,7 @@ fn output_layout(meta: &Metainfo) -> io::Result<Arc<StorageLayout>> {
         .map(|file| {
             let mut path = PathBuf::new();
             if !meta.is_single_file() {
-                path.push(&meta.name);
+                path.push(meta.storage_root_name());
             }
             path.extend(&file.path);
             // The claim tracks locations, including empty and skipped files and BEP 47 links.

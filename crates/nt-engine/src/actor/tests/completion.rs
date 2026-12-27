@@ -82,6 +82,7 @@ impl LayoutOnDisk {
             assert_eq!(removal_path(&meta, file).unwrap(), *path);
         }
         Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(content),
             save_path: self.final_dir.clone(),
             incomplete_path: Some(self.incomplete.clone()),

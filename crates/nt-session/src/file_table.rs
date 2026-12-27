@@ -137,9 +137,9 @@ impl FileTable {
 
 fn path_len(meta: &Metainfo, file: &FileEntry) -> usize {
     if meta.is_single_file() {
-        meta.name.len()
+        meta.storage_root_name().len()
     } else {
-        meta.name.len()
+        meta.storage_root_name().len()
             + file
                 .path
                 .iter()
@@ -150,7 +150,7 @@ fn path_len(meta: &Metainfo, file: &FileEntry) -> usize {
 
 fn file_path(meta: &Metainfo, file: &FileEntry) -> String {
     let mut path = String::with_capacity(path_len(meta, file));
-    path.push_str(&meta.name);
+    path.push_str(meta.storage_root_name());
     if !meta.is_single_file() {
         for component in &file.path {
             path.push('/');

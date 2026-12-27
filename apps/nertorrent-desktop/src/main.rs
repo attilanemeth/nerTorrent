@@ -380,6 +380,7 @@ async fn download_disk_space(path: PathBuf) -> Option<u64> {
 async fn add_torrent_file(
     state: State<'_, AppState>,
     path: String,
+    root_name: Option<String>,
     save_path: Option<PathBuf>,
     labels: Option<Vec<String>>,
     paused: bool,
@@ -401,6 +402,7 @@ async fn add_torrent_file(
     )
     .await?;
     let cmd = Command::AddTorrent {
+        root_name,
         source,
         incomplete_path: defaults.incomplete_path,
         save_path: defaults.save_path,
@@ -446,6 +448,7 @@ async fn local_torrent_source(
 async fn add_torrent_bytes(
     state: State<'_, AppState>,
     metainfo: String,
+    root_name: Option<String>,
     save_path: Option<PathBuf>,
     labels: Option<Vec<String>>,
     paused: bool,
@@ -472,6 +475,7 @@ async fn add_torrent_bytes(
     let added = ntops::add_torrent_file(
         &engine,
         ntops::AddTorrentFileArgs {
+            root_name,
             bytes,
             save_path: defaults.save_path,
             incomplete_path: defaults.incomplete_path,
@@ -1738,6 +1742,7 @@ mod tests {
         let add = async |root, suffix| {
             let CommandOutcome::Added { id } = engine
                 .command(Command::AddTorrent {
+                    root_name: None,
                     source: MetainfoSource::Bytes(files_fixture::many_files(
                         root, 2_010, suffix, false,
                     )),

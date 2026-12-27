@@ -33,6 +33,7 @@ async fn paused_file_and_unresolved_magnet_commit_volume_and_add_time_without_a_
     let magnet_root = work.path().join("magnet");
     for command in [
         Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: file_root.clone(),
@@ -211,6 +212,7 @@ async fn restored_missing_volume_refuses_file_priority_without_blocking_other_co
     let CommandOutcome::Added { id } = run_command(
         &mut actor,
         Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: save_path.clone(),
@@ -298,7 +300,7 @@ async fn move_commits_the_destination_binding_before_replacing_the_old_checkpoin
             entry.save_volume,
             Some(nt_session::save_volume(&root, target)?)
         );
-        let StoredSource::File { path } = &entry.source else {
+        let StoredSource::File { path, .. } = &entry.source else {
             panic!("expected kept metainfo");
         };
         let meta = Metainfo::from_bytes(&fs::read(path)?).unwrap();
@@ -402,6 +404,7 @@ async fn file_add_with_failed_list_publish_preserves_files_and_can_be_retried() 
     fs::write(&index, b"saved index").unwrap();
     let file_priorities = vec![(FileIndex(0), FilePriority::High)];
     let add = Command::AddTorrent {
+        root_name: None,
         source: MetainfoSource::Bytes(built.torrent),
         incomplete_path: None,
         save_path: dest.clone(),
@@ -460,6 +463,7 @@ async fn failed_add_preserves_a_preexisting_metainfo_file() {
 
     fs::write(&kept, &built.torrent).unwrap();
     let add = |source| Command::AddTorrent {
+        root_name: None,
         source,
         incomplete_path: None,
         save_path: work.path().join("dest"),
@@ -506,6 +510,7 @@ async fn file_add_with_oversized_priorities_preserves_the_saved_list_and_can_be_
     let kept = state.join(TORRENT_DIR).join(format!("{key}.torrent"));
     let priority = (FileIndex(0), FilePriority::High);
     let add = |file_priorities| Command::AddTorrent {
+        root_name: None,
         source: MetainfoSource::Bytes(built.torrent.clone()),
         incomplete_path: None,
         save_path: dest.clone(),

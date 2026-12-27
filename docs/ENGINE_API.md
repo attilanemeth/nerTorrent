@@ -202,6 +202,7 @@ async fn run(
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
         },
         AddSource::Torrent(source) => Command::AddTorrent {
+            root_name: None,
             source,
             save_path,
             incomplete_path,
@@ -758,6 +759,7 @@ use nt_engine::nt_api::command::{Command, CommandOutcome, FilePriority, Metainfo
 let reply = engine
     .command(Command::AddTorrent {
         source: MetainfoSource::Path("bundle.torrent".into()), // or ::Bytes(vec)
+        root_name: None, // or an existing multi-file directory name
         save_path: "/data/downloads".into(),
         incomplete_path: Some("/data/incomplete".into()),
         paused: false,
@@ -773,7 +775,7 @@ match reply {
 }
 ```
 
-`Command::AddMagnet` takes the same options with a `uri` in place of `source`. Both commands
+`Command::AddMagnet` takes the same options except `root_name`, with a `uri` in place of `source`. Both commands
 return `Added` after durably saving the torrent library. A save failure returns `Io`.
 When the add is rolled back, it releases the output claim and preserves existing metainfo,
 payload and parts files. This includes adds whose initial priorities would push the
@@ -790,6 +792,16 @@ Adding a different torrent whose output paths overlap a library entry returns
 `InvalidState`, including when either entry is paused or the overlap is through a filesystem
 alias such as a Windows short name. A magnet with an output conflict discovered after fetching
 its metadata enters `Error` before opening payload files.
+
+To reuse a renamed multi-file folder, set `root_name: Some("Existing folder".into())`
+and keep `save_path` at its parent. The root name must be a portable path component;
+single-file torrents and invalid names return `InvalidInput`. The local mapping
+survives restart and applies to all payload operations, but the original metadata,
+info hash, web-seed paths, and exported torrent remain unchanged. Import with
+`paused: true`, recheck, and inspect progress before resuming.
+Snapshot and detail names use the local root so Reveal and importers can resolve
+the payload under `save_path`. Libraries are written with state version 2; version
+1 libraries are upgraded on read, and older binaries reject version 2.
 
 ### Fetch metainfo from an HTTP(S) URL
 

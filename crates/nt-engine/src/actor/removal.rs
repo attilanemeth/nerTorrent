@@ -56,6 +56,10 @@ pub(super) fn prepare(
         record: StoredDelete {
             id: entry.id,
             key: entry.key.clone(),
+            root_name: match &entry.source {
+                StoredSource::File { root_name, .. } => root_name.clone(),
+                StoredSource::Magnet { .. } => None,
+            },
             other_key: None,
             roots,
             evidence: None,
@@ -167,7 +171,9 @@ async fn capture(
     let heap_bytes = record.heap_bytes()
         + dir.capacity()
         + match &source {
-            StoredSource::File { path } => path.capacity(),
+            StoredSource::File { path, root_name } => {
+                path.capacity() + root_name.as_ref().map_or(0, String::capacity)
+            }
             StoredSource::Magnet { uri } => uri.capacity(),
         }
         + session_dir.as_ref().map_or(0, PathBuf::capacity);
@@ -254,7 +260,7 @@ async fn capture(
                 ));
             }
             let kept = record.metadata_path(&dir)?;
-            record.info_dictionary = !matches!(source, StoredSource::File { path } if path == kept
+            record.info_dictionary = !matches!(source, StoredSource::File { path, .. } if path == kept
             && std::fs::symlink_metadata(kept).is_ok_and(|meta| meta.is_file()));
             Ok((record, meta))
         })
@@ -413,7 +419,7 @@ pub(super) async fn run(
                 .await,
         );
     }
-    if let StoredSource::File { path } = entry.source {
+    if let StoredSource::File { path, .. } = entry.source {
         blocking(move || {
             let _ = std::fs::remove_file(path);
             Ok(())
@@ -442,12 +448,16 @@ pub(super) async fn recover(
                 ));
             }
             let bytes = read_capped(&record.metadata_path(&dir)?, metainfo_limit())?;
-            let meta = if record.info_dictionary {
+            let mut meta = if record.info_dictionary {
                 Metainfo::from_info_bytes(&bytes)
             } else {
                 Metainfo::from_bytes(&bytes)
             }
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            if let Some(name) = &record.root_name {
+                meta.set_storage_root_name(name.clone())
+                    .map_err(io::Error::other)?;
+            }
             if !meta
                 .info_hash
                 .swarm_ids()
