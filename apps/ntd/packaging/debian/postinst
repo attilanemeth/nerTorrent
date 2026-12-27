@@ -2,9 +2,14 @@
 set -e
 
 if [ "$1" = configure ]; then
-    addgroup --system --quiet ntd
-    adduser --system --quiet --ingroup ntd --home /var/lib/ntd \
-        --no-create-home --shell /usr/sbin/nologin ntd
+    # Reuse existing identities, including IDs outside the current system range.
+    if ! getent group ntd >/dev/null; then
+        addgroup --system --quiet ntd
+    fi
+    if ! getent passwd ntd >/dev/null; then
+        adduser --system --quiet --ingroup ntd --home /var/lib/ntd \
+            --no-create-home --shell /usr/sbin/nologin ntd
+    fi
 
     umask 027
     for directory in /var/lib/ntd /var/lib/ntd/downloads; do
