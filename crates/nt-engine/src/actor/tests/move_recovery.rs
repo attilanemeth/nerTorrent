@@ -51,6 +51,7 @@ async fn create_short_torrent(work: &Path) -> TorrentId {
     let mut actor = start_goals_actor(&state, None).await;
     let id = match actor
         .command(Command::AddTorrent {
+            root_name: None,
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: source.clone(),

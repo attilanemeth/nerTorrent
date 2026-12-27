@@ -50,6 +50,7 @@ pub(super) fn bench(c: &mut Criterion) {
     };
     let torrent = write_payload();
     let add = || Command::AddTorrent {
+        root_name: None,
         source: MetainfoSource::Bytes(torrent.clone()),
         incomplete_path: None,
         save_path: save_path.clone(),

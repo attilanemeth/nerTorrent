@@ -118,6 +118,7 @@ async fn run(
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
         },
         AddSource::Torrent(source) => Command::AddTorrent {
+            root_name: None,
             source,
             save_path,
             incomplete_path,

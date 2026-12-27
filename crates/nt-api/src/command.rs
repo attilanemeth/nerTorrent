@@ -31,6 +31,11 @@ pub enum Command {
     AddTorrent {
         /// The metainfo, as raw bytes or as a path to a `.torrent` file.
         source: MetainfoSource,
+        /// Local directory name for an existing multi-file torrent. Changes only
+        /// the on-disk root, not the metainfo or info hash. Must be a single
+        /// portable path component. Single-file torrents are rejected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_name: Option<String>,
         /// Final payload directory.
         save_path: PathBuf,
         /// Initial payload directory, with a move to `save_path` once the selected
