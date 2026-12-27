@@ -34,10 +34,17 @@ state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow servic
 
 ### Additional download directories
 
+The packaged systemd service makes the filesystem read-only with `ProtectSystem=strict`
+and `ProtectHome=read-only`, except for `/var/lib/ntd`. Every additional download,
+incomplete, or watch directory that the daemon writes to needs both filesystem permissions
+and a `ReadWritePaths` entry. `web.allowed_dirs` controls API access; it does not grant
+write access through the systemd sandbox.
+
 1. Give `ntd` write access through the directory's group. If `/srv/media/downloads` is
    shared through the `media` group, run `sudo usermod -aG media ntd`. Ensure that `media`
    can traverse the parent directories and write to the download directory.
-2. Run `sudo systemctl edit ntd` and add the drop-in below.
+2. Run `sudo systemctl edit ntd` and add the drop-in below in the editable area, above
+   the line saying that edits below it will be discarded.
 
    ```ini
    [Service]
@@ -46,6 +53,75 @@ state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow servic
 
 3. In `/etc/ntd/ntd.toml`, set `allowed_dirs = ["/var/lib/ntd/downloads", "/srv/media/downloads"]`
    under `[web]`. Apply the config, drop-in and group membership with `sudo systemctl restart ntd`.
+
+The drop-in is saved in `/etc/systemd/system/ntd.service.d/override.conf` and survives
+package upgrades and reboots. `systemctl cat ntd` shows the packaged unit and local overrides.
+
+#### SMB/CIFS and other mounted directories
+
+For a share mounted at `/home/ftp/crash/films`, run `sudo systemctl edit ntd` and add:
+
+```ini
+[Unit]
+RequiresMountsFor=/home/ftp/crash/films
+
+[Service]
+ReadWritePaths=/home/ftp/crash/films
+```
+
+`RequiresMountsFor` orders the service after the mount units needed for that path.
+Configure the share in `/etc/fstab` or a systemd mount unit so systemd can mount it before
+starting `ntd`. The share must be mounted read-write, and its mount options and server-side
+permissions must allow the `ntd` account to write.
+
+Add the path to `[web] allowed_dirs` as above, then apply the changes:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart ntd
+```
+
+`ReadWritePaths` can grant access to a directory under `/home` even with
+`ProtectHome=read-only`. Keep the stock protections and allow only the directories needed.
+
+For symlinked paths, use the resolved download directory in the override and
+`web.allowed_dirs`. For example, if `/common` points to `/home/ftp`, check the target with:
+
+```sh
+readlink -f /common/crash/films
+```
+
+An exception for `/home/ftp/crash/films` also covers access through that symlink, but
+does not cover sibling directories such as `/home/ftp/crash/series`. Add each download
+directory that needs write access. Use the full download path in `RequiresMountsFor` so
+systemd also includes any mounts nested below `/home/ftp`.
+
+#### "Read-only file system (os error 30)"
+
+If another program can write to a directory but `ntd` reports this error, check the
+service's effective settings:
+
+```sh
+systemctl cat ntd
+systemctl show ntd -p ProtectSystem -p ProtectHome -p ReadWritePaths
+```
+
+Add the failing directory to `ReadWritePaths` as shown above and restart the service.
+Changing `web.allowed_dirs`, file ownership, or mode bits alone does not remove a
+read-only mount restriction. A write test with `sudo -u ntd` checks the account's
+permissions on the host, but does not run inside the service's mount namespace.
+
+If the directory is already allowed, compare the host mount with the service's view
+(replace the example path with the failing directory):
+
+```sh
+findmnt -T /home/ftp/crash/films -o TARGET,SOURCE,FSTYPE,OPTIONS
+pid=$(systemctl show ntd -p MainPID --value)
+sudo nsenter --target "$pid" --mount -- findmnt -T /home/ftp/crash/films -o TARGET,SOURCE,FSTYPE,OPTIONS
+```
+
+Run these commands while `ntd` is running. A read-only host filesystem must be fixed at
+the mount or server; `ReadWritePaths` cannot make it writable.
 
 ### Removal and purge
 

@@ -4,6 +4,11 @@
 # torrents.json, resume data and ntd.json live here. Never share it with the desktop app.
 state_dir = "/var/lib/ntd"
 # Default save directory for torrent-add without a download-dir. Created if missing.
+# Directories outside /var/lib/ntd also need a systemd ReadWritePaths entry:
+# sudo systemctl edit ntd
+#   [Service]
+#   ReadWritePaths=/srv/media/downloads
+# Then restart ntd. See /usr/share/doc/ntd/README.md for mounted shares and permissions.
 download_dir = "/var/lib/ntd/downloads"
 
 [rpc]
@@ -20,6 +25,7 @@ host_whitelist = []
 [web]
 enabled = true                    # serve the web UI and native API on [rpc] bind
 # Web and RPC save paths must be inside one of these directories. Empty uses download_dir above.
+# This API allow-list does not grant filesystem or systemd write access (see above).
 allowed_dirs = []
 secure_cookie = false             # set true behind an HTTPS reverse proxy
 session_idle_days = 7
