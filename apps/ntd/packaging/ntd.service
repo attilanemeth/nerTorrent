@@ -12,7 +12,9 @@ Restart=on-failure
 LimitNOFILE=65536
 NoNewPrivileges=yes
 ProtectSystem=strict
-# Add extra download directories with ReadWritePaths in `systemctl edit ntd`.
+# This sandbox is specific to the Linux systemd service; ntd also runs on macOS
+# and Windows, where these settings do not apply.
+# For this service, add download directories with ReadWritePaths in `systemctl edit ntd`.
 # For mounted shares, also set [Unit] RequiresMountsFor to the download path.
 # See /usr/share/doc/ntd/README.md.
 ReadWritePaths=/var/lib/ntd

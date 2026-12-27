@@ -34,6 +34,9 @@ state in `/var/lib/ntd` and downloads in `/var/lib/ntd/downloads`. Follow servic
 
 ### Additional download directories
 
+These systemd instructions apply only to the packaged Linux service. `ntd` also runs
+on macOS and Windows, where systemd settings do not apply.
+
 The packaged systemd service makes the filesystem read-only with `ProtectSystem=strict`
 and `ProtectHome=read-only`, except for `/var/lib/ntd`. Every additional download,
 incomplete, or watch directory that the daemon writes to needs both filesystem permissions
