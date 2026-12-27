@@ -104,6 +104,31 @@ sudo nsenter --target "$pid" --mount -- findmnt -T /srv/media/downloads -o TARGE
 Run these commands while `ntd` is running. If the host filesystem itself is read-only,
 `ReadWritePaths` cannot make it writable.
 
+#### Optional: start after required mounts
+
+If a download directory is on a separate filesystem, you can also make `ntd` wait for
+its mount before starting. `RequiresMountsFor` controls mount dependencies and startup
+ordering; `ReadWritePaths` controls write access inside the service's sandbox.
+
+Configure the filesystem in `/etc/fstab` or a systemd mount unit, then run
+`sudo systemctl edit ntd` and add this section alongside the existing `[Service]` override:
+
+```ini
+[Unit]
+RequiresMountsFor=/srv/media/downloads
+```
+
+Use the full resolved download path so systemd includes any mounts nested below its
+parents. Systemd starts the required mounts before `ntd`; if a required mount fails,
+the service will not start.
+
+Apply the changes:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl restart ntd
+```
+
 ### Removal and purge
 
 `sudo apt remove ntd` keeps the conffile and service account. `sudo apt purge ntd` removes
