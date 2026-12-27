@@ -6,10 +6,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nt_api::TorrentId;
-use nt_api::snapshot::{Snapshot, TorrentRow};
+use nt_api::snapshot::{Snapshot, TorrentRow, TorrentState};
 use serde_json::{Map, Value};
 
 /// What the caller asked for.
@@ -145,10 +145,28 @@ pub(super) struct Activity {
     previous: Option<Arc<Snapshot>>,
     changed: HashMap<TorrentId, Instant>,
     removed: VecDeque<(TorrentId, Instant)>,
+    start_dates: HashMap<TorrentId, i64>,
+}
+
+pub(super) fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| i64::try_from(time.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn running(row: &TorrentRow) -> bool {
+    matches!(
+        row.state,
+        TorrentState::Downloading | TorrentState::Seeding | TorrentState::FetchingMetadata
+    )
 }
 
 impl Activity {
     pub fn observe(&mut self, snapshot: &Arc<Snapshot>, now: Instant) {
+        self.observe_at(snapshot, now, unix_seconds());
+    }
+
+    fn observe_at(&mut self, snapshot: &Arc<Snapshot>, now: Instant, wall_time: i64) {
         while self
             .removed
             .front()
@@ -165,10 +183,15 @@ impl Activity {
         }
         self.changed
             .retain(|id, _| snapshot.torrents.contains_key(id));
+        self.start_dates
+            .retain(|id, _| snapshot.torrents.contains_key(id));
         for (id, torrent) in &snapshot.torrents {
             let previous = self.previous.as_ref().and_then(|old| old.torrents.get(id));
             if previous.is_none_or(|old| old.row != torrent.row) {
                 self.changed.insert(*id, now);
+            }
+            if running(&torrent.row) && previous.is_none_or(|old| !running(&old.row)) {
+                self.start_dates.insert(*id, wall_time);
             }
         }
         self.previous = Some(Arc::clone(snapshot));
@@ -182,6 +205,7 @@ impl Activity {
 
     pub fn record_removal(&mut self, id: TorrentId, removed_at: Instant) {
         self.changed.remove(&id);
+        self.start_dates.remove(&id);
         // Concurrent confirmations can reach the actor out of order.
         let index = self
             .removed
@@ -199,6 +223,10 @@ impl Activity {
 
     pub fn removed_ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.removed.iter().map(|(id, _)| id.0)
+    }
+
+    pub fn start_date(&self, id: TorrentId) -> i64 {
+        self.start_dates.get(&id).copied().unwrap_or_default()
     }
 }
 
@@ -489,6 +517,34 @@ mod tests {
         let later = now + Duration::from_secs(60);
         assert!(!activity.recent(TorrentId(1), later));
         assert!(activity.recent(TorrentId(2), later));
+    }
+
+    #[test]
+    fn start_dates_follow_running_transitions_not_polling_or_label_changes() {
+        let id = TorrentId(1);
+        let now = Instant::now();
+        let mut sample = snapshot_with(&[1]);
+        let mut activity = Activity::default();
+        activity.observe_at(&Arc::new(sample.clone()), now, 100);
+        assert_eq!(activity.start_date(id), 0);
+        for (time, state, expected_start) in [
+            (101, TorrentState::FetchingMetadata, 101),
+            (102, TorrentState::Downloading, 101),
+            (103, TorrentState::Downloading, 101),
+            (104, TorrentState::Seeding, 101),
+            (105, TorrentState::Paused, 101),
+            (106, TorrentState::Checking, 101),
+            (107, TorrentState::Downloading, 107),
+        ] {
+            sample.version += 1;
+            let row = &mut sample.torrents.get_mut(&id).expect("row").row;
+            row.state = state;
+            row.labels = vec![time.to_string()];
+            activity.observe_at(&Arc::new(sample.clone()), now, time);
+            assert_eq!(activity.start_date(id), expected_start);
+        }
+        activity.record_removal(id, now);
+        assert_eq!(activity.start_date(id), 0);
     }
 
     #[test]

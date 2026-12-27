@@ -68,8 +68,10 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         "alt-speed-up": live.alt_speed_up,
         "blocklist-enabled": settings.ip_filter_path.is_some(),
         "blocklist-size": network.blocked_ip_ranges,
+        "blocklist-url": "",
         "cache-size-mb": snapshot.session.memory.store_limit_bytes / (1024 * 1024),
         "config-dir": ctx.state_dir.to_string_lossy(),
+        "default-trackers": "",
         "dht-enabled": network.dht_enabled,
         "download-dir": download_dir.to_string_lossy(),
         "download-dir-free-space": download_dir_free_space,
@@ -93,6 +95,12 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         "rpc-version": RPC_VERSION,
         "rpc-version-minimum": RPC_VERSION_MINIMUM,
         "rpc-version-semver": "5.3.0",
+        "script-torrent-added-enabled": false,
+        "script-torrent-added-filename": "",
+        "script-torrent-done-enabled": false,
+        "script-torrent-done-filename": "",
+        "script-torrent-done-seeding-enabled": false,
+        "script-torrent-done-seeding-filename": "",
         "seed-queue-enabled": live.seed_queue_enabled,
         "seed-queue-size": live.seed_queue_size,
         "seedRatioLimit": live.seed_ratio_limit,
@@ -102,13 +110,14 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         "speed-limit-up": live.speed_limit_up,
         "speed-limit-up-enabled": live.speed_limit_up_enabled,
         "start-added-torrents": true,
+        "trash-original-torrent-files": false,
         "units": {
             "memory-bytes": 1024,
-            "memory-units": ["B", "KiB", "MiB", "GiB", "TiB"],
+            "memory-units": ["KiB", "MiB", "GiB", "TiB"],
             "size-bytes": 1000,
-            "size-units": ["B", "kB", "MB", "GB", "TB"],
+            "size-units": ["kB", "MB", "GB", "TB"],
             "speed-bytes": 1000,
-            "speed-units": ["B/s", "kB/s", "MB/s", "GB/s", "TB/s"],
+            "speed-units": ["kB/s", "MB/s", "GB/s", "TB/s"],
         },
         "utp-enabled": network.utp_enabled,
         "version": version_string(),
@@ -808,14 +817,7 @@ mod tests {
         assert_eq!(a["blocklist-enabled"], false);
         assert_eq!(a["blocklist-size"], 0);
         assert_eq!(a["port-forwarding-enabled"], false);
-        for key in [
-            "announce_to_all_tiers",
-            "announce_to_all_trackers",
-            "blocklist-url",
-            "default-trackers",
-            "script-torrent-done-enabled",
-            "trash-original-torrent-files",
-        ] {
+        for key in ["announce_to_all_tiers", "announce_to_all_trackers"] {
             assert!(!a.as_object().unwrap().contains_key(key), "{key}");
         }
         // A real engine on port 0 reports the port it bound.
@@ -829,7 +831,12 @@ mod tests {
                 "announce_to_all_tiers", "announce_to_all_trackers"
             ]}}))
             .await;
-        assert_eq!(r["arguments"].as_object().unwrap().len(), 2);
+        assert_eq!(
+            r["arguments"],
+            json!({
+                "version": version_string(), "rpc-version": 17, "default-trackers": ""
+            })
+        );
         d.stop().await;
     }
 

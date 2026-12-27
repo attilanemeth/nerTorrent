@@ -4,6 +4,11 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- Fix Tremotesf's torrent-list decoding error and expand Transmission RPC read compatibility for torrent details, peers, trackers, web seeds, and session preferences (#5).
+- Keep `transmission-remote`'s unauthenticated Basic-auth negotiation from consuming the failed-password budget.
+
 ## [1.1.0] - 2026-12-16
 
 ### Added

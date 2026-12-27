@@ -5,7 +5,9 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use nt_api::TorrentId;
-use nt_api::command::{Command, CommandError, CommandErrorCode, CommandOutcome, Limits};
+use nt_api::command::{
+    Command, CommandError, CommandErrorCode, CommandOutcome, DetailParts, Limits,
+};
 use nt_api::snapshot::{SeedingGoalsSource, Snapshot, TorrentRow, TorrentState};
 use nt_engine::{Engine, SaveScopes};
 use serde_json::{Map, Value, json};
@@ -273,7 +275,10 @@ impl ReadState {
         selector: &ids::Ids,
         rows: impl Iterator<Item = (&'a TorrentRow, fields::Values)>,
     ) -> Value {
-        let mut reply = projection.render(rows);
+        let mut reply = projection.render(rows.map(|(row, mut values)| {
+            values.start_date = self.activity.start_date(row.id);
+            (row, values)
+        }));
         if let (ids::Ids::RecentlyActive, Value::Object(arguments)) = (selector, &mut reply) {
             let removed = self.activity.removed_ids().map(Value::from).collect();
             arguments.insert("removed".into(), Value::Array(removed));
@@ -699,7 +704,26 @@ impl State {
             SeedingGoalsSource::Inherited,
         );
         let needs_tracker_list = projection.includes(&["trackerList"]);
-        let needs_tracker_ids = projection.includes(&["trackers"]);
+        let needs_tracker_stats = projection.includes(&["trackerStats"]);
+        let needs_tracker_ids = needs_tracker_stats || projection.includes(&["trackers"]);
+        let needs_summary = needs_tracker_list
+            || needs_tracker_ids
+            || projection.includes(&[
+                "comment",
+                "creator",
+                "dateCreated",
+                "isPrivate",
+                "pieceSize",
+                "metadataPercentComplete",
+                "webseeds",
+            ]);
+        let needs_magnet = projection.includes(&["magnetLink"]);
+        let include = DetailParts {
+            peers: projection.includes(&["peers", "peersFrom"]),
+            trackers: needs_tracker_stats,
+            pieces: projection.includes(&["pieces"]),
+            ..Default::default()
+        };
         let needs_goals = projection.includes(&[
             "seedRatioLimit",
             "seedRatioMode",
@@ -764,15 +788,63 @@ impl State {
             let row = &torrent.row;
             let mut values = fields::Values::new(cache.get(id), goals, limits);
             values.peer_limit = peer_limit;
-            if (needs_tracker_list || needs_tracker_ids)
-                && let Some(detail) = ctx.engine.detail_summary(id).await
-            {
+            if needs_summary {
+                let Some(detail) = ctx.engine.detail_summary(id).await else {
+                    continue;
+                };
                 if needs_tracker_list {
                     values.tracker_list = trackers::format_list(&detail.trackers);
                 }
                 if needs_tracker_ids {
                     values.trackers =
                         tracker_ids.rows(id, detail.tracker_revision, &detail.trackers);
+                }
+                values.summary = Some(detail);
+            }
+            if needs_magnet {
+                let Some(magnet) = ctx.engine.magnet_uri(id).await else {
+                    continue;
+                };
+                values.magnet_link = magnet;
+            }
+            if include.peers || include.trackers || include.pieces {
+                let (tables, _) = match ctx.engine.detail_tables(id, include, 0).await {
+                    Ok(tables) => tables,
+                    Err(error)
+                        if matches!(
+                            error.code,
+                            CommandErrorCode::NotFound | CommandErrorCode::Busy
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error.message),
+                };
+                if include.peers {
+                    values.peers = tables.peers.iter().map(fields::detail::peer).collect();
+                    values.peers_from = Some(fields::detail::peers_from(&tables.peers));
+                }
+                if include.trackers {
+                    let now = ids::unix_seconds();
+                    let samples: HashMap<_, _> = tables
+                        .trackers
+                        .iter()
+                        .map(|sample| ((u64::from(sample.tier), sample.url.as_str()), sample))
+                        .collect();
+                    values.tracker_stats = values
+                        .trackers
+                        .iter()
+                        .map(|tracker| {
+                            let sample = tracker["tier"]
+                                .as_u64()
+                                .zip(tracker["announce"].as_str())
+                                .and_then(|key| samples.get(&key).copied());
+                            fields::detail::tracker_stats(tracker.clone(), sample, now)
+                        })
+                        .collect();
+                }
+                if let Some(map) = &tables.pieces {
+                    values.pieces = fields::detail::pieces(map);
                 }
             }
             if needs_files {
@@ -1077,16 +1149,21 @@ mod tests {
         daemon.stop().await;
     }
 
-    async fn assert_file_rows_during_removal(delete_files: bool) {
+    async fn assert_file_rows_during_removal(delete_files: bool, include_details: bool) {
         let daemon = TestDaemon::start_without_sockets();
         let ctx = daemon.context();
         let rpc = daemon.rpc();
         // Keep-files exercises the offline table. Delete-files holds a running actor.
         let removed = add_payload(&daemon, "removed.bin", !delete_files).await;
         let other = add_payload(&daemon, "other.bin", true).await;
+        let fields = if include_details {
+            vec!["id", "files", "fileStats", "peers", "pieces"]
+        } else {
+            vec!["id", "files", "fileStats"]
+        };
         let get = || {
             rpc.handle(json!({"method": "torrent-get", "arguments": {
-                "ids": [removed.0, other.0], "fields": ["id", "files", "fileStats"]
+                "ids": [removed.0, other.0], "fields": fields
             }}))
         };
         let expected = get().await;
@@ -1099,7 +1176,11 @@ mod tests {
         assert_eq!(rows[1]["id"], other.0);
         assert_eq!(rows[1]["files"][0]["name"], "other.bin");
         assert_eq!(rows[1]["fileStats"][0]["wanted"], true);
-        if delete_files {
+        if include_details {
+            assert_eq!(rows[1]["peers"], json!([]));
+            assert_eq!(rows[1]["pieces"], "");
+        }
+        if delete_files || include_details {
             rows.remove(0);
         }
 
@@ -1132,12 +1213,18 @@ mod tests {
 
     #[tokio::test]
     async fn keep_files_save_keeps_both_file_rows_readable() {
-        assert_file_rows_during_removal(false).await;
+        assert_file_rows_during_removal(false, false).await;
     }
 
     #[tokio::test]
     async fn delete_files_save_omits_only_the_busy_file_row() {
-        assert_file_rows_during_removal(true).await;
+        assert_file_rows_during_removal(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn removal_save_keeps_other_peer_and_piece_rows_readable() {
+        assert_file_rows_during_removal(false, true).await;
+        assert_file_rows_during_removal(true, true).await;
     }
 
     #[tokio::test]

@@ -460,6 +460,15 @@ patchable! {
             /// Connected peers we currently send payload to (nonzero per-peer upload rate).
             #[serde(default)]
             peers_receiving: u64,
+            /// Web seeds with a running download task; zero outside downloading.
+            #[serde(default)]
+            webseeds_sending: u64,
+            /// Settled decisions in the current check, including failed, trusted, and skipped pieces.
+            #[serde(default)]
+            pieces_checked: u32,
+            /// Piece space covered by the current check, or zero when not checking.
+            #[serde(default)]
+            pieces_check_total: u32,
             /// Verified pieces.
             pieces_have: u32,
             /// Pieces in the torrent (0 until the metadata is known).
@@ -546,6 +555,9 @@ patchable! {
             added_at: i64,
             /// Unix seconds when the torrent first completed, if it did.
             completed_at: i64,
+            /// Unix seconds of the most recently sampled payload transfer, if any.
+            /// Not persisted across engine restarts.
+            activity_date: i64,
         }
     }
 }
@@ -568,6 +580,9 @@ impl TorrentRow {
             seeds: 0,
             peers_sending: 0,
             peers_receiving: 0,
+            webseeds_sending: 0,
+            pieces_checked: 0,
+            pieces_check_total: 0,
             pieces_have: 0,
             pieces_total: 0,
             verified_bytes: 0,
@@ -595,6 +610,7 @@ impl TorrentRow {
             queue_position: None,
             added_at: None,
             completed_at: None,
+            activity_date: None,
         }
     }
 }
