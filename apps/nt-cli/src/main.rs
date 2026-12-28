@@ -1229,6 +1229,7 @@ mod tests {
                     cmd: Cmd::Verify {
                         torrent,
                         output: dir.path().to_path_buf(),
+                        local_paths: LocalPaths::default(),
                     },
                 })
                 .await
