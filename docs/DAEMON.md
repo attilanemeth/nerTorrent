@@ -210,6 +210,13 @@ sizes, default seeding goals, label definitions, and the web proxy override. The
 every start and writes it atomically on change. Because it can hold the proxy password, the file is
 created with mode `0600` on Unix. It loads the file after the engine locks the state directory.
 A single writer applies live updates and saves them in the order they enter its bounded queue.
+If the new file is published but syncing its directory fails, the daemon keeps those
+published settings active and reports unconfirmed durability. Resending the settings
+retries the save, even when their values have not changed.
+
+A saved torrent whose metainfo is missing or invalid, or whose saved magnet is invalid,
+stops library startup. Repair the saved source before restarting; the daemon does not
+silently omit the torrent and later overwrite the list without it.
 
 ### Label folders
 
@@ -219,7 +226,7 @@ label without a folder. An older settings file defaults to an empty list. The na
 settings API edits the list, including on an unauthenticated daemon. It checks each
 configured directory against `web.allowed_dirs` before saving, and every new add rechecks
 the chosen path. Missing subfolders can be created when storage uses them. Changes apply
-to the next add after a successful save and take effect without restarting the daemon.
+to the next add after publication and take effect without restarting the daemon.
 
 ### Incomplete folder
 
@@ -235,6 +242,12 @@ Once the selected files are verified and safely on disk, the engine moves them t
 RPC reports the final `downloadDir` throughout and delays reporting seeding until the
 move finishes, so Sonarr and Radarr import from the final folder. If a move rolls back,
 the torrent can keep seeding from the incomplete folder while the engine retries.
+
+Manual and completion moves journal payload ownership before removing source names.
+After an interruption, a destination-only file needs matching journal evidence;
+its name and length alone do not prove ownership. Legacy interrupted moves without
+enough evidence remain unresolved. Delete-with-data refuses an unproven secondary
+root; removing only the torrent record preserves the payload.
 
 ### Watch folders
 
@@ -565,6 +578,10 @@ The arrays are empty until metadata is available. `bytesCompleted`
 counts verified bytes and any received blocks within each file's byte range. Torrents
 restored while paused report data recorded in the matching resume checkpoint. Skipped
 files report unwanted with normal priority.
+Wanting a skipped file invalidates its previous length and durability verdicts.
+Materializing data from a sidecar also drains old I/O and performs a full recheck
+before restoring verified progress. The priority reply acknowledges the edit,
+not completion of that check. Paused torrents stay paused throughout.
 During removal, the daemon omits an individual torrent from a file query if its actor
 is held for payload deletion. Other selected torrents still return their file rows.
 
@@ -712,6 +729,11 @@ Both change the public `nt-api`, so each PR updates `docs/ARCHITECTURE.md` and
 SIGINT/SIGTERM (Ctrl-C on Windows): stop accepting, give in-flight requests up to 2 s,
 then drain admitted live settings writes before `engine.shutdown().await` releases the
 state directory lock. `tracing` to stderr, level from `RUST_LOG` or `--log-level`.
+The packaged service waits for shutdown without a systemd stop deadline. Slow filesystem
+writes can outlast the engine's asynchronous task timeouts; killing the process after
+60 seconds can interrupt its final checkpoints. A stuck filesystem can therefore leave
+the service stopping indefinitely. An administrator can force termination, but the next
+start must then use crash recovery rather than assume shutdown completed.
 The Debian package includes an opt-in systemd service. See the
 [package documentation](../apps/ntd/README.md#debian--ubuntu-package) for installation and configuration.
 

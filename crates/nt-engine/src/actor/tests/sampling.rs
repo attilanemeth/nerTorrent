@@ -649,7 +649,7 @@ async fn hybrid_content_size_matches_general_after_add_and_restore() {
 
     let mut restored = offline_actor(state.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored, false).await;
+    restored.restore(stored, false).await.unwrap();
     restored.publish();
     check_size(&restored);
     restored.stop().await;
@@ -774,10 +774,19 @@ async fn goal_pause_sampled_by_move_completion_is_saved_by_the_real_tick() {
     let dst = work.path().join("dst");
     let (tx, rx) = oneshot::channel();
     actor.begin_move(id, dst.clone(), None, tx).await;
-    let prepared = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    // The durable intent journals payload identities during the relocation, so the first
+    // events are RelocationEvidence; drain them until the prepared stage is reached.
+    let prepared = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let event = actor.moves_rx.recv().await.unwrap();
+            match event {
+                MoveEvent::Done(done) => break MoveEvent::Done(done),
+                relocation => actor.on_move_done(relocation).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert!(
         matches!(&prepared, MoveEvent::Done(done) if matches!(done.stage, MoveStage::Prepared(_)))
     );

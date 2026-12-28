@@ -142,6 +142,9 @@ async fn seeded_checkpoint(
     for piece in 0..actor.ctx.num_pieces {
         actor.mark_checked_piece(piece);
     }
+    // A complete checkpoint fixture must satisfy the production length gate, not bypass it.
+    actor.ctx.storage.verify_file_lengths().unwrap();
+    actor.lengths_ok = true;
     actor.set_state(TorrentState::Seeding);
     actor.dispatch_checkpoint(now());
     let reply = io.recv().await.unwrap();

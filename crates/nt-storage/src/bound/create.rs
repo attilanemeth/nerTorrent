@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::directory::Directory;
 use super::{
     Access, CreatedDirectories, CreatedDirectory, FileInfo, SaveDirectory, platform,
     reservation_changed,
@@ -14,8 +15,40 @@ impl SaveDirectory {
         path: &Path,
         directories: &mut CreatedDirectories,
     ) -> io::Result<(File, FileInfo)> {
+        self.create_file_synced(
+            path,
+            directories,
+            Self::sync_new_root_parents,
+            |directory| directory.sync(),
+        )
+    }
+
+    fn create_file_synced(
+        &self,
+        path: &Path,
+        directories: &mut CreatedDirectories,
+        sync_root_parents: impl FnOnce(&Self) -> io::Result<()>,
+        mut sync_directory: impl FnMut(Directory<'_>) -> io::Result<()>,
+    ) -> io::Result<(File, FileInfo)> {
+        sync_root_parents(self)?;
         self.with_created_parent(path, directories, |chain, name| {
-            create_payload(chain.last(), name)
+            let (file, info) = create_payload(chain.last(), name)?;
+            let persist = (|| {
+                file.sync_all()?;
+                let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                for (directory, relative) in chain.directories(parent) {
+                    sync_directory(Directory::new(directory, self, relative))?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = persist {
+                // No payload write has been admitted yet. Leave no unreserved empty leaf
+                // behind when its creation could not be made durable.
+                drop(file);
+                remove_created(platform::remove_file(chain.last(), name));
+                return Err(error);
+            }
+            Ok((file, info))
         })
     }
 
@@ -161,5 +194,84 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_dir(existing).unwrap().count(), 0);
         assert!(directories.is_empty());
+    }
+
+    #[test]
+    fn creation_syncs_every_containing_directory_before_returning() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let mut directories = CreatedDirectories::new();
+        let mut synced = Vec::new();
+        let (file, _) = root
+            .create_file_synced(
+                Path::new("one/two/payload"),
+                &mut directories,
+                SaveDirectory::sync_new_root_parents,
+                |directory| {
+                    synced.push(directory.identity()?);
+                    directory.sync()
+                },
+            )
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert_eq!(
+            synced,
+            ["one/two", "one", ""].map(|path| {
+                SaveDirectory::open(temp.path().join(path))
+                    .unwrap()
+                    .identity
+            })
+        );
+    }
+
+    #[test]
+    fn directory_sync_failure_cannot_publish_a_created_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("existing")).unwrap();
+        fs::write(temp.path().join("existing/keep"), b"keep").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let mut directories = CreatedDirectories::new();
+        let error = root
+            .create_file_synced(
+                Path::new("existing/new/payload"),
+                &mut directories,
+                SaveDirectory::sync_new_root_parents,
+                |_| Err(io::Error::other("directory sync failed")),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "directory sync failed");
+        assert!(!temp.path().join("existing/new").exists());
+        assert_eq!(
+            fs::read(temp.path().join("existing/keep")).unwrap(),
+            b"keep"
+        );
+        assert!(directories.is_empty());
+        root.create_file(Path::new("existing/new/payload"), &mut directories)
+            .unwrap();
+        assert!(temp.path().join("existing/new/payload").is_file());
+    }
+
+    #[test]
+    fn new_root_parent_failure_prevents_payload_creation_and_can_be_retried() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("new/save");
+        let root = SaveDirectory::open(&path).unwrap();
+        let mut directories = CreatedDirectories::new();
+        let error = root
+            .create_file_synced(
+                Path::new("nested/payload"),
+                &mut directories,
+                |root| {
+                    assert_eq!(root.new_root_depth, 2);
+                    Err(io::Error::other("root parent sync failed"))
+                },
+                |_| panic!("payload creation must wait for the root parents"),
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "root parent sync failed");
+        assert!(!path.join("nested").exists());
+        root.create_file(Path::new("nested/payload"), &mut directories)
+            .unwrap();
+        assert!(path.join("nested/payload").is_file());
     }
 }

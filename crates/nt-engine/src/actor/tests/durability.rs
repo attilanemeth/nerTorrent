@@ -292,6 +292,10 @@ async fn restored_missing_volume_refuses_file_priority_without_blocking_other_co
 async fn move_commits_the_destination_binding_before_replacing_the_old_checkpoint() {
     fn check_publish(dir: &Path, state: &StoredState) -> io::Result<()> {
         let entry = &state.torrents[0];
+        if entry.interrupted_move.is_some() {
+            // The pre-move intent journal: the destination binding is not committed yet.
+            return publish_state(dir, state);
+        }
         let target = &entry.save_path;
         let root = nt_storage::bound::SaveDirectory::open_within(target, None, false)?;
         assert_eq!(
@@ -772,9 +776,22 @@ async fn move_keeps_published_destination_if_republish_fails_twice() {
     assert!(files > 0);
     let dst = work.path().join("dst");
 
-    actor.sync_state_dir = fail_sync;
+    // The durable intent and its relocation journaling must reach stable storage before the
+    // move; only the final destination save is allowed to hit the injected sync failure, and
+    // only the rollback of that save is rejected, so the published destination is kept.
+    actor.sync_state_dir = |dir| {
+        if dir.join("final-save-attempted").exists() {
+            Err(io::Error::other("injected final sync failure"))
+        } else {
+            sync_state_dir(dir)
+        }
+    };
     actor.publish_state = |dir, state| {
-        if state.torrents[0].save_path.ends_with("src") {
+        if state.torrents[0].save_path.ends_with("dst") {
+            let _ = fs::write(dir.join("final-save-attempted"), []);
+            return publish_state(dir, state);
+        }
+        if dir.join("final-save-attempted").exists() {
             return Err(io::Error::other("injected rollback publish failure"));
         }
         publish_state(dir, state)

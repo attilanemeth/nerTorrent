@@ -1294,7 +1294,10 @@ impl Actor {
         };
         let migrate_seed_time = !stored.seed_time_migrated;
         for t in stored.torrents {
-            actor.restore(t, migrate_seed_time).await;
+            if let Err(error) = actor.restore(t, migrate_seed_time).await {
+                actor.session.shutdown().await;
+                return Err(error);
+            }
         }
         // Write the marker only after the resume records have been migrated. Replaying a
         // partial migration is safe: the correction sets an absolute lower bound.
@@ -1317,27 +1320,25 @@ impl Actor {
         Ok(actor)
     }
 
-    async fn restore(&mut self, t: StoredTorrent, migrate_seed_time: bool) {
+    async fn restore(&mut self, t: StoredTorrent, migrate_seed_time: bool) -> io::Result<()> {
         let (meta, magnet, content) = match &t.source {
             StoredSource::File { path } => {
                 let parsed = load_kept_torrent(path.clone()).await;
                 match parsed {
                     Ok((m, content)) => (Some(Arc::new(m)), None, content),
                     Err(e) => {
-                        tracing::warn!(
-                            "dropping torrent {}: {}: {}",
-                            t.id.0,
-                            path.display(),
-                            e.message
-                        );
-                        push_alert(
-                            &mut self.alerts,
-                            Alert::TorrentError {
-                                id: t.id,
-                                code: e.code,
-                            },
-                        );
-                        return;
+                        // Never drop a library entry over a metainfo that merely failed to
+                        // load: the list and its output claims must survive startup intact so
+                        // a transient read error cannot permanently orphan the payload.
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "cannot restore torrent {}: kept metainfo {}: {}",
+                                t.id.0,
+                                path.display(),
+                                e.message
+                            ),
+                        ));
                     }
                 }
             }
@@ -1349,22 +1350,25 @@ impl Actor {
                     (None, Some(m), TorrentContent::Restored)
                 }
                 Err(e) => {
-                    tracing::warn!("dropping magnet {}: {e}", t.id.0);
-                    push_alert(
-                        &mut self.alerts,
-                        Alert::TorrentError {
-                            id: t.id,
-                            code: CommandErrorCode::InvalidInput,
-                        },
-                    );
-                    return;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("cannot restore magnet {}: {e}", t.id.0),
+                    ));
                 }
             },
         };
         let hash = match (&meta, &magnet) {
             (Some(m), _) => m.info_hash.wire_id(),
             (None, Some(g)) => g.info_hash.wire_id(),
-            (None, None) => return,
+            (None, None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "cannot restore torrent {}: no metainfo or magnet source",
+                        t.id.0
+                    ),
+                ));
+            }
         };
         let output_root = match t.output_root {
             Some(root) => Some(root),
@@ -1429,6 +1433,7 @@ impl Actor {
         self.restore_output(&mut e, migrate_seed_time).await;
         self.next_id = self.next_id.max(t.id.0.saturating_add(1));
         self.entries.push(e);
+        Ok(())
     }
 
     async fn restore_output(&mut self, e: &mut Entry, migrate_seed_time: bool) {
@@ -3274,6 +3279,46 @@ impl Actor {
             }
             if let Some(completion) = &mut self.entries[i].completion {
                 completion.target.started = true;
+            }
+        }
+        if !completion_move && !recovering {
+            // A manual move mutates payload with no completion write-ahead marker. Persist
+            // the two-root intent first so a crash leaves the destination known and both
+            // roots reserved on restart, instead of orphaning the already-moved files.
+            let interrupted = InterruptedMove {
+                save_path: save_path.clone(),
+                save_scope: save_scope.clone(),
+                off_length_copies: BTreeMap::new(),
+            };
+            let intent_root = output_root.clone();
+            let stored_interrupted = interrupted.clone();
+            let stored_root = intent_root.clone();
+            let commit = self
+                .save_proposed_entry_in_mode(i, ListSaveMode::MoveJournal, move |stored| {
+                    stored.interrupted_move_root = Some(stored_root);
+                    stored.interrupted_move = Some(stored_interrupted);
+                })
+                .await;
+            match commit {
+                ListCommit::Durable => {
+                    self.entries[i].interrupted_move_root = Some(intent_root);
+                    self.entries[i].interrupted_move = Some(interrupted);
+                }
+                ListCommit::Rejected(error) => {
+                    // Nothing reached disk; the move must not touch payload.
+                    self.outputs.finish_move(id, false, false);
+                    return Err((origin, error));
+                }
+                ListCommit::Published(error) => {
+                    // The intent is visible on disk even though its directory sync failed
+                    // (and republishing the old list failed too). Keep the in-memory intent
+                    // and both root claims so a crash recovers from the disk-visible intent;
+                    // report the sync failure to the caller.
+                    self.entries[i].interrupted_move_root = Some(intent_root);
+                    self.entries[i].interrupted_move = Some(interrupted);
+                    self.outputs.finish_move(id, false, true);
+                    return Err((origin, error));
+                }
             }
         }
         self.entries[i].moving = true;

@@ -79,7 +79,7 @@ async fn assert_wanted_complete(actor: &Actor, root: &Path) {
 
 async fn restore(actor: &mut Actor, state: &Path) {
     for entry in load_state(state).unwrap().torrents {
-        actor.restore(entry, false).await;
+        actor.restore(entry, false).await.unwrap();
     }
     actor.start_restored(0).await;
 }
