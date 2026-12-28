@@ -509,6 +509,42 @@ async fn wait_for_gate(gate: &crate::torrent::write_gate::Gate) {
 }
 
 #[tokio::test]
+async fn cancelled_gated_start_clears_verification_on_retained_handles() {
+    use crate::VerificationState;
+
+    let session = Session::new(config()).await.unwrap();
+    for shutdown in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (start, pending) = oneshot::channel();
+        let handle = session
+            .add_shared_torrent_gated(
+                Arc::new(metainfo()),
+                root.path(),
+                AddTorrentOptions::default(),
+                pending,
+            )
+            .await
+            .unwrap();
+        let retained = handle.clone();
+        assert_eq!(retained.stats().verification, VerificationState::Queued);
+        if shutdown {
+            tokio::time::timeout(TIMEOUT, handle.shutdown())
+                .await
+                .unwrap();
+        } else {
+            drop(start);
+        }
+        tokio::time::timeout(TIMEOUT, retained.tx.closed())
+            .await
+            .unwrap();
+        assert_eq!(retained.stats().verification, VerificationState::Idle);
+        assert_eq!(retained.stats().pieces_rechecked, 0);
+        assert!(!root.path().join(PAYLOAD).exists());
+    }
+    session.shutdown().await;
+}
+
+#[tokio::test]
 async fn save_volume_is_recorded_after_gated_start_and_before_full_allocation() {
     use crate::torrent::write_gate::{Point, install};
 

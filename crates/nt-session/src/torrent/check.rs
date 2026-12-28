@@ -12,7 +12,7 @@ use bytes::Bytes;
 use nt_core::{BLOCK_SIZE, Id20, InfoHash, PieceIndex};
 use nt_hash::v2::{VerificationJob, VerifyError};
 use nt_hash::{BlockDigests, PieceCheck, PieceCheckResult, PieceDigest};
-use nt_storage::{DiskJob, Permit, Storage, StoreBuffer};
+use nt_storage::{DiskJob, FileCheck, Permit, Storage, StoreBuffer};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -20,6 +20,7 @@ use tracing::warn;
 use super::{
     Actor, DiskErr, DiskPayload, IoEvent, PieceState, PieceVerdict, TorrentState, check_cap,
 };
+use crate::VerificationState;
 use crate::memory::{ByteCharge, Gauge, MemoryCounters};
 use crate::piece_buf::PartialBudget;
 
@@ -378,6 +379,8 @@ impl Ready {
 /// Verification range state owned by the torrent actor.
 pub(super) struct Reads {
     generation: u64,
+    /// The current scan has admitted a read. Ordinary inter-range waits remain checking.
+    initial_started: bool,
     next_spill: u64,
     /// Round-robin across landed pieces and eligible ranges, including prefetch.
     ready: VecDeque<Ready>,
@@ -399,6 +402,7 @@ impl Default for Reads {
     fn default() -> Self {
         Self {
             generation: 0,
+            initial_started: false,
             next_spill: 0,
             ready: VecDeque::new(),
             evidence_wait: VecDeque::new(),
@@ -414,6 +418,17 @@ impl Default for Reads {
 }
 
 impl Reads {
+    pub(super) fn disk_admitted(&mut self, piece: PieceIndex, offset: u32) {
+        self.initial_started = self.initial_started
+            || self.flights.iter().any(|(key, flight)| {
+                key.purpose == Purpose::Initial
+                    && key.current_generation(self.generation)
+                    && key.piece == piece.0
+                    && key.offset == offset
+                    && !flight.cancelled
+            });
+    }
+
     pub(super) fn peak(&self) -> usize {
         self.range_bytes.peak.load(Ordering::Relaxed)
     }
@@ -455,9 +470,53 @@ impl Reads {
 }
 
 impl Actor {
+    /// Report checker admission, not transfer state or the number of completed pieces.
+    /// A user pause suppresses transfers but does not stop an explicitly requested check.
+    pub(super) fn verification_state(&self) -> VerificationState {
+        if self.state != TorrentState::Checking
+            || self.removal.is_some()
+            || self.defer_check_for_move
+            || self.held_metadata.is_some()
+            || (self.check_deferred
+                && self.confirmed_file_selection
+                && self.user_paused
+                && !self.recheck_drain)
+        {
+            return VerificationState::Idle;
+        }
+        if self.recheck_drain || self.check_deferred || self.binding_pending {
+            return VerificationState::Queued;
+        }
+        let checking_lengths = self.lengths_pending
+            && !self
+                .pending_checks
+                .iter()
+                .any(|job| matches!(job.check, FileCheck::VerifyLengths));
+        let preparing = self.file_preparation == super::FilePreparation::Pending
+            && !self
+                .pending_checks
+                .iter()
+                .any(|job| matches!(job.check, FileCheck::PrepareFiles));
+        // Selection changes hold new pieces, but do not cancel admitted reads or hashes.
+        if self.reads.initial_started || self.resume_pending || checking_lengths || preparing {
+            VerificationState::Checking
+        } else {
+            // Includes first-range permit waits and descriptor backoff before admission.
+            VerificationState::Queued
+        }
+    }
+
+    pub(super) fn publish_verification_change(&self) {
+        let changed = self.stats_tx.borrow().verification != self.verification_state();
+        if changed {
+            self.publish();
+        }
+    }
+
     /// Starts a new initial-check generation; reads of older ones are ignored.
     pub(super) fn next_check_generation(&mut self) {
         self.reads.generation += 1;
+        self.reads.initial_started = false;
     }
 
     /// Cancels every queued and issued range; issued ones stay tracked until they return.

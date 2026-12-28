@@ -3,8 +3,10 @@
 use std::path::Path;
 
 use nt_api::TorrentId;
-use nt_api::snapshot::{Progress, TorrentRow, TorrentState};
-use nt_session::{TorrentState as EngineState, TorrentStats};
+use nt_api::snapshot::{Progress, TorrentRow, TorrentState, VerificationState};
+use nt_session::{
+    TorrentState as EngineState, TorrentStats, VerificationState as SessionVerification,
+};
 
 use crate::store::{StoredSelection, StoredTotals};
 
@@ -12,6 +14,7 @@ use crate::store::{StoredSelection, StoredTotals};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sample<'a> {
     pub state: TorrentState,
+    pub verification: VerificationState,
     pub pieces_have: u32,
     pub pieces_total: u32,
     pub verified_bytes: u64,
@@ -48,6 +51,11 @@ impl<'a> Sample<'a> {
                 // has no separate state for it (the file rows show what is skipped).
                 EngineState::Seeding | EngineState::Finished => TorrentState::Seeding,
                 EngineState::Error => TorrentState::Error,
+            },
+            verification: match s.verification {
+                SessionVerification::Idle => VerificationState::Idle,
+                SessionVerification::Queued => VerificationState::Queued,
+                SessionVerification::Checking => VerificationState::Checking,
             },
             pieces_have: s.pieces_have,
             pieces_total: s.pieces_total,
@@ -99,6 +107,7 @@ impl<'a> Sample<'a> {
             } else {
                 TorrentState::Checking
             },
+            verification: VerificationState::Idle,
             pieces_have,
             pieces_total,
             verified_bytes,
@@ -135,7 +144,7 @@ fn progress(s: &Sample<'_>) -> Progress {
     Progress::try_from(ppm).unwrap_or(Progress::ZERO)
 }
 
-/// Builds a list row. `paused` and `local_error` override the engine's state.
+/// Builds a list row. Errors take precedence over moves, pause and transfer queue holds.
 pub(crate) fn torrent_row(
     id: TorrentId,
     name: String,
@@ -144,7 +153,7 @@ pub(crate) fn torrent_row(
     local_error: Option<&str>,
     s: &Sample<'_>,
 ) -> TorrentRow {
-    let state = if let Some(_e) = local_error {
+    let state = if local_error.is_some() || s.state == TorrentState::Error {
         TorrentState::Error
     } else if s.moving {
         TorrentState::Moving
@@ -162,6 +171,11 @@ pub(crate) fn torrent_row(
     };
     let live = !paused && local_error.is_none() && state != TorrentState::Queued;
     let mut row = TorrentRow::new(id, name, save_path.to_path_buf(), state);
+    row.verification = if state == TorrentState::Error {
+        VerificationState::Idle
+    } else {
+        s.verification
+    };
     row.progress = progress(s);
     row.download_rate = if live { s.download_rate } else { 0 };
     row.upload_rate = if live { s.upload_rate } else { 0 };
@@ -201,6 +215,7 @@ mod tests {
     fn sample() -> Sample<'static> {
         Sample {
             state: TorrentState::Downloading,
+            verification: VerificationState::Idle,
             pieces_have: 5,
             pieces_total: 10,
             verified_bytes: 500,
@@ -334,6 +349,75 @@ mod tests {
         assert_eq!(r.seeds, 0);
         assert_eq!((r.peers_sending, r.peers_receiving), (0, 0));
         assert_eq!(r.eta_secs, None);
+    }
+
+    #[test]
+    fn verification_is_independent_of_pause_and_transfer_queue_state() {
+        for phase in [VerificationState::Queued, VerificationState::Checking] {
+            let sample = Sample {
+                state: TorrentState::Checking,
+                verification: phase,
+                pieces_have: 0,
+                verified_bytes: 0,
+                queued: true,
+                ..sample()
+            };
+            let paused = torrent_row(
+                TorrentId(1),
+                "n".into(),
+                Path::new("/d"),
+                true,
+                None,
+                &sample,
+            );
+            assert_eq!(paused.state, TorrentState::Paused);
+            assert_eq!(paused.verification, phase);
+            assert_eq!((paused.download_rate, paused.upload_rate), (0, 0));
+            let queued = torrent_row(
+                TorrentId(1),
+                "n".into(),
+                Path::new("/d"),
+                false,
+                None,
+                &sample,
+            );
+            assert_eq!(queued.state, TorrentState::Queued);
+            assert_eq!(queued.verification, phase);
+            let failed = torrent_row(
+                TorrentId(1),
+                "n".into(),
+                Path::new("/d"),
+                true,
+                Some("failed"),
+                &sample,
+            );
+            assert_eq!(failed.state, TorrentState::Error);
+            assert_eq!(failed.verification, VerificationState::Idle);
+        }
+        let idle = Sample::idle(10, 1000, 0, None, StoredTotals::default());
+        assert_eq!(idle.verification, VerificationState::Idle);
+    }
+
+    #[test]
+    fn session_failure_overrides_pause_and_clears_verification() {
+        let failed = Sample {
+            state: TorrentState::Error,
+            error: Some("cannot read payload"),
+            verification: VerificationState::Checking,
+            ..sample()
+        };
+        let row = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            true,
+            None,
+            &failed,
+        );
+        assert_eq!(row.state, TorrentState::Error);
+        assert_eq!(row.error.as_deref(), Some("cannot read payload"));
+        assert_eq!(row.verification, VerificationState::Idle);
+        assert_eq!((row.download_rate, row.upload_rate), (0, 0));
     }
 
     #[test]

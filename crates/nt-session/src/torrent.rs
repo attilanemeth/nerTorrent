@@ -1480,6 +1480,9 @@ pub(crate) fn spawn(
                 }
             };
             drop(start);
+            actor.stats_tx.send_modify(|stats| {
+                stats.verification = crate::VerificationState::Idle;
+            });
             // A file torrent unregisters when its bound storage drops. An
             // unresolved magnet has no output guard yet.
             if actor.released.is_none() {
@@ -1964,7 +1967,8 @@ impl Actor {
         self.pending_incoming.clear();
         let stopped_at = maintenance::now();
         self.ckpt.downloading.set_running(false, stopped_at);
-        let stats = self.stats_snapshot(stopped_at);
+        let mut stats = self.stats_snapshot(stopped_at);
+        stats.verification = crate::VerificationState::Idle;
         let clocks_changed = (stats.active_secs, stats.seeding_secs) != self.ckpt.checkpointed_secs;
         self.publish_snapshot(stats);
         for p in self.peers.values() {
@@ -2004,6 +2008,11 @@ impl Actor {
             // No reservation (magnet without metadata): nothing to wait for.
             self.shared.unregister(&self.ctx.info_hash);
         }
+        self.stats_tx.send_if_modified(|stats| {
+            let changed = stats.verification != crate::VerificationState::Idle;
+            stats.verification = crate::VerificationState::Idle;
+            changed
+        });
         storage_loss
     }
 
@@ -3107,6 +3116,7 @@ impl Actor {
     fn on_io(&mut self, ev: IoEvent) {
         self.on_io_event(ev);
         self.release_quiet_lost_storage();
+        self.publish_verification_change();
     }
 
     fn on_io_event(&mut self, ev: IoEvent) {
@@ -3518,6 +3528,10 @@ impl Actor {
     }
 
     fn try_submit_disk(&mut self, job: DiskJob) -> Result<(), nt_storage::DiskQueueFull> {
+        let verification_read = match &job {
+            DiskJob::VerifyRead { piece, offset, .. } => Some((*piece, *offset)),
+            _ => None,
+        };
         let write_bytes = match &job {
             DiskJob::Write { blocks, .. } => {
                 Some(blocks.iter().map(|b| b.len() as u64).sum::<u64>())
@@ -3525,6 +3539,9 @@ impl Actor {
             _ => None,
         };
         self.shared.disk.try_submit(job)?;
+        if let Some((piece, offset)) = verification_read {
+            self.reads.disk_admitted(piece, offset);
+        }
         if let Some(bytes) = write_bytes {
             self.write_jobs += 1;
             self.write_bytes += bytes;
@@ -3577,6 +3594,7 @@ impl Actor {
                 break;
             }
         }
+        self.publish_verification_change();
     }
 
     /// Turns a hash verdict into pass/fail. A hybrid piece that passes exactly one of its
@@ -4211,6 +4229,7 @@ impl Actor {
         } else {
             self.load_resume_for_check();
         }
+        self.publish_verification_change();
     }
 
     fn load_resume_for_check(&mut self) {
@@ -4933,6 +4952,7 @@ impl Actor {
             } else {
                 self.state
             },
+            verification: self.verification_state(),
             pieces_have: self.picker.we_have().count_ones(),
             pieces_total: self.ctx.num_pieces,
             pieces_remaining: self.picker.remaining_count(),

@@ -120,7 +120,7 @@ pub use session::{
     TorrentObserver, TorrentStopped, TrackerEditError, remove_recorded_symlinks,
     remove_recorded_symlinks_shared_within, remove_recorded_symlinks_within,
 };
-pub use stats::{TorrentState, TorrentStats, TransferClock};
+pub use stats::{TorrentState, TorrentStats, TransferClock, VerificationState};
 pub use torrent::{
     CommittedPayloadRemoval, FileSelectionAction, FileSelectionEdit, FileSelectionResult,
     MAX_READ_CHUNK, MAX_READ_RANGE, MoveError, PendingStorageMove, PreparedPayloadRemoval,

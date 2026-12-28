@@ -83,6 +83,25 @@ pub enum TorrentState {
     Moving,
 }
 
+/// Payload verification activity, independent of pause and transfer-queue state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationState {
+    /// No verification is requested or running.
+    #[default]
+    Idle,
+    /// Verification is waiting for admission, resources or earlier work to drain.
+    Queued,
+    /// Verification work has been admitted, including a check at zero progress.
+    Checking,
+}
+
+impl VerificationState {
+    fn is_idle(&self) -> bool {
+        *self == Self::Idle
+    }
+}
+
 /// Heuristic severity based on the torrent's name and file list, ordered from
 /// [`None`](Self::None) through [`Caution`](Self::Caution) to [`Danger`](Self::Danger).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -437,6 +456,10 @@ patchable! {
             save_path: PathBuf,
             /// What the torrent is doing.
             state: TorrentState,
+            /// Verification activity. A paused torrent can still verify its payload;
+            /// clients should display this phase without changing pause controls.
+            #[serde(default, skip_serializing_if = "VerificationState::is_idle")]
+            verification: VerificationState,
             /// Fraction of the torrent's bytes that are verified, skipped files included, so a
             /// finished torrent with skipped files stays below 100%.
             progress: Progress,
@@ -559,6 +582,7 @@ impl TorrentRow {
             name,
             save_path,
             state,
+            verification: VerificationState::Idle,
             progress: Progress::ZERO,
             download_rate: 0,
             upload_rate: 0,
