@@ -1129,8 +1129,24 @@ The actor applies the save result before processing queued mutations or shutdown
 transfer-time selection cannot fit in the mailbox byte budget, the query requests a library-wide
 sample and the caller filters the result by ID. Both paths sample the clocks at one instant.
 
-Asynchronous add preparation and publication also serve read queries while mutations stay
-serialized. A pending add becomes visible only after its commit. Detail and file queries that
+Add preparation runs concurrently with other commands, with four bounded preparation slots.
+At most one many-file candidate prepares at a time; a bounded large-candidate backlog leaves
+capacity for small additions. Output claims are checked and published atomically against the
+current ownership index. Unrelated new claims do not restart an existing candidate's filesystem
+probe; retiring or rebinding claims can require a fresh probe. Library publication stays
+serialized, and a pending add becomes visible only after its commit.
+Metainfo loading also reserves a slot and backlog capacity for small, unscoped in-memory
+requests, so stalled metainfo-file reads cannot consume their loading capacity.
+
+Verification startup also runs outside the command loop. Admission publishes
+`verification = queued`; a paused torrent starts paused before any automatic check, allocation,
+or transfer, then receives the explicit verification request. Up to 16 startups can be pending;
+this is not a limit on running verifications. Mutating commands for the same torrent return
+`Busy` during startup, while read queries and commands for other torrents continue. A startup
+failure publishes an error rather than a clean idle row. Shutdown cancels ordinary ownership
+probes and drains recovery or session binding that has already started.
+
+Detail and file queries that
 wait on a torrent actor use at most 16 concurrent reply tasks; additional forwarded queries
 return `Busy` and can be retried. Cached reads continue even when those tasks are full.
 Forwarded replies retain the engine-side context captured when the query was admitted.

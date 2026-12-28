@@ -243,6 +243,14 @@ fn request_bytes(command: &Command, scopes: Option<&SaveScopes>) -> usize {
 }
 
 impl Additions {
+    fn backlog_byte_budget(cheap: bool) -> usize {
+        if cheap {
+            crate::MAILBOX_PAYLOAD_BYTES
+        } else {
+            crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(CHEAP_LOAD_BYTES)
+        }
+    }
+
     fn loading(&self) -> usize {
         self.active.values().filter(|a| a.key.is_empty()).count()
     }
@@ -278,26 +286,22 @@ impl Actor {
         }
         let request = Request::new(queued);
         // Bound the not-yet-prepared backlog by count and retained metainfo. A
-        // cheap in-memory import is always admitted: its count slot and byte
-        // reserve are carved out of the shared budget, so it is never rejected
-        // behind a full queue of expensive (filesystem) imports. A lone import
-        // still always fits regardless of its own size.
+        // cheap in-memory import has a count slot and byte reserve that expensive
+        // imports cannot consume. Loading jobs count too: moving their results
+        // into `ready` must not consume that reserved slot.
         let cheap = request.active.cheap;
         let count_limit = if cheap {
             pending_limit
         } else {
             pending_limit.saturating_sub(1)
         };
-        let byte_budget = if cheap {
-            crate::MAILBOX_PAYLOAD_BYTES
-        } else {
-            crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(CHEAP_LOAD_BYTES)
-        };
+        let byte_budget = Additions::backlog_byte_budget(cheap);
         let backlog = !self.additions.pending.is_empty() || !self.additions.ready.is_empty();
-        if self.additions.pending.len() + self.additions.ready.len() >= count_limit
-            || (backlog
-                && request.active.bytes
-                    > byte_budget.saturating_sub(self.additions.pending_bytes))
+        let lone = self.additions.active.is_empty() && !backlog;
+        if self.additions.pending.len() + self.additions.ready.len() + self.additions.loading()
+            >= count_limit
+            || (!lone
+                && request.active.bytes > byte_budget.saturating_sub(self.additions.pending_bytes))
         {
             let _ = request.active.reply.send(Err(cmd_err(
                 CommandErrorCode::Busy,
@@ -380,7 +384,12 @@ impl Actor {
     /// budget; a large import that must park is capped by count and by its byte
     /// reserve, so a stream of huge imports cannot fill the shared backlog and
     /// starve small adds. Small imports share the remaining byte budget.
-    fn check_ready_admission(&self, large: bool, retained: usize) -> Option<CommandError> {
+    fn check_ready_admission(
+        &self,
+        large: bool,
+        cheap: bool,
+        retained: usize,
+    ) -> Option<CommandError> {
         if large && !self.can_prepare(large) {
             let parked = self
                 .additions
@@ -408,10 +417,10 @@ impl Actor {
         // An oversized import may bypass the shared byte budget only when it is
         // a true lone import (nothing in flight) or it can start immediately
         // (never parking). Otherwise it is parked, so it must fit the budget.
-        let can_start = self.additions.active.is_empty() && !backlog
-            || self.can_prepare(large);
+        let can_start = self.additions.active.is_empty() && !backlog || self.can_prepare(large);
         if !can_start
-            && retained > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes)
+            && retained
+                > Additions::backlog_byte_budget(cheap).saturating_sub(self.additions.pending_bytes)
         {
             return Some(cmd_err(
                 CommandErrorCode::Busy,
@@ -498,7 +507,7 @@ impl Actor {
         // candidate is rejected rather than parked behind the large lane.
         let retained = loaded.retained_bytes().max(active.bytes);
         let large = loaded.is_large();
-        if let Some(error) = self.check_ready_admission(large, retained) {
+        if let Some(error) = self.check_ready_admission(large, active.cheap, retained) {
             self.publish_command_effects();
             let _ = active.reply.send(Err(error));
             self.start_loads();

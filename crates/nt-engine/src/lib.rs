@@ -453,8 +453,10 @@ impl Shared {
             latch: std::sync::Mutex::new(()),
             blocked: std::sync::atomic::AtomicUsize::new(0),
         });
-        *self.path_load_hold.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(Arc::clone(&hold));
+        *self
+            .path_load_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&hold));
         hold
     }
 

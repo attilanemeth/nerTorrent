@@ -31,6 +31,9 @@ async fn stalled_verification_start_does_not_block_another_check_or_add() {
     let work = tempfile::tempdir().unwrap();
     let mut actor = offline_actor(work.path().join("state")).await;
     let root = work.path().join("payload");
+    // Test disjoint files in an established save root. Creating the shared root
+    // itself is a genuine overlapping filesystem mutation and may return Busy.
+    std::fs::create_dir(&root).unwrap();
     let mut ids = Vec::new();
     for (name, digest) in [("slow", 1), ("quick", 2)] {
         let CommandOutcome::Added { id } = actor
