@@ -30,6 +30,24 @@ function env(handler) {
   };
 }
 const ok = (url) => (url === '/api/v1/info' ? json(INFO) : json(null));
+
+test('seed-only uploads preserve the flag in raw and JSON transports', async () => {
+  const e = env(url => url === '/api/v1/info' ? json(INFO) : json({ id: '1' }));
+  const t = await createHttpTransport(e.deps);
+  const blob = new Blob(['abc']);
+  await t.uploadTorrent(blob, { seedOnly: true, paused: true });
+  assert.match(e.calls.at(-1).url, /seed_only=true/);
+  globalThis.FileReader = class {
+    async readAsDataURL(blob) {
+      this.result = `data:application/octet-stream;base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`;
+      this.onload();
+    }
+  };
+  try {
+    await t.uploadTorrent(blob, { seedOnly: true, previewInfoHash: 'expected' });
+    assert.equal(JSON.parse(e.calls.at(-1).init.body).seedOnly, true);
+  } finally { delete globalThis.FileReader; }
+});
 const snap = (version, rows = {}) => ({ version, session: { download_rate: 0 }, torrents: rows });
 const row = (name) => ({ row: { id: 'a', name }, peers: {}, files: {} });
 

@@ -381,6 +381,7 @@ async fn add_torrent_file(
     state: State<'_, AppState>,
     path: String,
     root_name: Option<String>,
+    seed_only: Option<bool>,
     save_path: Option<PathBuf>,
     labels: Option<Vec<String>>,
     paused: bool,
@@ -401,15 +402,32 @@ async fn add_torrent_file(
         selection_rules,
     )
     .await?;
-    let cmd = Command::AddTorrent {
-        root_name,
-        source,
-        incomplete_path: defaults.incomplete_path,
-        save_path: defaults.save_path,
-        paused,
-        preallocation: preallocation.or(Some(defaults.preallocation)),
-        file_priorities,
-        labels: defaults.labels,
+    let cmd = if seed_only.unwrap_or(false) {
+        if defaults.incomplete_path.is_some()
+            || file_priorities
+                .iter()
+                .any(|(_, priority)| *priority == nt_api::command::FilePriority::Skip)
+        {
+            return Err("seed-only mode requires all files in their final directory".into());
+        }
+        Command::AddSeed {
+            root_name,
+            source,
+            save_path: defaults.save_path,
+            paused,
+            labels: defaults.labels,
+        }
+    } else {
+        Command::AddTorrent {
+            root_name,
+            source,
+            incomplete_path: defaults.incomplete_path,
+            save_path: defaults.save_path,
+            paused,
+            preallocation: preallocation.or(Some(defaults.preallocation)),
+            file_priorities,
+            labels: defaults.labels,
+        }
     };
     let (engine, generation) = state.snapshot_source()?;
     let confirmation = from_sheet
@@ -449,6 +467,7 @@ async fn add_torrent_bytes(
     state: State<'_, AppState>,
     metainfo: String,
     root_name: Option<String>,
+    seed_only: Option<bool>,
     save_path: Option<PathBuf>,
     labels: Option<Vec<String>>,
     paused: bool,
@@ -476,6 +495,7 @@ async fn add_torrent_bytes(
         &engine,
         ntops::AddTorrentFileArgs {
             root_name,
+            seed_only: seed_only.unwrap_or(false),
             bytes,
             save_path: defaults.save_path,
             incomplete_path: defaults.incomplete_path,
@@ -615,6 +635,11 @@ async fn pause(state: State<'_, AppState>, ids: Vec<TorrentId>) -> Res<()> {
     })
     .await
     .map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn set_seed_only(state: State<'_, AppState>, id: TorrentId) -> ntops::Result<()> {
+    ntops::set_seed_only(&*state.engine()?, ntops::TorrentArgs { id }).await
 }
 
 #[tauri::command]
@@ -1530,6 +1555,7 @@ fn main() {
             confirm_file_selection,
             cancel_file_selection,
             pause,
+            set_seed_only,
             resume,
             remove,
             save_torrent,

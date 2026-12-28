@@ -74,6 +74,12 @@ impl Drop for CommittedPayloadRemoval {
 
 impl Actor {
     pub(super) fn prepare_payload_removal(&mut self, reply: PrepareReply) {
+        if self.seed_only() {
+            let _ = reply.send(Err(io::Error::other(
+                "seed-only storage cannot delete shared payload",
+            )));
+            return;
+        }
         if self.mv.is_some() || self.removal.is_some() {
             let _ = reply.send(Err(io::Error::other("a storage operation is in progress")));
             return;

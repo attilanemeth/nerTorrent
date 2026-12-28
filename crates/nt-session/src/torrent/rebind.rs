@@ -116,10 +116,11 @@ impl Probed {
         prepared: PreparedLayout,
         preallocation: nt_storage::Preallocation,
         volume: SaveVolume,
+        read_only: bool,
     ) -> Self {
         Self {
             keys: prepared.keys().cloned().collect(),
-            storage: shared.bound_storage(prepared, preallocation),
+            storage: shared.bound_storage_with_access(prepared, preallocation, read_only),
             volume,
         }
     }
@@ -689,7 +690,17 @@ impl ProbeJob {
             Some(path) => root.stat(path),
             None => Err(io::ErrorKind::InvalidInput.into()),
         });
-        let probed = Probed::new(&self.shared, prepared, self.preallocation, volume.clone());
+        let read_only = self
+            .old
+            .as_ref()
+            .is_some_and(|storage| storage.is_read_only());
+        let probed = Probed::new(
+            &self.shared,
+            prepared,
+            self.preallocation,
+            volume.clone(),
+            read_only,
+        );
         if self.expected.is_none() {
             let state = self
                 .shared

@@ -230,12 +230,46 @@ pub async fn add_torrent_file(engine: &Engine, args: AddTorrentFileArgs) -> Resu
     add_torrent_file_with_scope(engine, args, None).await
 }
 
+/// Converts a paused file torrent to read-only seeding while retaining its history.
+pub async fn set_seed_only(engine: &Engine, args: TorrentArgs) -> Result<()> {
+    engine.command(Command::SetSeedOnly { id: args.id }).await?;
+    Ok(())
+}
+
 /// Adds metainfo subject to the remote host's save scopes, when provided.
 pub async fn add_torrent_file_with_scope(
     engine: &Engine,
     args: AddTorrentFileArgs,
     scopes: Option<SaveScopes>,
 ) -> Result<AddedTorrent> {
+    if args.seed_only {
+        if args.incomplete_path.is_some()
+            || args
+                .file_priorities
+                .iter()
+                .any(|(_, priority)| *priority == nt_api::command::FilePriority::Skip)
+        {
+            return Err(Error::new(
+                "seed-only mode requires all files in their final directory",
+            ));
+        }
+        let outcome = run_with_scope(
+            engine,
+            Command::AddSeed {
+                root_name: args.root_name,
+                source: MetainfoSource::Bytes(args.bytes),
+                save_path: args.save_path,
+                paused: args.paused,
+                labels: args.labels,
+            },
+            scopes,
+        )
+        .await?;
+        return match outcome {
+            CommandOutcome::Added { id } => Ok(AddedTorrent { id }),
+            _ => Err(Error::new("unexpected engine reply")),
+        };
+    }
     let outcome = run_with_scope(
         engine,
         Command::AddTorrent {

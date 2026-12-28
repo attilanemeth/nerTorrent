@@ -16,6 +16,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 
 - The torrent library now writes state version 2 and upgrades version 1 on save. Older binaries cannot read version 2; back up the state directory before upgrading if you need to downgrade.
+- Read-only cross-seeding of existing complete payloads. Add with `nt-seed-only` through Transmission RPC or `seedOnly` through native uploads. Convert a paused file torrent in place to keep its ID, labels, and history. Shared torrents verify independently and never download, move, or delete payload.
+- Invalid or unsupported library state fails startup without discarding ownership claims. Restored read-only claims are checked against writers and pending deletions before payload work begins.
 
 ## [1.1.0] - 2026-12-16
 

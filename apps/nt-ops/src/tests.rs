@@ -50,6 +50,7 @@ async fn add_file(engine: &Engine, dir: &ScratchDir) -> TorrentId {
         engine,
         AddTorrentFileArgs {
             root_name: None,
+            seed_only: false,
             incomplete_path: None,
             bytes: TORRENT.to_vec(),
             save_path: dir.path().join("downloads"),
@@ -78,6 +79,7 @@ async fn file_and_held_magnet_adds_preserve_duplicate_code_and_id() {
         &engine,
         AddTorrentFileArgs {
             root_name: None,
+            seed_only: false,
             bytes: TORRENT.to_vec(),
             save_path: dir.path().join("another-folder"),
             incomplete_path: None,

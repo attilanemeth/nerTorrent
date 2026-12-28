@@ -407,7 +407,13 @@ impl Actor {
             };
             let result = verify().and_then(|()| {
                 let fresh = storage.prepare_for_recheck().and_then(|prepared| {
-                    let probed = Probed::new(&shared, prepared, preallocation, volume);
+                    let probed = Probed::new(
+                        &shared,
+                        prepared,
+                        preallocation,
+                        volume,
+                        storage.is_read_only(),
+                    );
                     probed.check_readable()?;
                     Ok(Box::new(probed))
                 });

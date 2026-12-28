@@ -144,6 +144,7 @@ fn lookup(name: &str) -> Option<Field> {
         "id" => |row| json!(row.id.0),
         "hashString" => |row| json!(row.info_hash.to_ascii_lowercase()),
         "name" => |row| json!(row.name),
+        "nt-seed-only" => |row| json!(row.seed_only),
         "downloadDir" => |row| {
             json!(
                 row.complete_path

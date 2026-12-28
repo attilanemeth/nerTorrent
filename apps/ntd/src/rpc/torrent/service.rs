@@ -884,6 +884,8 @@ impl State {
 
 #[cfg(test)]
 mod add_url_tests;
+#[cfg(test)]
+mod seed_only_tests;
 
 #[cfg(test)]
 mod renamed_root_tests;
