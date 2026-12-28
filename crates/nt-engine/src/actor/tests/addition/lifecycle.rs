@@ -559,6 +559,116 @@ async fn small_bytes_add_completes_behind_held_path_loads() {
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // The latch blocks path loads on their own threads.
+async fn oversized_bytes_rejected_behind_held_path_loads_and_cheap_fits() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let hold = actor.shared.hold_path_loads();
+    let guard = hold.latch.lock().unwrap();
+    let (engine, task) = run_actor(actor);
+    // Three filesystem loads occupy the expensive loading slots.
+    let mut paths = Vec::new();
+    for i in 0..3 {
+        let path = write_path_torrent(work.path(), &format!("p{i}"), 4);
+        paths.push(enqueue(&engine, add_command_path(&root, path)).await);
+    }
+    wait_for_blocked(&hold, 3).await;
+    // An oversized in-memory import cannot bypass the byte budget while those
+    // loads are active: it is rejected before it can park and block a cheap add.
+    let oversized = enqueue(&engine, reserved(&root, "big", 1, 32 * 1024 * 1024)).await;
+    let error = tokio::time::timeout(CONTROL_DEADLINE, oversized)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Busy);
+    // A near-full cheap in-memory import uses the reserved loading slot and
+    // completes.
+    let cheap = enqueue(&engine, reserved(&root, "cheap", 2, 60 * 1024)).await;
+    let cheap_result = tokio::time::timeout(CONTROL_DEADLINE, cheap)
+        .await
+        .expect("the cheap in-memory add was starved behind held path loads")
+        .unwrap();
+    assert!(matches!(cheap_result, Ok(CommandOutcome::Added { .. })));
+    drop(guard);
+    for path in paths {
+        tokio::time::timeout(WATCHDOG, path)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // The latch blocks preparations on their own threads.
+async fn path_source_at_boundary_does_not_eat_the_cheap_reserve() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let hold = actor.shared.hold_add_preparations();
+    let guard = hold.latch.lock().unwrap();
+    let (engine, task) = run_actor(actor);
+    // Fill the four preparation slots.
+    let mut fillers = Vec::new();
+    for i in 0..4 {
+        fillers.push(
+            enqueue(
+                &engine,
+                add_command(&root, &format!("f{i}"), (i as u8).wrapping_add(1)),
+            )
+            .await,
+        );
+    }
+    wait_for_blocked(&hold, 4).await;
+    // Park a non-cheap import that leaves only ~128 KiB of the shared budget.
+    let parked = enqueue(
+        &engine,
+        reserved(&root, "big", 1, 16 * 1024 * 1024 - 128 * 1024),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A ~96 KiB path source would leave less than the 64 KiB cheap reserve, so
+    // it is rejected before parking: it must not eat into the reserved budget.
+    let edge_path = write_path_torrent(work.path(), "edge", 2457);
+    let edge = enqueue(&engine, add_command_path(&root, edge_path)).await;
+    let error = tokio::time::timeout(CONTROL_DEADLINE, edge)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Busy);
+    // A cheap in-memory import still fits the reserved 64 KiB.
+    let cheap = enqueue(&engine, reserved(&root, "cheap", 2, 60 * 1024)).await;
+    drop(guard);
+    for filler in fillers {
+        tokio::time::timeout(WATCHDOG, filler)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    tokio::time::timeout(WATCHDOG, parked)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(WATCHDOG, cheap)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    engine.shutdown().await;
+    task.await.unwrap();
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 6);
+}
+
+#[tokio::test]
 async fn panicked_preparation_releases_the_hash_and_allows_retry() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
