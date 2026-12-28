@@ -3186,6 +3186,7 @@ dependencies = [
  "nt-api",
  "nt-engine",
  "nt-metainfo",
+ "nt-storage",
  "rustix",
  "serde",
  "serde_json",

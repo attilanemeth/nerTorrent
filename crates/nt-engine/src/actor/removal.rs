@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use nt_api::command::{CommandError, CommandErrorCode};
 use nt_session::{PreparedPayloadRemoval, TorrentHandle};
+use nt_storage::Storage;
 use nt_storage::bound::{
     BoundFileStorage, FileIdentity, OffLengthCopies, RemovalAttempt, RemovalKind, SaveDirectory,
 };
@@ -308,17 +309,57 @@ pub(super) fn capture_root(
     let live = storage
         .map(BoundFileStorage::removal_reservations)
         .unwrap_or_default();
+    // v2 inserts virtual padding into the storage layout, so its indices need
+    // not match metainfo indices.
+    let physical_indices: BTreeMap<_, _> = storage
+        .into_iter()
+        .flat_map(|storage| storage.layout().files().iter().enumerate())
+        .filter(|(_, file)| !file.pad)
+        .map(|(index, file)| (file.path.as_path(), index))
+        .collect();
     let mut entries = Vec::with_capacity(removal_entries(meta).count());
-    for (index, _) in removal_entries(meta) {
-        let path = removal_path(meta, index)?;
+    for (index, file) in removal_entries(meta) {
+        let logical = removal_path(meta, index)?;
+        let path = if file.is_symlink() {
+            logical.clone()
+        } else if let Some(storage) = storage {
+            let physical_index = physical_indices
+                .get(logical.as_path())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            storage.physical_file_path(*physical_index)?
+        } else {
+            let partial = nt_storage::partial_file_path(&logical);
+            match (
+                save.removal_entry_evidence(&logical)?,
+                save.removal_entry_evidence(&partial)?,
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("payload index {index} has both canonical and partial files"),
+                    ));
+                }
+                (None, Some(_)) => partial,
+                _ => logical.clone(),
+            }
+        };
+        let partial = path != logical;
+        if partial && path != nt_storage::partial_file_path(&logical) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("payload index {index} has an unexpected physical path"),
+            ));
+        }
         let evidence = save.removal_entry_evidence(&path)?;
         let reservation = live.get(path.as_path()).copied();
         let saved_link = saved_links.get(&path).copied();
         if let Some(evidence) = evidence
-            && (reservation.is_some_and(|(id, kind)| {
-                !evidence.matches_identity(id)
-                    || (kind == RemovalKind::File && evidence.kind != RemovalKind::File)
-            }) || saved_link.is_some_and(|id| !evidence.matches_identity(id)))
+            && ((storage.is_some() && !file.is_symlink() && reservation.is_none())
+                || reservation.is_some_and(|(id, kind)| {
+                    !evidence.matches_identity(id)
+                        || (kind == RemovalKind::File && evidence.kind != RemovalKind::File)
+                })
+                || saved_link.is_some_and(|id| !evidence.matches_identity(id)))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -327,6 +368,7 @@ pub(super) fn capture_root(
         }
         entries.push(DeleteEntry {
             index: u32::try_from(index).map_err(io::Error::other)?,
+            partial,
             evidence,
             owned_link: evidence.is_some()
                 && (reservation.is_some_and(|(_, kind)| kind == RemovalKind::Symlink)
@@ -699,6 +741,7 @@ mod tests {
             root: save.removal_evidence().unwrap(),
             entries: vec![DeleteEntry {
                 index: 0,
+                partial: false,
                 evidence: save
                     .removal_entry_evidence(std::path::Path::new("payload"))
                     .unwrap(),

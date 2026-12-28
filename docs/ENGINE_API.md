@@ -190,6 +190,8 @@ async fn run(
     } else {
         AddSource::Torrent(MetainfoSource::Path(source.into()))
     };
+    // For read-only cross-seeding, use Command::AddSeed with source, save_path,
+    // paused, and labels. All overlapping owners must also be seed-only.
     let add = match source {
         AddSource::Magnet(uri) => Command::AddMagnet {
             uri,
@@ -214,8 +216,6 @@ async fn run(
         },
     };
     // Added confirms the library entry is saved. Progress arrives through snapshots.
-    // For existing complete data shared with other seeds, use Command::AddSeed.
-    // Its fields are source, save_path, paused, and labels; it never downloads payload.
     // Conflicting outputs, including filesystem aliases, can fail an add or later magnet adoption.
     let id = match engine.command(add).await {
         Ok(CommandOutcome::Added { id }) => id,
@@ -520,8 +520,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn std::e
         }
     }
     let network_interface = binding.map_or(NetworkInterface::Any, |selection| {
-        selection.parse().map_or(
-            NetworkInterface::Interface(selection),
+        selection.parse().map_or_else(
+            |_| NetworkInterface::Interface(selection),
             NetworkInterface::Address,
         )
     });
@@ -805,8 +805,15 @@ survives restart and applies to all payload operations, but the original metadat
 info hash, web-seed paths, and exported torrent remain unchanged. Import with
 `paused: true`, recheck, and inspect progress before resuming.
 Snapshot and detail names use the local root so Reveal and importers can resolve
-the payload under `save_path`. Libraries are written with state version 3; version
-1 and 2 libraries are upgraded on read, and older binaries reject version 3.
+the payload under `save_path`. Libraries are written with state version 4; versions
+1–3 are accepted and upgraded on save, and older binaries reject version 4.
+
+New incomplete payload files use an appended `.part` suffix. Existing `.part`
+files are read and verified in place when the normal name is absent. A writable
+file receives its normal name only after its covering pieces verify and its data
+is durable; seed-only files keep their physical names. Both variants remain
+reserved for ownership checks, and publication never overwrites an existing file.
+Metadata and file-table paths continue to describe the logical local layout.
 
 To reuse individual renamed files or nested folders, set `path_mappings` to
 `Vec<(String, String)>` pairs of original and local paths. Paths use `/`, and are

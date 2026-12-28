@@ -93,6 +93,25 @@ pub trait Storage: Send + Sync {
         Ok(())
     }
 
+    /// Existing payload indices stored under incomplete physical names. These files
+    /// require fresh piece verification rather than resume-only trust before publication.
+    fn partial_file_indices(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Publish files whose every covering piece the caller has freshly verified.
+    /// Call on a disk worker after those piece writes finish. Empty files may be
+    /// included explicitly. Implementations must make data durable before publication.
+    /// An error can follow a successful rename whose directory sync failed.
+    /// Retain and retry the submitted indices until success, even if they no longer
+    /// appear in [`Self::partial_file_indices`].
+    ///
+    /// # Errors
+    /// A file cannot be synced or safely published without replacing another entry.
+    fn publish_verified_files(&self, _indices: &[usize]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Runs the backend's BEP 47 symlink work on a disk thread (creating,
     /// persisting or removing links, as the owner of the storage decided).
     /// Backends with no links have nothing to do.

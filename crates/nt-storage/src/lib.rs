@@ -34,6 +34,7 @@ mod save_directory;
 mod store_buffer;
 pub mod v2;
 
+pub use bound::partial_file_path;
 pub use bound::{
     FileStat, OwnedLinks, OwnedLinksError, Preallocation, SymlinkCreation, SymlinkPolicy,
     SymlinkRemoval,

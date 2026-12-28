@@ -249,6 +249,26 @@ its name and length alone do not prove ownership. Legacy interrupted moves witho
 enough evidence remain unresolved. Delete-with-data refuses an unproven secondary
 root; removing only the torrent record preserves the payload.
 
+### Partial files
+
+New incomplete payload files use an appended `.part` suffix, for example
+`episode.mkv.part`. When importing existing data, the engine uses that file if
+`episode.mkv` is absent. Existing files at their normal names keep those names.
+Torrent metadata and RPC file names retain the logical name without the added suffix.
+
+A writable file receives its normal name only after every piece covering it has
+verified and its data has been synced. File length alone is not proof of completion.
+This keeps incomplete videos out of media-library scans that ignore `.part` files.
+Verification can recover existing partial data while the torrent remains paused;
+missing or invalid pieces remain available for a later download.
+
+Publication never overwrites an existing destination. If both names already exist,
+the engine reports a conflict and preserves both files. Seed-only torrents can read
+and verify `.part` files but never rename or modify them.
+
+Transmission RPC reports `rename-partial-files: true`. This policy is always enabled;
+clients may echo `true` when saving preferences, but setting it to `false` is unsupported.
+
 ### Watch folders
 
 Create the incoming directories, add a `[[watch]]` entry for each one in `ntd.toml`, and
@@ -445,7 +465,7 @@ Writable settings take effect immediately. The daemon saves policy changes to `n
 | `dht-enabled`, `lpd-enabled`, `utp-enabled`, `port-forwarding-enabled` | Network services active in the running engine. |
 | `pex-enabled`, `encryption` | Startup peer-exchange and encryption policies. |
 | `blocklist-enabled`, `blocklist-size` | Whether a local IP filter file is configured and the number of merged ranges it blocks. A configured file can have zero ranges. |
-| `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). Payload files use their final names. |
+| `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). New incomplete payloads use `.part` until verified, durable completion. |
 | `queue-stalled-enabled`, `queue-stalled-minutes` | No stalled-torrent exemption or timer (false, 0). |
 
 Other fields are omitted, including `blocklist-url`, `default-trackers`, the `script-torrent-*`
@@ -558,8 +578,8 @@ accept `rootName`; embedded engine clients use `Command::AddTorrent::root_name`.
 Omit the option for the original layout.
 This is an ntd extension, not Transmission's `torrent-rename-path` operation.
 
-The torrent library now uses state version 3 and reads version 1 and 2 libraries.
-Older binaries reject version 3 rather than use the wrong payload layout.
+The torrent library now uses state version 4 and reads versions 1–3.
+Older binaries reject version 4 rather than use the wrong payload layout.
 Keep a backup before upgrading; an older binary may move the unsupported list
 to `torrents.json.corrupt`. Downgrading requires restoring the matching backup
 with the daemon stopped.
@@ -598,7 +618,7 @@ Native uploads accept JSON `seedOnly` or raw-query `seed_only`. The native
 `set_seed_only` command takes `{"id":"42"}`; desktop add commands also accept
 `seedOnly`. Embedded clients use `Command::AddSeed` and `Command::SetSeedOnly`.
 
-The library writes state version 2 and reads version 1. This daemon refuses
+The library writes state version 4 and reads versions 1–3. This daemon refuses
 invalid or unsupported library state without modifying it. Before upgrading,
 stop the daemon and back up the **entire state directory**, including resume
 checkpoints. Downgrading an upgraded state directory is unsupported: previous

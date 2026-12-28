@@ -1792,7 +1792,7 @@ pub(crate) fn bind_add(
             torrent::write_gate::pass(torrent::write_gate::Point::BoundRoot, wire_id);
 
             // Inspect and reserve files through exactly the handle whose volume was checked.
-            let prepared = match layout.output_path_keys_in(&root) {
+            let prepared = match layout.output_path_keys_in_partial(&root) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let check = fdlimit::StorageCheck::new(&root, &path, allowed, &volume);
@@ -1962,7 +1962,7 @@ fn prepare_placeholder(
         .map(|d| d.join("unavailable-root").join(wire_id.to_string()))
         .ok_or_else(|| AddTorrentError::Output(io::Error::other("no state directory")))?;
     let prepared = SaveDirectory::open_within(&scratch, None, true)
-        .and_then(|root| layout.output_path_keys_in(&root))
+        .and_then(|root| layout.output_path_keys_in_partial(&root))
         .map_err(AddTorrentError::Output);
     let _ = std::fs::remove_dir(&scratch);
     prepared

@@ -42,6 +42,77 @@ fn claims_with_relative_keys_match_across_nested_save_roots() {
 }
 
 #[test]
+fn claims_cover_both_variants_and_names_ending_in_part() {
+    let base = Path::new("download");
+    let payload = paths(base, "nested/payload");
+    for (root, name) in [
+        (base.to_path_buf(), "nested/payload.part"),
+        (base.join("nested"), "payload.part"),
+        (base.to_path_buf(), "nested/payload.part/child"),
+    ] {
+        let other = paths(&root, name);
+        assert!(payload.conflicts_with(&other));
+        assert!(other.conflicts_with(&payload));
+    }
+    let suffixed = paths(base, "archive.part");
+    assert!(suffixed.conflicts_with(&paths(base, "archive.part.part")));
+}
+
+#[test]
+fn partial_identity_conflicts_are_refreshed_after_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let first = base.join("first");
+    let second = base.join("second");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(first.join("payload.part"), b"owned").unwrap();
+    let outputs = Outputs::default();
+    outputs
+        .insert(TorrentId(1), paths(&first, "payload"))
+        .unwrap();
+    std::fs::hard_link(first.join("payload.part"), second.join("alias.part")).unwrap();
+    assert!(
+        outputs
+            .insert(TorrentId(2), paths(&second, "alias"))
+            .is_err()
+    );
+    std::fs::remove_file(second.join("alias.part")).unwrap();
+    std::fs::rename(first.join("payload.part"), first.join("payload")).unwrap();
+    std::fs::hard_link(first.join("payload"), second.join("alias")).unwrap();
+    assert!(
+        outputs
+            .insert(TorrentId(2), paths(&second, "alias"))
+            .is_err()
+    );
+    std::fs::remove_file(second.join("alias")).unwrap();
+    outputs
+        .insert(TorrentId(2), paths(&second, "alias"))
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn partial_claims_detect_aliased_save_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let real = base.join("real");
+    let alias = base.join("alias");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    std::fs::write(real.join("payload.part"), b"owned").unwrap();
+    let outputs = Outputs::default();
+    outputs
+        .insert(TorrentId(1), paths(&real, "payload"))
+        .unwrap();
+    assert!(
+        outputs
+            .insert(TorrentId(2), paths(&alias, "payload.part"))
+            .is_err()
+    );
+}
+
+#[test]
 fn possible_magnet_root_blocks_payload_deletion_until_removal_is_published() {
     let temp = tempfile::tempdir().unwrap();
     let root = root(&temp.path().canonicalize().unwrap());

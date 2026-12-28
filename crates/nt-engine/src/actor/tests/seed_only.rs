@@ -164,7 +164,7 @@ async fn seed_only_convert_share_restart_and_remove_without_payload_changes() {
     actor.stop().await;
     drop(actor);
     let saved = load_state(&state).unwrap();
-    assert_eq!(saved.version, 2);
+    assert_eq!(saved.version, 4);
     let mut actor = Actor::start(
         state.clone(),
         SessionConfig {

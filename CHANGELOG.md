@@ -6,13 +6,14 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Recover existing `.part` payloads and keep new incomplete files under that suffix. Publish each file's normal name only after verified, durable completion, preserving existing files and refusing destination conflicts.
 - Import torrents with renamed files or nested folders using persistent local path mappings. Use `nt-path-mappings` through Transmission RPC, `pathMappings` through native add commands, or `--path-map FROM=TO` in the CLI. Original metadata and hashes stay unchanged.
 - Import multi-file torrents whose existing top-level folder has been renamed. Set `nt-root-name` through Transmission RPC or `rootName` through native add commands to preserve the local folder name across verification, restart, moves, and deletion without changing torrent metadata.
 - Read-only cross-seeding of existing complete payloads. Add with `nt-seed-only` through Transmission RPC or `seedOnly` through native uploads. Convert a paused file torrent in place to keep its ID, labels, and history. Shared torrents verify independently and never download, move, or delete payload.
 
 ### Changed
 
-- The torrent library now writes state version 3 and upgrades versions 1 and 2 on save. Older binaries cannot read version 3; back up the state directory before upgrading if you need to downgrade.
+- The torrent library now writes state version 4 and upgrades versions 1–3 on save. Deletion journals retain the exact normal or `.part` filename. Older binaries cannot read version 4; back up the state directory before upgrading if you need to downgrade.
 - Invalid or unsupported library state fails startup without discarding ownership claims. Restored read-only claims are checked against writers and pending deletions before payload work begins.
 
 ## [1.1.0] - 2026-12-16

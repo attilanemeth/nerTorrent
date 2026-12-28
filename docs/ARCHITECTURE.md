@@ -728,8 +728,8 @@ local root directory. The engine validates the portable component and applies it
 `Metainfo::storage_root_name()` before binding storage or claiming output paths.
 Rows, file lists, moves, and deletion use the local root; wire metadata, info hashes,
 exports, and web-seed paths retain the original name. The library entry and pending
-deletion journal persist the mapping. Library state version 3 reads versions 1
-and 2 and upgrades them on save; older binaries reject version 3. The serialized API stays at
+deletion journal persist the mapping. Library state version 4 reads versions 1–3
+and upgrades them on save; older binaries reject version 4. The serialized API stays at
 version 1 because the command field is optional. Transmission RPC exposes the option
 as `nt-root-name` and advertises `nt-root-name-supported` in `session-get`.
 
@@ -743,6 +743,14 @@ persist the mapping rules and revalidate them before reuse. RPC exposes
 `nt-path-mappings` and the `nt-path-mappings-supported` capability.
 Mapping validation runs with metainfo parsing on the blocking worker, before
 content checks classify the effective local filenames.
+
+Bound payload storage reserves both each logical filename and its appended `.part`
+variant. It adopts an existing variant without changing metadata and refuses
+ambiguous pairs. New payloads use `.part`. The session supplies fresh verification
+proof for every piece covering a file before the disk worker syncs and publishes
+its normal name with a no-overwrite rename. Read-only storage never publishes.
+Deletion journals record the physical variant so restart recovery cannot select a
+different file merely because its name exists.
 
 The underlying `nt-session` torrent stats publish about once a second for active torrents.
 Settled, peerless torrents publish on change and at least every 10 s. Rates use the elapsed

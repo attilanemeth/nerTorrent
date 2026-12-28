@@ -739,6 +739,7 @@ impl Actor {
         Arc::get_mut(&mut ctx).expect("new context").storage_check = storage_check;
         self.install_storage_context(ctx);
         self.picker = super::make_picker(&self.ctx);
+        self.publication = super::publication::Publication::new(self.ctx.storage.layout());
         self.reset_picker_modes();
         self.init_file_prio();
         for p in self.peers.values_mut() {

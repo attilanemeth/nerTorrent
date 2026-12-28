@@ -187,10 +187,7 @@ impl BoundFileStorage {
     pub fn prepare_for_recheck(&self) -> io::Result<PreparedLayout> {
         self.sync_for_recheck()?;
         self.close_handles();
-        let mut prepared = self
-            .layout()
-            .clone()
-            .output_path_keys_in(self.save_directory())?;
+        let mut prepared = self.prepared.prepare_in(self.save_directory())?;
         // This is the same directory and layout. Preserve exact ownership evidence
         // for removal, including links created without a persistent state directory.
         let old = self
@@ -226,6 +223,7 @@ impl BoundFileStorage {
                 }
             }
         }
+        self.prepared.sync_publications()?;
         Ok(())
     }
 
@@ -570,6 +568,18 @@ impl BoundFileStorage {
         )
     }
 
+    /// The current physical payload path relative to the bound root.
+    ///
+    /// # Errors
+    /// The index lies outside the logical layout.
+    pub fn physical_file_path(&self, index: usize) -> io::Result<PathBuf> {
+        self.layout()
+            .files()
+            .get(index)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(self.prepared.physical_path(index).to_path_buf())
+    }
+
     fn handle(&self, index: usize, access: Access) -> io::Result<BorrowedHandle<'_>> {
         if access == Access::Write {
             self.require_writable()?;
@@ -599,6 +609,14 @@ impl BoundFileStorage {
     }
 
     fn write_handle(&self, index: usize) -> io::Result<(BorrowedHandle<'_>, FileInfo)> {
+        {
+            let _paths = self
+                .prepared
+                .partial
+                .as_ref()
+                .map(|partial| partial.gate.read().unwrap_or_else(PoisonError::into_inner));
+            self.prepared.check_alternate_absent(index)?;
+        }
         let handle = self.handle(index, Access::Write)?;
         let info = platform::file_info(&handle.file)?;
         info.check_write()
@@ -1069,6 +1087,7 @@ impl Storage for BoundFileStorage {
                 self.verify_length(index, allow_short)?;
             }
         }
+        self.prepared.sync_publications()?;
         synced.clear();
         Ok(())
     }
@@ -1083,6 +1102,50 @@ impl Storage for BoundFileStorage {
 
     fn verify_file_lengths(&self) -> io::Result<()> {
         self.verify_file_lengths_except(&[])
+    }
+
+    fn partial_file_indices(&self) -> Vec<usize> {
+        self.prepared
+            .partial
+            .as_ref()
+            .map_or_else(Vec::new, |partial| {
+                partial
+                    .active
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, active)| {
+                        (active.load(Ordering::Acquire)
+                            && self.prepared.keys[index]
+                                .as_ref()
+                                .is_some_and(|key| key.file_identity().is_some()))
+                        .then_some(index)
+                    })
+                    .collect()
+            })
+    }
+
+    fn publish_verified_files(&self, indices: &[usize]) -> io::Result<()> {
+        if self.read_only || self.prepared.partial.is_none() || indices.is_empty() {
+            return Ok(());
+        }
+        for &index in indices {
+            if self.layout().files().get(index).is_none_or(|file| file.pad) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+        }
+        self.flush()?;
+        self.close_idle_handles();
+        for &index in indices {
+            self.verify_length(index, false)?;
+            // Restarted .part files may have no dirty cached descriptor. Sync
+            // the actual file even when this binding has never written to it.
+            let (file, info) = self.prepared.open_file(index, Access::Write)?;
+            info.check_write()?;
+            self.sync_file(index, &file, File::sync_data)?;
+            drop(file);
+            self.prepared.publish_file(index)?;
+        }
+        Ok(())
     }
 }
 

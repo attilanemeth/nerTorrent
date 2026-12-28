@@ -125,6 +125,46 @@ async fn poll_pending(future: std::pin::Pin<&mut impl Future>) {
     }
 }
 
+#[tokio::test]
+async fn verified_reader_reads_existing_partial_seed_without_changing_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let built = fixture(root, "partial-seed", vec![u64::from(PIECE) + 37]);
+    let canonical = file(root, &built, 0);
+    let partial = nt_storage::partial_file_path(&canonical);
+    let expected = std::fs::read(&canonical).unwrap();
+    std::fs::rename(&canonical, &partial).unwrap();
+    let engine = start(root, settings());
+    let CommandOutcome::Added { id } = engine
+        .command(Command::AddSeed {
+            root_name: None,
+            path_mappings: Vec::new(),
+            source: MetainfoSource::Bytes(built.torrent),
+            save_path: root.to_owned(),
+            paused: false,
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    wait_state(&engine, id, TorrentState::Seeding).await;
+    let mut reader = open(&engine, id, FIRST, ReadMode::Passive).await;
+    let mut received = Vec::new();
+    while let Some(bytes) = tokio::time::timeout(TIMEOUT, reader.next_chunk())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        received.extend_from_slice(&bytes);
+    }
+    assert_eq!(received, expected);
+    assert_eq!(std::fs::read(&partial).unwrap(), expected);
+    assert!(!canonical.exists());
+    engine.shutdown().await;
+}
+
 #[test]
 fn bounded_range_reads_and_eof_work_across_runtimes() {
     fn runtime() -> tokio::runtime::Runtime {

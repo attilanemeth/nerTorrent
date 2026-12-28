@@ -819,6 +819,9 @@ mod seed_only_tests;
 mod renamed_root_tests;
 
 #[cfg(test)]
+mod partial_file_tests;
+
+#[cfg(test)]
 mod tests {
     use std::future::{Ready, ready};
     use std::path::PathBuf;

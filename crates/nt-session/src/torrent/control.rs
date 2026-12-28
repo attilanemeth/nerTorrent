@@ -534,6 +534,9 @@ impl Actor {
     /// Forgets what an earlier check established: a new picker, the check starts at piece 0.
     pub(super) fn reset_check_state(&mut self) {
         self.picker = make_picker(&self.ctx);
+        let publication_retries = std::mem::take(&mut self.publication.retry_files);
+        self.publication = super::publication::Publication::new(self.ctx.storage.layout());
+        self.publication.retry_files = publication_retries;
         self.reset_picker_modes();
         self.apply_piece_priorities();
         self.restored_partial.clear();

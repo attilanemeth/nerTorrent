@@ -67,11 +67,7 @@ impl RelocateJournal {
             }
             self.actions.pop();
         }
-        let fresh = self
-            .source
-            .layout
-            .clone()
-            .output_path_keys_in(&self.source.root)?;
+        let fresh = self.source.prepare_in(&self.source.root)?;
         let mut fresh_creation = fresh
             .creation
             .lock()
@@ -98,7 +94,7 @@ fn undo_payload(
     undo: Undo,
     temp_conflicts: &HashSet<String>,
 ) -> io::Result<()> {
-    let path = &source.layout.files()[file.index].path;
+    let path = source.physical_path(file.index);
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let destination_parent = destination
         .open_parent(path)

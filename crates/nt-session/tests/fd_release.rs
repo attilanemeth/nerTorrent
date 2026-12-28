@@ -112,6 +112,9 @@ async fn leech_from(
         .await
         .expect("download timed out");
     assert_eq!(st.state, TorrentState::Seeding, "{st:?}");
+    // Publication closes the old `.part` handles. Warm the published file's
+    // read handle so the release assertions still test an actual cached handle.
+    assert_eq!(h.read_range(0, 0, 1).await.unwrap().len(), 1);
     (session, h)
 }
 
