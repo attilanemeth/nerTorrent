@@ -618,6 +618,8 @@ async fn hybrid_content_size_matches_general_after_add_and_restore() {
     let mut actor = offline_actor(state.clone()).await;
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes.to_vec()),
             incomplete_path: None,
             save_path: work.path().join("downloads"),
@@ -649,7 +651,7 @@ async fn hybrid_content_size_matches_general_after_add_and_restore() {
 
     let mut restored = offline_actor(state.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored, false).await;
+    restored.restore(stored, false).await.unwrap();
     restored.publish();
     check_size(&restored);
     restored.stop().await;

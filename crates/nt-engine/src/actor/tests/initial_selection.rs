@@ -36,6 +36,8 @@ fn priorities() -> Vec<(FileIndex, FilePriority)> {
 
 fn add_torrent(torrent: Vec<u8>, root: &Path, paused: bool) -> Command {
     Command::AddTorrent {
+        root_name: None,
+        path_mappings: Vec::new(),
         source: MetainfoSource::Bytes(torrent),
         incomplete_path: None,
         save_path: root.to_path_buf(),
@@ -79,7 +81,7 @@ async fn assert_wanted_complete(actor: &Actor, root: &Path) {
 
 async fn restore(actor: &mut Actor, state: &Path) {
     for entry in load_state(state).unwrap().torrents {
-        actor.restore(entry, false).await;
+        actor.restore(entry, false).await.unwrap();
     }
     actor.start_restored(0).await;
 }
@@ -678,6 +680,8 @@ async fn initial_selection_skips_enabled_symlinks() {
     .await;
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent),
             incomplete_path: None,
             save_path: root,

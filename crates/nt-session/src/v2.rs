@@ -84,17 +84,10 @@ pub(crate) fn rebuild_with_layers(
 /// Storage layout of a v2-only torrent: each file is followed by a virtual padding file up
 /// to the next piece boundary.
 pub(crate) fn layout_v2(meta: &Metainfo) -> Result<StorageLayout, LayoutError> {
-    let single = meta.is_single_file();
     let piece = u64::from(meta.piece_length);
     let mut files = Vec::with_capacity(meta.files.len() * 2);
     for (i, f) in meta.files.iter().enumerate() {
-        let mut path = PathBuf::new();
-        if !single {
-            path.push(&meta.name);
-        }
-        for c in &f.path {
-            path.push(c);
-        }
+        let path = meta.storage_file_path(i).iter().collect::<PathBuf>();
         files.push(LayoutFile::from_metainfo(path, f, false));
         let tail = f.length % piece;
         if tail != 0 {

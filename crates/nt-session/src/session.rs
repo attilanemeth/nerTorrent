@@ -1921,7 +1921,8 @@ fn prepare_placeholder(
 }
 
 /// Maps metainfo files to the storage layout: multi-file torrents live in a directory
-/// named after the torrent. v2-only torrents get virtual padding up to each piece boundary.
+/// named after the torrent or its local root override. v2-only torrents get virtual
+/// padding up to each piece boundary.
 /// BEP 47 links stay virtual unless `symlinks` is [`SymlinkPolicy::Create`].
 pub(crate) fn layout_for(
     meta: &Metainfo,
@@ -1929,7 +1930,7 @@ pub(crate) fn layout_for(
 ) -> Result<StorageLayout, nt_storage::LayoutError> {
     let layout = plain_layout(meta)?;
     if wants_links(meta, symlinks) {
-        return layout.with_symlinks(symlinks, meta, Path::new(&meta.name));
+        return layout.with_symlinks(symlinks, meta, Path::new(meta.storage_root_name()));
     }
     Ok(layout)
 }
@@ -2010,18 +2011,12 @@ fn plain_layout(meta: &Metainfo) -> Result<StorageLayout, nt_storage::LayoutErro
     if crate::v2::is_v2_only(meta) {
         return crate::v2::layout_v2(meta);
     }
-    let single = meta.is_single_file();
     let files = meta
         .files
         .iter()
-        .map(|f| {
-            let mut path = PathBuf::new();
-            if !single {
-                path.push(&meta.name);
-            }
-            for c in &f.path {
-                path.push(c);
-            }
+        .enumerate()
+        .map(|(index, f)| {
+            let path = meta.storage_file_path(index).iter().collect::<PathBuf>();
             LayoutFile::from_metainfo(path, f, f.pad)
         })
         .collect();

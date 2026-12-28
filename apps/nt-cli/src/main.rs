@@ -62,6 +62,8 @@ enum Cmd {
         /// Directory to save into.
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
+        #[command(flatten)]
+        local_paths: LocalPaths,
         /// Keep seeding after the download finishes (until Ctrl-C).
         #[arg(long)]
         seed: bool,
@@ -220,7 +222,56 @@ enum Cmd {
         /// Directory holding the data.
         #[arg(short, long, default_value = ".")]
         output: PathBuf,
+        #[command(flatten)]
+        local_paths: LocalPaths,
     },
+}
+
+#[derive(clap::Args, Debug, Default)]
+struct LocalPaths {
+    /// Existing multi-file root directory name (one component).
+    #[arg(long, value_name = "NAME")]
+    root_name: Option<String>,
+    /// Map an original torrent-relative file or folder to an existing local path.
+    /// Repeatable; use '/' separators and omit the multi-file root.
+    #[arg(long = "path-map", value_name = "FROM=TO", value_parser = parse_path_mapping)]
+    path_mappings: Vec<(String, String)>,
+}
+
+fn parse_path_mapping(value: &str) -> Result<(String, String), String> {
+    let (from, to) = value
+        .split_once('=')
+        .filter(|(from, to)| !from.is_empty() && !to.is_empty())
+        .ok_or("--path-map requires nonempty FROM=TO paths")?;
+    for path in [from, to] {
+        if !path
+            .split('/')
+            .all(nt_metainfo::path::is_sanitized_component)
+        {
+            return Err(
+                "--path-map paths must use portable, nonempty '/'-separated components".into(),
+            );
+        }
+    }
+    Ok((from.to_owned(), to.to_owned()))
+}
+
+impl LocalPaths {
+    fn apply(self, target: &mut Target) -> Result<(), String> {
+        match target {
+            Target::File(meta) => {
+                if let Some(name) = self.root_name {
+                    meta.set_storage_root_name(name).map_err(str::to_owned)?;
+                }
+                meta.set_storage_path_mappings(self.path_mappings)
+                    .map_err(|error| error.to_string())
+            }
+            Target::Magnet(_) if self.root_name.is_some() || !self.path_mappings.is_empty() => {
+                Err("--root-name and --path-map require torrent metainfo, not a magnet".into())
+            }
+            Target::Magnet(_) => Ok(()),
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -301,8 +352,16 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Create(args) => create::run(args).await,
-        Cmd::Verify { torrent, output } => {
-            let m = load(&torrent)?;
+        Cmd::Verify {
+            torrent,
+            output,
+            local_paths,
+        } => {
+            let mut target = Target::File(Box::new(load(&torrent)?));
+            local_paths.apply(&mut target)?;
+            let Target::File(m) = target else {
+                unreachable!()
+            };
             let cfg = SessionConfig {
                 listen_addr: None,
                 enable_trackers: false,
@@ -314,7 +373,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             let session = Session::new(cfg).await.map_err(|e| e.to_string())?;
             let started = Instant::now();
             let mut h = session
-                .add_torrent_async(m, &output)
+                .add_torrent_async(*m, &output)
                 .await
                 .map_err(|e| e.to_string())?;
             while h.stats().state == TorrentState::Checking {
@@ -420,6 +479,7 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
         Cmd::Download {
             torrent,
             output,
+            local_paths,
             seed,
             peers,
             port,
@@ -444,7 +504,8 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             memory_stats,
             save_torrent,
         } => {
-            let target = load_target(&torrent)?;
+            let mut target = load_target(&torrent)?;
+            local_paths.apply(&mut target)?;
             let cfg = SessionConfig {
                 listen_addr: Some(
                     listen
@@ -1043,6 +1104,74 @@ fn human(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_path_options_parse_repeated_rules_and_root_override() {
+        let cli = Cli::try_parse_from([
+            "nt",
+            "download",
+            "file.torrent",
+            "--root-name",
+            "Existing",
+            "--path-map",
+            "season=Season One",
+            "--path-map",
+            "season/episode=Special/episode",
+        ])
+        .unwrap();
+        let Cmd::Download { local_paths, .. } = cli.cmd else {
+            panic!("download")
+        };
+        assert_eq!(local_paths.root_name.as_deref(), Some("Existing"));
+        assert_eq!(
+            local_paths.path_mappings,
+            vec![
+                ("season".into(), "Season One".into()),
+                ("season/episode".into(), "Special/episode".into()),
+            ]
+        );
+        for value in [
+            "missing",
+            "=target",
+            "source=",
+            "a=../outside",
+            "a=/absolute",
+            "a=b//c",
+        ] {
+            assert!(
+                Cli::try_parse_from(["nt", "download", "file.torrent", "--path-map", value])
+                    .is_err()
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "nt",
+                "verify",
+                "file.torrent",
+                "--path-map",
+                "a=existing/a",
+                "--root-name",
+                "Existing"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn local_path_options_reject_magnets_before_session_start() {
+        let mut target =
+            load_target("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567").unwrap();
+        let options = LocalPaths {
+            root_name: None,
+            path_mappings: vec![("a".into(), "b".into())],
+        };
+        assert!(
+            options
+                .apply(&mut target)
+                .unwrap_err()
+                .contains("not a magnet")
+        );
+    }
     use nt_bencode::OwnedValue;
 
     #[test]

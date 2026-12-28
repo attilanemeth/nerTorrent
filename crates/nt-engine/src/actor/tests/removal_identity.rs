@@ -141,6 +141,8 @@ async fn payload_removal_preparation_keeps_other_torrent_commands_responsive() {
             let overlap = send_command(
                 &tx,
                 Command::AddTorrent {
+                    root_name: None,
+                    path_mappings: Vec::new(),
                     source: MetainfoSource::Bytes(torrent("payload", 2)),
                     incomplete_path: None,
                     save_path: root.clone(),

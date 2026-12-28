@@ -486,6 +486,129 @@ cumulative = current until totals are persisted).
 
 ### torrent-add
 
+#### Importing an existing renamed folder
+
+The ntd extension `nt-root-name` supplies the existing top-level directory name
+for a multi-file torrent. First call `session-get` and require
+`"nt-root-name-supported": true`; older daemons may silently ignore unknown
+`torrent-add` arguments. For example, if the torrent declares
+`Published folder/episode.mkv` but the file is stored at
+`/srv/downloads/Season 1/episode.mkv`, add it with:
+
+```json
+{
+  "method": "torrent-add",
+  "arguments": {
+    "metainfo": "<base64 .torrent bytes>",
+    "download-dir": "/srv/downloads",
+    "nt-root-name": "Season 1",
+    "paused": true
+  }
+}
+```
+
+Use the parent directory as `download-dir`. Disable the separate incomplete
+directory when importing existing data. The parent must be an allowed save
+directory, and the daemon account must have filesystem access.
+
+The mapping survives restart and applies to checking, file lists, playback,
+moves, output-path conflict checks, and payload deletion. List/RPC `name` reports
+the local root, so clients resolving `downloadDir + name` find the existing
+directory. The `torrent-added` and `torrent-duplicate` replies also report the
+local name. The wire metadata name, info hashes, exported `.torrent` bytes, and
+web-seed paths stay unchanged.
+After adding, call `torrent-verify` while paused and inspect the completed bytes
+before starting the torrent.
+
+The name must be one portable directory component, up to 255 UTF-8 bytes.
+Names needing sanitization are rejected. This option supports v1, v2, and
+hybrid multi-file metainfo, including metainfo fetched from an HTTP(S) URL.
+It rejects single-file torrents and magnets, including redirects to magnets.
+Individual files and nested folders use `nt-path-mappings`, described below.
+Changing the mapping of an already-added torrent is not supported. An existing
+info hash still returns `torrent-duplicate`.
+
+Native HTTP uploads use `rootName` in the JSON body or `root_name` in the raw
+torrent upload query. Desktop commands `add_torrent_file` and `add_torrent_bytes`
+accept `rootName`; embedded engine clients use `Command::AddTorrent::root_name`.
+Omit the option for the original layout.
+This is an ntd extension, not Transmission's `torrent-rename-path` operation.
+
+The torrent library now uses state version 3 and reads version 1 and 2 libraries.
+Older binaries reject version 3 rather than use the wrong payload layout.
+Keep a backup before upgrading; an older binary may move the unsupported list
+to `torrents.json.corrupt`. Downgrading requires restoring the matching backup
+with the daemon stopped.
+
+#### Importing renamed files and nested folders
+
+The `nt-path-mappings` extension maps original torrent-relative paths to existing
+local paths. Require `"nt-path-mappings-supported": true` from `session-get`
+before sending it. Each mapping is a two-element array, `[original, local]`.
+Use `/` between components on every platform. Source names use the parsed,
+sanitized torrent paths shown by the file preview.
+
+For multi-file torrents, both paths are relative to the torrent's root folder;
+use `nt-root-name` separately to change that root. For example:
+
+```json
+{
+  "method": "torrent-add",
+  "arguments": {
+    "metainfo": "<base64 .torrent bytes>",
+    "download-dir": "/srv/series",
+    "nt-root-name": "My Series",
+    "nt-path-mappings": [
+      ["Published.Season.01", "Season 01"],
+      ["Published.Season.01/Episode.01.mkv", "Season 01/S01E01.mkv"]
+    ],
+    "paused": true
+  }
+}
+```
+
+The first rule maps every file under `Published.Season.01` to `Season 01`.
+The more specific second rule maps the first episode to
+`/srv/series/My Series/Season 01/S01E01.mkv`. Rules match original paths;
+their output is never fed into another rule. Unmatched files retain their
+original relative paths.
+
+For a single-file torrent, map its original filename to the desired local
+relative path and omit `nt-root-name`.
+
+Mappings select storage paths; importing does not rename, copy, or hardlink
+existing files. Add paused, run `torrent-verify`, and check the result before
+starting. File lists report local paths. Metadata exports, info hashes, file
+indices, and web-seed requests retain the original torrent layout.
+
+Mappings must use portable, relative path components and name an original file
+or folder. Duplicate sources, colliding destinations, and file/directory
+conflicts are rejected. Mappings require `.torrent` metadata; magnets, including
+HTTP redirects to magnets, are rejected.
+Mappings that include padding or BEP 47 symlink entries, move a symlink target,
+or change files under a symlink target directory are rejected. Other files in
+such a torrent can still be mapped. Limits are 4,096 rules and 1 MiB of combined
+source/destination text; the expanded layout must also fit the metainfo path
+budgets.
+
+Native JSON uploads and desktop add commands accept `pathMappings`; raw uploads
+accept a JSON-encoded `path_mappings` query parameter. Embedded clients use
+`Command::AddTorrent::path_mappings`. The CLI accepts repeatable
+`--path-map FROM=TO` options for download and verification. For example:
+
+```sh
+nt verify series.torrent -o /srv/series --root-name "My Series" \
+  --path-map "Published.Season.01=Season 01" \
+  --path-map "Published.Season.01/Episode.01.mkv=Season 01/S01E01.mkv"
+```
+
+Mappings are saved with the library and pending deletion records. Verification,
+playback, moves, and deletion use the same local paths after restart. To change
+an existing entry's mapping, remove the entry while keeping its files, then
+re-add it paused with the new mappings and verify again.
+
+#### Standard arguments
+
 - `metainfo` (base64, standard alphabet, padding optional) → `AddTorrent { Bytes }`.
 - `filename` starting with `magnet:` → `AddMagnet`. An HTTP(S) `filename` downloads the
   `.torrent` before the add enters the edit queue. A redirect to a magnet URI adds the magnet.

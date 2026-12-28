@@ -126,6 +126,42 @@ async fn restored_torrent_retains_warning_without_notifying() {
 }
 
 #[tokio::test]
+async fn mapped_file_add_and_restore_check_the_local_names_before_caching_warnings() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let mut actor = start_goals_actor(&state, None).await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddTorrent {
+            source: MetainfoSource::Bytes(media_torrent(&["notes.txt"])),
+            root_name: Some("Existing Movie".into()),
+            path_mappings: vec![("notes.txt".into(), "local/setup.exe".into())],
+            save_path: work.path().join("downloads"),
+            incomplete_path: None,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Added");
+    };
+    actor.publish_command_effects();
+    let warning = detail(&actor, id).await.content_warning.unwrap();
+    assert_eq!(warning.risk, ContentRisk::Danger);
+    assert_eq!(warning.samples[0].path, "local/setup.exe");
+    assert_eq!(warning.samples[0].index, FileIndex(1));
+    assert_eq!(content_alerts(&mut actor).len(), 1);
+    actor.stop().await;
+    drop(actor);
+    let mut actor = start_goals_actor(&state, None).await;
+    assert_eq!(detail(&actor, id).await.content_warning, Some(warning));
+    assert!(content_alerts(&mut actor).is_empty());
+    actor.stop().await;
+}
+
+#[tokio::test]
 async fn warning_totals_cover_findings_outside_the_sample() {
     let work = tempfile::tempdir().unwrap();
     let mut actor = start_goals_actor(&work.path().join("state"), None).await;

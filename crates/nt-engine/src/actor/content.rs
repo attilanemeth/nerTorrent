@@ -39,11 +39,7 @@ impl TorrentContent {
                             index: FileIndex(finding.index as u64),
                             reason: api_reason(finding.reason),
                             risk: api_risk(finding.risk),
-                            path: meta
-                                .files
-                                .get(finding.index)
-                                .map(|file| sample_path(&file.path))
-                                .unwrap_or_default(),
+                            path: sample_path(meta.storage_relative_path(finding.index)),
                         })
                         .collect(),
                 }),

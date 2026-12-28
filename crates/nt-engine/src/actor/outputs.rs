@@ -25,13 +25,10 @@ fn output_layout(meta: &Metainfo) -> io::Result<Arc<StorageLayout>> {
     let mut files: Vec<_> = meta
         .files
         .iter()
-        .filter(|file| !file.pad)
-        .map(|file| {
-            let mut path = PathBuf::new();
-            if !meta.is_single_file() {
-                path.push(&meta.name);
-            }
-            path.extend(&file.path);
+        .enumerate()
+        .filter(|(_, file)| !file.pad)
+        .map(|(index, _)| {
+            let path = meta.storage_file_path(index).iter().collect();
             // The claim tracks locations, including empty and skipped files and BEP 47 links.
             LayoutFile {
                 path,
