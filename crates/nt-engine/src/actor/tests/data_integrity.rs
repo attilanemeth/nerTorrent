@@ -369,6 +369,7 @@ async fn create_full_torrent(work: &Path) -> TorrentId {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
+            root_name: None,
             incomplete_path: None,
             save_path: source.clone(),
             paused: true,

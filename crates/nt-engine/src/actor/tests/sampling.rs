@@ -752,8 +752,11 @@ async fn real_tick_retries_a_failed_list_write_without_stats_updates() {
     actor.list_dirty = true;
     assert!(actor.try_persist(ListSaveMode::Ordered).await.is_err());
     let shared = Arc::clone(&actor.shared);
+    // Add may already have published while waiting for disk work. Wait for the
+    // tick that publishes this save failure, not merely for any publication.
+    let before_run_version = shared.snapshot().version;
     let (engine, task) = run_actor(actor);
-    wait_for_tick(|| shared.snapshot().version > 0).await;
+    wait_for_tick(|| shared.snapshot().version > before_run_version).await;
     let before_retry = shared.snapshot();
     assert_eq!(before_retry.session.memory.alert_queue_len, 2);
     assert!(list.is_dir());

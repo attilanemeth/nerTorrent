@@ -200,6 +200,10 @@ name = "check_storage"
 harness = false
 
 [[bench]]
+name = "claim_probe"
+harness = false
+
+[[bench]]
 name = "check_pipeline"
 harness = false
 

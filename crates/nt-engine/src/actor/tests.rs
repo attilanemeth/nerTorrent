@@ -17,6 +17,7 @@ mod move_recovery;
 mod removal;
 mod removal_identity;
 mod renamed_root;
+mod responsiveness;
 mod sampling;
 mod security;
 mod seed_only;
@@ -109,6 +110,7 @@ async fn offline_actor_session(
     let (removals_tx, removals_rx) = tokio::sync::mpsc::unbounded_channel();
     Actor {
         queries: mpsc::channel(1).1,
+        query_replies: Replies::default(),
         tick: Actor::sample_interval(),
         moves_tx,
         moves_rx,
