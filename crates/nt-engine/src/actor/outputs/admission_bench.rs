@@ -1,0 +1,100 @@
+//! Opt-in measurement of admission against a restored, disjoint local library.
+//!
+//! Run with scripts/bench-output-admission.py. Fixture construction is excluded
+//! from timings; every measured call uses the real admission and filesystem code.
+
+use super::*;
+use std::time::Instant;
+
+fn setting(name: &str, fallback: usize) -> usize {
+    std::env::var(name).map_or(fallback, |value| {
+        value.parse().expect("benchmark settings must be integers")
+    })
+}
+
+fn output(base: &Path, torrent: usize, files: usize, present: bool) -> ResolvedOutput {
+    let directory = format!("torrent-{torrent:06}");
+    std::fs::create_dir(base.join(&directory)).unwrap();
+    let files = (0..files)
+        .map(|index| {
+            let path = PathBuf::from(&directory).join(format!("file-{index:04}.fixture"));
+            if present {
+                std::fs::write(base.join(&path), b"benchmark fixture\n").unwrap();
+            }
+            LayoutFile {
+                path,
+                length: 0,
+                pad: false,
+            }
+        })
+        .collect();
+    OutputPaths::resolve(
+        Arc::new(StorageLayout::new(files, 1).unwrap()),
+        OutputRoot {
+            path: base.to_path_buf(),
+            allowed: base.to_path_buf(),
+        },
+    )
+}
+
+#[test]
+#[ignore = "local filesystem benchmark; run scripts/bench-output-admission.py"]
+fn restored_library_admission() {
+    let torrents = setting("NT_BENCH_TORRENTS", 1225);
+    let files = setting("NT_BENCH_FILES", 33712);
+    let samples = setting("NT_BENCH_SAMPLES", 15);
+    let warmup = setting("NT_BENCH_WARMUP", 2);
+    let candidate_files = setting("NT_BENCH_CANDIDATE_FILES", 28);
+    let present = setting("NT_BENCH_PRESENT", 1) != 0;
+    let seed = setting("NT_BENCH_SEED", 0) != 0;
+    let existing_seed = setting("NT_BENCH_EXISTING_SEED", 0) != 0;
+    assert!(torrents > 0 || files == 0);
+    assert!(samples > 0);
+    let temp = tempfile::Builder::new()
+        .prefix("nt-admission-fixture-")
+        .tempdir_in("/tmp/opencode")
+        .unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    for torrent in 0..torrents {
+        let count = files / torrents + usize::from(torrent < files % torrents);
+        let paths = output(&base, torrent, count, present);
+        let id = TorrentId(torrent as u64 + 1);
+        outputs.restore(
+            id,
+            Some(paths.root.clone()),
+            Ok(RestoredOutput::Known(paths)),
+            None,
+        );
+        if existing_seed {
+            outputs.set_read_only(id);
+        }
+    }
+    let candidate = output(&base, torrents, candidate_files, present);
+    let id = TorrentId(torrents as u64 + 1);
+    for sample in 0..warmup + samples {
+        tests::OBSERVATIONS.with(|count| count.set(0));
+        let start = Instant::now();
+        outputs
+            .insert_with_access(id, Arc::clone(&candidate), seed)
+            .unwrap();
+        let elapsed_ns = start.elapsed().as_nanos();
+        let observations = tests::OBSERVATIONS.with(|count| count.get());
+        if sample >= warmup {
+            println!(
+                "ADMISSION_SAMPLE {}",
+                serde_json::json!({
+                    "sample": sample - warmup,
+                    "torrents": torrents,
+                    "files": files,
+                    "candidate_files": candidate_files,
+                    "present": present,
+                    "seed": seed,
+                    "existing_seed": existing_seed,
+                    "elapsed_ns": elapsed_ns,
+                    "observations": observations,
+                })
+            );
+        }
+    }
+}

@@ -815,3 +815,6 @@ impl Outputs {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod admission_bench;

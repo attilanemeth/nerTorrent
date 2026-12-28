@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Build, run, and archive the opt-in output-admission benchmark."""
+
+import argparse
+import datetime
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+TEST = "actor::outputs::admission_bench::restored_library_admission"
+
+
+def capture(*command):
+    return subprocess.check_output(command, cwd=ROOT, text=True, stderr=subprocess.STDOUT)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--description", required=True)
+    parser.add_argument("--samples", type=int, default=15)
+    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--case", choices=["scaling", "production", "current", "seed-control"], default="scaling")
+    parser.add_argument("--binary", type=Path, help="Reuse an already built release test binary")
+    parser.add_argument("--strace", action="store_true", help="Archive syscall counts; timings include tracing")
+    parser.add_argument("--metadata-delay-us", type=int, default=0,
+                        help="strace-injected newfstatat delay; synthetic latency, not CIFS")
+    args = parser.parse_args()
+    sha = capture("git", "rev-parse", "HEAD").strip()
+    stamp = datetime.datetime.now().strftime("%Y-%d-%m-%H-%M-%S")
+    archive = ROOT / ".bench-results" / "output-admission" / f"{stamp}-{sha[:5]}"
+    archive.mkdir(parents=True)
+    if subprocess.run(["git", "check-ignore", "-q", str(archive)], cwd=ROOT).returncode:
+        raise SystemExit("Parent must gitignore .bench-results/ before running.")
+    (archive / "commit.txt").write_text(sha + "\n" + capture("git", "log", "-1", "--oneline"))
+    patch = capture("git", "diff", "HEAD")
+    # git diff omits untracked benchmark files; archive those additions as well.
+    for path in capture("git", "ls-files", "--others", "--exclude-standard").splitlines():
+        file = ROOT / path
+        if file.is_file():
+            diff = subprocess.run(
+                ["git", "diff", "--no-index", "--", "/dev/null", path],
+                cwd=ROOT, text=True, stdout=subprocess.PIPE, check=False,
+            )
+            patch += diff.stdout
+    (archive / "changes.patch").write_text(patch)
+    (archive / "description.md").write_text(
+        args.description + "\n\n"
+        "Real Outputs::insert_with_access against restored disjoint claims. "
+        "1225 torrents / 33712 files in the historical stress case; "
+        "1223 torrents / 7342 disjoint files in the current-count approximation "
+        "(actual current claims include shared paths). Files distributed evenly among "
+        "per-torrent directories beneath one save root; 28 candidate files. "
+        f"Local synthetic text payload only. Setup excluded; {args.warmup} warm-up admissions. "
+        "Repeated admission replaces the same candidate ID; observations are fresh "
+        "per call in the baseline. This isolates ownership checking, not full RPC. "
+        "No CPU pinning, frequency controls, or cache eviction. "
+        "Quantiles summarize these samples, not a population-confidence claim.\n"
+        + f"\nCommand: {' '.join(sys.argv)}\n"
+    )
+    env = os.environ.copy()
+    env["CARGO_TARGET_DIR"] = str(TARGET)
+    env["RUSTFLAGS"] = "-C force-frame-pointers=yes"
+    machine = platform.node() + "\n" + platform.platform() + "\n"
+    for command in [("lscpu",), ("free", "-h"), ("rustc", "-Vv"), ("cargo", "-V")]:
+        machine += capture(*command) + "\n"
+    machine += f"CARGO_TARGET_DIR={TARGET}\nRUSTFLAGS={env['RUSTFLAGS']}\n"
+    machine += "Available profilers: " + ", ".join(
+        tool for tool in ["perf", "samply", "valgrind", "strace", "hyperfine"] if shutil.which(tool)
+    )
+    (archive / "env.txt").write_text(machine)
+    print(f"Archive: {archive}", flush=True)
+    if args.binary:
+        binary = args.binary.resolve()
+    else:
+        command = [
+            "cargo", "test", "--release", "--locked", "-p", "nt-engine",
+            "--lib", "--no-run", "--message-format=json",
+        ]
+        with (archive / "build.jsonl").open("w") as log:
+            process = subprocess.Popen(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE)
+            binary = None
+            for line in process.stdout:
+                log.write(line)
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if message.get("reason") == "compiler-artifact" and message.get("executable"):
+                    binary = Path(message["executable"])
+            if process.wait():
+                raise SystemExit("Release benchmark build failed; see archive.")
+        if binary is None:
+            raise SystemExit("Cargo did not report a test executable.")
+    (archive / "binary.txt").write_text(str(binary) + "\n")
+    cases = [(0, 0), (32, 880), (256, 7040), (1225, 33712)]
+    if args.case != "scaling":
+        cases = [(1225, 33712)]
+    if args.case == "current":
+        cases = [(1223, 7342)]
+    rows = []
+    with (archive / "results.txt").open("w") as log:
+        for torrents, files in cases:
+            run_env = env | {
+                "NT_BENCH_TORRENTS": str(torrents),
+                "NT_BENCH_FILES": str(files),
+                "NT_BENCH_SAMPLES": str(args.samples),
+                "NT_BENCH_WARMUP": str(args.warmup),
+                "NT_BENCH_SEED": str(int(args.case == "seed-control")),
+                "NT_BENCH_EXISTING_SEED": str(int(args.case == "seed-control")),
+            }
+            command = [str(binary), TEST, "--ignored", "--exact", "--nocapture", "--test-threads=1"]
+            if args.strace or args.metadata_delay_us:
+                command = ["strace", "-f", "-c", "-o", str(archive / f"strace-{torrents}.txt")] + command
+                if args.metadata_delay_us:
+                    command[1:1] = [
+                        "-e", f"inject=newfstatat:delay_enter={args.metadata_delay_us}us",
+                    ]
+            process = subprocess.Popen(
+                command, cwd=ROOT, env=run_env, text=True,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            count = 0
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                log.write(line)
+                if "ADMISSION_SAMPLE " in line:
+                    rows.append(json.loads(line.split("ADMISSION_SAMPLE ", 1)[1]))
+                    count += 1
+            if process.wait() or count != args.samples:
+                raise SystemExit("Benchmark failed or no matching test ran; see results.txt.")
+    (archive / "results.json").write_text(json.dumps(rows, indent=2) + "\n")
+    summaries = []
+    for torrents, files in cases:
+        group = [row for row in rows if row["torrents"] == torrents]
+        times = sorted(row["elapsed_ns"] / 1e6 for row in group)
+        summaries.append({
+            "torrents": torrents, "files": files, "samples": len(times),
+            "min_ms": min(times), "median_ms": statistics.median(times),
+            "p95_ms": times[min(len(times) - 1, (95 * len(times) + 99) // 100 - 1)],
+            "max_ms": max(times), "mean_ms": statistics.mean(times),
+            "observation_counts": sorted({row["observations"] for row in group}),
+        })
+    summary = json.dumps(summaries, indent=2) + "\n"
+    (archive / "summary.json").write_text(summary)
+    print(summary)
+
+
+if __name__ == "__main__":
+    main()
