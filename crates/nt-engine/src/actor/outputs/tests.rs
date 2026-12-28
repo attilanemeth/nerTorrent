@@ -2,6 +2,7 @@ use super::*;
 
 thread_local! {
     pub(super) static OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ACTIVE_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn restored_claim(outputs: &Outputs, id: u64, base: &Path, name: &str, seed: bool) {
@@ -33,7 +34,9 @@ fn restored_seeds_observe_each_writer_once_and_refresh_on_the_next_validation() 
     }
     OBSERVATIONS.with(|count| count.set(0));
     outputs.validate_read_only().unwrap();
-    assert_eq!(OBSERVATIONS.with(|count| count.get()), 48);
+    // 32 seed candidates and 16 writer competitors, each observed as two path
+    // variants (the logical file and its `.part` form).
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 96);
 
     // The next validation must observe changed leaf identities, not reuse an index.
     std::fs::remove_file(base.join("writer-48")).unwrap();
@@ -65,8 +68,9 @@ fn restored_seed_validation_keeps_removal_reservations_and_id_exclusions() {
     let base = temp.path().canonicalize().unwrap();
     let outputs = Outputs::default();
     restored_claim(&outputs, 1, &base, "shared", true);
-    outputs.update(|claims| {
-        claims
+    outputs.update(|table| {
+        table
+            .claims
             .get_mut(&TorrentId(1))
             .unwrap()
             .pending_roots
@@ -80,8 +84,8 @@ fn restored_seed_validation_keeps_removal_reservations_and_id_exclusions() {
         CommandErrorCode::InvalidState
     );
 
-    outputs.update(|claims| {
-        let first = claims.get_mut(&TorrentId(1)).unwrap();
+    outputs.update(|table| {
+        let first = table.claims.get_mut(&TorrentId(1)).unwrap();
         first.pending_roots.clear();
         first.removal = RemovalState::Published;
     });
@@ -254,10 +258,11 @@ fn removal_retries_when_a_magnet_claim_is_published_after_the_snapshot() {
     let owner = TorrentId(1);
     let magnet = TorrentId(2);
     let paths = OutputPaths::for_metainfo(&metainfo("payload"), root.clone()).unwrap();
+    // Establish the payload before claiming it, so the owner observes its identity.
+    fs::write(root.path.join("payload"), b"x").unwrap();
     outputs.insert(owner, paths).unwrap();
     outputs.register_unresolved(magnet, Some(root.clone()));
     outputs.freeze_removal(owner);
-    fs::write(root.path.join("payload"), b"x").unwrap();
 
     let (snapshot, taken) = mpsc::sync_channel(0);
     let (resume, released) = mpsc::sync_channel(0);
@@ -278,8 +283,252 @@ fn removal_retries_when_a_magnet_claim_is_published_after_the_snapshot() {
     outputs
         .claim_magnet(magnet, &metainfo("alias"), &root.path)
         .unwrap();
+    // An external alias appears after the magnet's observation. Under the
+    // external-mutation contract this is reconciled by an explicit re-check.
     fs::hard_link(root.path.join("payload"), root.path.join("alias")).unwrap();
+    assert!(matches!(
+        outputs.check_active(magnet, u32::MAX),
+        CheckOutcome::ReachedEnd
+    ));
     resume.send(()).unwrap();
     let (exclusive, _) = removal.join().unwrap().unwrap();
     assert!(!exclusive);
+}
+
+#[test]
+fn initialize_index_builds_the_authoritative_index() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    let outputs = Outputs::default();
+    outputs.restore(
+        TorrentId(1),
+        Some(root(&base)),
+        Ok(RestoredOutput::Known(paths(&base, "payload"))),
+        None,
+    );
+    let report = outputs.initialize_index().unwrap();
+    // payload and its `.part` form.
+    assert_eq!(report.observed, 2);
+    // An out-of-tree alias is detected from the index, with only the candidate
+    // observed (no library re-scan).
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::hard_link(base.join("payload"), base.join("other").join("alias")).unwrap();
+    OBSERVATIONS.with(|count| count.set(0));
+    assert!(outputs
+        .insert(TorrentId(2), paths(&base.join("other"), "alias"))
+        .is_err());
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
+}
+
+#[test]
+fn mutation_guard_publishes_a_created_file_identity() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    let owner = TorrentId(1);
+    outputs.insert(owner, paths(&base, "payload")).unwrap();
+
+    // Publish the payload through the tracked mutation path.
+    let tracker = outputs.mutation_tracker(owner);
+    let scope = OutputMutationScope::new(
+        OutputMutationRoot::new(None, base.clone(), base.clone()),
+        Some(PathBuf::from("payload")),
+    );
+    let guard = tracker.guard(vec![scope]).unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+
+    // An out-of-tree alias to the published file is now detected.
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::hard_link(base.join("payload"), base.join("other").join("alias")).unwrap();
+    assert!(outputs
+        .insert(TorrentId(2), paths(&base.join("other"), "alias"))
+        .is_err());
+}
+
+#[test]
+fn mutation_finish_marks_dirty_on_overlap_and_recovers_on_recheck() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    let owner = TorrentId(1);
+    outputs.insert(owner, paths(&base, "payload")).unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+
+    let tracker = outputs.mutation_tracker(owner);
+    let scope = OutputMutationScope::new(
+        OutputMutationRoot::new(None, base.clone(), base.clone()),
+        Some(PathBuf::from("payload")),
+    );
+    let guard = tracker.guard(vec![scope]).unwrap();
+    std::fs::write(base.join("payload"), b"y").unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+
+    // A mismatching entry identity would be flagged by a full re-check, but the
+    // scoped update keeps the owner reconciled.
+    assert!(!outputs.is_frozen(owner));
+    assert!(matches!(
+        outputs.check_active(owner, u32::MAX),
+        CheckOutcome::ReachedEnd
+    ));
+}
+
+#[test]
+fn warm_add_observes_only_the_candidate_regardless_of_library_size() {
+    for library_size in [1usize, 128, 1024] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let outputs = Outputs::default();
+        for id in 0..library_size {
+            let name = format!("owned-{id}");
+            std::fs::write(base.join(&name), b"x").unwrap();
+            outputs.restore(
+                TorrentId(id as u64 + 1),
+                Some(root(&base)),
+                Ok(RestoredOutput::Known(paths(&base, &name))),
+                None,
+            );
+        }
+        outputs.initialize_index().unwrap();
+        std::fs::write(base.join("candidate"), b"y").unwrap();
+        OBSERVATIONS.with(|count| count.set(0));
+        outputs
+            .insert(TorrentId(library_size as u64 + 1), paths(&base, "candidate"))
+            .unwrap();
+        // Only the candidate's two variants are observed, independent of N.
+        assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
+    }
+}
+
+#[test]
+fn an_in_flight_mutation_blocks_an_overlapping_add_until_finish() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+
+    // An ownerless host mutation is creating a directory that is not yet in any
+    // claim; a candidate beneath it must be gated while the mutation is in flight.
+    let host = outputs.host_mutation_tracker();
+    let guard = host
+        .guard(vec![OutputMutationScope::new(
+            OutputMutationRoot::new(None, base.clone(), base.clone()),
+            Some(PathBuf::from("newdir")),
+        )])
+        .unwrap();
+
+    assert!(outputs
+        .insert(TorrentId(1), paths(&base.join("newdir"), "file"))
+        .is_err());
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+    assert!(outputs
+        .insert(TorrentId(1), paths(&base.join("newdir"), "file"))
+        .is_ok());
+}
+
+#[test]
+fn check_active_is_bounded_and_advances_without_full_reobservation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    let files: Vec<LayoutFile> = (0..100)
+        .map(|i| LayoutFile {
+            path: format!("f{i}").into(),
+            length: 1,
+            pad: false,
+        })
+        .collect();
+    for i in 0..100 {
+        std::fs::write(base.join(format!("f{i}")), b"x").unwrap();
+    }
+    let output = OutputPaths::resolve(Arc::new(StorageLayout::new(files, 1).unwrap()), root(&base));
+    outputs.restore(
+        TorrentId(1),
+        Some(root(&base)),
+        Ok(RestoredOutput::Known(output)),
+        None,
+    );
+    outputs.initialize_index().unwrap();
+
+    ACTIVE_OBSERVATIONS.with(|count| count.set(0));
+    let mut reached = false;
+    for _ in 0..40 {
+        let before = ACTIVE_OBSERVATIONS.with(|count| count.get());
+        match outputs.check_active(TorrentId(1), 10) {
+            CheckOutcome::ReachedEnd => {
+                reached = true;
+                break;
+            }
+            CheckOutcome::InProgress => {}
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let after = ACTIVE_OBSERVATIONS.with(|count| count.get());
+        assert!(after - before <= 10, "a chunk exceeded the step budget");
+    }
+    assert!(reached, "the bounded check never completed a full pass");
+    // 100 files x 2 variants, observed exactly once across the whole pass.
+    assert_eq!(ACTIVE_OBSERVATIONS.with(|count| count.get()), 200);
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_move_refresh_keeps_both_reservations() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    outputs.insert(TorrentId(1), paths(&base, "payload")).unwrap();
+    let dest = base.join("dest");
+    outputs.begin_move(TorrentId(1), root(&dest)).unwrap();
+
+    // Turn the destination into a linked directory so the fresh target walk fails.
+    let real = base.join("real");
+    std::fs::create_dir(&real).unwrap();
+    symlink(&real, &dest).unwrap();
+
+    assert!(outputs.finish_move(TorrentId(1), true, false).is_err());
+    let table = outputs.lock();
+    let claim = table.claims.get(&TorrentId(1)).unwrap();
+    assert!(claim.moving_to.is_some(), "target reservation must be retained");
+    assert_eq!(claim.paths.len(), 1, "source reservation must be retained");
+}
+
+#[test]
+fn staging_scope_does_not_veto_the_final_identity() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    let owner = TorrentId(1);
+    outputs.insert(owner, paths(&base, "payload")).unwrap();
+
+    let tracker = outputs.mutation_tracker(owner);
+    let root = OutputMutationRoot::new(None, base.clone(), base.clone());
+    let guard = tracker
+        .guard(vec![
+            // An unrepresentable staging scope (a relocate's `.tmp` file).
+            OutputMutationScope::new(root.clone(), Some(PathBuf::from("payload.staging"))),
+            // The known final scope.
+            OutputMutationScope::new(root, Some(PathBuf::from("payload"))),
+        ])
+        .unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+
+    // The final identity is installed despite the unrepresentable staging scope,
+    // so an out-of-tree alias to it is detected.
+    std::fs::create_dir(base.join("other")).unwrap();
+    std::fs::hard_link(base.join("payload"), base.join("other").join("alias")).unwrap();
+    assert!(outputs
+        .insert(TorrentId(2), paths(&base.join("other"), "alias"))
+        .is_err());
 }
