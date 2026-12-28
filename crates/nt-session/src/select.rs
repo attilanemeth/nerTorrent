@@ -779,6 +779,20 @@ impl Storage for SelectiveStorage {
         self.sel.inner.create_empty_files_except(&st.skipped)
     }
 
+    fn partial_file_indices(&self) -> Vec<usize> {
+        self.sel.inner.partial_file_indices()
+    }
+
+    fn publish_verified_files(&self, files: &[usize]) -> io::Result<()> {
+        let st = self.sel.read();
+        let files: Vec<_> = files
+            .iter()
+            .copied()
+            .filter(|&file| !st.skipped[file] && !st.diverted[file])
+            .collect();
+        self.sel.inner.publish_verified_files(&files)
+    }
+
     fn prepare_files(&self) -> io::Result<()> {
         let st = self.sel.read();
         self.sel.inner.prepare_files_except(&st.skipped)

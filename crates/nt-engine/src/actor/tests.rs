@@ -15,6 +15,7 @@ mod data_integrity;
 mod durability;
 mod initial_selection;
 mod move_recovery;
+mod partial_files;
 mod removal;
 mod removal_identity;
 mod renamed_paths;
@@ -521,7 +522,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
     .unwrap();
     let paths = [0, 1].map(|i| {
         let [dir, file] = Layout::path(i);
-        save_path.join("payload").join(dir).join(file)
+        nt_storage::partial_file_path(&save_path.join("payload").join(dir).join(file))
     });
     let mut actor = offline_actor(state_dir.clone()).await;
     let CommandOutcome::Added { id } = actor

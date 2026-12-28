@@ -1096,7 +1096,7 @@ fn pending_delete_records_storage_created_directories_for_restart() {
     let source = work.path().join("fixture");
     fs::write(&source, b"x").unwrap();
     fs::create_dir_all(root.join("torrent/user")).unwrap();
-    let path = root.join("torrent/user/owned/file");
+    let path = root.join("torrent/user/owned/file.part");
     let bytes = build_torrent(
         BuildInput::Files {
             name: "torrent".into(),

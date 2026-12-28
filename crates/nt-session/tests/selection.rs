@@ -287,7 +287,7 @@ async fn unskip_rechecks_changed_sidecar_bytes_without_resuming_a_paused_torrent
     assert_eq!(st.peers, 0);
     assert!(!st.durable);
     assert_eq!(
-        std::fs::read(save.path().join(NAME).join("b.bin")).unwrap()[0],
+        std::fs::read(save.path().join(NAME).join("b.bin.part")).unwrap()[0],
         all[1].1[0] ^ 0xff,
         "the test must merge the damaged byte before rehashing it"
     );
@@ -486,6 +486,7 @@ async fn restored_skip_keeps_an_empty_file_missing_until_unskipped() {
     assert!(!skipped.exists());
     assert_eq!(std::fs::metadata(&wanted).unwrap().len(), 0);
     h.set_file_priority(1, Normal).await.unwrap();
+    wait_state(&h, 10, |s| s.state == TorrentState::Seeding && s.durable).await;
     assert_eq!(std::fs::metadata(&skipped).unwrap().len(), 0);
     h.shutdown().await;
 }

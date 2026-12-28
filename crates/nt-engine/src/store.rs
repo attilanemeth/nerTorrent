@@ -17,10 +17,9 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const STATE_FILE: &str = "torrents.json";
 pub(crate) const TORRENT_DIR: &str = "torrents";
-// Version 3 persists authoritative local path mappings and read-only access.
-// Mappings also govern deletion recovery.
-// Older versions must not reconstruct payload paths from the wire layout.
-const VERSION: u32 = 3;
+// Version 4 records the physical partial-file variant in deletion evidence.
+// Older versions must not replay deletion against reconstructed logical paths.
+const VERSION: u32 = 4;
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 // Includes paths near the Windows extended-length limit encoded as UTF-8.
 const MAX_DELETE_ROOT_BYTES: usize = 96 * 1024;
@@ -294,6 +293,9 @@ pub(crate) struct RootEvidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DeleteEntry {
     pub index: u32,
+    /// Capture the physical variant once; replay must never select a different leaf.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     /// Null explicitly records a missing leaf or relative parent.
     pub evidence: Option<RemovalEvidence>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -358,6 +360,7 @@ impl StoredDelete {
                     || entry.evidence.is_some_and(|evidence| {
                         !evidence.is_usable() || evidence.kind == RemovalKind::Directory
                     })
+                    || (entry.partial && file.is_symlink())
                     || (entry.owned_link
                         && (file.symlink_target.is_none()
                             || !entry.evidence.is_some_and(|evidence| {
@@ -796,6 +799,13 @@ fn delete_content_with_sync(
     let mut first_error = None;
     for ((index, file), entry) in removal_entries(meta).zip(entries) {
         let result = removal_path(meta, index)
+            .map(|path| {
+                if entry.partial {
+                    nt_storage::partial_file_path(&path)
+                } else {
+                    path
+                }
+            })
             .and_then(|path| removal.remove(&path, entry.evidence, !file.is_symlink()));
         if let Err(error) = result {
             first_error.get_or_insert_with(|| {
@@ -857,6 +867,7 @@ mod tests {
                 let path = removal_path(meta, index)?;
                 Ok(DeleteEntry {
                     index: u32::try_from(index).unwrap(),
+                    partial: false,
                     evidence: root.removal_entry_evidence(&path)?,
                     owned_link: false,
                 })
@@ -1055,7 +1066,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STATE_FILE);
         for bytes in [
-            br#"{"version":4,"next_id":2,"torrents":[]}"#.as_slice(),
+            br#"{"version":5,"next_id":2,"torrents":[]}"#.as_slice(),
             br#"{"version":3,"next_id":2,"torrents":[{"id":"1","source":{"type":"file","path":"a.torrent","path_mappings":[["a",7]]},"save_path":"downloads","paused":true}]}"#,
         ] {
             fs::write(&path, bytes).unwrap();

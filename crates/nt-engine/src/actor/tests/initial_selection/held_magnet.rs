@@ -658,7 +658,19 @@ async fn confirming_before_metadata_restores_all_files_instead_of_the_magnet_so_
     let stats = wait_for_check(&actor).await;
     assert_eq!(stats.state, nt_session::TorrentState::Downloading);
     assert_eq!(stats.wanted_bytes, 48 * 1024);
-    assert_eq!(fs::metadata(file(&root, 1)).unwrap().len(), 32 * 1024);
+    assert_eq!(
+        fs::metadata(nt_storage::partial_file_path(&file(&root, 1)))
+            .unwrap()
+            .len(),
+        32 * 1024
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !file(&root, 2).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("verified empty file publication finishes");
     assert_eq!(fs::metadata(file(&root, 2)).unwrap().len(), 0);
     actor.stop().await;
 }

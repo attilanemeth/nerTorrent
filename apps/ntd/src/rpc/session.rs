@@ -112,7 +112,7 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         "pex-enabled": settings.enable_pex,
         "queue-stalled-enabled": false,
         "queue-stalled-minutes": 0,
-        "rename-partial-files": false,
+        "rename-partial-files": true,
         "rpc-version": RPC_VERSION,
         "nt-root-name-supported": true,
         "nt-seed-only-supported": true,
@@ -1124,6 +1124,31 @@ mod tests {
         let r = rpc.handle(json!({"method": "session-get"})).await;
         assert_eq!(r["arguments"]["speed-limit-up"], 125);
         assert_eq!(r["arguments"]["alt-speed-up"], 20);
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn partial_file_policy_is_reported_and_cannot_be_disabled() {
+        let d = TestDaemon::start_without_sockets();
+        let rpc = d.rpc();
+        let current = rpc
+            .handle(json!({"method": "session-get", "arguments": {
+                "fields": ["rename-partial-files"]
+            }}))
+            .await;
+        assert_eq!(current["arguments"]["rename-partial-files"], true);
+        for (enabled, expected) in [
+            (true, "success"),
+            (false, "unsupported arguments: rename-partial-files"),
+        ] {
+            let reply = rpc
+                .handle(json!({"method": "session-set", "arguments": {
+                    "rename-partial-files": enabled
+                }}))
+                .await;
+            assert_eq!(reply["result"], expected, "{reply}");
+        }
+        assert!(!d.context().state_file().exists());
         d.stop().await;
     }
 

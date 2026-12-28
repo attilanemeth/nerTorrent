@@ -945,6 +945,8 @@ mod seed_only_tests;
 mod renamed_root_tests;
 
 #[cfg(test)]
+mod partial_file_tests;
+#[cfg(test)]
 mod transgui_refresh_tests;
 
 #[cfg(test)]

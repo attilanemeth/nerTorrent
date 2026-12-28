@@ -219,6 +219,23 @@ impl StorageLayout {
             .collect()
     }
 
+    /// Reserve logical names and their appended incomplete-file variants.
+    #[must_use]
+    pub fn output_path_keys_at_partial(&self, root: &Path) -> BTreeSet<OutputPathKey> {
+        let mut keys = self.output_path_keys_at(root);
+        let prefix: Vec<_> = root.components().map(key_component).collect();
+        for file in self.files.iter().filter(|file| !file.pad) {
+            let mut components = prefix.clone();
+            components.extend(
+                crate::partial_file_path(&file.path)
+                    .components()
+                    .map(key_component),
+            );
+            keys.insert(OutputPathKey(components));
+        }
+        keys
+    }
+
     /// Nominal piece length.
     #[must_use]
     pub const fn piece_length(&self) -> u32 {

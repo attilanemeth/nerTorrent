@@ -190,6 +190,10 @@ impl Fixture {
         self.save.path().join("partial.bin")
     }
 
+    fn partial_file(&self) -> std::path::PathBuf {
+        self.save.path().join("partial.bin.part")
+    }
+
     fn record(&self) -> Option<ResumeRecord> {
         nt_resume::load_record(&self.state.path().join("resume"), self.meta.info_hash)
             .ok()
@@ -301,9 +305,9 @@ fn corrupt_saved_block_fails_the_hash_and_the_piece_is_fetched_again() {
     let fx = Fixture::new();
     fx.first_run();
     // Damage the second saved block of the half piece while nothing runs.
-    let mut bytes = std::fs::read(fx.file()).unwrap();
+    let mut bytes = std::fs::read(fx.partial_file()).unwrap();
     bytes[HALF as usize * PIECE + BLOCK + 7] ^= 0xFF;
-    std::fs::write(fx.file(), &bytes).unwrap();
+    std::fs::write(fx.partial_file(), &bytes).unwrap();
 
     let rt = runtime();
     let (st, served) = rt.block_on(second_run(&fx));
@@ -325,7 +329,7 @@ fn a_saved_map_of_a_truncated_file_is_dropped() {
     // A file of the wrong length is not trusted: the map is ignored and the piece restarts.
     let f = std::fs::OpenOptions::new()
         .write(true)
-        .open(fx.file())
+        .open(fx.partial_file())
         .unwrap();
     f.set_len(fx.payload.len() as u64 - 1).unwrap();
     drop(f);

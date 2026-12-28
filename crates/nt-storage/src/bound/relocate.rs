@@ -170,7 +170,7 @@ impl RelocateJournal {
             if evidence[file.index].is_none() {
                 continue;
             }
-            let path = &fresh.layout.files()[file.index].path;
+            let path = fresh.physical_path(file.index);
             let installed = fresh
                 .root
                 .open_file(path, Access::Inspect)
@@ -411,9 +411,7 @@ fn relocate_inner(
     }
 
     let fresh = source
-        .layout
-        .clone()
-        .output_path_keys_in(new_root)
+        .prepare_in(new_root)
         .map_err(|err| move_error(moved, None, err))?;
     if !same_root {
         source
@@ -460,15 +458,40 @@ fn relocate_payload(
         counted,
     } = progress;
     let payload = &source.layout.files()[index];
-    let path = &payload.path;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let source_key = source.keys[index]
         .as_ref()
         .ok_or(io::ErrorKind::InvalidInput)?;
     let destination_key = destination.keys[index]
         .as_ref()
         .ok_or(io::ErrorKind::InvalidInput)?;
+    // On restart, an already-moved canonical file has no source entry from
+    // which to infer its variant. The destination's selected name supplies it;
+    // the existing recovery checks below still require identity evidence.
+    let path = if source.partial.is_some()
+        && source_key.file_identity().is_none()
+        && destination_key.file_identity().is_some()
+    {
+        destination.physical_path(index)
+    } else {
+        source.physical_path(index)
+    };
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+
+    // Relocation preserves the physical suffix. An existing opposite variant
+    // cannot be merged or silently adopted as the same output.
+    if source.partial.is_some() {
+        let alternate = if path == payload.path {
+            super::partial_file_path(&payload.path)
+        } else {
+            payload.path.clone()
+        };
+        match new_root.open_file(&alternate, Access::Inspect) {
+            Ok(_) => return Err(collision()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
 
     let source_parent = missing_ok(source.root.open_parent(path))?;
     let source_entry = source_parent.as_ref().map(|directory| {

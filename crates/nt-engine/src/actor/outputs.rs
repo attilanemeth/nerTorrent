@@ -13,7 +13,7 @@ use nt_api::TorrentId;
 use nt_api::command::{CommandError, CommandErrorCode};
 use nt_metainfo::Metainfo;
 use nt_storage::bound::{ClaimPath, ClaimProbe};
-use nt_storage::{LayoutFile, OutputPathKey, StorageLayout};
+use nt_storage::{LayoutFile, OutputPathKey, StorageLayout, partial_file_path};
 
 use self::comparison::{Check, Comparison, Competitor};
 use super::cmd_err;
@@ -108,7 +108,7 @@ impl OutputPaths {
         Arc::new(Self {
             root_key: OutputPathKey::from_path(&root.path),
             root,
-            files: layout.output_path_keys_at(Path::new("")),
+            files: layout.output_path_keys_at_partial(Path::new("")),
             layout: Some(layout),
         })
     }
@@ -139,12 +139,13 @@ impl OutputPaths {
             .layout
             .iter()
             .flat_map(|layout| layout.files())
-            .map(|file| Some(file.path.as_path()));
+            .flat_map(|file| [file.path.clone(), partial_file_path(&file.path)])
+            .map(Some);
         let whole = self.layout.is_none().then_some(None);
         paths.chain(whole).map(|path| {
             #[cfg(test)]
             tests::OBSERVATIONS.with(|count| count.set(count.get() + 1));
-            probe.observe(&self.root.path, &self.root.allowed, path)
+            probe.observe(&self.root.path, &self.root.allowed, path.as_deref())
         })
     }
 

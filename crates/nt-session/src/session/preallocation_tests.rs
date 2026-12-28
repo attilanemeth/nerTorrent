@@ -14,6 +14,7 @@ use super::*;
 const PIECE: usize = 128 * 1024;
 const LENGTH: usize = 2 * PIECE;
 const PAYLOAD: &str = "payload.bin";
+const PARTIAL_PAYLOAD: &str = "payload.bin.part";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 fn config() -> SessionConfig {
@@ -92,7 +93,8 @@ async fn full_allocates_blocks_before_download_and_default_sparse_stays_lazy() {
         .unwrap();
     let stats = wait_for(&mut full, TorrentState::Downloading).await;
     assert_eq!(stats.pieces_have, 0);
-    let stat = fs::metadata(full_root.path().join(PAYLOAD)).unwrap();
+    assert!(!full_root.path().join(PAYLOAD).exists());
+    let stat = fs::metadata(full_root.path().join(PARTIAL_PAYLOAD)).unwrap();
     assert_eq!(stat.len(), LENGTH as u64);
     assert!(stat.blocks() * 512 >= LENGTH as u64, "{stat:?}");
     full.shutdown().await;
@@ -101,6 +103,7 @@ async fn full_allocates_blocks_before_download_and_default_sparse_stays_lazy() {
     let mut sparse = session.add_torrent(meta, sparse_root.path()).unwrap();
     wait_for(&mut sparse, TorrentState::Downloading).await;
     assert!(!sparse_root.path().join(PAYLOAD).exists());
+    assert!(!sparse_root.path().join(PARTIAL_PAYLOAD).exists());
     sparse.shutdown().await;
 }
 
@@ -214,13 +217,20 @@ async fn full_enospc_reports_the_failing_file_as_a_torrent_error() {
         error.contains("preallocate") && error.contains(PAYLOAD),
         "{error}"
     );
-    assert_eq!(fs::metadata(root.path().join(PAYLOAD)).unwrap().len(), 0);
+    assert_eq!(
+        fs::metadata(root.path().join(PARTIAL_PAYLOAD))
+            .unwrap()
+            .len(),
+        0
+    );
     // The error is recoverable: a recheck clears it and allocates again.
     ENOSPC.store(false, std::sync::atomic::Ordering::SeqCst);
     handle.recheck().await.unwrap();
     wait_for(&mut handle, TorrentState::Downloading).await;
     assert_eq!(
-        fs::metadata(root.path().join(PAYLOAD)).unwrap().len(),
+        fs::metadata(root.path().join(PARTIAL_PAYLOAD))
+            .unwrap()
+            .len(),
         LENGTH as u64
     );
     handle.shutdown().await;
@@ -239,7 +249,9 @@ async fn full_falls_back_on_unsupported_filesystems() {
     let mut handle = session.add_torrent(metainfo(), root.path()).unwrap();
     wait_for(&mut handle, TorrentState::Downloading).await;
     assert_eq!(
-        fs::metadata(root.path().join(PAYLOAD)).unwrap().len(),
+        fs::metadata(root.path().join(PARTIAL_PAYLOAD))
+            .unwrap()
+            .len(),
         LENGTH as u64
     );
     handle.shutdown().await;
@@ -269,15 +281,18 @@ async fn full_magnet_promotion_relocation_and_resume_keep_the_mode() {
         .unwrap();
     wait_for(&mut handle, TorrentState::Downloading).await;
     assert_eq!(
-        fs::metadata(root.path().join(PAYLOAD)).unwrap().len(),
+        fs::metadata(root.path().join(PARTIAL_PAYLOAD))
+            .unwrap()
+            .len(),
         LENGTH as u64
     );
     tokio::time::timeout(TIMEOUT, handle.move_storage(dest.path()))
         .await
         .unwrap()
         .unwrap();
-    let relocated = dest.path().join(PAYLOAD);
+    let relocated = dest.path().join(PARTIAL_PAYLOAD);
     assert!(!root.path().join(PAYLOAD).exists());
+    assert!(!root.path().join(PARTIAL_PAYLOAD).exists());
     assert_eq!(fs::metadata(&relocated).unwrap().len(), LENGTH as u64);
     let moved = nt_resume::load(&crate::resume::dir(state.path()), meta.info_hash)
         .unwrap()
@@ -588,14 +603,14 @@ async fn save_volume_is_recorded_after_gated_start_and_before_full_allocation() 
     start.send(ack).unwrap();
     started.await.unwrap();
     wait_for_gate(&gate).await;
-    let payload_before_pin = root.path().join(PAYLOAD).exists();
+    let payload_before_pin = root.path().join(PARTIAL_PAYLOAD).exists();
     gate.open();
     assert!(!payload_before_pin);
     wait_for(&mut handle, TorrentState::Downloading).await;
     let saved = nt_resume::load(&dir, meta.info_hash).unwrap().unwrap();
     assert_eq!(saved.save_volume, Some(expected));
     assert!(saved.have.none());
-    assert!(root.path().join(PAYLOAD).is_file());
+    assert!(root.path().join(PARTIAL_PAYLOAD).is_file());
     handle.shutdown().await;
     session.shutdown().await;
 }
@@ -712,7 +727,7 @@ async fn save_volume_validation_and_layout_use_the_same_open_directory() {
         }
     };
     wait_for(&mut handle, TorrentState::Downloading).await;
-    assert!(original.join(PAYLOAD).is_file());
+    assert!(original.join(PARTIAL_PAYLOAD).is_file());
     assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
     handle.shutdown().await;
     session.shutdown().await;

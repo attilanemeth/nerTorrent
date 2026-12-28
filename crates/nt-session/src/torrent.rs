@@ -65,6 +65,7 @@ mod maintenance;
 mod metadata;
 pub(crate) use metadata::info_hash_variant;
 mod pex;
+mod publication;
 mod rates;
 mod readers;
 mod rebind;
@@ -1055,6 +1056,10 @@ struct Actor {
     /// initial check is done.
     upgrade_peers: bool,
     picker: Picker,
+    /// Hash proofs from this run, never populated from cached resume claims.
+    publication: publication::Publication,
+    /// Pieces touching a `.part` file must be read even when resume metadata matches.
+    partial_check: Bitfield,
     choker: choker::Choker,
     peers: HashMap<u32, PeerEntry>,
     pieces: HashMap<u32, PieceState>,
@@ -1713,6 +1718,8 @@ fn make_actor(
         (shared.queue.actor_stats(&stats), stats.added_at)
     };
     let mut actor = Actor {
+        publication: publication::Publication::new(ctx.storage.layout()),
+        partial_check: Bitfield::new(ctx.num_pieces),
         network,
         swarm_hash,
         tracker_hash: swarm_hash,
@@ -3921,6 +3928,9 @@ impl Actor {
         if self.state == TorrentState::Error {
             return;
         }
+        let file_completed = self
+            .publication
+            .verdict(self.ctx.storage.layout(), piece, true);
         self.ckpt.dirty = true;
         // A piece that failed with several sources and passed from one peer alone is only
         // circumstantial evidence against the others (an honest co-source looks the same), so
@@ -3952,6 +3962,8 @@ impl Actor {
         // A recheck in progress decides the state again when its check finishes.
         if self.picker.is_complete() && !self.recheck_drain {
             self.on_complete();
+        } else if file_completed {
+            self.flush_verified_files();
         }
         if self.picker.we_have().count_ones() == 1 {
             self.rechoke_now(maintenance::now());
@@ -4158,14 +4170,18 @@ impl Actor {
         let storage_generation = self.storage_generation;
         let io = self.ctx.io.clone();
         let payload = self.ctx.disk_payload();
+        let files = self.verified_partial_files();
+        self.publication.retry_files.clone_from(&files);
+        let publish_storage = Arc::clone(&self.ctx.storage);
         let job = DiskJob::Flush {
             storage: Arc::clone(&self.ctx.storage),
             on_done: Box::new(move |r| {
+                let r = r.and_then(|()| publish_storage.publish_verified_files(&files));
                 let _ = io.send(IoEvent::CompleteSynced {
                     storage_generation,
                     error: r
                         .err()
-                        .map(|e| payload.error("sync completion", None, &e, true)),
+                        .map(|e| payload.error("sync and publish verified files", None, &e, true)),
                 });
             }),
         };
@@ -4184,6 +4200,9 @@ impl Actor {
         let Some(completion) = self.flush_pending.take() else {
             return;
         };
+        if error.is_none() {
+            self.publication.retry_files.clear();
+        }
         self.disk_stall.completion = None;
         if self.storage_lost.is_some()
             || error
@@ -4198,8 +4217,12 @@ impl Actor {
             // must not complete or fail the newer generation, but it frees the only flush slot.
             // Replace the flush if the current completion still needs one. The is_finished guard
             // keeps this behind VerifyLengths; on_complete submits after a successful verdict.
-            if !stopping && self.is_finished() && !self.durable {
-                self.submit_complete_flush();
+            if !stopping {
+                if self.is_finished() && !self.durable {
+                    self.submit_complete_flush();
+                } else {
+                    self.flush_verified_files();
+                }
             }
             return;
         }
@@ -4211,13 +4234,16 @@ impl Actor {
             None => {}
             Some(e) if e.transient => {
                 self.fd_backoff();
-                self.flush_retry = self.is_finished();
+                self.flush_retry = self.is_finished() || !self.verified_partial_files().is_empty();
             }
             Some(e) if e.checked_root() || self.writeback_failed() => {
                 self.fail_payload_file(format!("syncing the completed download failed: {e}"));
             }
             // Data that may not be on disk must not be reported as complete.
             Some(e) => self.fail(format!("syncing the completed download failed: {e}")),
+        }
+        if !stopping {
+            self.flush_verified_files();
         }
     }
 
@@ -4300,6 +4326,15 @@ impl Actor {
     /// the layout needs.
     fn prepare_check(&mut self) {
         self.next_check_generation();
+        self.partial_check = Bitfield::new(self.ctx.num_pieces);
+        for file in self.ctx.storage.partial_file_indices() {
+            for piece in self.publication.ranges[file].clone() {
+                self.partial_check.set(piece);
+            }
+        }
+        if let Some(first) = self.partial_check.iter_ones().next() {
+            self.check_next = self.check_next.min(first);
+        }
         self.start_hash_server();
         self.hybrid_verified = self.meta.as_ref().is_some_and(|meta| {
             matches!(meta.info_hash, InfoHash::Hybrid { .. })
@@ -4375,7 +4410,12 @@ impl Actor {
             self.ckpt.dirty = true;
             self.apply_pause();
         }
-        if let Some(r) = restored {
+        if let Some(mut r) = restored {
+            // Metadata and length matches establish neither the bytes nor publication
+            // eligibility of an unfinished physical file.
+            for piece in self.partial_check.iter_ones() {
+                r.trusted.clear(piece);
+            }
             if !self.seed_only() {
                 for piece in r.trusted.iter_ones() {
                     self.mark_checked_piece(piece);
@@ -4423,7 +4463,7 @@ impl Actor {
 
     /// True if this check has to read `piece`.
     fn check_wanted(&self, piece: u32) -> bool {
-        if self.full_recheck || self.seed_only() {
+        if self.full_recheck || self.seed_only() || self.partial_check.get(piece) {
             return true;
         }
         if let Some(known) = &self.rebind_known {
@@ -4518,7 +4558,12 @@ impl Actor {
 
     fn on_checked(&mut self, piece: u32, ok: bool) {
         if ok && self.state == TorrentState::Checking {
+            self.publication
+                .verdict(self.ctx.storage.layout(), piece, true);
             self.mark_checked_piece(piece);
+        } else {
+            self.publication
+                .verdict(self.ctx.storage.layout(), piece, false);
         }
         self.check_in_flight = self.check_in_flight.saturating_sub(1);
         self.pump_check();
@@ -4584,7 +4629,8 @@ impl Actor {
             self.set_state(self.finished_state());
             // Found complete on disk: nothing of it was written in this run, except that a
             // sidecar writeback error still needs a successful post-recheck sync.
-            self.durable = !self.parts_writeback_failed();
+            self.durable =
+                !self.parts_writeback_failed() && self.verified_partial_files().is_empty();
             self.ckpt
                 .base
                 .completed_at
@@ -4599,6 +4645,7 @@ impl Actor {
         } else {
             self.set_state(TorrentState::Downloading);
         }
+        self.flush_verified_files();
         if hand_back {
             self.apply_pause();
         }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::num::NonZeroU64;
+use std::path::Path;
 use std::sync::Arc;
 
 use nt_api::command::{Command, CommandError, CommandErrorCode, FilePriority};
@@ -9,6 +10,7 @@ use nt_api::snapshot::{ContentReason, ContentWarning};
 use nt_api::{FileIndex, FileStatus, TorrentId};
 use nt_engine::Engine;
 use nt_metainfo::{FileEntry, Metainfo, display_path};
+use nt_storage::{bound::SaveDirectory, partial_file_path};
 use serde::Serialize;
 use tokio::sync::SemaphorePermit;
 
@@ -348,7 +350,7 @@ pub async fn set_folder_priority(engine: &Engine, args: SetFolderPriorityArgs) -
     Ok(())
 }
 
-/// Returns the storage-relative path of a verified file eligible for desktop Open.
+/// Returns the physical storage-relative path of a verified file eligible for desktop Open.
 /// The desktop must still resolve it against the current save path on disk.
 pub async fn file_path_for_open(
     engine: &Engine,
@@ -367,20 +369,57 @@ pub async fn file_path_for_open(
             "The file is not fully downloaded yet",
         ));
     }
+    let length = file.length;
     let relative_path = meta.storage_file_path(index.0 as usize).join("/");
-    if !confirmed {
-        let permit = file_worker()?;
-        project_on_worker(permit, move || {
+    let root = engine
+        .snapshot()
+        .torrents
+        .get(&id)
+        .ok_or_else(|| invalid("Torrent not found"))?
+        .row
+        .save_path
+        .clone();
+    let permit = file_worker()?;
+    project_on_worker(permit, move || {
+        if !confirmed {
             let mut flagged = false;
             file_findings(&meta, |candidate, _| flagged |= candidate == index);
             if flagged {
                 return Err(invalid("This file was flagged as suspicious"));
             }
-            Ok(())
-        })
-        .await?;
-    }
-    Ok(relative_path)
+        }
+        let inspect_error = |cause| {
+            error(
+                CommandErrorCode::Io,
+                format!("Cannot inspect file: {cause}"),
+            )
+        };
+        let directory = SaveDirectory::open_within(&root, None, false).map_err(inspect_error)?;
+        let partial = partial_file_path(Path::new(&relative_path));
+        let normal_stat = directory
+            .stat(Path::new(&relative_path))
+            .map_err(inspect_error)?;
+        let partial_stat = directory.stat(&partial).map_err(inspect_error)?;
+        let (path, stat) = match (normal_stat, partial_stat) {
+            (Some(stat), None) => (relative_path, stat),
+            (None, Some(stat)) => (partial.to_string_lossy().into_owned(), stat),
+            (Some(_), Some(_)) => {
+                return Err(error(
+                    CommandErrorCode::InvalidState,
+                    "Both the normal and partial file exist",
+                ));
+            }
+            (None, None) => return Err(invalid("File not found")),
+        };
+        if stat.len != length {
+            return Err(error(
+                CommandErrorCode::InvalidState,
+                "The file length changed; verify it again before opening",
+            ));
+        }
+        Ok(path)
+    })
+    .await
 }
 
 /// Supported playback format and its estimated rate for the engine's read-ahead window.

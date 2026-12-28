@@ -309,7 +309,10 @@ async fn sequential_respects_skipped_files() {
         .unwrap();
     h.set_sequential(true).await.unwrap();
     h.add_peers(vec![sw.addr]).await;
-    let done = wait_state(&h, 60, |s| s.state == TorrentState::Finished).await;
+    let done = wait_state(&h, 60, |s| {
+        s.state == TorrentState::Finished && s.is_durable_finished()
+    })
+    .await;
     assert_eq!(done.hash_failures, 0);
     assert!(!save.path().join(NAME).join("extra.bin").exists());
     let got = std::fs::read(save.path().join(NAME).join("movie.bin")).unwrap();
