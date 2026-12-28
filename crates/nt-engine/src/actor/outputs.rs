@@ -13,7 +13,7 @@ use nt_api::TorrentId;
 use nt_api::command::{CommandError, CommandErrorCode};
 use nt_metainfo::Metainfo;
 use nt_storage::bound::{ClaimPath, ClaimProbe};
-use nt_storage::{LayoutFile, OutputPathKey, StorageLayout};
+use nt_storage::{LayoutFile, OutputPathKey, StorageLayout, partial_file_path};
 
 use self::comparison::{Check, Comparison, Competitor};
 use super::cmd_err;
@@ -25,13 +25,10 @@ fn output_layout(meta: &Metainfo) -> io::Result<Arc<StorageLayout>> {
     let mut files: Vec<_> = meta
         .files
         .iter()
-        .filter(|file| !file.pad)
-        .map(|file| {
-            let mut path = PathBuf::new();
-            if !meta.is_single_file() {
-                path.push(&meta.name);
-            }
-            path.extend(&file.path);
+        .enumerate()
+        .filter(|(_, file)| !file.pad)
+        .map(|(index, _)| {
+            let path = meta.storage_file_path(index).iter().collect();
             // The claim tracks locations, including empty and skipped files and BEP 47 links.
             LayoutFile {
                 path,
@@ -111,7 +108,7 @@ impl OutputPaths {
         Arc::new(Self {
             root_key: OutputPathKey::from_path(&root.path),
             root,
-            files: layout.output_path_keys_at(Path::new("")),
+            files: layout.output_path_keys_at_partial(Path::new("")),
             layout: Some(layout),
         })
     }
@@ -142,11 +139,12 @@ impl OutputPaths {
             .layout
             .iter()
             .flat_map(|layout| layout.files())
-            .map(|file| Some(file.path.as_path()));
+            .flat_map(|file| [file.path.clone(), partial_file_path(&file.path)])
+            .map(Some);
         let whole = self.layout.is_none().then_some(None);
         paths
             .chain(whole)
-            .map(|path| probe.observe(&self.root.path, &self.root.allowed, path))
+            .map(|path| probe.observe(&self.root.path, &self.root.allowed, path.as_deref()))
     }
 
     fn conflicts_with(&self, other: &Self) -> bool {
@@ -201,6 +199,7 @@ impl OutputPaths {
 
 #[derive(Default)]
 struct Claim {
+    read_only: bool,
     root: Option<OutputRoot>,
     paths: Vec<ResolvedOutput>,
     moving_to: Option<MoveClaim>,
@@ -252,6 +251,7 @@ struct ClaimTable {
 impl ClaimTable {
     fn compare(&self, id: TorrentId, candidates: Vec<ResolvedOutput>, check: Check) -> Comparison {
         let mut comparison = Comparison {
+            read_only: false,
             candidates,
             competitors: Vec::new(),
             pending: Vec::new(),
@@ -272,6 +272,7 @@ impl ClaimTable {
                 continue;
             }
             let competitor = |paths: &ResolvedOutput| Competitor {
+                read_only: claim.read_only,
                 id: other,
                 paths: Arc::clone(paths),
                 removing: claim.removal != RemovalState::Active,
@@ -384,20 +385,89 @@ impl Outputs {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn insert(&self, id: TorrentId, paths: ResolvedOutput) -> Result<(), CommandError> {
+        self.insert_with_access(id, paths, false)
+    }
+
+    pub(super) fn set_read_only(&self, id: TorrentId) {
+        self.update(|claims| {
+            if let Some(claim) = claims.get_mut(&id) {
+                claim.read_only = true;
+            }
+        });
+    }
+
+    /// Validates the complete restored graph before any torrent or deletion starts.
+    pub(super) fn validate_read_only(&self) -> Result<(), CommandError> {
+        let mut comparisons = Vec::new();
+        {
+            let table = self.lock();
+            for (&id, claim) in &table.claims {
+                if !claim.read_only {
+                    continue;
+                }
+                if claim.unresolved || claim.paths.is_empty() || claim.moving_to.is_some() {
+                    return Err(cmd_err(
+                        CommandErrorCode::InvalidState,
+                        "cannot resolve restored seed-only output claims",
+                    ));
+                }
+                let mut comparison =
+                    table.compare(id, claim.paths.clone(), Check::Admission { pending: true });
+                comparison.read_only = true;
+                // Unknown writer layouts reserve their whole root during restoration.
+                for (&other, writer) in &table.claims {
+                    if other != id
+                        && !writer.read_only
+                        && writer.pending_roots.is_empty()
+                        && (writer.unresolved || writer.paths.is_empty())
+                    {
+                        let root = writer.root.clone().ok_or_else(|| {
+                            cmd_err(
+                                CommandErrorCode::InvalidState,
+                                "cannot resolve restored writer output claims",
+                            )
+                        })?;
+                        comparison.competitors.push(Competitor {
+                            read_only: false,
+                            id: other,
+                            paths: OutputPaths::whole_root(root),
+                            removing: writer.removal != RemovalState::Active,
+                        });
+                    }
+                }
+                comparisons.push(comparison);
+            }
+        }
+        for mut comparison in comparisons {
+            comparison.check()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn insert_with_access(
+        &self,
+        id: TorrentId,
+        paths: ResolvedOutput,
+        read_only: bool,
+    ) -> Result<(), CommandError> {
         self.transact(
             |table| {
-                Ok([table.compare(
+                let mut comparison = table.compare(
                     id,
                     vec![Arc::clone(&paths)],
                     Check::Admission { pending: true },
-                )])
+                );
+                comparison.read_only = read_only;
+                Ok([comparison])
             },
             &[],
             |claims, _, _| {
                 claims.insert(
                     id,
                     Claim {
+                        read_only,
                         root: Some(paths.root.clone()),
                         paths: vec![Arc::clone(&paths)],
                         ..Claim::default()

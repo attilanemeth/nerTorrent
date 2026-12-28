@@ -112,6 +112,11 @@ pub struct Created {
 pub enum CreateError {
     Cancelled,
     Failed(String),
+    /// The output exists, but its directory barrier failed.
+    Published {
+        output: PathBuf,
+        error: std::io::Error,
+    },
 }
 
 impl From<String> for CreateError {
@@ -129,12 +134,22 @@ fn default_output(path: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(format!("{name}.torrent")))
 }
 
-/// Builds the torrent and writes it (blocking). The output file is only created once the
-/// whole build succeeded, so a failure or cancellation leaves nothing behind.
+/// Builds the torrent and writes it (blocking). Build failure or cancellation leaves
+/// the output untouched. A directory-barrier failure returns [`CreateError::Published`]
+/// because the new output is already visible.
 pub fn execute(
     args: &Args,
     cancel: &CancellationToken,
     progress: impl FnMut(BuildProgress),
+) -> Result<Created, CreateError> {
+    execute_with_writer(args, cancel, progress, write_output)
+}
+
+fn execute_with_writer(
+    args: &Args,
+    cancel: &CancellationToken,
+    progress: impl FnMut(BuildProgress),
+    write_output: impl FnOnce(&Path, &[u8], bool) -> Result<(), CreateError>,
 ) -> Result<Created, CreateError> {
     let output = match &args.output {
         Some(o) => o.clone(),
@@ -220,32 +235,38 @@ fn unix_now() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-fn write_output(path: &Path, bytes: &[u8], force: bool) -> Result<(), String> {
+fn write_output(path: &Path, bytes: &[u8], force: bool) -> Result<(), CreateError> {
+    write_output_synced(path, bytes, force, |directory| directory.sync_entries())
+}
+
+fn write_output_synced(
+    path: &Path,
+    bytes: &[u8],
+    force: bool,
+    sync_directory: impl FnOnce(&nt_storage::bound::SaveDirectory) -> std::io::Result<()>,
+) -> Result<(), CreateError> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent = parent.canonicalize().map_err(err)?;
+    let directory =
+        nt_storage::bound::SaveDirectory::open_within(&parent, None, false).map_err(err)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&parent).map_err(err)?;
+    temporary.write_all(bytes).map_err(err)?;
+    temporary.as_file().sync_all().map_err(err)?;
     if force {
-        // Write beside the target and rename, so an existing file is never half-written.
-        let mut tmp = path.as_os_str().to_owned();
-        tmp.push(".part");
-        let tmp = PathBuf::from(tmp);
-        std::fs::write(&tmp, bytes).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            err(e)
-        })?;
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            err(e)
-        })
+        temporary.persist(path).map_err(|error| err(error.error))?;
     } else {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(err)?;
-        f.write_all(bytes).map_err(|e| {
-            let _ = std::fs::remove_file(path);
-            err(e)
-        })
+        temporary
+            .persist_noclobber(path)
+            .map_err(|error| err(error.error))?;
     }
+    sync_directory(&directory).map_err(|error| CreateError::Published {
+        output: path.to_path_buf(),
+        error,
+    })
 }
 
 fn mib(b: u64) -> f64 {
@@ -370,5 +391,9 @@ pub async fn run(args: Args) -> Result<ExitCode, String> {
             Ok(ExitCode::from(130))
         }
         Err(CreateError::Failed(e)) => Err(e),
+        Err(CreateError::Published { output, error }) => Err(format!(
+            "{}: output was published but durability is unconfirmed: {error}",
+            output.display()
+        )),
     }
 }

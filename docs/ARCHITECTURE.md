@@ -679,6 +679,21 @@ discard partial evidence and buffered ranges and drain outstanding callbacks.
 
 `nt-api` defines the serde data contract (`API_VERSION = 1`) for the engine thread and its clients.
 `nt-engine` maps this runtime-independent contract to `nt-session` on its own runtime.
+
+`Command::AddSeed` adds existing complete payload in seed-only mode;
+`Command::SetSeedOnly` converts a paused file entry without releasing its library
+claim or losing history. `StoredSource::Seed` persists the mode in library schema 2,
+which upgrades schema 1 and gates older binaries. Both the engine's library claims
+and the session's live reservations allow reader/reader overlap and reject overlap
+with a writer, including physical aliases. The concrete bound storage rejects
+writes and relocation, verifies existing lengths instead of allocating files, and
+preserves read-only access across rechecks and rebinds. Session checks ignore
+checkpoint trust for seed-only pieces and fail on incomplete data before transfers.
+Seed-only entries cannot move, change file selection, or delete payload; their
+`TorrentRow::seed_only` flag is included in snapshot diffs. The wire metadata and
+the identity of each swarm remain independent. Native uploads expose `seedOnly`;
+Transmission RPC exposes `nt-seed-only` and capability `nt-seed-only-supported`.
+
 `nt_api::read` supplies serde `ReadMode` and sanitized `ReadError` without a runtime or binary
 buffer dependency. The fixed-size `OpenReader` query resolves the entry and takes admission.
 `VerifiedReader` lives in `nt-engine` and awaits the torrent actor outside the engine inbox.
@@ -707,6 +722,36 @@ either tracker or web seed proxying is enabled. The fetcher allows local destina
 Each generation has a 64 MiB in-flight HTTP budget, a 32 MiB body cap, a 30-second HTTP
 deadline and at most five redirects per fetch. `CommandErrorCode::Network` covers
 blocked, timed-out and failed HTTP exchanges.
+
+`Command::AddTorrent::root_name` optionally maps a multi-file torrent to an existing
+local root directory. The engine validates the portable component and applies it to
+`Metainfo::storage_root_name()` before binding storage or claiming output paths.
+Rows, file lists, moves, and deletion use the local root; wire metadata, info hashes,
+exports, and web-seed paths retain the original name. The library entry and pending
+deletion journal persist the mapping. Library state version 4 reads versions 1–3
+and upgrades them on save; older binaries reject version 4. The serialized API stays at
+version 1 because the command field is optional. Transmission RPC exposes the option
+as `nt-root-name` and advertises `nt-root-name-supported` in `session-get`.
+
+`Command::AddTorrent::path_mappings` adds file and nested-directory mappings below
+that root. The metainfo layer validates the complete effective layout atomically;
+longest-prefix matching uses original paths, so rules do not chain. Local path
+accessors supply storage, ownership claims, file tables, moves, and removal.
+`FileEntry::path` and wire metadata retain the original paths for exports,
+web seeds, and protocol geometry. Library entries and pending deletion records
+persist the mapping rules and revalidate them before reuse. RPC exposes
+`nt-path-mappings` and the `nt-path-mappings-supported` capability.
+Mapping validation runs with metainfo parsing on the blocking worker, before
+content checks classify the effective local filenames.
+
+Bound payload storage reserves both each logical filename and its appended `.part`
+variant. It adopts an existing variant without changing metadata and refuses
+ambiguous pairs. New payloads use `.part`. The session supplies fresh verification
+proof for every piece covering a file before the disk worker syncs and publishes
+its normal name with a no-overwrite rename. Read-only storage never publishes.
+Deletion journals record the physical variant so restart recovery cannot select a
+different file merely because its name exists.
+
 The underlying `nt-session` torrent stats publish about once a second for active torrents.
 Settled, peerless torrents publish on change and at least every 10 s. Rates use the elapsed
 time between samples, and active and seeding times advance with the published snapshots.

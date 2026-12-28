@@ -658,7 +658,19 @@ async fn confirming_before_metadata_restores_all_files_instead_of_the_magnet_so_
     let stats = wait_for_check(&actor).await;
     assert_eq!(stats.state, nt_session::TorrentState::Downloading);
     assert_eq!(stats.wanted_bytes, 48 * 1024);
-    assert_eq!(fs::metadata(file(&root, 1)).unwrap().len(), 32 * 1024);
+    assert_eq!(
+        fs::metadata(nt_storage::partial_file_path(&file(&root, 1)))
+            .unwrap()
+            .len(),
+        32 * 1024
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !file(&root, 2).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("verified empty file publication finishes");
     assert_eq!(fs::metadata(file(&root, 2)).unwrap().len(), 0);
     actor.stop().await;
 }
@@ -971,6 +983,10 @@ async fn deferred_move_reports_a_failed_resume_invalidation() {
     let dst = work.path().join("moved");
     let (mut actor, id, handle, _) = confirmed_paused_magnet(&state, &root).await;
     actor.publish_state = |dir, proposed| {
+        if proposed.torrents[0].interrupted_move.is_some() {
+            // The pre-move intent journal: the staged move has not drained the binding yet.
+            return publish_state(dir, proposed);
+        }
         let StoredSource::Magnet { uri } = &proposed.torrents[0].source else {
             panic!("expected a magnet");
         };

@@ -22,6 +22,7 @@ mod directory;
 mod link;
 mod ordered;
 mod owned_links;
+mod partial;
 mod platform;
 mod pool;
 mod preallocation;
@@ -49,6 +50,7 @@ pub use crate::layout::SymlinkPolicy;
 pub use claim::{ClaimPath, ClaimProbe};
 pub use ordered::OrderedPathKey;
 pub use owned_links::{OwnedLinks, OwnedLinksError};
+pub use partial::partial_file_path;
 pub use pool::BoundFilePool;
 pub use preallocation::Preallocation;
 pub use relocate::{
@@ -516,6 +518,7 @@ pub struct PreparedLayout {
     root: SaveDirectory,
     layout: StorageLayout,
     keys: Vec<Option<OutputPathKey>>,
+    partial: Option<partial::PartialPaths>,
     creation: Mutex<CreationState>,
 }
 
@@ -549,18 +552,28 @@ struct CreationState {
 }
 
 impl PreparedLayout {
-    /// Reservations for real payload files and enabled link paths, in layout order.
+    /// Logical payload and enabled link reservations in layout order, followed
+    /// by incomplete-name reservations when partial-file storage is enabled.
     pub fn keys(&self) -> impl Iterator<Item = &OutputPathKey> {
-        self.keys.iter().flatten()
+        self.keys.iter().flatten().chain(
+            self.partial
+                .iter()
+                .flat_map(|partial| partial.keys.iter().flatten()),
+        )
     }
 
     fn open_file(&self, index: usize, access: Access) -> io::Result<(File, FileInfo)> {
+        let _paths = self
+            .partial
+            .as_ref()
+            .map(|partial| partial.gate.read().unwrap_or_else(PoisonError::into_inner));
         let key = self
             .keys
             .get(index)
             .and_then(Option::as_ref)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let path = &self.layout.files()[index].path;
+        self.check_alternate_absent(index)?;
+        let path = self.physical_path(index);
         let open = || {
             let file = self.root.open_file(path, access)?;
             let info = platform::file_info(&file)?;
@@ -699,6 +712,7 @@ impl StorageLayout {
             root: root.clone(),
             layout: self,
             keys,
+            partial: None,
             creation: Mutex::default(),
         })
     }

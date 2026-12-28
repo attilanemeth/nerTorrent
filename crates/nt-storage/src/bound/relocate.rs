@@ -20,12 +20,14 @@ use super::{
 const TEMP_PREFIX: &str = ".nt-relocate-";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
-/// Relocation evidence for files with a different length from the metainfo, indexed by file.
+/// Relocation evidence indexed by file. The historical name predates journaled renames:
+/// older writers record only off-length copies, while [`RelocateRecovery::with_rename_evidence`]
+/// records identities at every length. The serialized map shape is unchanged.
 pub type OffLengthCopies = BTreeMap<usize, (FileIdentity, u64)>;
 
 type PersistCopy = dyn FnMut(usize, FileIdentity, u64) -> io::Result<()> + Send;
 
-/// Evidence for retrying a move and a callback to persist off-length file identities.
+/// Evidence for retrying a move and a callback to persist payload file identities.
 /// Bind this evidence to the same torrent and destination as the original move.
 pub struct RelocateRecovery {
     copies: OffLengthCopies,
@@ -56,12 +58,17 @@ impl RelocateRecovery {
         }
     }
 
-    /// Also records the stable identity of an off-length file before renaming it.
-    /// Use when the caller can replay a move after any payload rename.
+    /// Also records stable identities at every length before a same-device rename and before
+    /// removing a source after copying or adopting its destination. Use when the caller can
+    /// replay a move after any payload mutation; destination-only leaves then require proof.
     #[must_use]
     pub fn with_rename_evidence(mut self) -> Self {
         self.journal_renames = true;
         self
+    }
+
+    fn journaling(&self) -> bool {
+        self.journal_renames
     }
 
     /// Whether this move is resuming with previously published copies.
@@ -163,7 +170,7 @@ impl RelocateJournal {
             if evidence[file.index].is_none() {
                 continue;
             }
-            let path = &fresh.layout.files()[file.index].path;
+            let path = fresh.physical_path(file.index);
             let installed = fresh
                 .root
                 .open_file(path, Access::Inspect)
@@ -241,6 +248,12 @@ impl CopyEvidence<'_> {
         self.recovery.as_ref()?.copies.get(&index).copied()
     }
 
+    fn journaling(&self) -> bool {
+        self.recovery
+            .as_ref()
+            .is_some_and(|recovery| recovery.journaling())
+    }
+
     fn before_remove(
         &mut self,
         index: usize,
@@ -248,7 +261,16 @@ impl CopyEvidence<'_> {
         source: &FileInfo,
         target: Entry<'_>,
         copy_id: FileIdentity,
+        payload_len: u64,
     ) -> io::Result<()> {
+        if source.len == payload_len && !self.journaling() {
+            // Legacy recovery did not journal full-length files. Content equality can explain
+            // a copy, but it cannot prove ownership well enough to delete the last source.
+            if self.recovery.is_some() && self.recorded(index) != Some((copy_id, source.len)) {
+                return Err(collision());
+            }
+            return Ok(());
+        }
         self.in_memory.insert(index, (copy_id, source.len));
         if let Some(recovery) = &mut self.recovery {
             copy_id.for_claim()?;
@@ -325,11 +347,8 @@ fn relocate_inner(
         return Err(move_error(0, None, io::ErrorKind::InvalidInput.into()));
     }
     if let Some(record) = &recovery
-        && record.copies.iter().any(|(&index, &(identity, len))| {
-            identity.for_claim().is_err()
-                || files
-                    .get(index)
-                    .is_none_or(|file| file.pad || file.length == len)
+        && record.copies.iter().any(|(&index, &(identity, _))| {
+            identity.for_claim().is_err() || files.get(index).is_none_or(|file| file.pad)
         })
     {
         return Err(move_error(0, None, io::ErrorKind::InvalidData.into()));
@@ -392,9 +411,7 @@ fn relocate_inner(
     }
 
     let fresh = source
-        .layout
-        .clone()
-        .output_path_keys_in(new_root)
+        .prepare_in(new_root)
         .map_err(|err| move_error(moved, None, err))?;
     if !same_root {
         source
@@ -441,15 +458,40 @@ fn relocate_payload(
         counted,
     } = progress;
     let payload = &source.layout.files()[index];
-    let path = &payload.path;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let source_key = source.keys[index]
         .as_ref()
         .ok_or(io::ErrorKind::InvalidInput)?;
     let destination_key = destination.keys[index]
         .as_ref()
         .ok_or(io::ErrorKind::InvalidInput)?;
+    // On restart, an already-moved canonical file has no source entry from
+    // which to infer its variant. The destination's selected name supplies it;
+    // the existing recovery checks below still require identity evidence.
+    let path = if source.partial.is_some()
+        && source_key.file_identity().is_none()
+        && destination_key.file_identity().is_some()
+    {
+        destination.physical_path(index)
+    } else {
+        source.physical_path(index)
+    };
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+
+    // Relocation preserves the physical suffix. An existing opposite variant
+    // cannot be merged or silently adopted as the same output.
+    if source.partial.is_some() {
+        let alternate = if path == payload.path {
+            super::partial_file_path(&payload.path)
+        } else {
+            payload.path.clone()
+        };
+        match new_root.open_file(&alternate, Access::Inspect) {
+            Ok(_) => return Err(collision()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
 
     let source_parent = missing_ok(source.root.open_parent(path))?;
     let source_entry = source_parent.as_ref().map(|directory| {
@@ -476,6 +518,13 @@ fn relocate_payload(
             let Some((_, info)) = missing_ok(directory.entry(name).open(Access::Inspect))? else {
                 return recorded.map_or(Ok(()), |_| Err(collision()));
             };
+            // A destination-only leaf needs positive evidence, not merely the expected length.
+            // Legacy full-length recovery is also fail-closed when its old map has no proof.
+            let proof_required = evidence.journaling()
+                || (evidence.recovery.is_some() && info.len == payload.length);
+            if proof_required && recorded != Some((info.identity, info.len)) {
+                return Err(collision());
+            }
             if recorded.is_some_and(|copy| copy != (info.identity, info.len)) {
                 return Err(collision());
             }
@@ -570,19 +619,23 @@ fn relocate_payload(
         let newly_copied = occupied.is_none();
         if let Some((_, info)) = occupied {
             destination_key.identity.get_or_init(|| info.identity);
-            if source_info.len != payload.length {
-                evidence.before_remove(index, source_entry, &source_info, target, info.identity)?;
-            }
+            evidence.before_remove(
+                index,
+                source_entry,
+                &source_info,
+                target,
+                info.identity,
+                payload.length,
+            )?;
             source_entry.remove()?;
             *action = Some(copied_action(info.identity, false));
         } else {
-            if source_info.len != payload.length
-                && let Some(recovery) = evidence.recovery.as_mut().filter(|r| r.journal_renames)
+            if let Some(recovery) = evidence.recovery.as_mut().filter(|r| r.journal_renames)
                 && source_info.identity.volume == target.directory.identity()?.volume
             {
                 // A restart may find only the renamed file. The source identity survives
-                // rename, so record it before changing either name. If rename falls back
-                // to copying, before_remove replaces this record with the copy's identity.
+                // rename, so record it at every length before changing either name. If rename
+                // falls back to copying, before_remove replaces this with the copy's identity.
                 recovery.persist_evidence(
                     index,
                     source_info.identity.for_claim()?,
@@ -642,16 +695,15 @@ fn relocate_payload(
                             published = Some(identity);
                         },
                     )?;
-                    if source_info.len != payload.length {
-                        let identity = published.ok_or_else(reservation_changed)?;
-                        evidence.before_remove(
-                            index,
-                            source_entry,
-                            &source_info,
-                            target,
-                            identity,
-                        )?;
-                    }
+                    let identity = published.ok_or_else(reservation_changed)?;
+                    evidence.before_remove(
+                        index,
+                        source_entry,
+                        &source_info,
+                        target,
+                        identity,
+                        payload.length,
+                    )?;
                     source_entry.remove()?;
                 }
                 Err(error) => return Err(error),
@@ -821,7 +873,7 @@ fn collision() -> io::Error {
 fn unstable_identity() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "off-length move recovery requires a stable destination file identity",
+        "journaled move recovery requires a stable destination file identity",
     )
 }
 

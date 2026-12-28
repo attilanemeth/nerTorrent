@@ -555,6 +555,89 @@ fn works_on_parsed_metainfo_with_original_indices() {
 }
 
 #[test]
+fn mapped_extensions_classify_local_files_without_changing_wire_metadata() {
+    let info = super::v1_multi(
+        "bundle",
+        vec![
+            super::v1_file(1000, &["payload.bin"], false),
+            super::v1_file(10, &["notes.txt"], false),
+        ],
+        1010,
+        16_384,
+    );
+    let mut meta = Metainfo::from_info_bytes(&info.to_bytes()).unwrap();
+    let original = meta.clone();
+    let baseline = check_content(&meta);
+    assert_eq!(baseline.profile, P::Other);
+    assert_eq!(baseline.risk, R::None);
+    assert_eq!(
+        baseline,
+        check_files(
+            &meta.name,
+            meta.files
+                .iter()
+                .enumerate()
+                .map(|(index, file)| { ContentFile::new(index, &file.path, file.length) }),
+        )
+    );
+
+    meta.set_storage_path_mappings(vec![
+        ("payload.bin".into(), "local/movie.mkv".into()),
+        ("notes.txt".into(), "local/exercise.sh".into()),
+    ])
+    .unwrap();
+    let mut visited = Vec::new();
+    let mapped = crate::for_each_finding(&meta, |finding| visited.push(finding));
+    assert_eq!(mapped, check_content(&meta));
+    assert_eq!(mapped.profile, P::Media);
+    assert_eq!(mapped.risk, R::Caution);
+    assert_eq!(mapped.flagged_files, 1);
+    assert_eq!(visited, mapped.samples);
+    assert_eq!(visited[0].index, 1);
+    assert_eq!(visited[0].reason, Why::ScriptInMedia);
+    assert_eq!(meta.name, original.name);
+    assert_eq!(meta.files, original.files);
+    assert_eq!(meta.raw_info(), original.raw_info());
+    assert_eq!(meta.info_hash, original.info_hash);
+
+    meta.set_storage_path_mappings(Vec::new()).unwrap();
+    assert_eq!(check_content(&meta), baseline);
+}
+
+#[test]
+fn single_file_and_root_overrides_supply_effective_classification_names() {
+    let info = V::dict()
+        .with("name", "Documentary.1080p.bin")
+        .with("length", 1)
+        .with("piece length", 16_384)
+        .with("pieces", vec![1u8; 20]);
+    let mut single = Metainfo::from_info_bytes(&info.to_bytes()).unwrap();
+    assert_eq!(check_content(&single).profile, P::Media);
+    single
+        .set_storage_path_mappings(vec![(
+            "Documentary.1080p.bin".into(),
+            "nested/document.txt".into(),
+        )])
+        .unwrap();
+    assert_eq!(check_content(&single).profile, P::Other);
+    assert_eq!(single.name, "Documentary.1080p.bin");
+
+    let info = super::v1_multi(
+        "bundle",
+        vec![super::v1_file(1, &["payload.bin"], false)],
+        1,
+        16_384,
+    );
+    let mut multi = Metainfo::from_info_bytes(&info.to_bytes()).unwrap();
+    assert_eq!(check_content(&multi).profile, P::Other);
+    multi
+        .set_storage_root_name("Documentary.1080p".into())
+        .unwrap();
+    assert_eq!(check_content(&multi).profile, P::Media);
+    assert_eq!(multi.name, "bundle");
+}
+
+#[test]
 fn visits_every_finding_and_returns_the_same_summary() {
     let files = (0..35)
         .map(|index| {

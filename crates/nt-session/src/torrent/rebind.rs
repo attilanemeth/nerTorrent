@@ -46,8 +46,8 @@ use tracing::{debug, info, warn};
 
 use super::{Actor, IoEvent, maintenance};
 use crate::fdlimit::DiskErr;
-use crate::resume::{self, StatFn};
-use crate::session::{SaveBinding, SaveBindingFailure, wants_links};
+use crate::resume;
+use crate::session::{SaveBinding, SaveBindingFailure, stat_fn, wants_links};
 use crate::stats::TorrentState;
 
 /// The first probe, counted from the loss.
@@ -116,10 +116,11 @@ impl Probed {
         prepared: PreparedLayout,
         preallocation: nt_storage::Preallocation,
         volume: SaveVolume,
+        read_only: bool,
     ) -> Self {
         Self {
             keys: prepared.keys().cloned().collect(),
-            storage: shared.bound_storage(prepared, preallocation),
+            storage: shared.bound_storage_with_access(prepared, preallocation, read_only),
             volume,
         }
     }
@@ -683,13 +684,19 @@ impl ProbeJob {
                 "a different volume is mounted at the save path",
             ));
         }
-        let prepared = layout.clone().output_path_keys_in(&root)?;
-        let paths: Vec<_> = layout.files().iter().map(|f| f.path.clone()).collect();
-        let stat: StatFn = Arc::new(move |i| match paths.get(i) {
-            Some(path) => root.stat(path),
-            None => Err(io::ErrorKind::InvalidInput.into()),
-        });
-        let probed = Probed::new(&self.shared, prepared, self.preallocation, volume.clone());
+        let prepared = layout.clone().output_path_keys_in_partial(&root)?;
+        let read_only = self
+            .old
+            .as_ref()
+            .is_some_and(|storage| storage.is_read_only());
+        let probed = Probed::new(
+            &self.shared,
+            prepared,
+            self.preallocation,
+            volume.clone(),
+            read_only,
+        );
+        let stat = stat_fn(&probed.storage);
         if self.expected.is_none() {
             let state = self
                 .shared

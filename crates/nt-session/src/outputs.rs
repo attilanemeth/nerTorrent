@@ -17,7 +17,7 @@
 //! `pending` list that every `reserve` refreshes into the identity index first, so a
 //! published identity always takes part in the lookup.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound::{Included, Unbounded};
 
 use nt_core::Id20;
@@ -39,6 +39,7 @@ pub(crate) fn shadow_owner(owner: Id20) -> Id20 {
 
 #[derive(Default)]
 pub(crate) struct OutputTable {
+    readers: HashSet<Id20>,
     /// The reservation keys themselves: clones share the lazily published identities.
     held: HashMap<Id20, Vec<OutputPathKey>>,
     root: PathIndex,
@@ -49,17 +50,23 @@ pub(crate) struct OutputTable {
 }
 
 /// Some owner holding a path that is equal to, an ancestor of, or a descendant of `at`.
-fn path_conflict(index: &PathIndex, (dir, comps): (FileIdentity, &[String])) -> Option<Id20> {
+fn path_conflict(
+    index: &PathIndex,
+    (dir, comps): (FileIdentity, &[String]),
+    conflicts: impl Fn(&Id20) -> bool,
+) -> Option<Id20> {
     let paths = index.get(&dir)?;
     for len in 0..comps.len() {
-        if let Some(o) = paths.get(&comps[..len]) {
-            return o.first().copied();
+        if let Some(o) = paths.get(&comps[..len])
+            && let Some(owner) = o.iter().find(|owner| conflicts(owner))
+        {
+            return Some(*owner);
         }
     }
-    let (path, owners) = paths
+    paths
         .range::<[String], _>((Included(comps), Unbounded))
-        .next()?;
-    path.starts_with(comps).then(|| owners.first().copied())?
+        .take_while(|(path, _)| path.starts_with(comps))
+        .find_map(|(_, owners)| owners.iter().find(|owner| conflicts(owner)).copied())
 }
 
 fn index_path(index: &mut PathIndex, (dir, comps): (FileIdentity, &[String]), owner: Id20) {
@@ -89,6 +96,9 @@ fn unindex_path(index: &mut PathIndex, (dir, comps): (FileIdentity, &[String]), 
 }
 
 impl OutputTable {
+    pub(crate) fn contains(&self, owner: &Id20) -> bool {
+        self.held.contains_key(owner)
+    }
     /// Publishes identities that appeared since the keys were indexed.
     fn refresh_pending(&mut self) {
         let identities = &mut self.identities;
@@ -104,23 +114,39 @@ impl OutputTable {
         });
     }
 
-    fn identity_conflict(&self, id: FileIdentity) -> Option<Id20> {
+    fn identity_conflict(&self, id: FileIdentity, read_only: bool) -> Option<Id20> {
         let lo = (id, Id20([0; 20]));
         let hi = (id, Id20([0xff; 20]));
-        self.identities.range(lo..=hi).next().map(|&(_, o)| o)
+        self.identities
+            .range(lo..=hi)
+            .find(|(_, owner)| !read_only || !self.readers.contains(owner))
+            .map(|&(_, owner)| owner)
     }
 
     /// Reserves `keys` for `owner`, or returns a torrent that holds a conflicting key.
     /// All-or-nothing; reserving again for the same owner is a no-op.
     pub(crate) fn reserve(&mut self, owner: Id20, keys: &[OutputPathKey]) -> Result<(), Id20> {
+        self.reserve_with_access(owner, keys, false)
+    }
+
+    pub(crate) fn reserve_with_access(
+        &mut self,
+        owner: Id20,
+        keys: &[OutputPathKey],
+        read_only: bool,
+    ) -> Result<(), Id20> {
         if self.held.contains_key(&owner) {
             return Ok(());
         }
         self.refresh_pending();
+        let conflicts = |owner: &Id20| !read_only || !self.readers.contains(owner);
         for k in keys {
-            if let Some(other) = path_conflict(&self.root, k.ordered())
-                .or_else(|| path_conflict(&self.anchor, k.ordered_anchor()))
-                .or_else(|| k.file_identity().and_then(|id| self.identity_conflict(id)))
+            if let Some(other) = path_conflict(&self.root, k.ordered(), conflicts)
+                .or_else(|| path_conflict(&self.anchor, k.ordered_anchor(), conflicts))
+                .or_else(|| {
+                    k.file_identity()
+                        .and_then(|id| self.identity_conflict(id, read_only))
+                })
             {
                 return Err(other);
             }
@@ -144,6 +170,9 @@ impl OutputTable {
             self.pending.insert(owner, pending);
         }
         self.held.insert(owner, keys.to_vec());
+        if read_only {
+            self.readers.insert(owner);
+        }
         Ok(())
     }
 
@@ -154,6 +183,10 @@ impl OutputTable {
     /// while the files moved), the shadow's keys, which were accepted a moment ago, are
     /// kept instead.
     pub(crate) fn promote(&mut self, owner: Id20, shadow: &Id20, fresh: &[OutputPathKey]) {
+        debug_assert!(
+            !self.readers.contains(&owner),
+            "read-only owners cannot move"
+        );
         let accepted = self.held.get(shadow).cloned().unwrap_or_default();
         self.release(shadow);
         self.release(&owner);
@@ -168,11 +201,12 @@ impl OutputTable {
     /// with the new ones.
     pub(crate) fn replace(&mut self, owner: Id20, fresh: &[OutputPathKey]) -> Result<(), Id20> {
         let old = self.held.get(&owner).cloned().unwrap_or_default();
+        let read_only = self.readers.contains(&owner);
         self.release(&owner);
-        match self.reserve(owner, fresh) {
+        match self.reserve_with_access(owner, fresh, read_only) {
             Ok(()) => Ok(()),
             Err(other) => {
-                let _ = self.reserve(owner, &old);
+                let _ = self.reserve_with_access(owner, &old, read_only);
                 Err(other)
             }
         }
@@ -180,6 +214,7 @@ impl OutputTable {
 
     /// Drops everything `owner` reserved.
     pub(crate) fn release(&mut self, owner: &Id20) {
+        self.readers.remove(owner);
         let Some(keys) = self.held.remove(owner) else {
             return;
         };

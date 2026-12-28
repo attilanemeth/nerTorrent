@@ -14,8 +14,8 @@ use common::{IO_TIMEOUT, wait_for_stats};
 use nt_bencode::OwnedValue;
 use nt_metainfo::{Magnet, Metainfo};
 use nt_session::{
-    FilePriority, FilePriorityError, Session, SessionConfig, TorrentHandle, TorrentState,
-    TorrentStats,
+    AddTorrentOptions, FilePriority, FilePriorityError, Session, SessionConfig, TorrentHandle,
+    TorrentState, TorrentStats,
 };
 
 use FilePriority::{High, Low, Normal, Skip};
@@ -235,6 +235,65 @@ async fn skipped_file_without_a_state_dir_keeps_its_boundaries_in_memory() {
     skip_then_unskip(false).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unskip_rechecks_changed_sidecar_bytes_without_resuming_a_paused_torrent() {
+    let all = files(40);
+    let torrent = make_torrent(&all);
+    let meta = Metainfo::from_bytes(&torrent).unwrap();
+    let (_seed_session, seed, _seed_dir, addr) = seeder(&all, &torrent).await;
+    let save = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let leech = Session::new(cfg(false, Some(state.path()))).await.unwrap();
+    let mut h = leech.add_torrent(meta.clone(), save.path()).unwrap();
+    h.set_file_priorities(vec![Normal, Skip, Normal])
+        .await
+        .unwrap();
+    h.add_peers(vec![addr]).await;
+    let done = tokio::time::timeout(IO_TIMEOUT, h.wait_complete())
+        .await
+        .unwrap();
+    assert_eq!(done.state, TorrentState::Finished);
+    assert!(done.durable);
+
+    h.pause().await.unwrap();
+    wait_state(&h, 10, |s| s.state == TorrentState::Paused && s.peers == 0).await;
+    seed.shutdown().await;
+    let before = h.stats();
+
+    // Piece 3 starts in a.bin and continues at offset zero of b.bin. Flip that sidecar byte
+    // without changing the file length: exact reads succeed, so only a hash recheck can find it.
+    let stem = meta.info_hash.wire_id().to_string();
+    let index = std::fs::read(state.path().join("parts").join(format!("{stem}.idx"))).unwrap();
+    let slot = index
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .position(|entry| u32::from_le_bytes(*entry) == 3)
+        .expect("piece 3 has a sidecar slot");
+    let data_path = state.path().join("parts").join(format!("{stem}.parts"));
+    let mut bytes = std::fs::read(&data_path).unwrap();
+    let offset = slot * PIECE + (100_000 - 3 * PIECE);
+    bytes[offset] ^= 0xff;
+    std::fs::write(&data_path, bytes).unwrap();
+
+    h.set_file_priority(1, Normal).await.unwrap();
+    let st = wait_state(&h, 30, |s| {
+        s.state == TorrentState::Paused
+            && s.pieces_rechecked == s.pieces_total
+            && s.pieces_have == done.pieces_have - 1
+    })
+    .await;
+    assert_eq!(st.downloaded, before.downloaded);
+    assert_eq!(st.peers, 0);
+    assert!(!st.durable);
+    assert_eq!(
+        std::fs::read(save.path().join(NAME).join("b.bin.part")).unwrap()[0],
+        all[1].1[0] ^ 0xff,
+        "the test must merge the damaged byte before rehashing it"
+    );
+    h.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bad_requests_are_refused() {
     let all = files(2);
@@ -267,6 +326,81 @@ async fn bad_requests_are_refused() {
         m.set_file_priority(0, Skip).await,
         Err(FilePriorityError::NoMetadata)
     );
+}
+
+async fn unskip_existing_one_piece_file(overlong: bool, paused: bool) -> (TorrentStats, Vec<u8>) {
+    let all = vec![("a.bin", data(100, 41)), ("b.bin", data(100, 42))];
+    let torrent = make_torrent(&all);
+    assert_eq!(Metainfo::from_bytes(&torrent).unwrap().num_pieces(), 1);
+    let save = tempfile::tempdir().unwrap();
+    write_files(save.path(), &all);
+    let mut expected = all[1].1.clone();
+    if overlong {
+        expected.extend_from_slice(b"do not truncate this suffix");
+        std::fs::write(save.path().join(NAME).join("b.bin"), &expected).unwrap();
+    }
+    let session = Session::new(cfg(false, None)).await.unwrap();
+    let h = session
+        .add_torrent_with_options(
+            Metainfo::from_bytes(&torrent).unwrap(),
+            save.path(),
+            AddTorrentOptions {
+                file_priorities: vec![(1, Skip)],
+                ..AddTorrentOptions::default()
+            },
+        )
+        .unwrap();
+    wait_state(&h, 10, |s| s.state == TorrentState::Seeding && s.durable).await;
+    let checked = h.stats().pieces_rechecked;
+    if paused {
+        h.pause().await.unwrap();
+        wait_state(&h, 10, |s| s.state == TorrentState::Paused && s.peers == 0).await;
+    }
+
+    h.set_file_priority(1, Normal).await.unwrap();
+    let st = wait_state(&h, 10, |s| {
+        if overlong {
+            s.state == TorrentState::Error
+        } else {
+            s.durable
+                && s.state
+                    == if paused {
+                        TorrentState::Paused
+                    } else {
+                        TorrentState::Seeding
+                    }
+        }
+    })
+    .await;
+    assert_eq!(st.pieces_rechecked, checked, "length-only unskip rehashed");
+    assert_eq!(st.downloaded, 0);
+    if paused {
+        assert_eq!(st.peers, 0);
+    }
+    let actual = std::fs::read(save.path().join(NAME).join("b.bin")).unwrap();
+    h.shutdown().await;
+    (st, actual)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unskip_rejects_an_overlong_existing_file_without_truncating_it() {
+    let (st, actual) = unskip_existing_one_piece_file(true, false).await;
+    assert!(!st.durable);
+    assert!(st.error.is_some());
+    assert!(actual.ends_with(b"do not truncate this suffix"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unskip_checks_lengths_while_paused_without_starting_a_download() {
+    let (st, actual) = unskip_existing_one_piece_file(false, true).await;
+    assert_eq!(st.state, TorrentState::Paused);
+    assert!(st.durable);
+    assert_eq!(actual.len(), 100);
+
+    let (st, actual) = unskip_existing_one_piece_file(true, true).await;
+    assert_eq!(st.state, TorrentState::Error);
+    assert_eq!(st.peers, 0);
+    assert!(actual.ends_with(b"do not truncate this suffix"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -352,6 +486,7 @@ async fn restored_skip_keeps_an_empty_file_missing_until_unskipped() {
     assert!(!skipped.exists());
     assert_eq!(std::fs::metadata(&wanted).unwrap().len(), 0);
     h.set_file_priority(1, Normal).await.unwrap();
+    wait_state(&h, 10, |s| s.state == TorrentState::Seeding && s.durable).await;
     assert_eq!(std::fs::metadata(&skipped).unwrap().len(), 0);
     h.shutdown().await;
 }

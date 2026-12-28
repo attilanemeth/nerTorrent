@@ -28,6 +28,138 @@ fn fixture_with_pool(pool: Arc<BoundFilePool>) -> (tempfile::TempDir, BoundFileS
     (temp, storage)
 }
 
+#[test]
+fn skipped_short_files_flush_without_weakening_written_extent_checks() {
+    for mode in [Preallocation::Sparse, Preallocation::Full] {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("wanted"), b"abcd").unwrap();
+        fs::write(temp.path().join("skipped"), b"efghi").unwrap();
+        let layout = StorageLayout::new(
+            vec![
+                LayoutFile {
+                    path: "wanted".into(),
+                    length: 4,
+                    pad: false,
+                },
+                LayoutFile {
+                    path: "skipped".into(),
+                    length: 22,
+                    pad: false,
+                },
+            ],
+            8,
+        )
+        .unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let storage = BoundFileStorage::new(
+            layout.output_path_keys_in(&root).unwrap(),
+            Arc::new(BoundFilePool::new(2, Arc::default())),
+        )
+        .with_preallocation(mode)
+        .with_sync_threshold(1);
+        storage
+            .write_with_skipped(
+                PieceIndex(0),
+                0,
+                &[Bytes::from_static(b"abcdefgh")],
+                &[false, true],
+            )
+            .unwrap();
+        storage.flush().unwrap();
+        assert_eq!(fs::read(temp.path().join("skipped")).unwrap(), b"efghi");
+
+        storage
+            .write_with_skipped(
+                PieceIndex(0),
+                4,
+                &[Bytes::from_static(b"e")],
+                &[false, true],
+            )
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(temp.path().join("skipped"))
+            .unwrap()
+            .set_len(1)
+            .unwrap();
+        assert_eq!(
+            storage.flush().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+}
+
+#[test]
+fn wanted_write_restores_exact_length_after_skipped_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("payload"), b"ab").unwrap();
+    let layout = StorageLayout::new(
+        vec![LayoutFile {
+            path: "payload".into(),
+            length: 8,
+            pad: false,
+        }],
+        8,
+    )
+    .unwrap();
+    let root = SaveDirectory::open(temp.path()).unwrap();
+    let storage = BoundFileStorage::new(
+        layout.output_path_keys_in(&root).unwrap(),
+        Arc::new(BoundFilePool::new(1, Arc::default())),
+    )
+    .with_preallocation(Preallocation::Sparse);
+    storage
+        .write_with_skipped(PieceIndex(0), 0, &[Bytes::from_static(b"a")], &[true])
+        .unwrap();
+    storage.flush().unwrap();
+    storage
+        .write(PieceIndex(0), 0, &[Bytes::from_static(b"a")])
+        .unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(temp.path().join("payload"))
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    assert_eq!(
+        storage.flush().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
+fn failed_wanted_length_check_revokes_the_skipped_flush_exception() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("payload"), b"ab").unwrap();
+    let layout = StorageLayout::new(
+        vec![LayoutFile {
+            path: "payload".into(),
+            length: 16,
+            pad: false,
+        }],
+        8,
+    )
+    .unwrap();
+    let root = SaveDirectory::open(temp.path()).unwrap();
+    let storage = BoundFileStorage::new(
+        layout.output_path_keys_in(&root).unwrap(),
+        Arc::new(BoundFilePool::new(1, Arc::default())),
+    )
+    .with_preallocation(Preallocation::Sparse);
+    storage
+        .write_with_skipped(PieceIndex(1), 2, &[Bytes::from_static(b"x")], &[true])
+        .unwrap();
+    assert_eq!(fs::metadata(temp.path().join("payload")).unwrap().len(), 11);
+    assert_eq!(
+        storage.verify_file_lengths_except(&[]).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert_eq!(
+        storage.flush().unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn sequential_advice_is_scoped_to_verification_reads() {

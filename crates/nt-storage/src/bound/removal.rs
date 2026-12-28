@@ -219,7 +219,7 @@ impl BoundFileStorage {
             .iter()
             .zip(&self.prepared.keys)
             .enumerate()
-            .filter_map(|(index, (file, key))| {
+            .filter_map(|(index, (_file, key))| {
                 let reservation = creation
                     .symlinks
                     .get(&index)
@@ -230,7 +230,7 @@ impl BoundFileStorage {
                             .and_then(super::OutputPathKey::file_identity)
                             .map(|id| (id, RemovalKind::File))
                     })?;
-                Some((file.path.as_path(), reservation))
+                Some((self.prepared.physical_path(index), reservation))
             })
             .collect()
     }

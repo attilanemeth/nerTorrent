@@ -300,6 +300,12 @@ impl Actor {
         approval: Option<MoveApproval>,
         reply: Reply,
     ) {
+        if self.seed_only() {
+            let _ = reply.send(Err(MoveError::BadState(
+                "seed-only torrents cannot move shared payload",
+            )));
+            return;
+        }
         let (ready, recovery, pinned) = approval.map_or((None, None, None), |approval| {
             (Some(approval.ready), approval.recovery, approval.pinned)
         });
@@ -474,7 +480,7 @@ impl Actor {
                         "a different volume is mounted at the target path",
                     ));
                 }
-                let prepared = layout.output_path_keys_in(&root)?;
+                let prepared = layout.output_path_keys_in_partial(&root)?;
                 Ok((root, prepared, volume))
             })();
             let _ = io.send(IoEvent::MovePrepared(Box::new(prepared)));
@@ -825,6 +831,8 @@ impl Actor {
             job.outcome = Some(outcome);
         }
         for piece in affected.iter_ones() {
+            self.publication
+                .verdict(self.ctx.storage.layout(), piece, false);
             self.picker.invalidate_piece(PieceIndex(piece));
             self.pieces.remove(&piece);
             self.leaves.remove(&piece);

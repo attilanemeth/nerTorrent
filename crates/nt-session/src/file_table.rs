@@ -84,9 +84,9 @@ impl FileTable {
         let mut cost = row_cost;
         if names {
             // Check the whole table before copying a path or reserving any row storage.
-            for file in &meta.files {
+            for index in 0..meta.files.len() {
                 cost = cost
-                    .saturating_add(path_len(meta, file).saturating_mul(request.path_byte_cost));
+                    .saturating_add(path_len(meta, index).saturating_mul(request.path_byte_cost));
                 if cost > request.max_bytes {
                     return table;
                 }
@@ -102,7 +102,7 @@ impl FileTable {
             .enumerate()
             .map(|(index, file)| {
                 let path = if names {
-                    file_path(meta, file)
+                    file_path(meta, index)
                 } else {
                     String::new()
                 };
@@ -135,27 +135,27 @@ impl FileTable {
     }
 }
 
-fn path_len(meta: &Metainfo, file: &FileEntry) -> usize {
-    if meta.is_single_file() {
-        meta.name.len()
-    } else {
-        meta.name.len()
-            + file
-                .path
-                .iter()
-                .map(|component| 1 + component.len())
-                .sum::<usize>()
-    }
+fn path_len(meta: &Metainfo, index: usize) -> usize {
+    let relative = meta.storage_relative_path(index);
+    relative.iter().map(String::len).sum::<usize>()
+        + relative.len().saturating_sub(1)
+        + if meta.is_single_file() {
+            0
+        } else {
+            meta.storage_root_name().len() + 1
+        }
 }
 
-fn file_path(meta: &Metainfo, file: &FileEntry) -> String {
-    let mut path = String::with_capacity(path_len(meta, file));
-    path.push_str(&meta.name);
+fn file_path(meta: &Metainfo, index: usize) -> String {
+    let mut path = String::with_capacity(path_len(meta, index));
     if !meta.is_single_file() {
-        for component in &file.path {
+        path.push_str(meta.storage_root_name());
+    }
+    for component in meta.storage_relative_path(index) {
+        if !path.is_empty() {
             path.push('/');
-            path.push_str(component);
         }
+        path.push_str(component);
     }
     path
 }
@@ -193,6 +193,48 @@ fn covered_blocks(bits: &Bitfield, from: u64, to: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_paths_charge_exact_bytes_before_sampling() {
+        let mut meta = Metainfo::from_info_bytes(
+            b"d6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaae",
+        )
+        .unwrap();
+        meta.set_storage_path_mappings(vec![("x".into(), "nested/longer-name".into())])
+            .unwrap();
+        let request = FileTableRequest {
+            max_rows: 1,
+            max_bytes: 5 + "nested/longer-name".len() * 2,
+            row_cost: 5,
+            path_byte_cost: 2,
+            completed_bytes: true,
+        };
+        let rejected = FileTable::sample(
+            &meta,
+            FileTableRequest {
+                max_bytes: request.max_bytes - 1,
+                ..request
+            },
+            |_| panic!("sampled priority before rejecting mapped paths"),
+            false,
+            |_| panic!("sampled coverage before rejecting mapped paths"),
+        );
+        assert!(rejected.rows.is_empty());
+        let accepted = FileTable::from_metainfo(&meta, request, |_| Priority::Normal);
+        assert_eq!(accepted.rows[0].path, "nested/longer-name");
+        assert_eq!(accepted.cost, request.max_bytes);
+        let numeric = FileTable::from_metainfo(
+            &meta,
+            FileTableRequest {
+                max_bytes: 5,
+                path_byte_cost: 0,
+                ..request
+            },
+            |_| Priority::Normal,
+        );
+        assert_eq!(numeric.rows.len(), 1);
+        assert_eq!(numeric.rows[0].path.capacity(), 0);
+    }
 
     #[test]
     fn path_budget_rejects_before_sampling_and_numeric_rows_have_no_path_allocation() {

@@ -254,9 +254,9 @@ fn has_payload(root: &DeleteRoot, meta: &Metainfo) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    for (_, file) in removal_entries(meta).filter(|(_, file)| !file.is_symlink()) {
+    for (index, _) in removal_entries(meta).filter(|(_, file)| !file.is_symlink()) {
         if directory
-            .removal_entry_evidence(&removal_path(meta, file)?)?
+            .removal_entry_evidence(&removal_path(meta, index)?)?
             .is_some_and(|evidence| evidence.kind == RemovalKind::File)
         {
             return Ok(true);
