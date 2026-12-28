@@ -55,6 +55,9 @@ struct ActiveMutation {
     source: Id20,
     owners: HashSet<Id20>,
     scopes: Vec<ObservedMutationScope>,
+    /// Read-only storages cannot issue real payload mutations, so their active
+    /// guards represent logical invalidation and may share with read-only candidates.
+    read_only: bool,
 }
 
 #[derive(Default)]
@@ -304,6 +307,11 @@ impl OutputTable {
     }
 
     fn conflicts(&self, owner: &Id20, read_only: bool) -> bool {
+        if read_only && self.readers.contains(owner) {
+            // Read-only sharing remains valid while the existing owner awaits
+            // fresh observation after a logical reservation invalidation.
+            return false;
+        }
         self.is_uncertain(owner) || !read_only || !self.readers.contains(owner)
     }
 
@@ -362,7 +370,7 @@ impl OutputTable {
         }
         self.refresh_pending();
         let key_identities: Vec<_> = keys.iter().map(OutputPathKey::file_identity).collect();
-        if let Some(other) = self.active_conflict(owner, keys, &key_identities) {
+        if let Some(other) = self.active_conflict(owner, keys, &key_identities, read_only) {
             return Err(other);
         }
         let conflicts = |owner: &Id20| self.conflicts(owner, read_only);
@@ -461,9 +469,10 @@ impl OutputTable {
         owner: Id20,
         keys: &[OutputPathKey],
         key_identities: &[Option<FileIdentity>],
+        read_only: bool,
     ) -> Option<Id20> {
         for active in self.active_mutations.values() {
-            if active.source == owner {
+            if active.source == owner || (read_only && active.read_only) {
                 continue;
             }
             let blame = active
@@ -542,6 +551,7 @@ impl OutputTable {
                         source,
                         owners,
                         scopes: event.scopes.clone(),
+                        read_only: self.readers.contains(&source),
                     },
                 );
             }
@@ -1387,6 +1397,39 @@ mod tests {
         crate::session::finish_storage_guards(guards);
         assert!(!second_tracker.is_frozen());
         assert!(second_engine.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn read_only_sharing_survives_dirty_logical_rebind() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("shared.bin"), b"data").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (a, b, c, d) = (Id20([1; 20]), Id20([2; 20]), Id20([3; 20]), Id20([4; 20]));
+        let mut table = OutputTable::default();
+        let a_keys = keys(temp.path(), &["shared.bin"]);
+        let b_keys = keys(temp.path(), &["shared.bin"]);
+        table.reserve_with_access(a, &a_keys, true).unwrap();
+        table.reserve_with_access(b, &b_keys, true).unwrap();
+
+        let scopes = vec![root.mutation_scope(Some(Path::new("shared.bin")))];
+        let begin = invalidation(40, OutputMutationPhase::Begin, scopes.clone());
+        table.apply_mutation(a, &begin);
+        assert!(table.markers[&a].dirty);
+        assert!(table.markers[&b].dirty);
+
+        let c_keys = keys(temp.path(), &["shared.bin"]);
+        table.reserve_with_access(c, &c_keys, true).unwrap();
+        let d_keys = keys(temp.path(), &["shared.bin"]);
+        assert!(table.reserve_with_access(d, &d_keys, false).is_err());
+
+        let finish = invalidation(
+            40,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Invalidated),
+            scopes,
+        );
+        table.apply_mutation(a, &finish);
+        table.replace(c, &c_keys).unwrap();
+        assert!(table.reserve_with_access(d, &d_keys, false).is_err());
     }
 
     #[test]
