@@ -98,7 +98,7 @@ async fn seed_only_rpc_converts_existing_owner_and_admits_shared_seed() {
     let state: Value =
         serde_json::from_slice(&std::fs::read(daemon.state_dir().join("torrents.json")).unwrap())
             .unwrap();
-    assert_eq!(state["version"], 2);
+    assert_eq!(state["version"], 3);
     assert!(
         state["torrents"]
             .as_array()

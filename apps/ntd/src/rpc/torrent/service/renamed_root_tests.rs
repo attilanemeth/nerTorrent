@@ -131,7 +131,7 @@ async fn renamed_root_rpc_import_preserves_paths_identity_and_paused_state() {
                 .await;
             assert_eq!(reply["result"], "success", "{reply}");
             let row = &reply["arguments"]["torrents"][0];
-            assert_eq!(row["status"], 0);
+            assert!(matches!(row["status"].as_u64(), Some(0..=2)), "{row}");
             assert_eq!(row["downloadedEver"], 0);
             assert_eq!(row["downloadDir"], json!(parent));
             assert_eq!(row["name"], "Existing folder");
@@ -139,7 +139,7 @@ async fn renamed_root_rpc_import_preserves_paths_identity_and_paused_state() {
                 .join(row["name"].as_str().unwrap());
             assert!(importer_path.join("x.bin").is_file());
             assert_eq!(row["files"][0]["name"], "Existing folder/x.bin");
-            if row["files"][0]["bytesCompleted"] == 1 {
+            if row["files"][0]["bytesCompleted"] == 1 && row["status"] == 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
