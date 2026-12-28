@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const STATE_FILE: &str = "torrents.json";
 pub(crate) const TORRENT_DIR: &str = "torrents";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 // Includes paths near the Windows extended-length limit encoded as UTF-8.
 const MAX_DELETE_ROOT_BYTES: usize = 96 * 1024;
@@ -26,6 +26,10 @@ pub(crate) const MAX_TORRENTS: usize = 100_000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum StoredSource {
+    /// Existing payload that this library entry may only read.
+    Seed {
+        path: PathBuf,
+    },
     /// A copy of the `.torrent` file kept under the state directory.
     File {
         path: PathBuf,
@@ -487,7 +491,7 @@ fn json_err(e: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
 }
 
-/// Loads the list. A missing file is an empty list; an unreadable one is moved aside.
+/// Loads the list. Invalid or unsupported state fails startup without discarding claims.
 pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
     let path = dir.join(STATE_FILE);
     let file = match fs::File::open(&path) {
@@ -516,9 +520,10 @@ pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
                 record.evidence = None;
                 record
             }));
-        if s.version != VERSION {
+        if s.version != 1 && s.version != VERSION {
             return Err(format!("unsupported torrent list version {}", s.version));
         }
+        s.version = VERSION;
         // IDs also identify output claims and the row omitted by a removal.
         let mut ids = HashSet::with_capacity(s.torrents.len());
         if s.torrents
@@ -533,7 +538,8 @@ pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
     }) {
         Ok(mut state) => {
             for torrent in &mut state.torrents {
-                if let StoredSource::File { path } = &mut torrent.source
+                if let StoredSource::File { path } | StoredSource::Seed { path } =
+                    &mut torrent.source
                     && path.is_relative()
                 {
                     // Legacy entries stored `<relative state_dir>/torrents/<hash>.torrent`.
@@ -547,17 +553,13 @@ pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
             }
             Ok(state)
         }
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "ignoring invalid torrent list");
-            if let Err(error) = fs::rename(&path, dir.join(format!("{STATE_FILE}.corrupt"))) {
-                tracing::warn!(%error, "cannot move the invalid torrent list aside");
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "cannot move the invalid torrent list aside",
-                ));
-            }
-            Ok(StoredState::default())
-        }
+        Err(error) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "cannot load {}: {error}; restore a compatible state backup",
+                path.display()
+            ),
+        )),
     }
 }
 
@@ -895,8 +897,8 @@ mod tests {
         save_state(dir.path(), &state).unwrap();
         assert_eq!(load_state(dir.path()).unwrap(), state);
         std::fs::write(dir.path().join(STATE_FILE), b"{nope").unwrap();
-        assert_eq!(load_state(dir.path()).unwrap(), StoredState::default());
-        assert!(dir.path().join("torrents.json.corrupt").exists());
+        assert!(load_state(dir.path()).is_err());
+        assert_eq!(fs::read(dir.path().join(STATE_FILE)).unwrap(), b"{nope");
     }
 
     #[test]
@@ -930,7 +932,27 @@ mod tests {
     }
 
     #[test]
-    fn valid_json_over_byte_limit_is_quarantined() {
+    fn seed_only_schema_upgrades_legacy_state_and_rejects_future_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_FILE);
+        fs::write(&path, br#"{"version":1,"next_id":2,"torrents":[{"id":"1","source":{"type":"file","path":"torrents/a.torrent"},"save_path":"downloads","paused":true}]}"#).unwrap();
+        let state = load_state(dir.path()).unwrap();
+        assert_eq!(state.version, VERSION);
+        assert!(matches!(
+            state.torrents[0].source,
+            StoredSource::File { .. }
+        ));
+        save_state(dir.path(), &state).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["version"], 2);
+        fs::write(&path, br#"{"version":999,"next_id":2,"torrents":[]}"#).unwrap();
+        assert!(load_state(dir.path()).is_err());
+        assert!(path.exists());
+        assert!(!dir.path().join("torrents.json.corrupt").exists());
+    }
+
+    #[test]
+    fn valid_json_over_byte_limit_is_preserved_and_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(STATE_FILE);
         let mut file = fs::File::create(&path).unwrap();
@@ -941,9 +963,8 @@ mod tests {
             file.write_all(&spaces).unwrap();
         }
         drop(file);
-        assert_eq!(load_state(dir.path()).unwrap(), StoredState::default());
-        assert!(!path.exists());
-        assert!(dir.path().join("torrents.json.corrupt").exists());
+        assert!(load_state(dir.path()).is_err());
+        assert!(path.exists());
     }
 
     #[test]
@@ -980,8 +1001,8 @@ mod tests {
         .unwrap();
         file.flush().unwrap();
         drop(file);
-        assert_eq!(load_state(dir.path()).unwrap(), StoredState::default());
-        assert!(dir.path().join("torrents.json.corrupt").exists());
+        assert!(load_state(dir.path()).is_err());
+        assert!(path.exists());
     }
 
     #[test]

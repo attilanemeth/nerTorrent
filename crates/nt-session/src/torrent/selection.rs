@@ -290,6 +290,12 @@ impl Actor {
 
     /// A caller's request (metainfo indices).
     pub(super) fn on_select(&mut self, change: Change, reply: Reply) {
+        if self.seed_only() {
+            let _ = reply.send(Err(FilePriorityError::Storage(
+                "seed-only mode requires all payload files".into(),
+            )));
+            return;
+        }
         if self.storage_lost.is_some() || (self.state == TorrentState::Error && !self.file_error) {
             let reason = self.error.as_deref().unwrap_or("save location unavailable");
             let _ = reply.send(Err(FilePriorityError::Storage(reason.to_owned())));

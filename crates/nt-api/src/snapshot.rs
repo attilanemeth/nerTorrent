@@ -479,6 +479,9 @@ patchable! {
             /// run during this hold. Payload work waits for confirmation.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             awaiting_file_selection: bool,
+            /// Payload is read-only and may be shared with other seed-only torrents.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            seed_only: bool,
             /// Highest suspicious-content risk, or `None` if no warning is available.
             #[serde(default, skip_serializing_if = "ContentRisk::is_none")]
             content_risk: ContentRisk,
@@ -577,6 +580,7 @@ impl TorrentRow {
             wanted_verified_bytes: 0,
             awaiting_file_selection: false,
             content_risk: ContentRisk::None,
+            seed_only: false,
             seeding_goal_reached: false,
             auto_managed: false,
             sequential: false,

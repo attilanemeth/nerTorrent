@@ -20,6 +20,29 @@ use crate::{FileIndex, PeerId, TorrentId, TrackerRevision};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
+    /// Add existing complete payload for read-only cross-seeding. Each torrent
+    /// verifies its own data. Missing or corrupt data stops with an error.
+    /// Output paths may overlap only with other seed-only entries.
+    /// Payload moves, deletion, and downloads are prohibited.
+    AddSeed {
+        /// Raw metainfo bytes or a local metainfo path.
+        source: MetainfoSource,
+        /// Directory containing the existing payload.
+        save_path: PathBuf,
+        /// Hold verification and network activity until requested.
+        #[serde(default)]
+        paused: bool,
+        /// Validated labels.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+    },
+    /// Permanently make a paused file torrent seed-only after complete verification
+    /// in this run, retaining its identity, counters, settings, and output claim.
+    /// Requires all files selected and settled storage. Re-add to regain write access.
+    SetSeedOnly {
+        /// Torrent to convert.
+        id: TorrentId,
+    },
     /// Adds a torrent from `.torrent` metainfo. Replies [`CommandOutcome::Added`] with the
     /// new id after validation and a durable library save. File checks and downloads
     /// start after the library is saved.
