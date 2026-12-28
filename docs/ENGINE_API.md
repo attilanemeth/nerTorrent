@@ -524,8 +524,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn std::e
         }
     }
     let network_interface = binding.map_or(NetworkInterface::Any, |selection| {
-        selection.parse().map_or_else(
-            |_| NetworkInterface::Interface(selection),
+        selection.parse().map_or(
+            NetworkInterface::Interface(selection),
             NetworkInterface::Address,
         )
     });
