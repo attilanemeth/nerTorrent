@@ -802,16 +802,22 @@ impl ClaimTable {
         outcome: OutputMutationOutcome,
     ) {
         let Some(in_flight) = self.in_flight.remove(&event.mutation_id) else {
-            // A Finish whose Begin was never observed (e.g. a subscription taken
-            // after the mutation started) is unknown: freeze the captured source.
+            // A real mutation Finish whose Begin was never observed (e.g. a
+            // subscription taken after the mutation started) is unknown: freeze
+            // the captured source. An explicit in-memory invalidation never has
+            // filesystem uncertainty, even when its Begin was not observed.
             if let Some(source) = source {
-                self.freeze(
-                    source,
-                    cmd_err(
-                        CommandErrorCode::InvalidState,
-                        "an output mutation completed without a matching begin",
-                    ),
-                );
+                if matches!(outcome, OutputMutationOutcome::Invalidated) {
+                    self.mark_dirty(source);
+                } else {
+                    self.freeze(
+                        source,
+                        cmd_err(
+                            CommandErrorCode::InvalidState,
+                            "an output mutation completed without a matching begin",
+                        ),
+                    );
+                }
             }
             return;
         };
@@ -843,6 +849,15 @@ impl ClaimTable {
                         "a storage mutation left an output in an unknown state",
                     ),
                 );
+                for &owner in &aliases {
+                    self.mark_dirty(owner);
+                }
+            }
+            OutputMutationOutcome::Invalidated => {
+                // A pure in-memory reservation invalidation, not a filesystem
+                // operation: no freeze, just mark the affected owners dirty so a
+                // fresh observation reconciles them.
+                self.mark_dirty(source);
                 for &owner in &aliases {
                     self.mark_dirty(owner);
                 }

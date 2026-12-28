@@ -379,6 +379,103 @@ fn mutation_finish_marks_dirty_on_overlap_and_recovers_on_recheck() {
 }
 
 #[test]
+fn invalidated_mutation_dirties_source_and_aliases_without_freezing() {
+    use nt_storage::bound::{OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    let outputs = Arc::new(Outputs::default());
+    let source = TorrentId(1);
+    let alias = TorrentId(2);
+    let output = paths(&base, "payload");
+    outputs
+        .insert_with_access(source, Arc::clone(&output), true)
+        .unwrap();
+    outputs.insert_with_access(alias, output, true).unwrap();
+
+    let tracker = outputs.mutation_tracker(source);
+    let scope = OutputMutationScope::new(
+        OutputMutationRoot::new(None, base.clone(), base.clone()),
+        Some(PathBuf::from("payload")),
+    );
+    tracker.guard_uncertain(vec![scope]).finish_uncertain();
+
+    let table = outputs.lock();
+    for id in [source, alias] {
+        let claim = table.claims.get(&id).unwrap();
+        assert!(claim.dirty, "{id:?} was not marked dirty");
+        assert!(!claim.frozen, "{id:?} was frozen");
+        assert_eq!(claim.in_flight, 0);
+    }
+    assert!(!tracker.is_frozen());
+    drop(table);
+    assert!(!outputs.is_frozen(source));
+    assert!(!outputs.is_frozen(alias));
+}
+
+#[test]
+fn empty_invalidated_guard_does_not_freeze_but_empty_real_guard_does() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    let owner = TorrentId(1);
+    outputs.insert(owner, paths(&base, "payload")).unwrap();
+    let tracker = outputs.mutation_tracker(owner);
+
+    // No observations exist on either Begin or Finish. The explicit outcome,
+    // rather than an observation-count heuristic, distinguishes these guards.
+    drop(tracker.guard_uncertain(vec![]));
+    assert!(!outputs.is_frozen(owner));
+    assert!(outputs.lock().claims.get(&owner).unwrap().dirty);
+
+    drop(tracker.guard(vec![]).unwrap());
+    assert!(outputs.is_frozen(owner));
+}
+
+#[test]
+fn unmatched_finish_preserves_invalidated_and_uncertain_semantics() {
+    use nt_storage::bound::OutputMutationEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    let invalidated = TorrentId(1);
+    let uncertain = TorrentId(2);
+    for (id, name) in [(invalidated, "invalidated"), (uncertain, "uncertain")] {
+        outputs.insert(id, paths(&base, name)).unwrap();
+        outputs.mutation_tracker(id);
+    }
+    let finish = |mutation_id, outcome| OutputMutationEvent {
+        mutation_id,
+        generation: 1,
+        phase: OutputMutationPhase::Finish(outcome),
+        active_mutations: 0,
+        observations_current: false,
+        scopes: Vec::new(),
+    };
+
+    outputs.on_mutation_event(
+        Some(invalidated),
+        finish(1, OutputMutationOutcome::Invalidated),
+    );
+    outputs.on_mutation_event(
+        Some(uncertain),
+        finish(2, OutputMutationOutcome::Uncertain),
+    );
+
+    let table = outputs.lock();
+    let invalidated_claim = table.claims.get(&invalidated).unwrap();
+    assert!(invalidated_claim.dirty);
+    assert!(!invalidated_claim.frozen);
+    assert!(!table.trackers.get(&invalidated).unwrap().is_frozen());
+    let uncertain_claim = table.claims.get(&uncertain).unwrap();
+    assert!(uncertain_claim.dirty);
+    assert!(uncertain_claim.frozen);
+    assert!(table.trackers.get(&uncertain).unwrap().is_frozen());
+}
+
+#[test]
 fn warm_add_observes_only_the_candidate_regardless_of_library_size() {
     for library_size in [1usize, 128, 1024] {
         let temp = tempfile::tempdir().unwrap();
