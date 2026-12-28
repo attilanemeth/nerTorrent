@@ -905,8 +905,9 @@ during snapshot silence.
   payload storage. Removal replies after publishing the list and attempting the directory
   sync. It preserves payloads when legacy entries share outputs. Destructive cleanup
   waits for a durable list, and claims and kept metadata stay held until the cleanup
-  journal clear is durable. During removal publication, the journal clear and their
-  periodic retries, the engine actor serves a separate 64-slot query inbox and samples
+  journal clear is durable. During asynchronous add preparation and publication,
+  removal publication, the journal clear and their periodic retries, the engine actor
+  serves a separate 64-slot query inbox and samples
   snapshots and rate history. Heap-backed requests share the 16 MiB mailbox budget.
   Bounded detail and metainfo requests carry only fixed-size fields and
   reply handles, so they also run while the mailbox payload budget is full.
@@ -914,6 +915,10 @@ during snapshot silence.
   clocks and the caller filters the results.
   Cached reads can see the old row during publication. File queries use offline data
   when available and return `Busy` if they need an actor held for payload removal.
+  Detail and file queries that await a torrent actor run in at most 16 reply tasks;
+  saturation returns `Busy` without delaying other queries. Each task retains its
+  mailbox payload credit and engine-side context captured at admission. Caller
+  cancellation or engine shutdown releases the task and credit.
   The actor applies each save result before taking mutations,
   move and removal completions or shutdown. It starts only one list write at a time
   and keeps any dirty state sampled after taking the save image. Loading and saving
@@ -1183,7 +1188,10 @@ during snapshot silence.
   retain reachable ancestors and lexical claims when permissions prevent probing a Unix subtree.
   On Linux FAT/exFAT volumes, or for files with unstable inodes on macOS FAT/exFAT volumes,
   probes use the verified parent and on-disk name. If the name cannot be verified, only existing
-  regular files in that parent are potential aliases. Probes run on the disk maintenance pool
+  regular files in that parent are potential aliases. A probe lazily caches successful
+  filesystem-type classification on each retained parent handle; failures retry on the next
+  eligible leaf. Leaf identities and names are still read afresh, and the cache ends with the
+  handle or comparison. Probes run on the disk maintenance pool
   outside the claim mutex. The claim-table revision must still match when the decision is
   published. A live removal with a shared or potentially shared output removes the library
   entry and keeps the payload without recording a pending deletion. After an interrupted move,

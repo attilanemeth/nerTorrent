@@ -1,4 +1,5 @@
 /target
+/.bench-results/
 /dist/
 /fuzz/target
 /fuzz/corpus/**

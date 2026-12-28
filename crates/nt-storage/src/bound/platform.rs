@@ -41,6 +41,35 @@ pub(super) fn remove_payload(
     }
 }
 
+/// Whether a claim parent directory is on a FAT-family filesystem.
+///
+/// Claim probes cache a successful answer on the exact bound directory handle.
+/// Errors are returned instead of being frozen as false, so the caller can
+/// retain the historical retry-on-next-leaf behavior.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_fallible_conversions)]
+pub(crate) fn claim_parent_is_fat(parent: &std::fs::File) -> std::io::Result<bool> {
+    let fs = rustix::fs::fstatfs(parent)?;
+    Ok(fat_by_magic(u64::try_from(fs.f_type).unwrap_or_default()))
+}
+
+#[cfg(target_vendor = "apple")]
+pub(crate) fn claim_parent_is_fat(parent: &std::fs::File) -> std::io::Result<bool> {
+    let fs = rustix::fs::fstatfs(parent)?;
+    let name: Vec<u8> = fs
+        .f_fstypename
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    Ok(fat_family(&name))
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+pub(crate) fn claim_parent_is_fat(_parent: &std::fs::File) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 // These stat layouts expose a filesystem generation. Zero supplies no evidence.
 #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd"))]
 #[allow(
@@ -323,14 +352,11 @@ mod unix {
         parent: &File,
         parent_id: FileIdentity,
         name: &OsStr,
+        is_fat: impl FnOnce(&File) -> bool,
     ) -> io::Result<EntryIdentity> {
         let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
         Ok(claim_entry_from_stat(
-            parent,
-            parent_id,
-            name,
-            &stat,
-            fat_claim_volume,
+            parent, parent_id, name, &stat, is_fat,
         ))
     }
 
@@ -361,23 +387,6 @@ mod unix {
         #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
         let _ = (parent, parent_id, name, is_fat);
         EntryIdentity::Stable { id, regular }
-    }
-
-    #[cfg(target_vendor = "apple")]
-    fn fat_claim_volume(parent: &File) -> bool {
-        !stable_file_index(parent)
-    }
-
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
-    fn fat_claim_volume(_parent: &File) -> bool {
-        false
-    }
-
-    #[cfg(target_os = "linux")]
-    #[allow(clippy::unnecessary_fallible_conversions)]
-    fn fat_claim_volume(parent: &File) -> bool {
-        rustix::fs::fstatfs(parent)
-            .is_ok_and(|fs| super::fat_by_magic(u64::try_from(fs.f_type).unwrap_or_default()))
     }
 
     #[cfg(any(target_vendor = "apple", target_os = "linux"))]
@@ -732,6 +741,7 @@ mod windows {
         parent: &File,
         _: FileIdentity,
         name: &OsStr,
+        _is_fat: impl FnOnce(&File) -> bool,
     ) -> io::Result<EntryIdentity> {
         let entry = open_link_entry(parent, name)?;
         let info = file::information(HandleRef::from_file(&entry))?;
