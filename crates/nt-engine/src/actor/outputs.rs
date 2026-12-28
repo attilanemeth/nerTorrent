@@ -1074,6 +1074,46 @@ impl Outputs {
         ))
     }
 
+    /// A fresh full-observation transaction used for destructive checks: a
+    /// deletion must re-observe competitors rather than trust the index, because
+    /// a stale identity could otherwise erase another claim's files.
+    fn transact_fresh<T>(
+        &self,
+        snapshot: impl Fn(&ClaimTable) -> Result<Vec<Comparison>, CommandError>,
+        extras: &[OutputRoot],
+        publish: impl FnOnce(&mut ClaimTable, bool, Vec<ResolvedOutput>) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        for _ in 0..MAX_CLAIM_ATTEMPTS {
+            let (revision, mut comparisons) = {
+                let table = self.lock();
+                (table.revision, snapshot(&table)?)
+            };
+            #[cfg(test)]
+            {
+                let hook = self.after_snapshot.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let mut additional = Vec::new();
+            let decision = comparisons.iter_mut().try_fold(true, |exclusive, comparison| {
+                additional.extend(comparison.include_removal_roots(extras));
+                comparison.check().map(|current| exclusive && current)
+            });
+            let mut table = self.lock();
+            if table.revision != revision {
+                continue;
+            }
+            let result = publish(&mut table, decision?, additional)?;
+            table.revision += 1;
+            return Ok(result);
+        }
+        Err(cmd_err(
+            CommandErrorCode::Busy,
+            "output claims changed during inspection; retry the command",
+        ))
+    }
+
     pub(super) fn register_unresolved(&self, id: TorrentId, root: Option<OutputRoot>) {
         self.update(|table| {
             table.insert_claim(
@@ -1542,7 +1582,7 @@ impl Outputs {
         id: TorrentId,
         roots: &[OutputRoot],
     ) -> Result<(bool, Option<Arc<Metainfo>>), CommandError> {
-        self.transact(
+        self.transact_fresh(
             |table| {
                 let paths = table
                     .claims
@@ -1554,10 +1594,10 @@ impl Outputs {
                     .flat_map(Claim::paths)
                     .cloned()
                     .collect();
-                Ok(vec![Admission::new(id, false, paths, Check::LiveRemoval)])
+                Ok(vec![table.compare(id, paths, Check::LiveRemoval)])
             },
             roots,
-            |table, exclusive, extra, _| {
+            |table, exclusive, extra| {
                 if exclusive {
                     let meta = {
                         let claim = table.claims.get_mut(&id).expect("removal claim was checked");
@@ -1599,10 +1639,10 @@ impl Outputs {
         paths: Vec<ResolvedOutput>,
     ) -> io::Result<()> {
         let compare_paths = paths.clone();
-        self.transact(
-            move |_table| Ok(vec![Admission::new(id, false, compare_paths.clone(), Check::Replay)]),
+        self.transact_fresh(
+            move |table| Ok(vec![table.compare(id, compare_paths.clone(), Check::Replay)]),
             &[],
-            move |table, exclusive, _, mut observations| {
+            move |table, exclusive, _| {
                 if !exclusive {
                     return Err(cmd_err(
                         CommandErrorCode::Busy,
@@ -1617,7 +1657,6 @@ impl Outputs {
                     Claim {
                         paths,
                         removal: RemovalState::Published,
-                        observation: observations.pop(),
                         ..Claim::default()
                     },
                 );

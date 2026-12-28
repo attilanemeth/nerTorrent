@@ -63,6 +63,23 @@ enum Lexical {
 }
 
 impl Comparison {
+    pub(super) fn include_removal_roots(&mut self, roots: &[OutputRoot]) -> Vec<ResolvedOutput> {
+        let Some(layout) = self
+            .candidates
+            .first()
+            .and_then(|path| path.layout.as_ref())
+        else {
+            return Vec::new();
+        };
+        let additional: Vec<_> = roots
+            .iter()
+            .filter(|root| !self.candidates.iter().any(|paths| paths.root == **root))
+            .map(|root| OutputPaths::resolve(Arc::clone(layout), root.clone()))
+            .collect();
+        self.candidates.extend(additional.iter().cloned());
+        additional
+    }
+
     fn retain_read_only_sharers(&mut self) {
         if self.read_only && matches!(self.check, Check::Admission { .. }) {
             self.competitors
