@@ -22,8 +22,8 @@ use self::comparison::{Admission, Check, Comparison, Competitor};
 use self::identity::{
     ClaimObservation, LexicalIndex, ObservedPath, OwnershipIndex, PathKind, TaggedPath,
 };
-use super::io_err;
 use super::cmd_err;
+use super::io_err;
 use crate::store::{DeleteRoot, StoredDelete};
 
 const MAX_CLAIM_ATTEMPTS: usize = 4;
@@ -151,7 +151,9 @@ impl OutputPaths {
         }
     }
 
-    /// The observable entries of this output, in `observe` order.
+    /// The observable entries of this output, in `observe` order. Used by startup
+    /// and re-observe paths; the bounded periodic check uses [`Self::entry_count`]
+    /// and [`Self::entry_variants`] instead to avoid cloning the whole layout.
     fn observed_entries(&self) -> Vec<ObservedEntry> {
         match &self.layout {
             Some(layout) => layout
@@ -160,6 +162,33 @@ impl OutputPaths {
                 .map(|file| ObservedEntry::File(file.path.clone()))
                 .collect(),
             None => vec![ObservedEntry::Whole],
+        }
+    }
+
+    /// Number of observable entries (one per file, or one whole-root entry).
+    fn entry_count(&self) -> usize {
+        match &self.layout {
+            Some(layout) => layout.files().len(),
+            None => 1,
+        }
+    }
+
+    /// Whether this output is a whole-root reservation (one `None` variant).
+    fn is_whole(&self) -> bool {
+        self.layout.is_none()
+    }
+
+    /// The variant paths of entry `index`, cloning only that one file.
+    fn entry_variants(&self, index: usize) -> Option<Vec<Option<PathBuf>>> {
+        match &self.layout {
+            Some(layout) => {
+                let file = layout.files().get(index)?;
+                Some(vec![
+                    Some(file.path.clone()),
+                    Some(partial_file_path(&file.path)),
+                ])
+            }
+            None => (index == 0).then(|| vec![None]),
         }
     }
 
@@ -265,7 +294,12 @@ fn observe_outputs(
 fn scope_full_path(root_path: &Path, relative: Option<&Path>) -> Vec<String> {
     let mut full = OutputPathKey::from_path(root_path).components().to_vec();
     if let Some(relative) = relative {
-        full.extend(OutputPathKey::from_path(relative).components().iter().cloned());
+        full.extend(
+            OutputPathKey::from_path(relative)
+                .components()
+                .iter()
+                .cloned(),
+        );
     }
     full
 }
@@ -412,7 +446,11 @@ fn post_move_paths(claim: &Claim, moved: bool, uncertain: bool) -> Vec<ResolvedO
     paths
 }
 
-fn post_move_kinded(claim: &Claim, moved: bool, uncertain: bool) -> Vec<(PathKind, ResolvedOutput)> {
+fn post_move_kinded(
+    claim: &Claim,
+    moved: bool,
+    uncertain: bool,
+) -> Vec<(PathKind, ResolvedOutput)> {
     let mut outputs: Vec<(PathKind, ResolvedOutput)> = post_move_paths(claim, moved, uncertain)
         .into_iter()
         .map(|output| (PathKind::Main, output))
@@ -524,7 +562,10 @@ impl ClaimTable {
         }
         // Dirty gate: a stale owner's identities cannot be trusted to prove
         // disjointness of a freshly observed existing file. Only owners that the
-        // candidate actually matches are gated; unrelated owners never retry.
+        // candidate actually matches are gated; unrelated owners never retry, and
+        // read-only sharing is exempt (a read-only seed may share a file with
+        // another read-only owner even while that owner is awaiting a fresh
+        // observation after a logical reservation invalidation).
         if admission.has_existing_file() {
             for tagged in admission.observed.paths() {
                 let mut owners = self
@@ -536,10 +577,17 @@ impl ClaimTable {
                             .regular_file_owners(parent, tagged.path.name_is_unresolved()),
                     );
                 }
-                if owners
-                    .iter()
-                    .any(|(owner, _)| *owner != admission.self_id && self.claims.get(owner).is_some_and(|c| c.dirty))
-                {
+                if owners.iter().any(|(owner, kind)| {
+                    *owner != admission.self_id
+                        && self.claims.get(owner).is_some_and(|claim| {
+                            claim.dirty
+                                && !(admission.read_only
+                                    && matches!(admission.check, Check::Admission { .. })
+                                    && *kind != PathKind::PendingRoot
+                                    && claim.read_only
+                                    && claim.removal == RemovalState::Active)
+                        })
+                }) {
                     return Err(cmd_err(
                         CommandErrorCode::Busy,
                         "output ownership is being reconciled; retry",
@@ -575,7 +623,8 @@ impl ClaimTable {
                 if owner == admission.self_id {
                     continue;
                 }
-                if let Some(result) = self.resolve(owner, kind, check, admission.read_only, deleting)
+                if let Some(result) =
+                    self.resolve(owner, kind, check, admission.read_only, deleting)
                 {
                     return result;
                 }
@@ -697,7 +746,12 @@ impl ClaimTable {
     }
 
     /// Reindex the lexical entries of `id` from `old` to `new`.
-    fn reindex_lexical(&mut self, id: TorrentId, old: &[(PathKind, ResolvedOutput)], new: &[(PathKind, ResolvedOutput)]) {
+    fn reindex_lexical(
+        &mut self,
+        id: TorrentId,
+        old: &[(PathKind, ResolvedOutput)],
+        new: &[(PathKind, ResolvedOutput)],
+    ) {
         for (kind, output) in old {
             self.lexical.remove(id, *kind, &output.full_paths());
         }
@@ -759,9 +813,9 @@ impl ClaimTable {
             paths.push(full.clone());
             if let Some(observation) = &scope.observation {
                 let observed = ObservedPath::from_claim(observation);
-                let mut owners =
-                    self.physical
-                        .overlapping_owners(observed.entry(), observed.locations());
+                let mut owners = self
+                    .physical
+                    .overlapping_owners(observed.entry(), observed.locations());
                 if let Some(parent) = observed.regular_file_parent() {
                     owners.extend(
                         self.physical
@@ -894,8 +948,11 @@ impl ClaimTable {
                     let Some(observation) = &scope.observation else {
                         continue;
                     };
-                    match scope_variant_index(claim, &scope.scope.root.path, scope.scope.relative.as_deref())
-                    {
+                    match scope_variant_index(
+                        claim,
+                        &scope.scope.root.path,
+                        scope.scope.relative.as_deref(),
+                    ) {
                         Some((index, kind)) => {
                             updates.push((index, kind, ObservedPath::from_claim(observation)))
                         }
@@ -1070,11 +1127,9 @@ impl Outputs {
             if table.revision != revision {
                 continue;
             }
-            let decision = admissions
-                .iter()
-                .try_fold(true, |exclusive, admission| {
-                    table.decide(admission).map(|current| exclusive && current)
-                })?;
+            let decision = admissions.iter().try_fold(true, |exclusive, admission| {
+                table.decide(admission).map(|current| exclusive && current)
+            })?;
             let observations: Vec<_> = admissions
                 .iter_mut()
                 .map(|admission| std::mem::take(&mut admission.observed))
@@ -1111,10 +1166,12 @@ impl Outputs {
                 }
             }
             let mut additional = Vec::new();
-            let decision = comparisons.iter_mut().try_fold(true, |exclusive, comparison| {
-                additional.extend(comparison.include_removal_roots(extras));
-                comparison.check().map(|current| exclusive && current)
-            });
+            let decision = comparisons
+                .iter_mut()
+                .try_fold(true, |exclusive, comparison| {
+                    additional.extend(comparison.include_removal_roots(extras));
+                    comparison.check().map(|current| exclusive && current)
+                });
             let mut table = self.lock();
             if table.revision != revision {
                 continue;
@@ -1454,8 +1511,12 @@ impl Outputs {
                 let target_obs = observations.pop().unwrap_or_default();
                 let source_obs = observations.pop().unwrap_or_default();
                 let mut combined = ClaimObservation::default();
-                combined.paths_mut().extend(source_obs.paths().iter().cloned());
-                combined.paths_mut().extend(target_obs.paths().iter().cloned());
+                combined
+                    .paths_mut()
+                    .extend(source_obs.paths().iter().cloned());
+                combined
+                    .paths_mut()
+                    .extend(target_obs.paths().iter().cloned());
                 table.reobserve(id, combined);
                 Ok(before_metadata)
             },
@@ -1492,7 +1553,10 @@ impl Outputs {
                 return Ok(());
             };
             if claim.generation != generation {
-                return Err(cmd_err(CommandErrorCode::Busy, "output changed during the move"));
+                return Err(cmd_err(
+                    CommandErrorCode::Busy,
+                    "output changed during the move",
+                ));
             }
             claim.moving_to = None;
             let new = claim.kinded_outputs();
@@ -1501,14 +1565,18 @@ impl Outputs {
             return Ok(());
         }
         let mut probe = ClaimProbe::ignoring_inaccessible();
-        let observation = observe_outputs(&new_kinded, &mut probe).map_err(|error| io_err(&error))?;
+        let observation =
+            observe_outputs(&new_kinded, &mut probe).map_err(|error| io_err(&error))?;
         let post_generation = {
             let mut table = self.lock();
             let Some(claim) = table.claims.get_mut(&id) else {
                 return Ok(());
             };
             if claim.generation != generation {
-                return Err(cmd_err(CommandErrorCode::Busy, "output changed during the move"));
+                return Err(cmd_err(
+                    CommandErrorCode::Busy,
+                    "output changed during the move",
+                ));
             }
             let target = match claim.moving_to.take() {
                 Some(target) => target,
@@ -1615,7 +1683,10 @@ impl Outputs {
             |table, exclusive, extra| {
                 if exclusive {
                     let meta = {
-                        let claim = table.claims.get_mut(&id).expect("removal claim was checked");
+                        let claim = table
+                            .claims
+                            .get_mut(&id)
+                            .expect("removal claim was checked");
                         claim.extra_removal_paths = extra;
                         claim.magnet_meta.clone()
                     };
@@ -1655,7 +1726,13 @@ impl Outputs {
     ) -> io::Result<()> {
         let compare_paths = paths.clone();
         self.transact_fresh(
-            move |table| Ok(vec![table.compare(id, compare_paths.clone(), Check::Replay)]),
+            move |table| {
+                Ok(vec![table.compare(
+                    id,
+                    compare_paths.clone(),
+                    Check::Replay,
+                )])
+            },
             &[],
             move |table, exclusive, _| {
                 if !exclusive {
@@ -1782,7 +1859,7 @@ impl Outputs {
         }
 
         let mut probe = ClaimProbe::ignoring_inaccessible();
-        let mut observed: Vec<(usize, ObservedEntry, Vec<ObservedPath<FileIdentity>>)> = Vec::new();
+        let mut observed: Vec<(usize, bool, Vec<ObservedPath<FileIdentity>>)> = Vec::new();
         let mut freeze: Option<CommandError> = None;
         let mut entries_seen = 0usize;
         let mut variants_seen = 0usize;
@@ -1790,19 +1867,32 @@ impl Outputs {
         let mut reached_end = true;
 
         'outer: for (_kind, output) in &outputs {
-            for entry in output.observed_entries() {
-                let variants = entry.variants();
-                if entries_seen < cursor.entry {
-                    entries_seen += 1;
-                    variants_seen += variants.len();
-                    continue;
-                }
-                if (variants.len() as u32) > budget_left {
+            let count = output.entry_count();
+            let per_entry = if output.is_whole() { 1 } else { 2 };
+            // Skip whole outputs past the cursor arithmetically (no layout clone).
+            if entries_seen + count <= cursor.entry {
+                entries_seen += count;
+                variants_seen += count * per_entry;
+                continue;
+            }
+            let skip_in_output = cursor.entry.saturating_sub(entries_seen);
+            entries_seen += skip_in_output;
+            variants_seen += skip_in_output * per_entry;
+            for index in skip_in_output..count {
+                // The variant count is uniform per output (2 per file, 1 whole),
+                // so the budget check needs no clone.
+                if (per_entry as u32) > budget_left {
                     reached_end = false;
                     break 'outer;
                 }
-                budget_left -= variants.len() as u32;
-                let mut fresh = Vec::with_capacity(variants.len());
+                budget_left -= per_entry as u32;
+                #[cfg(test)]
+                tests::ENTRY_VISITS.with(|count| count.set(count.get() + 1));
+                let Some(variants) = output.entry_variants(index) else {
+                    break 'outer;
+                };
+                let variant_count = variants.len();
+                let mut fresh = Vec::with_capacity(variant_count);
                 for variant in &variants {
                     #[cfg(test)]
                     tests::ACTIVE_OBSERVATIONS.with(|count| count.set(count.get() + 1));
@@ -1818,15 +1908,19 @@ impl Outputs {
                         }
                     }
                 }
-                observed.push((variants_seen, entry, fresh));
+                observed.push((variants_seen, output.is_whole(), fresh));
                 entries_seen += 1;
-                variants_seen += variants.len();
+                variants_seen += variant_count;
             }
         }
 
         let cursor_entry = if reached_end { 0 } else { entries_seen };
         let mut table = self.lock();
-        if !table.claims.get(&id).is_some_and(|claim| claim.generation == generation) {
+        if !table
+            .claims
+            .get(&id)
+            .is_some_and(|claim| claim.generation == generation)
+        {
             return CheckOutcome::Stale;
         }
         if let Some(reason) = freeze {
@@ -1860,11 +1954,15 @@ impl Outputs {
                     return CheckOutcome::Stale;
                 }
                 let stored = &observation.paths()[*base..*base + fresh.len()];
-                if let Err(reason) = classify_entry(entry, stored, fresh) {
+                if let Err(reason) = classify_entry(*entry, stored, fresh) {
                     mismatch = Some(reason);
                     break;
                 }
-                if stored.iter().zip(fresh).any(|(tagged, new)| &tagged.path != new) {
+                if stored
+                    .iter()
+                    .zip(fresh)
+                    .any(|(tagged, new)| &tagged.path != new)
+                {
                     any_change = true;
                 }
             }
@@ -1929,7 +2027,9 @@ impl Outputs {
         }
         if let Some(claim) = table.claims.get_mut(&id) {
             claim.generation += 1;
-            claim.cursor = CheckCursor { entry: cursor_entry };
+            claim.cursor = CheckCursor {
+                entry: cursor_entry,
+            };
             if reached_end {
                 claim.dirty = false;
             }
@@ -1955,17 +2055,25 @@ impl Outputs {
         };
         let variants: usize = kinded
             .iter()
-            .map(|(_, output)| output.observed_entries().iter().map(|e| e.variants().len()).sum::<usize>())
+            .map(|(_, output)| output.entry_count() * if output.is_whole() { 1 } else { 2 })
             .sum();
         if variants > budget as usize {
-            return Err(io::Error::other("recovery budget too small to rescan the claim"));
+            return Err(io::Error::other(
+                "recovery budget too small to rescan the claim",
+            ));
         }
         let mut probe = ClaimProbe::ignoring_inaccessible();
         let observation = observe_outputs(&kinded, &mut probe)?;
         let post_generation = {
             let mut table = self.lock();
-            if table.claims.get(&id).is_none_or(|claim| claim.generation != generation) {
-                return Err(io::Error::other("the output claim changed during recovery; retry"));
+            if table
+                .claims
+                .get(&id)
+                .is_none_or(|claim| claim.generation != generation)
+            {
+                return Err(io::Error::other(
+                    "the output claim changed during recovery; retry",
+                ));
             }
             if let Some(other) = conflict_with_other(&table.physical, &observation, id) {
                 return Err(io::Error::other(format!(
@@ -1992,9 +2100,7 @@ fn conflict_with_other(
     for tagged in observation.paths() {
         let mut owners = index.overlapping_owners(tagged.path.entry(), tagged.path.locations());
         if let Some(parent) = tagged.path.regular_file_parent() {
-            owners.extend(
-                index.regular_file_owners(parent, tagged.path.name_is_unresolved()),
-            );
+            owners.extend(index.regular_file_owners(parent, tagged.path.name_is_unresolved()));
         }
         if let Some((other, _kind)) = owners.into_iter().find(|&(owner, _)| owner != self_id) {
             return Some(other);
@@ -2007,11 +2113,11 @@ fn conflict_with_other(
 /// Expected progressions (missing → partial → complete) are accepted; any
 /// disappearance or identity change is a mismatch that freezes the claim.
 fn classify_entry(
-    entry: &ObservedEntry,
+    is_whole: bool,
     stored: &[TaggedPath<FileIdentity>],
     fresh: &[ObservedPath<FileIdentity>],
 ) -> Result<(), CommandError> {
-    if matches!(entry, ObservedEntry::Whole) {
+    if is_whole {
         return Ok(());
     }
     let stored_final = stored.first();

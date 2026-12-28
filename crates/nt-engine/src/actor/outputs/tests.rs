@@ -3,6 +3,7 @@ use super::*;
 thread_local! {
     pub(super) static OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static ACTIVE_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ENTRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn restored_claim(outputs: &Outputs, id: u64, base: &Path, name: &str, seed: bool) {
@@ -315,9 +316,11 @@ fn initialize_index_builds_the_authoritative_index() {
     std::fs::create_dir(base.join("other")).unwrap();
     std::fs::hard_link(base.join("payload"), base.join("other").join("alias")).unwrap();
     OBSERVATIONS.with(|count| count.set(0));
-    assert!(outputs
-        .insert(TorrentId(2), paths(&base.join("other"), "alias"))
-        .is_err());
+    assert!(
+        outputs
+            .insert(TorrentId(2), paths(&base.join("other"), "alias"))
+            .is_err()
+    );
     assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
 }
 
@@ -344,9 +347,11 @@ fn mutation_guard_publishes_a_created_file_identity() {
     // An out-of-tree alias to the published file is now detected.
     std::fs::create_dir(base.join("other")).unwrap();
     std::fs::hard_link(base.join("payload"), base.join("other").join("alias")).unwrap();
-    assert!(outputs
-        .insert(TorrentId(2), paths(&base.join("other"), "alias"))
-        .is_err());
+    assert!(
+        outputs
+            .insert(TorrentId(2), paths(&base.join("other"), "alias"))
+            .is_err()
+    );
 }
 
 #[test]
@@ -459,10 +464,7 @@ fn unmatched_finish_preserves_invalidated_and_uncertain_semantics() {
         Some(invalidated),
         finish(1, OutputMutationOutcome::Invalidated),
     );
-    outputs.on_mutation_event(
-        Some(uncertain),
-        finish(2, OutputMutationOutcome::Uncertain),
-    );
+    outputs.on_mutation_event(Some(uncertain), finish(2, OutputMutationOutcome::Uncertain));
 
     let table = outputs.lock();
     let invalidated_claim = table.claims.get(&invalidated).unwrap();
@@ -495,7 +497,10 @@ fn warm_add_observes_only_the_candidate_regardless_of_library_size() {
         std::fs::write(base.join("candidate"), b"y").unwrap();
         OBSERVATIONS.with(|count| count.set(0));
         outputs
-            .insert(TorrentId(library_size as u64 + 1), paths(&base, "candidate"))
+            .insert(
+                TorrentId(library_size as u64 + 1),
+                paths(&base, "candidate"),
+            )
             .unwrap();
         // Only the candidate's two variants are observed, independent of N.
         assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
@@ -520,13 +525,17 @@ fn an_in_flight_mutation_blocks_an_overlapping_add_until_finish() {
         )])
         .unwrap();
 
-    assert!(outputs
-        .insert(TorrentId(1), paths(&base.join("newdir"), "file"))
-        .is_err());
+    assert!(
+        outputs
+            .insert(TorrentId(1), paths(&base.join("newdir"), "file"))
+            .is_err()
+    );
     guard.finish(OutputMutationOutcome::Applied).unwrap();
-    assert!(outputs
-        .insert(TorrentId(1), paths(&base.join("newdir"), "file"))
-        .is_ok());
+    assert!(
+        outputs
+            .insert(TorrentId(1), paths(&base.join("newdir"), "file"))
+            .is_ok()
+    );
 }
 
 #[test]
@@ -534,14 +543,14 @@ fn check_active_is_bounded_and_advances_without_full_reobservation() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();
     let outputs = Outputs::default();
-    let files: Vec<LayoutFile> = (0..100)
+    let files: Vec<LayoutFile> = (0..1000)
         .map(|i| LayoutFile {
             path: format!("f{i}").into(),
             length: 1,
             pad: false,
         })
         .collect();
-    for i in 0..100 {
+    for i in 0..1000 {
         std::fs::write(base.join(format!("f{i}")), b"x").unwrap();
     }
     let output = OutputPaths::resolve(Arc::new(StorageLayout::new(files, 1).unwrap()), root(&base));
@@ -554,10 +563,12 @@ fn check_active_is_bounded_and_advances_without_full_reobservation() {
     outputs.initialize_index().unwrap();
 
     ACTIVE_OBSERVATIONS.with(|count| count.set(0));
+    ENTRY_VISITS.with(|count| count.set(0));
     let mut reached = false;
-    for _ in 0..40 {
-        let before = ACTIVE_OBSERVATIONS.with(|count| count.get());
-        match outputs.check_active(TorrentId(1), 10) {
+    for _ in 0..400 {
+        let before_obs = ACTIVE_OBSERVATIONS.with(|count| count.get());
+        let before_entries = ENTRY_VISITS.with(|count| count.get());
+        match outputs.check_active(TorrentId(1), 64) {
             CheckOutcome::ReachedEnd => {
                 reached = true;
                 break;
@@ -565,12 +576,22 @@ fn check_active_is_bounded_and_advances_without_full_reobservation() {
             CheckOutcome::InProgress => {}
             other => panic!("unexpected outcome: {other:?}"),
         }
-        let after = ACTIVE_OBSERVATIONS.with(|count| count.get());
-        assert!(after - before <= 10, "a chunk exceeded the step budget");
+        let after_obs = ACTIVE_OBSERVATIONS.with(|count| count.get());
+        let after_entries = ENTRY_VISITS.with(|count| count.get());
+        // FS observations and layout-entry clones are both bounded by the budget.
+        assert!(
+            after_obs - before_obs <= 64,
+            "a chunk exceeded the observation budget"
+        );
+        assert!(
+            after_entries - before_entries <= 32,
+            "a chunk cloned more than budget/2 layout entries"
+        );
     }
     assert!(reached, "the bounded check never completed a full pass");
-    // 100 files x 2 variants, observed exactly once across the whole pass.
-    assert_eq!(ACTIVE_OBSERVATIONS.with(|count| count.get()), 200);
+    // 1000 files x 2 variants, observed exactly once across the whole pass.
+    assert_eq!(ACTIVE_OBSERVATIONS.with(|count| count.get()), 2000);
+    assert_eq!(ENTRY_VISITS.with(|count| count.get()), 1000);
 }
 
 #[cfg(unix)]
@@ -582,7 +603,9 @@ fn failed_move_refresh_keeps_both_reservations() {
     let base = temp.path().canonicalize().unwrap();
     let outputs = Outputs::default();
     std::fs::write(base.join("payload"), b"x").unwrap();
-    outputs.insert(TorrentId(1), paths(&base, "payload")).unwrap();
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
     let dest = base.join("dest");
     outputs.begin_move(TorrentId(1), root(&dest)).unwrap();
 
@@ -594,7 +617,10 @@ fn failed_move_refresh_keeps_both_reservations() {
     assert!(outputs.finish_move(TorrentId(1), true, false).is_err());
     let table = outputs.lock();
     let claim = table.claims.get(&TorrentId(1)).unwrap();
-    assert!(claim.moving_to.is_some(), "target reservation must be retained");
+    assert!(
+        claim.moving_to.is_some(),
+        "target reservation must be retained"
+    );
     assert_eq!(claim.paths.len(), 1, "source reservation must be retained");
 }
 
@@ -625,16 +651,18 @@ fn staging_scope_does_not_veto_the_final_identity() {
     // so an out-of-tree alias to it is detected.
     std::fs::create_dir(base.join("other")).unwrap();
     std::fs::hard_link(base.join("payload"), base.join("other").join("alias")).unwrap();
-    assert!(outputs
-        .insert(TorrentId(2), paths(&base.join("other"), "alias"))
-        .is_err());
+    assert!(
+        outputs
+            .insert(TorrentId(2), paths(&base.join("other"), "alias"))
+            .is_err()
+    );
 }
 
 #[test]
 fn unrelated_mutation_between_probe_and_commit_does_not_retry() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
     use std::sync::mpsc;
     use std::thread;
-    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
 
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();

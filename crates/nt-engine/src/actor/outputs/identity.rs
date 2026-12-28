@@ -20,6 +20,13 @@ pub(super) enum PathKind {
 /// An owner and the kind of the path entry it holds.
 pub(super) type OwnerEntry = (TorrentId, PathKind);
 
+/// An [`OwnerEntry`] with the number of distinct observed variants of that owner
+/// referencing the same physical key (a hardlinked pair, the logical and `.part`
+/// forms, or shared-parent uncertainty entries). The physical index keeps a
+/// reference count so unindexing one variant never drops another variant's
+/// ownership of the same key.
+type OwnerRef = (OwnerEntry, u32);
+
 /// Index the candidate once. Suffixes are borrowed from the observations and
 /// ordered by directory identity followed by their folded path components.
 pub(super) struct IdentityIndex<'a, I> {
@@ -126,7 +133,9 @@ impl<I: Copy> ObservedPath<I> {
     }
 
     pub(super) fn locations(&self) -> impl Iterator<Item = (I, &[String])> {
-        self.locations.iter().map(|(id, suffix)| (*id, suffix.as_slice()))
+        self.locations
+            .iter()
+            .map(|(id, suffix)| (*id, suffix.as_slice()))
     }
 
     pub(super) fn regular_file_parent(&self) -> Option<I> {
@@ -191,10 +200,10 @@ impl<I> ClaimObservation<I> {
 /// candidate is checked against it by reverse lookup. Entries are tagged with
 /// [`PathKind`] so decisions can apply check gating without a library scan.
 pub(super) struct OwnershipIndex<I> {
-    entries: HashMap<I, Vec<OwnerEntry>>,
-    locations: BTreeMap<(I, Vec<String>), Vec<OwnerEntry>>,
-    regular_file_parents: HashMap<I, Vec<OwnerEntry>>,
-    unresolved_file_parents: HashMap<I, Vec<OwnerEntry>>,
+    entries: HashMap<I, Vec<OwnerRef>>,
+    locations: BTreeMap<(I, Vec<String>), Vec<OwnerRef>>,
+    regular_file_parents: HashMap<I, Vec<OwnerRef>>,
+    unresolved_file_parents: HashMap<I, Vec<OwnerRef>>,
 }
 
 impl<I> Default for OwnershipIndex<I> {
@@ -227,6 +236,39 @@ fn dedup(owners: &mut Vec<OwnerEntry>) {
     owners.dedup();
 }
 
+/// Increment the reference count of `(owner, kind)` in a physical key's holder.
+fn increment(refs: &mut Vec<OwnerRef>, owner: TorrentId, kind: PathKind) {
+    if let Some((_, count)) = refs
+        .iter_mut()
+        .find(|((o, k), _)| *o == owner && *k == kind)
+    {
+        *count += 1;
+    } else {
+        refs.push(((owner, kind), 1));
+    }
+}
+
+/// Decrement the reference count of `(owner, kind)`, returning whether the key is
+/// now empty and should be removed.
+fn decrement(refs: &mut Vec<OwnerRef>, owner: TorrentId, kind: PathKind) -> bool {
+    if let Some(index) = refs
+        .iter()
+        .position(|((o, k), _)| *o == owner && *k == kind)
+    {
+        if refs[index].1 > 1 {
+            refs[index].1 -= 1;
+        } else {
+            refs.swap_remove(index);
+        }
+    }
+    refs.is_empty()
+}
+
+/// The distinct owners (deduplicated) referencing a physical key.
+fn owners_of(refs: &[OwnerRef]) -> impl Iterator<Item = OwnerEntry> + '_ {
+    refs.iter().map(|((owner, kind), _)| (*owner, *kind))
+}
+
 impl<I: Copy + Ord + Hash> OwnershipIndex<I> {
     /// Index every observed path of `observation` under `owner`.
     pub(super) fn insert(&mut self, owner: TorrentId, observation: &ClaimObservation<I>) {
@@ -245,19 +287,25 @@ impl<I: Copy + Ord + Hash> OwnershipIndex<I> {
     /// Index one observed path. Used for scoped mutation updates.
     pub(super) fn index_path(&mut self, owner: TorrentId, kind: PathKind, path: &ObservedPath<I>) {
         if let Some(entry) = path.entry() {
-            push_unique(self.entries.entry(entry).or_default(), owner, kind);
+            increment(self.entries.entry(entry).or_default(), owner, kind);
         }
         for (directory, suffix) in path.locations() {
-            push_unique(
-                self.locations.entry((directory, suffix.to_vec())).or_default(),
+            increment(
+                self.locations
+                    .entry((directory, suffix.to_vec()))
+                    .or_default(),
                 owner,
                 kind,
             );
         }
         if let Some(parent) = path.regular_file_parent() {
-            push_unique(self.regular_file_parents.entry(parent).or_default(), owner, kind);
+            increment(
+                self.regular_file_parents.entry(parent).or_default(),
+                owner,
+                kind,
+            );
             if path.name_is_unresolved() {
-                push_unique(
+                increment(
                     self.unresolved_file_parents.entry(parent).or_default(),
                     owner,
                     kind,
@@ -267,17 +315,47 @@ impl<I: Copy + Ord + Hash> OwnershipIndex<I> {
     }
 
     /// Drop one observed path's entries.
-    pub(super) fn unindex_path(&mut self, owner: TorrentId, kind: PathKind, path: &ObservedPath<I>) {
+    pub(super) fn unindex_path(
+        &mut self,
+        owner: TorrentId,
+        kind: PathKind,
+        path: &ObservedPath<I>,
+    ) {
         if let Some(entry) = path.entry() {
-            retain_owner(&mut self.entries, &entry, owner, kind);
+            let empty = self
+                .entries
+                .get_mut(&entry)
+                .is_some_and(|refs| decrement(refs, owner, kind));
+            if empty {
+                self.entries.remove(&entry);
+            }
         }
         for (directory, suffix) in path.locations() {
-            retain_owner_sorted(&mut self.locations, &(directory, suffix.to_vec()), owner, kind);
+            let key = (directory, suffix.to_vec());
+            let empty = self
+                .locations
+                .get_mut(&key)
+                .is_some_and(|refs| decrement(refs, owner, kind));
+            if empty {
+                self.locations.remove(&key);
+            }
         }
         if let Some(parent) = path.regular_file_parent() {
-            retain_owner(&mut self.regular_file_parents, &parent, owner, kind);
+            let empty = self
+                .regular_file_parents
+                .get_mut(&parent)
+                .is_some_and(|refs| decrement(refs, owner, kind));
+            if empty {
+                self.regular_file_parents.remove(&parent);
+            }
             if path.name_is_unresolved() {
-                retain_owner(&mut self.unresolved_file_parents, &parent, owner, kind);
+                let empty = self
+                    .unresolved_file_parents
+                    .get_mut(&parent)
+                    .is_some_and(|refs| decrement(refs, owner, kind));
+                if empty {
+                    self.unresolved_file_parents.remove(&parent);
+                }
             }
         }
     }
@@ -293,17 +371,17 @@ impl<I: Copy + Ord + Hash> OwnershipIndex<I> {
         let mut owners = Vec::new();
         if let Some(id) = entry {
             if let Some(held) = self.entries.get(&id) {
-                owners.extend_from_slice(held);
+                owners.extend(owners_of(held));
             }
             owners.extend(self.descendant_owners(id, &[]));
         }
         for (directory, suffix) in locations {
             if let Some(held) = self.entries.get(&directory) {
-                owners.extend_from_slice(held);
+                owners.extend(owners_of(held));
             }
             for end in 0..suffix.len() {
                 if let Some(held) = self.locations.get(&(directory, suffix[..end].to_vec())) {
-                    owners.extend_from_slice(held);
+                    owners.extend(owners_of(held));
                 }
             }
             owners.extend(self.descendant_owners(directory, suffix));
@@ -321,12 +399,10 @@ impl<I: Copy + Ord + Hash> OwnershipIndex<I> {
     ) -> Vec<OwnerEntry> {
         let mut owners = Vec::new();
         if let Some(held) = self.unresolved_file_parents.get(&parent) {
-            owners.extend_from_slice(held);
+            owners.extend(owners_of(held));
         }
-        if name_is_unresolved
-            && let Some(held) = self.regular_file_parents.get(&parent)
-        {
-            owners.extend_from_slice(held);
+        if name_is_unresolved && let Some(held) = self.regular_file_parents.get(&parent) {
+            owners.extend(owners_of(held));
         }
         dedup(&mut owners);
         owners
@@ -334,13 +410,14 @@ impl<I: Copy + Ord + Hash> OwnershipIndex<I> {
 
     fn descendant_owners(&self, directory: I, prefix: &[String]) -> Vec<OwnerEntry> {
         let mut owners = Vec::new();
-        for ((held, path), held_owners) in
-            self.locations.range((Included((directory, prefix.to_vec())), Unbounded))
+        for ((held, path), held_owners) in self
+            .locations
+            .range((Included((directory, prefix.to_vec())), Unbounded))
         {
             if *held != directory || !path.starts_with(prefix) {
                 break;
             }
-            owners.extend_from_slice(held_owners);
+            owners.extend(owners_of(held_owners));
         }
         owners
     }
@@ -380,21 +457,6 @@ impl LexicalIndex {
         }
         dedup(&mut owners);
         owners
-    }
-}
-
-fn retain_owner<K: Eq + Hash>(
-    map: &mut HashMap<K, Vec<OwnerEntry>>,
-    key: &K,
-    owner: TorrentId,
-    kind: PathKind,
-) {
-    let empty = map.get_mut(key).is_some_and(|held| {
-        held.retain(|&(other, other_kind)| other != owner || other_kind != kind);
-        held.is_empty()
-    });
-    if empty {
-        map.remove(key);
     }
 }
 
@@ -512,8 +574,12 @@ mod ownership_tests {
         ClaimObservation::new(paths)
     }
 
-    fn query<'a>(locations: &'a [(Id, Vec<String>)]) -> impl Iterator<Item = (Id, &'a [String])> + 'a {
-        locations.iter().map(|(id, suffix)| (*id, suffix.as_slice()))
+    fn query<'a>(
+        locations: &'a [(Id, Vec<String>)],
+    ) -> impl Iterator<Item = (Id, &'a [String])> + 'a {
+        locations
+            .iter()
+            .map(|(id, suffix)| (*id, suffix.as_slice()))
     }
 
     #[test]
@@ -542,7 +608,11 @@ mod ownership_tests {
             index.overlapping_owners(Some((2, 47)), no_locations()),
             vec![(TorrentId(2), PathKind::Main)]
         );
-        assert!(index.overlapping_owners(Some((1, 48)), no_locations()).is_empty());
+        assert!(
+            index
+                .overlapping_owners(Some((1, 48)), no_locations())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -610,7 +680,12 @@ mod ownership_tests {
             TorrentId(1),
             &observation(vec![tagged(
                 PathKind::Main,
-                observed(None, vec![(parent, suffix(&["actual name"]))], Some(parent), false),
+                observed(
+                    None,
+                    vec![(parent, suffix(&["actual name"]))],
+                    Some(parent),
+                    false,
+                ),
             )]),
         );
         assert_eq!(
@@ -639,7 +714,13 @@ mod ownership_tests {
         let no_locations = || std::iter::empty::<(Id, &[String])>();
         let mut expected = index.overlapping_owners(Some((1, 47)), no_locations());
         expected.sort_unstable();
-        assert_eq!(expected, vec![(TorrentId(1), PathKind::Main), (TorrentId(2), PathKind::Main)]);
+        assert_eq!(
+            expected,
+            vec![
+                (TorrentId(1), PathKind::Main),
+                (TorrentId(2), PathKind::Main)
+            ]
+        );
         index.remove(TorrentId(1), &shared);
         assert_eq!(
             index.overlapping_owners(Some((1, 47)), no_locations()),
@@ -680,5 +761,40 @@ mod ownership_tests {
         // unrelated
         let unrelated = vec!["downloads".to_owned(), "other".to_owned()];
         assert!(index.overlapping_owners(&unrelated).is_empty());
+    }
+
+    #[test]
+    fn unindexing_one_variant_keeps_a_shared_identity() {
+        let mut index = OwnershipIndex::default();
+        let shared = (1u64, 47u64);
+        // Two variants of the same owner reference the same physical identity
+        // (e.g. a hardlinked pair, or the logical and `.part` forms).
+        let a = observed(Some(shared), Vec::new(), None, false);
+        let b = observed(Some(shared), Vec::new(), None, false);
+        index.insert(
+            TorrentId(1),
+            &observation(vec![
+                tagged(PathKind::Main, a.clone()),
+                tagged(PathKind::Main, b.clone()),
+            ]),
+        );
+        let no_locations = || std::iter::empty::<(Id, &[String])>();
+        assert_eq!(
+            index.overlapping_owners(Some(shared), no_locations()),
+            vec![(TorrentId(1), PathKind::Main)]
+        );
+        // Unindexing one variant keeps the shared identity owned.
+        index.unindex_path(TorrentId(1), PathKind::Main, &a);
+        assert_eq!(
+            index.overlapping_owners(Some(shared), no_locations()),
+            vec![(TorrentId(1), PathKind::Main)]
+        );
+        // Unindexing the last variant drops it.
+        index.unindex_path(TorrentId(1), PathKind::Main, &b);
+        assert!(
+            index
+                .overlapping_owners(Some(shared), no_locations())
+                .is_empty()
+        );
     }
 }

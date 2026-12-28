@@ -104,7 +104,11 @@ impl Comparison {
                 Err(other.error())
             };
         }
-        let pending = self.pending.iter().find(|other| overlaps(other)).map(Competitor::error);
+        let pending = self
+            .pending
+            .iter()
+            .find(|other| overlaps(other))
+            .map(Competitor::error);
         if (!deleting && pending.is_some())
             || (self.competitors.is_empty() && (pending.is_some() || self.pending.is_empty()))
         {
@@ -220,10 +224,9 @@ impl Admission {
     /// Whether the candidate points at any existing file (a real leaf identity or
     /// a regular-file parent). Used to gate conservatively against dirty owners.
     pub(super) fn has_existing_file(&self) -> bool {
-        self.observed
-            .paths()
-            .iter()
-            .any(|tagged| tagged.path.entry().is_some() || tagged.path.regular_file_parent().is_some())
+        self.observed.paths().iter().any(|tagged| {
+            tagged.path.entry().is_some() || tagged.path.regular_file_parent().is_some()
+        })
     }
 }
 
