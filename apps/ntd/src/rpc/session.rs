@@ -1,6 +1,6 @@
 //! `session-get`, `session-set` and `session-stats`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -399,6 +399,17 @@ async fn apply_update(
     proxy: Option<ProxyUpdate>,
     definitions: Option<Vec<LabelDefinition>>,
 ) -> Result<(), SessionSettingsError> {
+    apply_update_with_saver(ctx, update, incomplete, proxy, definitions, state::save).await
+}
+
+async fn apply_update_with_saver(
+    ctx: &Context,
+    update: SessionSettings,
+    incomplete: IncompleteUpdate,
+    proxy: Option<ProxyUpdate>,
+    definitions: Option<Vec<LabelDefinition>>,
+    save: impl Fn(&Path, &state::LiveSettings) -> std::io::Result<state::SaveOutcome> + Send + 'static,
+) -> Result<(), SessionSettingsError> {
     let (previous, mut speed, dirty) = {
         let live = ctx.live_guard();
         (live.settings.clone(), live.speed, live.dirty)
@@ -499,23 +510,32 @@ async fn apply_update(
     }
 
     let (next, dirty, result) = if next != previous || dirty {
-        // Keep live changes on failure. Incomplete directory and proxy changes take
-        // effect only after a successful save, and can be retried by resending the edit.
+        // Keep live changes on a pre-publication failure. Incomplete directory, proxy, and
+        // label changes take effect once the new file is published. A later directory-sync
+        // error is returned but deliberately keeps those published values for a durable retry.
         let mut applied = next.clone();
         applied.incomplete_dir.clone_from(&previous.incomplete_dir);
         applied.incomplete_dir_enabled = previous.incomplete_dir_enabled;
         applied.proxy.clone_from(&previous.proxy);
-        // Label folders become active only once the settings file has been saved.
+        // On pre-publication failure, label folders remain at their previous published values.
         applied
             .label_definitions
             .clone_from(&previous.label_definitions);
         let path = ctx.state_file();
-        let saved = tokio::task::spawn_blocking(move || state::save(&path, &next).map(|()| next))
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|saved| saved.map_err(|error| error.to_string()));
+        let saved =
+            tokio::task::spawn_blocking(move || save(&path, &next).map(|outcome| (next, outcome)))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|saved| saved.map_err(|error| error.to_string()));
         match saved {
-            Ok(saved) => (saved, false, Ok(())),
+            Ok((saved, state::SaveOutcome::Durable)) => (saved, false, Ok(())),
+            Ok((saved, state::SaveOutcome::Published(error))) => (
+                saved,
+                true,
+                Err(format!(
+                    "settings were published but durability is unconfirmed: {error}; retry saving"
+                )),
+            ),
             Err(error) if applied != previous || dirty => (
                 applied,
                 true,
@@ -587,10 +607,75 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{SETTINGS_WRITES_CLOSED, SettingsWrites, retain_unsupported, state};
+    use super::{
+        IncompleteUpdate, SETTINGS_WRITES_CLOSED, SettingsWrites, apply_update_with_saver,
+        retain_unsupported, state,
+    };
     use crate::rpc::version_string;
     use crate::state::LiveSettings;
     use crate::testutil::{TestDaemon, offline_settings};
+
+    #[tokio::test]
+    async fn post_publication_sync_failure_keeps_live_and_disk_aligned_for_retry() {
+        let d = TestDaemon::start_without_sockets();
+        let ctx = d.context();
+        let result = apply_update_with_saver(
+            ctx,
+            ntweb::SessionSettings {
+                seed_queue_size: Some(17),
+                ..ntweb::SessionSettings::default()
+            },
+            IncompleteUpdate::default(),
+            None,
+            None,
+            |path, settings| {
+                state::save_synced(path, settings, |_| {
+                    Err(std::io::Error::other(
+                        "injected post-publication sync failure",
+                    ))
+                })
+            },
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("published"), "{error}");
+        assert!(error.contains("durability is unconfirmed"), "{error}");
+        assert_eq!(ctx.live().seed_queue_size, 17);
+        assert_eq!(
+            state::load(&ctx.state_file())
+                .unwrap()
+                .unwrap()
+                .seed_queue_size,
+            17,
+            "the error must not roll back the published file"
+        );
+
+        // A no-change retry still saves because the published state is dirty.
+        apply_update_with_saver(
+            ctx,
+            ntweb::SessionSettings::default(),
+            IncompleteUpdate::default(),
+            None,
+            None,
+            state::save,
+        )
+        .await
+        .unwrap();
+        // Once that retry is durable, another no-change edit does not invoke the saver.
+        apply_update_with_saver(
+            ctx,
+            ntweb::SessionSettings::default(),
+            IncompleteUpdate::default(),
+            None,
+            None,
+            |_, _| -> std::io::Result<state::SaveOutcome> {
+                panic!("clean settings invoked the saver")
+            },
+        )
+        .await
+        .unwrap();
+        d.stop().await;
+    }
 
     #[tokio::test]
     async fn failed_save_keeps_previous_label_definitions() {

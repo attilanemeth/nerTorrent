@@ -781,7 +781,11 @@ fn file_priorities_single_and_batch_are_mapped() {
         }))
         .unwrap_err();
     assert_eq!(err.code, CommandErrorCode::InvalidInput);
-    // Everything is on disk, so the torrent still seeds (it has every piece).
+    // Wanting a skipped file refreshes its length and durability verdicts before seeding.
+    wait_for(&engine, id, "seeding after selection validation", |r| {
+        r.state == TorrentState::Seeding
+    });
+    // Everything is on disk, so validation preserves every piece.
     let r = row(&engine, id).unwrap();
     assert_eq!(r.state, TorrentState::Seeding);
     assert_eq!(r.progress.as_ppm(), 1_000_000);

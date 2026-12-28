@@ -38,7 +38,7 @@ impl Actor {
                 .blocking_recv()
                 .map_err(|_| io::ErrorKind::BrokenPipe)?
         });
-        if entry.completion_started() {
+        if entry.completion_started() || entry.interrupted_move.is_some() {
             recovery.with_rename_evidence()
         } else {
             recovery
@@ -74,11 +74,13 @@ impl Actor {
         let Some(record) = &entry.interrupted_move else {
             return;
         };
-        if record.off_length_copies.is_empty()
-            || !entry
-                .interrupted_move_root
-                .as_ref()
-                .is_some_and(DeleteRoot::is_valid)
+        // A zero-entry intent (persisted before a manual move started) still names the
+        // destination root; recovery re-runs the relocation and re-adopts already-moved
+        // files by identity and length, so an empty copy map is no longer a dead end.
+        if !entry
+            .interrupted_move_root
+            .as_ref()
+            .is_some_and(DeleteRoot::is_valid)
             || self.outputs.layout(id).is_none()
         {
             self.entries[i].error = Some(UNSETTLED_MOVE.into());

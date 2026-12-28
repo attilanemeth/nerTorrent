@@ -10,6 +10,7 @@ use super::*;
 mod alerts;
 mod completion;
 mod content_warnings;
+mod data_integrity;
 mod durability;
 mod initial_selection;
 mod move_recovery;
@@ -282,7 +283,7 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
 
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored, false).await;
+    restored.restore(stored, false).await.unwrap();
     restored.start_restored(0).await;
     assert!(Arc::ptr_eq(
         restored.entries[0].meta.as_ref().unwrap(),
@@ -532,7 +533,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
     }
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored, false).await;
+    restored.restore(stored, false).await.unwrap();
     restored.start_restored(0).await;
     assert_preallocated(
         restored.running_handle(0).unwrap().clone(),
@@ -1942,7 +1943,7 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
     let mut legacy_list = complete_list.clone();
     legacy_list.selection = None;
     let mut restored = session_actor().await;
-    restored.restore(legacy_list, false).await;
+    restored.restore(legacy_list, false).await.unwrap();
     restored.start_restored(0).await;
     assert_paused_progress(&mut restored, u64::from(PIECE));
 
@@ -1957,11 +1958,27 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
         .command(priority(FilePriority::Normal))
         .await
         .unwrap();
+    // The edit invalidates the old sidecar-backed verdict. Wait for the paused recheck
+    // before testing that a newer durable checkpoint overrides stale list counters.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let stats = handle.stats();
+            if stats.state == nt_session::TorrentState::Paused
+                && stats.verified_bytes == u64::from(PIECE)
+                && stats.wanted_bytes == u64::from(PIECE) + 7
+            {
+                break;
+            }
+            assert!(handle.changed().await, "torrent stopped during the recheck");
+        }
+    })
+    .await
+    .unwrap();
     restored.stop().await;
 
     // Load the list from before the selection change with its newer resume record.
     let mut restored = session_actor().await;
-    restored.restore(complete_list, false).await;
+    restored.restore(complete_list, false).await.unwrap();
     restored.start_restored(0).await;
     assert_paused_progress(&mut restored, u64::from(PIECE) + 7);
     restored.stop().await;
@@ -2963,7 +2980,7 @@ async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() 
     assert_eq!(saved.torrents[0].tracker_override.as_ref(), Some(&tiers));
     assert_eq!(saved.torrents[1].tracker_override, Some(Vec::new()));
     for torrent in saved.torrents {
-        restored.restore(torrent, false).await;
+        restored.restore(torrent, false).await.unwrap();
     }
     restored.start_restored(0).await;
     assert_eq!(

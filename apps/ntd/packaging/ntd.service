@@ -24,7 +24,8 @@ RestrictNamespaces=yes
 LockPersonality=yes
 SystemCallArchitectures=native
 KillSignal=SIGTERM
-TimeoutStopSec=60
+# Disk drains can outlast the engine's asynchronous task deadlines.
+TimeoutStopSec=infinity
 
 [Install]
 WantedBy=multi-user.target

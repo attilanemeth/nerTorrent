@@ -971,6 +971,10 @@ async fn deferred_move_reports_a_failed_resume_invalidation() {
     let dst = work.path().join("moved");
     let (mut actor, id, handle, _) = confirmed_paused_magnet(&state, &root).await;
     actor.publish_state = |dir, proposed| {
+        if proposed.torrents[0].interrupted_move.is_some() {
+            // The pre-move intent journal: the staged move has not drained the binding yet.
+            return publish_state(dir, proposed);
+        }
         let StoredSource::Magnet { uri } = &proposed.torrents[0].source else {
             panic!("expected a magnet");
         };

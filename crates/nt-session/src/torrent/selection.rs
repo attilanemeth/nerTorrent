@@ -26,7 +26,7 @@ use nt_storage::StorageLayout;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use super::{Actor, IoEvent};
+use super::{Actor, AvailabilityWithdrawal, IoEvent};
 use crate::select::{self, Selection};
 use crate::session::{AddTorrentError, FilePriorityError};
 use crate::stats::TorrentState;
@@ -122,6 +122,10 @@ pub(crate) struct SelectState {
     /// Bumped whenever the selection is about to change or has changed; a result computed
     /// under an older value (`VerifyLengths`) may describe a different wanted set.
     pub(crate) generation: u64,
+    /// Verified bits saved before a diverted merge drains and replaces the picker. The merge
+    /// still needs exact reads for these ranges, while the ensuing full check trusts none of
+    /// the old bits. Edits coalesced before that scan starts share it; a later merge drains again.
+    pub(super) merge_recheck_verified: Option<Bitfield>,
     /// The initial selection already incorporated saved priorities.
     pub(super) initial_resolved: bool,
 }
@@ -358,7 +362,10 @@ impl Actor {
             } => {
                 let result = apply_edits(&mut prios, &map, edits, report_changes);
                 let _ = resolved.send(result);
-                if !self.selecting() && prios == self.file_prio {
+                if !self.selecting()
+                    && prios == self.file_prio
+                    && self.select.merge_recheck_verified.is_none()
+                {
                     let _ = reply.send(Ok(()));
                     return;
                 }
@@ -374,23 +381,30 @@ impl Actor {
 
     /// True while a change is running or waiting: the initial check holds back.
     pub(super) fn selecting(&self) -> bool {
+        if self.recheck_drain && self.select.merge_recheck_verified.is_some() {
+            // restart_check must invalidate the old resume record before running this queued
+            // merge. The drain itself fences readers, checkpoints and new payload work.
+            return self.select.busy;
+        }
         self.select.busy
             || !self.select.queue.is_empty()
             || (self.state != TorrentState::Error && self.select.recovery.is_some())
     }
 
-    /// A failed merge may also come from materializing a file during a payload write.
-    /// Replay its boundary bytes before the recovery check even without a selection request.
+    /// A deferred materialize or failed merge needs its boundary bytes replayed before the
+    /// recovery check, even when the payload write did not come with a selection request.
     pub(super) fn stage_merge_replay(&mut self) {
-        if self.select.queue.is_empty()
-            && self.select.recovery.is_none()
-            && self
+        if self.select.queue.is_empty() && self.select.recovery.is_none() {
+            let prios = self.select.latest(&self.file_prio).to_vec();
+            let skipped: Vec<bool> = prios.iter().map(|&p| p == Priority::Skip).collect();
+            if self
                 .select
                 .selection
                 .as_ref()
-                .is_some_and(|sel| sel.needs_merge_replay())
-        {
-            self.select.push(self.file_prio.clone(), None);
+                .is_some_and(|sel| sel.needs_merge_recheck(&skipped))
+            {
+                self.select.push(prios, None);
+            }
         }
     }
 
@@ -414,6 +428,33 @@ impl Actor {
         if !self.recheck_drain {
             self.start_select();
         }
+    }
+
+    /// Drains old payload work before a diverted merge changes verified backing bytes. Unlike
+    /// a user recheck, this needs no storage probe or fresh reservation: the binding is unchanged.
+    fn start_merge_recheck(&mut self) {
+        info!(name = %self.name(), "selection merge requires a recheck");
+        if self.state == TorrentState::Error {
+            self.error = None;
+            self.file_error = false;
+        }
+        self.cancel_metadata_handoff();
+        self.recheck_drain = true;
+        // restart_check normally reopens storage for an explicit recheck. This drain only needs
+        // the old work to finish, then it invalidates the resume record before the merge.
+        self.recheck_storage_fresh = true;
+        self.flush_retry = false;
+        self.cancel_checks();
+        self.recheck_warned = super::maintenance::now();
+        self.set_state(TorrentState::Checking);
+        self.pending_incoming.clear();
+        self.rechoke_now(super::maintenance::now());
+        let keys: Vec<u32> = self.peers.keys().copied().collect();
+        for key in keys {
+            self.mark_closing_with(key, AvailabilityWithdrawal::OnDisconnect);
+        }
+        self.web_close_all();
+        self.publish();
     }
 
     pub(super) fn start_select(&mut self) {
@@ -447,26 +488,43 @@ impl Actor {
             }
             return;
         };
+        let skipped: Vec<bool> = job.prios.iter().map(|&p| p == Priority::Skip).collect();
+        if sel.needs_merge_recheck(&skipped) && (!self.full_recheck || self.pieces_rechecked != 0) {
+            // Withdraw the old have-set before changing its backing store. The normal recheck
+            // drain closes peers, invalidates the resume record and replaces the picker. The
+            // saved bits are used only to require exact sidecar reads during the merge. If this
+            // edit reached an already-running scan, its newest bits are saved and it drains again.
+            self.select.merge_recheck_verified = Some(self.picker.we_have().clone());
+            self.select.queue.push_front(job);
+            self.start_merge_recheck();
+            return;
+        }
+        let verified = self
+            .select
+            .merge_recheck_verified
+            .clone()
+            .unwrap_or_else(|| self.picker.we_have().clone());
         self.select.busy = true;
         self.select.inflight = Some(job.prios.clone());
         self.select.generation += 1;
-        let skipped: Vec<bool> = job.prios.iter().map(|&p| p == Priority::Skip).collect();
         // The storage Arc keeps the output reservation alive for the blocking task.
         let ctx = Arc::clone(&self.ctx);
         let io = self.ctx.io.clone();
         tokio::task::spawn_blocking(move || {
-            let result = sel.apply(&skipped).map_err(|error| match error {
-                select::ApplyError::Payload(file, error) => {
-                    let path = file.map(|i| ctx.storage.layout().files()[i].path.as_path());
-                    ctx.disk_payload()
-                        .error("apply selection", path, &error, false)
-                }
-                select::ApplyError::Parts(error) => {
-                    let mut error = super::DiskErr::from(error);
-                    error.parts_store = true;
-                    error
-                }
-            });
+            let result =
+                sel.apply_with_verified(&skipped, &verified)
+                    .map_err(|error| match error {
+                        select::ApplyError::Payload(file, error) => {
+                            let path = file.map(|i| ctx.storage.layout().files()[i].path.as_path());
+                            ctx.disk_payload()
+                                .error("apply selection", path, &error, false)
+                        }
+                        select::ApplyError::Parts(error) => {
+                            let mut error = super::DiskErr::from(error);
+                            error.parts_store = true;
+                            error
+                        }
+                    });
             drop(ctx);
             let _ = io.send(IoEvent::SelectionApplied { job, result });
         });
@@ -496,20 +554,25 @@ impl Actor {
         match result {
             Ok(()) => {
                 let changed = prios != self.file_prio;
-                let newly_wanted = self.symlinks == nt_storage::SymlinkPolicy::Create
-                    && self
-                        .file_prio
-                        .iter()
-                        .zip(&prios)
-                        .any(|(&old, &new)| old == Priority::Skip && new != Priority::Skip);
+                let newly_wanted = self
+                    .file_prio
+                    .iter()
+                    .zip(&prios)
+                    .any(|(&old, &new)| old == Priority::Skip && new != Priority::Skip);
                 self.file_prio = prios;
                 if changed {
+                    if newly_wanted {
+                        // Wanted-set expansion invalidates the old exact-length and durability
+                        // verdicts in every state, with or without symlinks or diverted data.
+                        self.lengths_ok = false;
+                        self.durable = false;
+                        self.completion_generation = self.completion_generation.wrapping_add(1);
+                    }
                     if self.state == TorrentState::Checking
                         && self.preallocation == nt_storage::Preallocation::Full
                         && self.file_preparation == super::FilePreparation::Ready
                     {
                         self.file_preparation = super::FilePreparation::Needed;
-                        self.lengths_ok = false;
                     }
                     self.apply_piece_priorities();
                     self.priorities_changed();
@@ -519,11 +582,15 @@ impl Actor {
                         self.create_links();
                     }
                 }
+                if !self.full_recheck {
+                    self.select.merge_recheck_verified = None;
+                }
                 for r in replies {
                     let _ = r.send(Ok(()));
                 }
             }
             Err(e) => {
+                self.select.merge_recheck_verified = None;
                 warn!(error = %e, "applying the file selection failed");
                 let reason = e.to_string();
                 let internal = if replies.is_empty() {
@@ -671,6 +738,22 @@ impl Actor {
             return;
         }
         let complete = self.picker.is_complete();
+        if complete
+            && !self.lengths_ok
+            && matches!(
+                self.state,
+                TorrentState::Downloading | TorrentState::Finished | TorrentState::Seeding
+            )
+        {
+            // In particular, an already Seeding/Finished torrent must not keep advertising
+            // completion while a newly wanted file's exact length is unknown. This is only a
+            // local gate: a paused torrent stays paused and has no peers to start downloading.
+            if self.state != TorrentState::Downloading {
+                self.set_state(TorrentState::Downloading);
+            }
+            self.on_complete();
+            return;
+        }
         match self.state {
             TorrentState::Downloading if complete => self.on_complete(),
             TorrentState::Finished if !complete => {

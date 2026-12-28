@@ -3849,6 +3849,20 @@ impl Actor {
         if self.apply_storage_decision(e) {
             return;
         }
+        if e.parts_store
+            && e.kind == std::io::ErrorKind::Interrupted
+            && self
+                .select
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.materialize_pending())
+        {
+            // The storage layer deliberately deferred this write. Drain and recheck before
+            // merging it; the picker will retry the interrupted piece after the new check.
+            self.stage_merge_replay();
+            self.pump_select();
+            return;
+        }
         if e.transient {
             self.fd_backoff();
             return;
@@ -4150,13 +4164,20 @@ impl Actor {
         {
             return;
         }
+        if completion != self.completion_generation {
+            // A selection change invalidated this flush's durability verdict. Its late result
+            // must not complete or fail the newer generation, but it frees the only flush slot.
+            // Replace the flush if the current completion still needs one. The is_finished guard
+            // keeps this behind VerifyLengths; on_complete submits after a successful verdict.
+            if !stopping && self.is_finished() && !self.durable {
+                self.submit_complete_flush();
+            }
+            return;
+        }
         match error {
-            None if self.is_finished() && completion == self.completion_generation => {
+            None if self.is_finished() => {
                 self.durable = true;
                 self.publish();
-            }
-            None if !stopping && self.is_finished() && !self.durable => {
-                self.submit_complete_flush()
             }
             None => {}
             Some(e) if e.transient => {
@@ -4171,10 +4192,18 @@ impl Actor {
         }
     }
 
+    fn parts_writeback_failed(&self) -> bool {
+        self.select
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.has_parts_writeback_error())
+    }
+
     fn writeback_failed(&self) -> bool {
         self.bound
             .as_ref()
             .is_some_and(|bound| bound.storage.has_writeback_error())
+            || self.parts_writeback_failed()
     }
 
     fn fail(&mut self, msg: String) {
@@ -4183,6 +4212,7 @@ impl Actor {
 
     fn fail_with_storage_loss(&mut self, msg: String, loss: Option<rebind::StorageLost>) {
         warn!(error = %msg, "torrent stopped");
+        self.select.merge_recheck_verified = None;
         self.storage_lost = loss;
         self.rebind_known = None;
         self.revalidate_resume = false;
@@ -4461,6 +4491,14 @@ impl Actor {
             self.verify_lengths();
             return;
         }
+        if self.full_recheck {
+            // The scan discarded all old have/partial verdicts. Let the next real sidecar sync
+            // retire an earlier writeback error, but keep it sticky until that sync succeeds.
+            if let Some(selection) = &self.select.selection {
+                selection.mark_parts_revalidated();
+            }
+            self.select.merge_recheck_verified = None;
+        }
         let have = self.picker.we_have().count_ones();
         info!(
             have,
@@ -4500,12 +4538,17 @@ impl Actor {
         }
         if complete {
             self.set_state(self.finished_state());
-            // Found complete on disk: nothing of it was written in this run.
-            self.durable = true;
+            // Found complete on disk: nothing of it was written in this run, except that a
+            // sidecar writeback error still needs a successful post-recheck sync.
+            self.durable = !self.parts_writeback_failed();
             self.ckpt
                 .base
                 .completed_at
                 .get_or_insert_with(resume::unix_now);
+            if !self.durable {
+                self.completion_generation = self.completion_generation.wrapping_add(1);
+                self.submit_complete_flush();
+            }
             // Found complete (first check, restart or recheck): create the links that are
             // missing.
             self.create_links();
@@ -5079,7 +5122,9 @@ impl Actor {
         {
             if e.transient {
                 self.fd_backoff();
-            } else if !e.parts_store && !self.recheck_drain {
+            } else if (!e.parts_store || self.parts_writeback_failed()) && !self.recheck_drain {
+                // A sticky sidecar failure must not disappear behind an endlessly retrying
+                // checkpoint. Make it a recoverable local-file error so recheck can revalidate.
                 self.fail_payload_file(format!("cannot checkpoint payload: {e}"));
             }
         }
@@ -5210,6 +5255,8 @@ impl Actor {
     fn can_write_checkpoint(&self) -> bool {
         self.ckpt.dir.is_some()
             && self.meta.is_some()
+            && !self.lengths_pending
+            && (!self.picker.is_complete() || self.lengths_ok)
             && matches!(
                 self.state,
                 TorrentState::Downloading | TorrentState::Seeding | TorrentState::Finished

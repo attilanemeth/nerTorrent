@@ -314,11 +314,11 @@ fn fresh_reversible_move_recovers_a_short_rename_with_journaled_identity() {
     fs::write(fixture.old.join("b"), b"next").unwrap();
     let copies = Arc::new(Mutex::new(OffLengthCopies::new()));
     let evidence = Arc::clone(&copies);
-    let source = fixture.old.join("a");
+    let source = fixture.old.clone();
     let mut recovery =
         RelocateRecovery::new(OffLengthCopies::new(), move |index, identity, len| {
             assert!(
-                source.exists(),
+                source.join(["a", "b"][index]).exists(),
                 "save rename evidence while the source still exists"
             );
             evidence.lock().unwrap().insert(index, (identity, len));
@@ -356,6 +356,131 @@ fn fresh_reversible_move_recovers_a_short_rename_with_journaled_identity() {
     assert_eq!(fs::read(fixture.new.join("b")).unwrap(), b"next");
 }
 
+#[test]
+fn full_length_rename_records_proof_and_recovers_the_destination() {
+    let fixture = Fixture::new(vec![payload("a"), payload("b")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    fs::write(fixture.old.join("b"), b"next").unwrap();
+    let copies = Arc::new(Mutex::new(OffLengthCopies::new()));
+    let evidence = Arc::clone(&copies);
+    let source = fixture.old.clone();
+    let mut recovery =
+        RelocateRecovery::new(OffLengthCopies::new(), move |index, identity, len| {
+            assert!(
+                source.join(["a", "b"][index]).exists(),
+                "rename proof must precede mutation"
+            );
+            evidence.lock().unwrap().insert(index, (identity, len));
+            Ok(())
+        })
+        .with_rename_evidence();
+    let mut renames = 0;
+    let hook = TestHook::install(move |step| {
+        if step == Step::RenamePayload {
+            renames += 1;
+            if renames == 2 {
+                return Err(std::io::Error::other("interrupted full-length rename"));
+            }
+        }
+        Ok(())
+    });
+    let target = fixture.destination();
+    let error = fixture
+        .source()
+        .relocate_reversibly_with_recovery(&target.root, &target, Some(&mut recovery))
+        .unwrap_err();
+    assert!(
+        error
+            .source
+            .to_string()
+            .contains("interrupted full-length rename")
+    );
+    drop(hook);
+    assert!(!fixture.old.join("a").exists());
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.old.join("b")).unwrap(), b"next");
+
+    let proof = copies.lock().unwrap();
+    let (identity, len) = proof[&0];
+    let destination_id = fixture
+        .prepare(&fixture.new)
+        .keys()
+        .next()
+        .unwrap()
+        .file_identity()
+        .unwrap();
+    assert_eq!((identity, len), (destination_id, 4));
+    drop(proof);
+
+    let copies = std::mem::take(&mut *copies.lock().unwrap());
+    let mut recovery = RelocateRecovery::new(copies, |_, _, _| Ok(())).with_rename_evidence();
+    let target = fixture.destination();
+    fixture
+        .source()
+        .relocate_reversibly_with_recovery(&target.root, &target, Some(&mut recovery))
+        .unwrap();
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.new.join("b")).unwrap(), b"next");
+    assert_eq!(fs::read_dir(&fixture.old).unwrap().count(), 0);
+}
+
+#[test]
+fn full_length_copy_records_proof_before_source_removal() {
+    let fixture = Fixture::new(vec![payload("a")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    let copies = Arc::new(Mutex::new(OffLengthCopies::new()));
+    let evidence = Arc::clone(&copies);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let event_log = Arc::clone(&events);
+    let source = fixture.old.join("a");
+    let destination_file = fixture.new.join("a");
+    let mut recovery =
+        RelocateRecovery::new(OffLengthCopies::new(), move |index, identity, len| {
+            assert!(source.exists(), "copy proof must precede source removal");
+            let destination_present = destination_file.exists();
+            if destination_present {
+                assert_eq!(fs::read(&destination_file).unwrap(), b"data");
+            }
+            event_log
+                .lock()
+                .unwrap()
+                .push((identity, len, destination_present));
+            evidence.lock().unwrap().insert(index, (identity, len));
+            Ok(())
+        })
+        .with_rename_evidence();
+    let _hook = TestHook::install(|step| {
+        if step == Step::RenamePayload {
+            return Err(std::io::ErrorKind::CrossesDevices.into());
+        }
+        Ok(())
+    });
+    let target = fixture.destination();
+    fixture
+        .source()
+        .relocate_reversibly_with_recovery(&target.root, &target, Some(&mut recovery))
+        .unwrap();
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(!events[0].2, "source-rename intent precedes EXDEV");
+    assert!(events[1].2, "destination proof follows copy publication");
+    drop(events);
+
+    let proof = copies.lock().unwrap();
+    assert_eq!(proof.len(), 1);
+    let destination_id = fixture
+        .prepare(&fixture.new)
+        .keys()
+        .next()
+        .unwrap()
+        .file_identity()
+        .unwrap();
+    assert_eq!(proof[&0], (destination_id, 4));
+    assert!(!fixture.old.join("a").exists());
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+}
+
 fn recover_interrupted_copy(interrupt_at: Step, contents: &[u8]) {
     let fixture = Fixture::new(vec![payload("a"), payload("b")]);
     fs::write(fixture.old.join("a"), contents).unwrap();
@@ -368,9 +493,16 @@ fn recover_interrupted_copy(interrupt_at: Step, contents: &[u8]) {
     assert_eq!(fs::read(fixture.new.join("a")).unwrap(), contents);
     assert_eq!(fs::read(fixture.old.join("b")).unwrap(), b"next");
 
+    if interrupt_at == Step::SourceRemoved {
+        assert!(!copies.is_empty(), "source removal requires durable proof");
+    }
     let storage = fixture.source();
     let destination = fixture.destination();
-    let mut recovery = RelocateRecovery::new(copies, |_, _, _| panic!("unexpected evidence save"));
+    let mut recovery = RelocateRecovery::new(copies, |_, _, _| Ok(()));
+    if contents.len() == 4 {
+        // A crash before the proof callback needs journaled mode to record it before deletion.
+        recovery = recovery.with_rename_evidence();
+    }
     let (fresh, journal) = storage
         .relocate_reversibly_with_recovery(&destination.root, &destination, Some(&mut recovery))
         .unwrap();
@@ -396,10 +528,15 @@ fn interrupt_copy(fixture: &Fixture, interrupt_at: Step) -> OffLengthCopies {
     let mut recovery =
         RelocateRecovery::new(OffLengthCopies::new(), move |index, identity, len| {
             assert!(source_path.exists());
-            assert_eq!(fs::metadata(&destination_path).unwrap().len(), len);
+            // Before simulated EXDEV this is only source-rename intent and the destination is
+            // absent. Final destination proof is recorded later, after copy publication.
+            if destination_path.exists() {
+                assert_eq!(fs::metadata(&destination_path).unwrap().len(), len);
+            }
             saved.lock().unwrap().insert(index, (identity, len));
             Ok(())
-        });
+        })
+        .with_rename_evidence();
     let _hook = TestHook::install(move |step| {
         if step == interrupt_at {
             Err(std::io::Error::other("interrupted copy"))
@@ -477,6 +614,68 @@ fn assert_recovery_collision(fixture: &Fixture, copies: OffLengthCopies, content
     assert_eq!(error.source.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(fs::read(fixture.new.join("a")).unwrap(), contents);
     assert!(!fixture.old.join("a").exists());
+}
+
+#[test]
+fn destination_only_full_length_leaf_requires_proof() {
+    for journaled in [false, true] {
+        let fixture = Fixture::new(vec![payload("a")]);
+        fs::write(fixture.new.join("a"), b"else").unwrap();
+        let mut recovery = RelocateRecovery::new(OffLengthCopies::new(), |_, _, _| {
+            panic!("unexpected proof save")
+        });
+        if journaled {
+            recovery = recovery.with_rename_evidence();
+        }
+        let target = fixture.destination();
+        let error = fixture
+            .source()
+            .relocate_reversibly_with_recovery(&target.root, &target, Some(&mut recovery))
+            .unwrap_err();
+        assert_eq!(error.source.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"else");
+        assert!(!fixture.old.join("a").exists());
+    }
+}
+
+#[test]
+fn full_length_copy_without_proof_cannot_delete_the_source() {
+    let fixture = Fixture::new(vec![payload("a"), payload("b")]);
+    fs::write(fixture.old.join("a"), b"data").unwrap();
+    fs::write(fixture.old.join("b"), b"next").unwrap();
+    let copies = interrupt_copy(&fixture, Step::Published);
+    let source_id = fixture
+        .prepare(&fixture.old)
+        .keys()
+        .next()
+        .unwrap()
+        .file_identity()
+        .unwrap();
+    let destination_id = fixture
+        .prepare(&fixture.new)
+        .keys()
+        .next()
+        .unwrap()
+        .file_identity()
+        .unwrap();
+    // Simulated EXDEV leaves source-rename intent, not proof for the copied destination.
+    assert_eq!(copies[&0], (source_id, 4));
+    assert_ne!(copies[&0].0, destination_id);
+    assert_eq!(fs::read(fixture.old.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+
+    // Content equality explains the copy, but legacy recovery cannot delete the last source
+    // without proof. Both copies must remain byte-for-byte intact.
+    let mut recovery = RelocateRecovery::new(copies, |_, _, _| panic!("proofless source removal"));
+    let target = fixture.destination();
+    let error = fixture
+        .source()
+        .relocate_reversibly_with_recovery(&target.root, &target, Some(&mut recovery))
+        .unwrap_err();
+    assert_eq!(error.source.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(fixture.old.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.new.join("a")).unwrap(), b"data");
+    assert_eq!(fs::read(fixture.old.join("b")).unwrap(), b"next");
 }
 
 #[test]
