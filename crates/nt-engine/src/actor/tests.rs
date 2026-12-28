@@ -7,6 +7,7 @@ use nt_storage::create::{BuildInput, BuildOptions, CancellationToken, TorrentFil
 
 use super::*;
 
+mod addition;
 mod alerts;
 mod completion;
 mod content_warnings;
@@ -117,6 +118,7 @@ async fn offline_actor_session(
         moves_tx,
         moves_rx,
         relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
+        additions: super::addition::Additions::default(),
         removal_preparations: JoinSet::new(),
         auto_confirmation: Default::default(),
         session: Arc::new(session),

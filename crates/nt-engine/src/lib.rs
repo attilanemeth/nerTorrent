@@ -329,6 +329,8 @@ pub(crate) struct Shared {
     publication: Mutex<(Arc<Snapshot>, EngineStatus)>,
     #[cfg(any(test, feature = "test-util"))]
     save_gate: Mutex<Option<SaveGate>>,
+    #[cfg(any(test, feature = "test-util"))]
+    add_preparation_gate: Mutex<Option<AddPreparationGate>>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -343,6 +345,12 @@ enum SaveMatch {
 #[cfg(any(test, feature = "test-util"))]
 struct SaveGate {
     target: SaveMatch,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<io::Result<()>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+struct AddPreparationGate {
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<io::Result<()>>,
 }
@@ -363,6 +371,35 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn gate_add_preparation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        *self
+            .add_preparation_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(AddPreparationGate {
+            entered,
+            release: proceed,
+        });
+        (waiting, release)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn wait_before_add_preparation(&self) -> io::Result<()> {
+        let gate = self
+            .add_preparation_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            gate.release.blocking_recv().unwrap_or(Ok(()))
+        } else {
+            Ok(())
+        }
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -567,6 +604,17 @@ impl Engine {
         })?;
         let runtime = engine.runtime.clone();
         Ok((engine, runtime))
+    }
+
+    /// Holds the next add's preparation on a blocking worker, before storage inspection.
+    ///
+    /// Available with `test-util`. The receiver signals that preparation has entered.
+    /// Send `Ok(())` or drop the release sender to proceed, or send an I/O error to fail
+    /// preparation. The engine can process commands and queries while this gate is held.
+    /// Arming another gate replaces any gate that has not entered yet.
+    #[cfg(feature = "test-util")]
+    pub fn gate_add_preparation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        self.shared.gate_add_preparation()
     }
 
     /// Holds this engine's next library save whose proposed row has exactly these labels.

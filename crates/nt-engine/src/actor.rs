@@ -44,6 +44,7 @@ use crate::{
     TorrentSettings, TorrentSettingsSnapshot,
 };
 
+mod addition;
 mod auto_confirmation;
 mod outputs;
 use outputs::{OutputPaths, OutputRoot, Outputs, RestoredOutput};
@@ -1193,6 +1194,7 @@ pub(crate) struct Actor {
     moves_tx: mpsc::UnboundedSender<MoveEvent>,
     moves_rx: mpsc::UnboundedReceiver<MoveEvent>,
     relocation_slots: Arc<tokio::sync::Semaphore>,
+    additions: addition::Additions,
     removal_preparations: JoinSet<removal::Preparation>,
     auto_confirmation: auto_confirmation::AutoConfirmation,
     /// Published removals report here when cleanup finishes.
@@ -1308,6 +1310,7 @@ impl Actor {
             moves_tx,
             moves_rx,
             relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
+            additions: addition::Additions::default(),
             removal_preparations: JoinSet::new(),
             auto_confirmation: auto_confirmation::AutoConfirmation::default(),
             removals_tx,
@@ -1740,6 +1743,7 @@ impl Actor {
     }
 
     pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<QueuedMsg>) {
+        let pending_add_limit = rx.max_capacity();
         self.history_started = tokio::time::Instant::now();
         self.tick.reset_immediately();
         loop {
@@ -1751,8 +1755,9 @@ impl Actor {
                         let _ = done.send(());
                         break;
                     }
-                    Some(QueuedMsg { msg, _payload_budget }) => self.handle(msg).await,
+                    Some(queued) => self.handle_queued(queued, pending_add_limit).await,
                 },
+                Some(done) = self.additions.jobs.join_next() => self.on_add_prepared(done).await,
                 Some(d) = self.moves_rx.recv() => self.on_move_done(d).await,
                 Some(d) = self.removal_preparations.join_next_with_id() => self.on_removal_prepared(d).await,
                 Some(done) = self.auto_confirmation.jobs.join_next() => self.finish_auto_confirmation(done).await,
@@ -2117,32 +2122,9 @@ impl Actor {
             ));
         }
         match cmd {
-            Command::AddSeed {
-                source,
-                root_name,
-                path_mappings,
-                save_path,
-                paused,
-                labels,
-            } => {
-                let (save_scope, incomplete) = completion::split_scopes(scopes, None)?;
-                self.add_torrent_with_access(
-                    source,
-                    root_name,
-                    path_mappings,
-                    AddSettings {
-                        save_path,
-                        save_scope,
-                        incomplete,
-                        paused,
-                        preallocation: Some(Preallocation::None),
-                        file_priorities: Vec::new(),
-                        labels,
-                    },
-                    true,
-                )
-                .await
-            }
+            cmd @ (Command::AddTorrent { .. }
+            | Command::AddSeed { .. }
+            | Command::AddMagnet { .. }) => self.add_inline(cmd, scopes, auto_confirm).await,
             Command::SetSeedOnly { id } => {
                 let i = self.require(id)?;
                 if self.entries[i].seed_only() {
@@ -2252,61 +2234,6 @@ impl Actor {
                 }
                 commit.into_result()?;
                 Ok(CommandOutcome::Accepted)
-            }
-            Command::AddTorrent {
-                source,
-                root_name,
-                path_mappings,
-                save_path,
-                incomplete_path,
-                paused,
-                preallocation,
-                file_priorities,
-                labels,
-            } => {
-                let (save_scope, incomplete) = completion::split_scopes(scopes, incomplete_path)?;
-                self.add_torrent(
-                    source,
-                    root_name,
-                    path_mappings,
-                    AddSettings {
-                        save_path,
-                        save_scope,
-                        incomplete,
-                        paused,
-                        preallocation,
-                        file_priorities,
-                        labels,
-                    },
-                )
-                .await
-            }
-            Command::AddMagnet {
-                uri,
-                save_path,
-                incomplete_path,
-                paused,
-                preallocation,
-                select_files_before_download,
-                file_priorities,
-                labels,
-            } => {
-                let (save_scope, incomplete) = completion::split_scopes(scopes, incomplete_path)?;
-                self.add_magnet(
-                    uri,
-                    select_files_before_download,
-                    auto_confirm,
-                    AddSettings {
-                        save_path,
-                        save_scope,
-                        incomplete,
-                        paused,
-                        preallocation,
-                        file_priorities,
-                        labels,
-                    },
-                )
-                .await
             }
             Command::SetLabels { id, labels } => {
                 let labels = normalize_labels(labels)?;
@@ -3957,433 +3884,6 @@ impl Actor {
         Ok(id)
     }
 
-    async fn add_torrent(
-        &mut self,
-        source: MetainfoSource,
-        root_name: Option<String>,
-        path_mappings: Vec<(String, String)>,
-        settings: AddSettings,
-    ) -> CommandResult {
-        self.add_torrent_with_access(source, root_name, path_mappings, settings, false)
-            .await
-    }
-
-    async fn add_torrent_with_access(
-        &mut self,
-        source: MetainfoSource,
-        root_name: Option<String>,
-        path_mappings: Vec<(String, String)>,
-        settings: AddSettings,
-        seed_only: bool,
-    ) -> CommandResult {
-        let AddSettings {
-            save_path,
-            save_scope,
-            incomplete,
-            paused,
-            preallocation,
-            file_priorities,
-            labels,
-        } = settings;
-        let labels = normalize_labels(labels)?;
-        let (bytes, meta, content) = self
-            .wait_with_queries(load_torrent(
-                source,
-                root_name.clone(),
-                path_mappings.clone(),
-                TorrentContent::New,
-            ))
-            .await?;
-        validate_file_priorities(meta.files.len(), &file_priorities)?;
-        let meta = Arc::new(meta);
-        let key = meta.info_hash.wire_id().to_hex();
-        self.check_new(&key, &save_path, false)?;
-        let (location, completion) = self
-            .wait_with_queries(completion::add_location(
-                save_path,
-                save_scope,
-                incomplete,
-                Some(&meta),
-            ))
-            .await?;
-        let StoredCompletion {
-            path: save_path,
-            scope: save_scope,
-            output_root,
-            volume: save_volume,
-            create_missing: create_save_root,
-            ..
-        } = location;
-        if seed_only && create_save_root {
-            return Err(cmd_err(
-                CommandErrorCode::InvalidInput,
-                "seed-only mode requires an existing download directory",
-            ));
-        }
-        let stopped = if paused && !seed_only {
-            let meta = Arc::clone(&meta);
-            let root = output_root.path.clone();
-            let session = Arc::clone(&self.session);
-            let priorities = session_priorities(&file_priorities);
-            let work = blocking(move || {
-                Ok(session
-                    .stopped_selection(&meta, &root, &[], &priorities)
-                    .map(|selection| (meta, selection)))
-            });
-            self.wait_with_queries(work)
-                .await
-                .map_err(|error| add_err(&AddTorrentError::Output(error)))?
-        } else {
-            None
-        };
-        let id = self.new_id()?;
-        self.insert_output_with_access(id, &meta, &output_root, seed_only)
-            .await?;
-        let keep = blocking({
-            let dir = self.state_dir.join(TORRENT_DIR);
-            let key = key.clone();
-            move || keep_metainfo(&dir, &key, id, &bytes)
-        });
-        let (file, created) = match self.wait_with_queries(keep).await {
-            Ok(kept) => kept,
-            Err(e) => {
-                self.outputs.release(id);
-                return Err(io_err(&e));
-            }
-        };
-        let created_copy = created.then(|| file.clone());
-        let mut e = Entry {
-            id,
-            key,
-            source: if seed_only {
-                StoredSource::Seed {
-                    path: file,
-                    root_name,
-                    path_mappings,
-                }
-            } else {
-                StoredSource::File {
-                    path: file,
-                    root_name,
-                    path_mappings,
-                }
-            },
-            magnet: None,
-            content_size: Some(meta.content_length()),
-            meta: Some(meta),
-            content,
-            save_path,
-            save_scope,
-            output_root: Some(output_root),
-            interrupted_move_root: None,
-            interrupted_move: None,
-            completion,
-            save_volume: Some(save_volume),
-            create_save_root,
-            paused,
-            preallocation,
-            file_priorities: sort_file_priorities(file_priorities),
-            magnet_selection: MagnetSelection::Default,
-            auto_confirm: false,
-            auto_confirmation_queued: false,
-            offline_files: None,
-            handle: None,
-            observer: None,
-            cached_row: None,
-            tracker_issues: Vec::new(),
-            tracker_revision: TrackerRevision(RandomState::new().hash_one(id)),
-            tracker_override: None,
-            limits: Limits::default(),
-            seeding_override: None,
-            sequential: false,
-            sequential_override: None,
-            last: None,
-            rate_history: RateHistoryBuffer::default(),
-            verified_bytes: 0,
-            selection: None,
-            seeding_goal_reached: false,
-            totals: StoredTotals::default(),
-            labels,
-            error: None,
-            moving: false,
-            pending_remove: None,
-            readers: None,
-        };
-        e.remember_stopped_selection(stopped);
-        self.add_entry(e, created_copy).await
-    }
-
-    async fn add_magnet(
-        &mut self,
-        uri: String,
-        awaiting_file_selection: bool,
-        auto_confirm: bool,
-        settings: AddSettings,
-    ) -> CommandResult {
-        let AddSettings {
-            save_path,
-            save_scope,
-            incomplete,
-            paused,
-            preallocation,
-            file_priorities,
-            labels,
-        } = settings;
-        let labels = normalize_labels(labels)?;
-        let magnet = Magnet::parse(uri.trim()).map_err(|e| {
-            cmd_err(
-                CommandErrorCode::InvalidInput,
-                format!("not a valid magnet link: {e}"),
-            )
-        })?;
-        let key = magnet.info_hash.wire_id().to_hex();
-        let initial_path = incomplete.as_ref().map_or(&save_path, |(path, _)| path);
-        self.check_new(&key, initial_path, true)?;
-        let (location, completion) = self
-            .wait_with_queries(completion::add_location(
-                save_path, save_scope, incomplete, None,
-            ))
-            .await?;
-        let StoredCompletion {
-            path: save_path,
-            scope: save_scope,
-            output_root,
-            volume: save_volume,
-            create_missing: create_save_root,
-            ..
-        } = location;
-        let (cached, stopped, file_priorities) = if awaiting_file_selection {
-            if !file_priorities.is_empty() {
-                return Err(cmd_err(
-                    CommandErrorCode::InvalidInput,
-                    "set file priorities when confirming the selection",
-                ));
-            }
-            (None, None, file_priorities)
-        } else {
-            let work = blocking({
-                let session = Arc::clone(&self.session);
-                let magnet = magnet.clone();
-                let root = output_root.path.clone();
-                move || {
-                    let mut stopped = None;
-                    let cached = session.cached_magnet_metainfo(&magnet).map(|meta| {
-                        validate_file_priorities(meta.files.len(), &file_priorities)?;
-                        let meta = Arc::new(meta);
-                        if paused {
-                            stopped = session
-                                .stopped_selection(
-                                    &meta,
-                                    &root,
-                                    &magnet.select_only,
-                                    &session_priorities(&file_priorities),
-                                )
-                                .map(|selection| (Arc::clone(&meta), selection));
-                        }
-                        let mut content = TorrentContent::New;
-                        content.check(&meta);
-                        Ok((meta, content))
-                    });
-                    Ok(cached
-                        .transpose()
-                        .map(|cached| (cached, stopped, file_priorities)))
-                }
-            });
-            self.wait_with_queries(work)
-                .await
-                .map_err(|e| io_err(&e))??
-        };
-        let id = self.new_id()?;
-        let (content, content_size) = if let Some((meta, content)) = cached {
-            self.insert_output(id, &meta, &output_root).await?;
-            (content, Some(meta.content_length()))
-        } else {
-            self.outputs
-                .register_unresolved(id, Some(OutputRoot::from(&output_root)));
-            (TorrentContent::New, None)
-        };
-        let mut e = Entry {
-            id,
-            key,
-            source: StoredSource::Magnet {
-                uri: uri.trim().to_owned(),
-            },
-            magnet: Some(magnet),
-            meta: None,
-            content_size,
-            content,
-            save_path,
-            save_scope,
-            output_root: Some(output_root),
-            interrupted_move_root: None,
-            interrupted_move: None,
-            completion,
-            save_volume: Some(save_volume),
-            create_save_root,
-            paused,
-            preallocation,
-            file_priorities: sort_file_priorities(file_priorities),
-            magnet_selection: if awaiting_file_selection {
-                MagnetSelection::Awaiting
-            } else {
-                MagnetSelection::Default
-            },
-            auto_confirm,
-            auto_confirmation_queued: false,
-            offline_files: None,
-            handle: None,
-            observer: None,
-            cached_row: None,
-            tracker_issues: Vec::new(),
-            tracker_revision: TrackerRevision(RandomState::new().hash_one(id)),
-            tracker_override: None,
-            limits: Limits::default(),
-            seeding_override: None,
-            sequential: false,
-            sequential_override: None,
-            last: None,
-            rate_history: RateHistoryBuffer::default(),
-            verified_bytes: 0,
-            selection: None,
-            seeding_goal_reached: false,
-            totals: StoredTotals::default(),
-            labels,
-            error: None,
-            moving: false,
-            pending_remove: None,
-            readers: None,
-        };
-        e.remember_stopped_selection(stopped);
-        self.add_entry(e, None).await
-    }
-
-    async fn insert_output(
-        &mut self,
-        id: TorrentId,
-        meta: &Arc<Metainfo>,
-        root: &DeleteRoot,
-    ) -> Result<(), CommandError> {
-        self.insert_output_with_access(id, meta, root, false).await
-    }
-
-    async fn insert_output_with_access(
-        &mut self,
-        id: TorrentId,
-        meta: &Arc<Metainfo>,
-        root: &DeleteRoot,
-        seed_only: bool,
-    ) -> Result<(), CommandError> {
-        let outputs = Arc::clone(&self.outputs);
-        let root = OutputRoot::from(root);
-        let meta = Arc::clone(meta);
-        if !self.removal_preparations.is_empty() {
-            // A conflicting add can be rejected while removal waits for a disk worker.
-            let work = blocking({
-                let root = root.clone();
-                let meta = Arc::clone(&meta);
-                let outputs = Arc::clone(&outputs);
-                move || {
-                    let output = OutputPaths::for_metainfo(&meta, root)?;
-                    Ok(outputs.check_removing_overlap(&output))
-                }
-            });
-            self.wait_with_queries(work)
-                .await
-                .map_err(|error| io_err(&error))??;
-        }
-        let session = Arc::clone(&self.session);
-        self.wait_with_queries(session.run_disk_maintenance(root.heap_bytes(), move || {
-            let result = OutputPaths::for_metainfo(&meta, root)
-                .map_err(|error| io_err(&error))
-                .and_then(|output| outputs.insert_with_access(id, output, seed_only));
-            Ok(result)
-        }))
-        .await
-        .map_err(|error| io_err(&error))?
-    }
-
-    async fn add_entry(
-        &mut self,
-        mut entry: Entry,
-        created_copy: Option<PathBuf>,
-    ) -> CommandResult {
-        let id = entry.id;
-        let info_hash = entry.meta.as_ref().map(|meta| meta.info_hash);
-        let magnet = entry.magnet.clone();
-        let session = Arc::clone(&self.session);
-        let read_added_at = blocking(move || {
-            let hash = info_hash.or_else(|| {
-                let magnet = magnet.as_ref()?;
-                Some(
-                    session
-                        .cached_magnet_metainfo(magnet)
-                        .map_or(magnet.info_hash, |meta| meta.info_hash),
-                )
-            });
-            Ok(hash.and_then(|hash| session.saved_added_at(hash)))
-        });
-        let saved_added_at = self
-            .wait_with_queries(read_added_at)
-            .await
-            .unwrap_or_default();
-        entry
-            .totals
-            .added_at
-            .get_or_insert_with(|| saved_added_at.unwrap_or_else(crate::create::unix_now));
-        let add = async {
-            let start = if entry.paused && !entry.awaiting_file_selection() {
-                None
-            } else {
-                let (start, ready) = oneshot::channel();
-                let session = Arc::clone(&self.session);
-                let outputs = Arc::clone(&self.outputs);
-                self.wait_with_queries(entry.start(&session, outputs, Some(ready)))
-                    .await
-                    .map_err(|error| add_err(&error))?;
-                Some(start)
-            };
-            let stored = entry.stored();
-            let result = self
-                .save_proposed_list_in_mode(ListSaveMode::Add, |state| state.torrents.push(stored))
-                .await;
-            if let ListCommit::Rejected(error) = result {
-                // Stop while the gate is still closed so no payload or checkpoint is written.
-                if let Some(handle) = &entry.handle {
-                    self.wait_with_queries(handle.shutdown()).await;
-                }
-                return Err(error);
-            }
-            if let Some(start) = start {
-                let (ready, registered) = oneshot::channel();
-                let _ = start.send(ready);
-                let _ = self.wait_with_queries(registered).await;
-            }
-            Ok(result)
-        }
-        .await;
-        match add {
-            Ok(result) => {
-                self.entries.push(entry);
-                if let ListCommit::Published(mut error) = result {
-                    error
-                        .message
-                        .push_str(". The torrent remains in the library");
-                    return Err(error);
-                }
-                Ok(CommandOutcome::Added { id })
-            }
-            Err(error) => {
-                self.outputs.release(id);
-                if let Some(path) = created_copy {
-                    let _ = self
-                        .wait_with_queries(blocking(move || std::fs::remove_file(path)))
-                        .await;
-                }
-                Err(error)
-            }
-        }
-    }
-
     async fn replace_trackers(
         &mut self,
         id: TorrentId,
@@ -4896,6 +4396,7 @@ impl Actor {
         // These removals have not been published. Drop their session holds (including any
         // already returned by a worker) before asking the torrents to shut down.
         self.removal_preparations.shutdown().await;
+        self.shutdown_additions().await;
         for entry in &mut self.entries {
             if matches!(entry.pending_remove, Some(PendingRemove::Preparing { .. })) {
                 entry.pending_remove = None;
