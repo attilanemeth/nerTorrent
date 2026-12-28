@@ -81,15 +81,19 @@ fn recovery_hook() {
 }
 
 #[cfg(test)]
+type IoHook = Box<dyn Fn() -> io::Result<()>>;
+#[cfg(test)]
+type StagingHook = Box<dyn Fn(&Path, &OsStr) -> io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
-    static RENAME_HOOK: std::cell::RefCell<Option<Box<dyn Fn() -> io::Result<()>>>> =
+    static RENAME_HOOK: std::cell::RefCell<Option<IoHook>> =
         const { std::cell::RefCell::new(None) };
-    static MKDIR_HOOK: std::cell::RefCell<Option<Box<dyn Fn() -> io::Result<()>>>> =
+    static MKDIR_HOOK: std::cell::RefCell<Option<IoHook>> =
         const { std::cell::RefCell::new(None) };
-    static STAGING_HOOK: std::cell::RefCell<
-        Option<Box<dyn Fn(&Path, &OsStr) -> io::Result<()>>>,
-    > = const { std::cell::RefCell::new(None) };
-    static REMOVE_PAYLOAD_HOOK: std::cell::RefCell<Option<Box<dyn Fn() -> io::Result<()>>>> =
+    static STAGING_HOOK: std::cell::RefCell<Option<StagingHook>> =
+        const { std::cell::RefCell::new(None) };
+    static REMOVE_PAYLOAD_HOOK: std::cell::RefCell<Option<IoHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
