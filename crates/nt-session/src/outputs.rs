@@ -462,10 +462,10 @@ impl OutputTable {
             let is_active = |other: &Id20| *other == active.source || active.owners.contains(other);
 
             for (key, identity) in keys.iter().zip(key_identities) {
-                if let Some(other) = path_conflict(&self.root, key.ordered(), &is_active)
-                    .or_else(|| path_conflict(&self.anchor, key.ordered_anchor(), &is_active))
+                if let Some(other) = path_conflict(&self.root, key.ordered(), is_active)
+                    .or_else(|| path_conflict(&self.anchor, key.ordered_anchor(), is_active))
                     .or_else(|| {
-                        (*identity).and_then(|id| self.identity_conflict_matching(id, &is_active))
+                        (*identity).and_then(|id| self.identity_conflict_matching(id, is_active))
                     })
                 {
                     return Some(other);
@@ -493,7 +493,7 @@ impl OutputTable {
                 }
                 if let Some(observation) = observed.observation.as_ref()
                     && let Some((directory, suffix)) = observation.locations().last()
-                    && path_conflict(&self.anchor, (directory, suffix), &is_active).is_some()
+                    && path_conflict(&self.anchor, (directory, suffix), is_active).is_some()
                 {
                     return Some(blame);
                 }

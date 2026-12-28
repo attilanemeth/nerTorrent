@@ -1041,7 +1041,7 @@ impl Session {
     pub fn has_output_reservation(&self, info_hash: Id20) -> bool {
         self.shared
             .try_with_outputs(|table| table.contains(&info_hash))
-            .map_or(true, |contains| contains)
+            .unwrap_or(true)
     }
 
     /// Whether the persisted queue record stopped a torrent for a reached seeding goal.
