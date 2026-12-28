@@ -738,7 +738,7 @@ mod ownership_tests {
             "torrent".to_owned(),
             "payload".to_owned(),
         ];
-        index.insert(TorrentId(1), PathKind::Main, &[file.clone()]);
+        index.insert(TorrentId(1), PathKind::Main, std::slice::from_ref(&file));
         assert_eq!(
             index.overlapping_owners(&file),
             vec![(TorrentId(1), PathKind::Main)]
