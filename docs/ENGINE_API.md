@@ -516,8 +516,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn std::e
         }
     }
     let network_interface = binding.map_or(NetworkInterface::Any, |selection| {
-        selection.parse().map_or_else(
-            |_| NetworkInterface::Interface(selection),
+        selection.parse().map_or(
+            NetworkInterface::Interface(selection),
             NetworkInterface::Address,
         )
     });
@@ -1034,6 +1034,12 @@ These reads include bounded detail tables and held-magnet metainfo for other tor
 The actor applies the save result before processing queued mutations or shutdown. If a
 transfer-time selection cannot fit in the mailbox byte budget, the query requests a library-wide
 sample and the caller filters the result by ID. Both paths sample the clocks at one instant.
+
+Asynchronous add preparation and publication also serve read queries while mutations stay
+serialized. A pending add becomes visible only after its commit. Detail and file queries that
+wait on a torrent actor use at most 16 concurrent reply tasks; additional forwarded queries
+return `Busy` and can be retried. Cached reads continue even when those tasks are full.
+Forwarded replies retain the engine-side context captured when the query was admitted.
 
 For a payload deletion, the engine keeps the output claim and prepares the removal in the
 background. Commands for other torrents continue during preparation. Detailed reads can return

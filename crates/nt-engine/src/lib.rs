@@ -333,6 +333,8 @@ pub(crate) struct Shared {
 
 #[cfg(any(test, feature = "test-util"))]
 enum SaveMatch {
+    #[cfg(test)]
+    Addition(TorrentId),
     #[cfg(feature = "test-util")]
     Labels(TorrentId, Vec<String>),
     Removal(TorrentId, RemovalSavePhase),
@@ -394,6 +396,8 @@ impl Shared {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if !gate.as_ref().is_some_and(|gate| match &gate.target {
+                #[cfg(test)]
+                SaveMatch::Addition(id) => _state.torrents.iter().any(|entry| entry.id == *id),
                 #[cfg(feature = "test-util")]
                 SaveMatch::Labels(id, labels) => _state
                     .torrents

@@ -22,7 +22,26 @@ use crate::state;
 mod speed;
 pub(super) use speed::{SpeedScheduler, start_speed_scheduler};
 
+/// `session-get` fields whose values come from the engine's live network-status
+/// query. A request that projects all of them away never performs that query.
+const NETWORK_STATUS_FIELDS: [&str; 7] = [
+    "blocklist-size",
+    "dht-enabled",
+    "lpd-enabled",
+    "peer-limit-global",
+    "peer-limit-per-torrent",
+    "port-forwarding-enabled",
+    "utp-enabled",
+];
+
+/// Whether the projection keeps a field backed by the engine's network-status query.
+fn includes_network_status(includes: &impl Fn(&str) -> bool) -> bool {
+    NETWORK_STATUS_FIELDS.iter().any(|field| includes(field))
+}
+
 /// `session-get`. An optional `fields` array limits the keys, as in Transmission 4.
+/// Projection happens before expensive lookups: a request without a
+/// network-status-backed key never queries the engine for network status.
 ///
 /// # Errors
 /// The engine has stopped.
@@ -47,11 +66,19 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
     {
         download_dir_free_space = json!(space.available);
     }
-    let network = ctx
-        .engine
-        .session_network_status()
-        .await
-        .map_err(|error| error.message)?;
+    // The network status is a live engine query, so only request it when a kept
+    // field needs it. An omitted `fields` array answers `true` for every key, so a
+    // full `session-get` still reports live values.
+    let network = if includes_network_status(&includes) {
+        Some(
+            ctx.engine
+                .session_network_status()
+                .await
+                .map_err(|error| error.message)?,
+        )
+    } else {
+        None
+    };
     let (snapshot, status) = ctx.engine.snapshot_with_status();
     let encryption = match settings.encryption {
         Encryption::Required => "required",
@@ -67,10 +94,8 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         "alt-speed-time-end": live.speed_schedule.end_minute,
         "alt-speed-up": live.alt_speed_up,
         "blocklist-enabled": settings.ip_filter_path.is_some(),
-        "blocklist-size": network.blocked_ip_ranges,
         "cache-size-mb": snapshot.session.memory.store_limit_bytes / (1024 * 1024),
         "config-dir": ctx.state_dir.to_string_lossy(),
-        "dht-enabled": network.dht_enabled,
         "download-dir": download_dir.to_string_lossy(),
         "download-dir-free-space": download_dir_free_space,
         "download-queue-enabled": live.download_queue_enabled,
@@ -80,13 +105,9 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
         "idle-seeding-limit-enabled": live.idle_seeding_limit_enabled,
         "incomplete-dir": live.incomplete_dir().to_string_lossy(),
         "incomplete-dir-enabled": live.incomplete_dir_enabled(),
-        "lpd-enabled": network.lsd_enabled,
-        "peer-limit-global": network.peer_limit_global,
-        "peer-limit-per-torrent": network.peer_limit_per_torrent,
         "peer-port": status.listen_port.unwrap_or_default(),
         "peer-port-random-on-start": status.listen_port.is_some() && settings.listen_port == 0,
         "pex-enabled": settings.enable_pex,
-        "port-forwarding-enabled": network.port_forwarding_enabled,
         "queue-stalled-enabled": false,
         "queue-stalled-minutes": 0,
         "rename-partial-files": false,
@@ -110,9 +131,24 @@ async fn values(ctx: &Context, includes: impl Fn(&str) -> bool) -> Result<Value,
             "speed-bytes": 1000,
             "speed-units": ["B/s", "kB/s", "MB/s", "GB/s", "TB/s"],
         },
-        "utp-enabled": network.utp_enabled,
         "version": version_string(),
     });
+    if let Some(network) = network {
+        let map = all.as_object_mut().expect("session values are an object");
+        map.insert("blocklist-size".into(), json!(network.blocked_ip_ranges));
+        map.insert("dht-enabled".into(), json!(network.dht_enabled));
+        map.insert("lpd-enabled".into(), json!(network.lsd_enabled));
+        map.insert("peer-limit-global".into(), json!(network.peer_limit_global));
+        map.insert(
+            "peer-limit-per-torrent".into(),
+            json!(network.peer_limit_per_torrent),
+        );
+        map.insert(
+            "port-forwarding-enabled".into(),
+            json!(network.port_forwarding_enabled),
+        );
+        map.insert("utp-enabled".into(), json!(network.utp_enabled));
+    }
     if let Some(map) = all.as_object_mut() {
         map.retain(|key, _| includes(key));
     }
@@ -587,7 +623,10 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{SETTINGS_WRITES_CLOSED, SettingsWrites, retain_unsupported, state};
+    use super::{
+        NETWORK_STATUS_FIELDS, SETTINGS_WRITES_CLOSED, SettingsWrites, includes_network_status,
+        retain_unsupported, state,
+    };
     use crate::rpc::version_string;
     use crate::state::LiveSettings;
     use crate::testutil::{TestDaemon, offline_settings};
@@ -1071,6 +1110,180 @@ mod tests {
         }
         assert_eq!(d.context().live(), LiveSettings::default());
         assert!(!crate::state::path(&d.state_dir()).exists());
+        d.stop().await;
+    }
+
+    #[test]
+    fn network_status_projection_matches_the_live_query_dependents() {
+        let everything = |_: &str| true;
+        let nothing = |_: &str| false;
+        // Omitted `fields` keeps every key, so it still queries the engine.
+        assert!(includes_network_status(&everything));
+        assert!(!includes_network_status(&nothing));
+        for key in NETWORK_STATUS_FIELDS {
+            let only = |kept: &str| kept == key;
+            assert!(includes_network_status(&only), "{key} depends on the query");
+        }
+        // Fields answered from live settings, the published snapshot/status or the
+        // disk-space lookup must not trigger the network query on their own.
+        for key in [
+            "version",
+            "rpc-version",
+            "download-dir",
+            "download-dir-free-space",
+            "units",
+            "peer-port",
+            "peer-port-random-on-start",
+            "cache-size-mb",
+            "blocklist-enabled",
+            "encryption",
+            "pex-enabled",
+            "alt-speed-enabled",
+            "unknown-field",
+        ] {
+            let only = |kept: &str| kept == key;
+            assert!(!includes_network_status(&only), "{key} needs no query");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_get_projections_without_network_fields_need_no_engine_query() {
+        let d = TestDaemon::start_without_sockets();
+        let ctx = Arc::clone(d.context());
+        // With the engine stopped, any engine query fails. Projections that do not
+        // need the network-status query must still answer, from live settings and
+        // the last publication.
+        ctx.engine.shutdown().await;
+        let rpc = d.rpc();
+
+        let r = rpc
+            .handle(json!({"method": "session-get", "arguments": {"fields": [
+                "version", "rpc-version", "download-dir", "units", "peer-port",
+                "cache-size-mb", "download-dir-free-space",
+            ]}}))
+            .await;
+        assert_eq!(r["result"], "success", "{r}");
+        assert_eq!(r["arguments"]["version"], version_string());
+        let args = r["arguments"].as_object().unwrap();
+        assert_eq!(args.len(), 7, "{r}");
+        assert!(args.contains_key("download-dir-free-space"));
+
+        // Empty and unknown-only projections answer {} without querying.
+        for fields in [json!([]), json!(["no-such-field"])] {
+            let r = rpc
+                .handle(json!({"method": "session-get", "arguments": {"fields": fields}}))
+                .await;
+            assert_eq!(r["result"], "success", "{r}");
+            assert_eq!(r["arguments"], json!({}), "{r}");
+        }
+
+        // Every network-dependent field still performs the live query, whose
+        // failure now propagates instead of being replaced by a default.
+        for key in NETWORK_STATUS_FIELDS {
+            let r = rpc
+                .handle(json!({"method": "session-get", "arguments": {"fields": [key]}}))
+                .await;
+            assert_ne!(
+                r["result"], "success",
+                "{key} must query the stopped engine: {r}"
+            );
+        }
+        // Omitted `fields` means the full response, which still needs the query.
+        let r = rpc.handle(json!({"method": "session-get"})).await;
+        assert_ne!(r["result"], "success", "{r}");
+        d.stop().await;
+    }
+
+    #[tokio::test]
+    async fn session_get_non_network_fields_answer_while_a_list_save_is_held() {
+        use std::time::Duration;
+
+        use nt_api::TorrentId;
+
+        const WATCHDOG: Duration = Duration::from_secs(5);
+
+        let d = TestDaemon::start_without_sockets();
+        let rpc = d.rpc();
+        let ctx = Arc::clone(d.context());
+
+        let added = rpc
+            .handle(json!({"method": "torrent-add", "arguments": {
+                "filename": "magnet:?xt=urn:btih:1111111111111111111111111111111111111111",
+                "paused": true,
+            }}))
+            .await;
+        assert_eq!(added["result"], "success", "{added}");
+        let id = TorrentId(added["arguments"]["torrent-added"]["id"].as_u64().unwrap());
+
+        // Hold the actor inside the label save: once entered, it cannot answer
+        // engine queries until released.
+        let (entered, release) = ctx.engine.gate_label_save(id, vec!["gated".into()]);
+        let mut set = std::pin::pin!(rpc.handle(json!({
+            "method": "torrent-set",
+            "arguments": {"ids": [id.0], "labels": ["gated"]},
+        })));
+        tokio::select! {
+            result = &mut set => panic!("label set completed before gate release: {result}"),
+            result = tokio::time::timeout(WATCHDOG, entered) => {
+                result.expect("label save entered the gate").unwrap();
+            }
+        }
+
+        // Non-network projections must not wait on the actor.
+        let r = tokio::time::timeout(
+            WATCHDOG,
+            rpc.handle(json!({"method": "session-get", "arguments": {"fields": [
+                "version", "download-dir", "units", "peer-port",
+            ]}})),
+        )
+        .await
+        .expect("non-network session-get answered during a held save");
+        assert_eq!(r["result"], "success", "{r}");
+        assert_eq!(r["arguments"]["version"], version_string());
+        assert_eq!(r["arguments"].as_object().unwrap().len(), 4, "{r}");
+
+        // Empty and unknown-only projections also answer {} while the actor is busy.
+        for fields in [json!([]), json!(["no-such-field"])] {
+            let r = tokio::time::timeout(
+                WATCHDOG,
+                rpc.handle(json!({"method": "session-get", "arguments": {"fields": fields}})),
+            )
+            .await
+            .expect("empty projection answered during a held save");
+            assert_eq!(r["result"], "success", "{r}");
+            assert_eq!(r["arguments"], json!({}), "{r}");
+        }
+
+        release.send(Ok(())).unwrap();
+        let r = tokio::time::timeout(WATCHDOG, &mut set)
+            .await
+            .expect("label set completed after the gate was released");
+        assert_eq!(r["result"], "success", "{r}");
+
+        // Network-dependent fields still report the live engine values, not defaults.
+        let network = ctx.engine.session_network_status().await.unwrap();
+        let r = rpc
+            .handle(
+                json!({"method": "session-get", "arguments": {"fields": NETWORK_STATUS_FIELDS}}),
+            )
+            .await;
+        assert_eq!(r["result"], "success", "{r}");
+        let a = &r["arguments"];
+        assert_eq!(
+            a.as_object().unwrap().len(),
+            NETWORK_STATUS_FIELDS.len(),
+            "{r}"
+        );
+        assert_eq!(a["blocklist-size"], network.blocked_ip_ranges);
+        assert_eq!(a["dht-enabled"], network.dht_enabled);
+        assert_eq!(a["lpd-enabled"], network.lsd_enabled);
+        assert_eq!(a["peer-limit-global"], network.peer_limit_global);
+        assert_eq!(a["peer-limit-per-torrent"], network.peer_limit_per_torrent);
+        assert_eq!(
+            a["port-forwarding-enabled"],
+            network.port_forwarding_enabled
+        );
+        assert_eq!(a["utp-enabled"], network.utp_enabled);
         d.stop().await;
     }
 }
