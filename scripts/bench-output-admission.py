@@ -3,6 +3,7 @@
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -29,13 +30,24 @@ def main():
     parser.add_argument("--candidate-files", type=int, default=1,
                         help="Files in each distinct incoming torrent (default: 1)")
     parser.add_argument("--case", choices=["scaling", "production", "current", "seed-control"], default="scaling")
+    parser.add_argument("--torrents", type=int, help="Override the case with one fixture size")
+    parser.add_argument("--files", type=int, help="Total files for --torrents")
     parser.add_argument("--binary", type=Path, help="Reuse an already built release test binary")
+    parser.add_argument("--fixture-directory", type=Path,
+                        help="Parent for disposable fixtures, e.g. a test directory on a network share")
     parser.add_argument("--strace", action="store_true", help="Archive syscall counts; timings include tracing")
     parser.add_argument("--metadata-delay-us", type=int, default=0,
                         help="strace-injected newfstatat delay; synthetic latency, not CIFS")
     args = parser.parse_args()
-    if args.samples < 1 or args.warmup < 0 or args.candidate_files < 1:
-        parser.error("samples and candidate-files must be positive; warmup must be nonnegative")
+    if args.samples < 1 or args.warmup < 0 or args.candidate_files < 1 or args.metadata_delay_us < 0:
+        parser.error("samples and candidate-files must be positive; warmup and delay must be nonnegative")
+    if args.fixture_directory and not args.fixture_directory.is_dir():
+        parser.error("fixture-directory must be an existing directory")
+    if (args.torrents is None) != (args.files is None):
+        parser.error("--torrents and --files must be supplied together")
+    if args.torrents is not None and not (0 <= args.torrents <= args.files
+                                        and (args.torrents > 0 or args.files == 0)):
+        parser.error("require files >= torrents >= 0; zero torrents requires zero files")
     sha = capture("git", "rev-parse", "HEAD").strip()
     stamp = datetime.datetime.now().strftime("%Y-%d-%m-%H-%M-%S")
     archive = ROOT / ".bench-results" / "output-admission" / f"{stamp}-{sha[:5]}"
@@ -61,7 +73,8 @@ def main():
         "1223 torrents / 7342 disjoint files in the current-count approximation "
         "(actual current claims include shared paths). Files distributed evenly among "
         f"per-torrent directories beneath one save root; {args.candidate_files} candidate files. "
-        f"Local synthetic text payload only. Setup excluded; {args.warmup} warm-up admissions. "
+        f"Synthetic text payload only. Setup excluded; {args.warmup} warm-up admissions. "
+        "Index initialization is recorded separately when supported by the test binary. "
         "Each admission has a distinct prepared candidate and ID; the library grows "
         "during the run. This isolates ownership checking, not full RPC. "
         "No CPU pinning, frequency controls, or cache eviction. "
@@ -72,8 +85,18 @@ def main():
     env["CARGO_TARGET_DIR"] = str(TARGET)
     env["RUSTFLAGS"] = "-C force-frame-pointers=yes"
     machine = platform.node() + "\n" + platform.platform() + "\n"
-    for command in [("lscpu",), ("free", "-h"), ("rustc", "-Vv"), ("cargo", "-V")]:
-        machine += capture(*command) + "\n"
+    hardware = [("lscpu",), ("free", "-h")] if platform.system() == "Linux" else [
+        ("sysctl", "-n", "hw.model", "hw.ncpu", "hw.memsize"),
+    ]
+    for command in hardware + [("rustc", "-Vv"), ("cargo", "-V")]:
+        machine += (capture(*command) if shutil.which(command[0])
+                    else f"{command[0]} unavailable on measurement host") + "\n"
+    fixture_parent = args.fixture_directory or (
+        Path("/tmp/opencode") if Path("/tmp/opencode").is_dir() else Path("/tmp")
+    )
+    machine += capture("df", "-h", str(fixture_parent)) + "\n"
+    if shutil.which("findmnt"):
+        machine += capture("findmnt", "-T", str(fixture_parent), "-o", "TARGET,SOURCE,FSTYPE") + "\n"
     machine += f"CARGO_TARGET_DIR={TARGET}\nRUSTFLAGS={env['RUSTFLAGS']}\n"
     machine += "Available profilers: " + ", ".join(
         tool for tool in ["perf", "samply", "valgrind", "strace", "hyperfine"] if shutil.which(tool)
@@ -103,12 +126,17 @@ def main():
         if binary is None:
             raise SystemExit("Cargo did not report a test executable.")
     (archive / "binary.txt").write_text(str(binary) + "\n")
+    with binary.open("rb") as file:
+        (archive / "binary.sha256").write_text(hashlib.file_digest(file, "sha256").hexdigest() + "\n")
     cases = [(0, 0), (32, 880), (256, 7040), (1225, 33712)]
     if args.case != "scaling":
         cases = [(1225, 33712)]
     if args.case == "current":
         cases = [(1223, 7342)]
+    if args.torrents is not None:
+        cases = [(args.torrents, args.files)]
     rows = []
+    startups = []
     with (archive / "results.txt").open("w") as log:
         for torrents, files in cases:
             run_env = env | {
@@ -120,6 +148,8 @@ def main():
                 "NT_BENCH_SEED": str(int(args.case == "seed-control")),
                 "NT_BENCH_EXISTING_SEED": str(int(args.case == "seed-control")),
             }
+            if args.fixture_directory:
+                run_env["NT_BENCH_DIRECTORY"] = str(args.fixture_directory.resolve())
             command = [str(binary), TEST, "--ignored", "--exact", "--nocapture", "--test-threads=1"]
             if args.strace or args.metadata_delay_us:
                 command = ["strace", "-f", "-c", "-o", str(archive / f"strace-{torrents}.txt")] + command
@@ -138,9 +168,12 @@ def main():
                 if "ADMISSION_SAMPLE " in line:
                     rows.append(json.loads(line.split("ADMISSION_SAMPLE ", 1)[1]))
                     count += 1
+                elif "ADMISSION_STARTUP " in line:
+                    startups.append(json.loads(line.split("ADMISSION_STARTUP ", 1)[1]))
             if process.wait() or count != args.samples:
                 raise SystemExit("Benchmark failed or no matching test ran; see results.txt.")
     (archive / "results.json").write_text(json.dumps(rows, indent=2) + "\n")
+    (archive / "startup.json").write_text(json.dumps(startups, indent=2) + "\n")
     summaries = []
     for torrents, files in cases:
         group = [row for row in rows if row["torrents"] == torrents]

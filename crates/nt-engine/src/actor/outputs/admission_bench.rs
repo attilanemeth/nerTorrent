@@ -50,10 +50,14 @@ fn restored_library_admission() {
     let existing_seed = setting("NT_BENCH_EXISTING_SEED", 0) != 0;
     assert!(torrents > 0 || files == 0);
     assert!(samples > 0);
-    let temp = tempfile::Builder::new()
-        .prefix("nt-admission-fixture-")
-        .tempdir_in("/tmp/opencode")
-        .unwrap();
+    let mut temporary = tempfile::Builder::new();
+    temporary.prefix("nt-admission-fixture-");
+    let temp = match std::env::var_os("NT_BENCH_DIRECTORY") {
+        Some(directory) => temporary.tempdir_in(directory),
+        None if Path::new("/tmp/opencode").is_dir() => temporary.tempdir_in("/tmp/opencode"),
+        None => temporary.tempdir(),
+    }
+    .unwrap();
     let base = temp.path().canonicalize().unwrap();
     let outputs = Outputs::default();
     for torrent in 0..torrents {
@@ -75,6 +79,19 @@ fn restored_library_admission() {
     let candidates: Vec<_> = (0..warmup + samples)
         .map(|sample| output(&base, torrents + sample, candidate_files, present))
         .collect();
+    tests::OBSERVATIONS.with(|count| count.set(0));
+    let start = Instant::now();
+    let report = outputs.initialize_index().unwrap();
+    assert!(report.unresolved.is_empty());
+    println!(
+        "ADMISSION_STARTUP {}",
+        serde_json::json!({
+            "torrents": torrents,
+            "files": files,
+            "elapsed_ns": start.elapsed().as_nanos(),
+            "observations": tests::OBSERVATIONS.with(|count| count.get()),
+        })
+    );
     for (sample, candidate) in candidates.iter().enumerate() {
         let id = TorrentId((torrents + sample) as u64 + 1);
         tests::OBSERVATIONS.with(|count| count.set(0));
