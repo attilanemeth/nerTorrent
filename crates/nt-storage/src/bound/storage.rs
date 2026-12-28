@@ -21,8 +21,8 @@ use crate::{DEFAULT_SYNC_THRESHOLD, Storage, StorageLayout};
 use super::pool::{BorrowedHandle, Handle};
 use super::preallocation::{allocate_full, allocation_unsupported};
 use super::{
-    Access, BoundFilePool, FileInfo, FileStat, Preallocation, PreparedLayout, RelocateError,
-    RelocateJournal, SaveDirectory, optional_file_stat, platform,
+    Access, BoundFilePool, FileInfo, FileStat, OutputMutationScope, OutputPathKey, Preallocation,
+    PreparedLayout, RelocateError, RelocateJournal, SaveDirectory, optional_file_stat, platform,
 };
 
 /// Path and original I/O error for a failed full payload preparation.
@@ -264,6 +264,43 @@ impl BoundFileStorage {
     #[must_use]
     pub fn save_directory(&self) -> &SaveDirectory {
         &self.prepared.root
+    }
+
+    /// Reserved payload paths for a logical ownership invalidation.
+    ///
+    /// This performs no I/O and includes canonical and incomplete-name reservations. Unique
+    /// candidates receive exact path scopes. A candidate for which `conflicts` reports an
+    /// existing ownership conflict retains a conservative whole-root scope, preserving alias
+    /// exclusion. Real filesystem mutations must use their actual mutation scopes instead.
+    #[must_use]
+    pub fn logical_invalidation_scopes(
+        &self,
+        mut conflicts: impl FnMut(&OutputPathKey) -> bool,
+    ) -> Vec<OutputMutationScope> {
+        let root = &self.prepared.root;
+        let mut scopes = Vec::new();
+        for (index, key) in self.prepared.keys.iter().enumerate() {
+            if let Some(key) = key {
+                if conflicts(key) {
+                    scopes.push(root.mutation_scope(None));
+                } else {
+                    scopes
+                        .push(root.mutation_scope(Some(&self.prepared.layout.files()[index].path)));
+                }
+            }
+        }
+        if let Some(partial) = &self.prepared.partial {
+            for (path, key) in partial.paths.iter().zip(&partial.keys) {
+                if let Some(key) = key {
+                    if conflicts(key) {
+                        scopes.push(root.mutation_scope(None));
+                    } else {
+                        scopes.push(root.mutation_scope(Some(path)));
+                    }
+                }
+            }
+        }
+        scopes
     }
 
     /// Positioned payload write calls (including errors) and the bytes they reported written.
