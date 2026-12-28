@@ -128,7 +128,7 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
         assert!(
             matches!(&stored.source, StoredSource::File { root_name: Some(name), .. } if name == LOCAL)
         );
-        actor.restore(stored, false).await;
+        actor.restore(stored, false).await.unwrap();
         actor.start_restored(0).await;
         assert!(actor.entries[0].paused);
         assert!(actor.entries[0].handle.is_none());
@@ -182,7 +182,8 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
         let mut actor = offline_actor(state.clone()).await;
         actor
             .restore(load_state(&state).unwrap().torrents.pop().unwrap(), false)
-            .await;
+            .await
+            .unwrap();
         recheck(&mut actor, id).await;
         actor
             .command(Command::Remove {
