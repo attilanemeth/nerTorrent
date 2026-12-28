@@ -576,8 +576,10 @@ combined request exceeds the budget. [Transmission 4.0.6 file fields](https://gi
 Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait, 4 download,
 5 seed-wait, 6 seed):
 
-| `TorrentState` | status | Why |
+| State or verification phase | status | Why |
 |---|---|---|
+| Verification queued | 1 | Waiting for verification to start, including a paused recheck |
+| Verification checking | 2 | Actively checking existing data, including a paused recheck |
 | `Paused`, `Error` | 0 | |
 | `Checking` | 2 | |
 | `Moving` | 1 | Not stopped/seeding, so Sonarr does not import while files move |
@@ -587,6 +589,11 @@ Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait,
 
 While a completion move is pending, a completed torrent reports 4 even if it is already
 seeding from the incomplete folder. An active move reports 1.
+Verification phase takes precedence over pause, transfer-queue, and pending
+completion heuristics. Errors and storage moves retain their own status.
+Verification never resumes a paused torrent's transfers; after the check,
+its reported status returns to stopped. Zero verification progress does not
+mean queued: the engine reports waiting and active checks separately.
 
 The daemon caches metainfo file counts once metadata is available and drops
 the entry on removal. When requested, rate caps and seeding goals are read from the

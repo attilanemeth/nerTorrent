@@ -879,7 +879,8 @@ impl Entry {
         self.observer = None;
         self.tracker_issues.clear();
         self.cached_row = None;
-        let stats = h.stats();
+        let mut stats = h.stats();
+        stats.verification = nt_session::VerificationState::Idle;
         if stats.seeding_goal_reached && !stats.moving {
             self.paused = true;
             self.seeding_goal_reached = true;

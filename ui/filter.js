@@ -1,10 +1,12 @@
 // Pure helpers for the filter bar, the Labels column and the Labels sheet (no DOM).
+import { presentationState } from './util.js';
 
 /** State filter buttons, in display order. `states` lists the engine states each one covers. */
 export const STATE_FILTERS = [
   { key: 'all', label: 'All', states: null },
   { key: 'downloading', label: 'Downloading', states: ['downloading', 'fetching_metadata'] },
   { key: 'seeding', label: 'Seeding', states: ['seeding'] },
+  { key: 'checking', label: 'Checking', states: ['checking', 'queued_verification'] },
   { key: 'paused', label: 'Paused', states: ['paused'] },
   { key: 'error', label: 'Error', states: ['error'] },
 ];
@@ -40,7 +42,7 @@ export function matchesQuery(row, query) {
 /** Whether `row` is in the state filter `key` ('all' covers every state, including Checking). */
 export function matchesState(row, key) {
   const f = STATE_FILTERS.find((s) => s.key === key);
-  return !f?.states || f.states.includes(row.state);
+  return !f?.states || f.states.includes(presentationState(row));
 }
 
 export function matchesFilter(row, f) {

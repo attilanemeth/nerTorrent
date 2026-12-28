@@ -878,6 +878,57 @@ mod tests {
         TorrentId(added["torrent-added"]["id"].as_u64().unwrap())
     }
 
+    #[tokio::test]
+    async fn rpc_paused_verification_finishes_paused_without_starting_transfers() {
+        let daemon = TestDaemon::start_without_sockets();
+        let id = add_payload(&daemon, "verify.bin", true).await;
+        let rpc = daemon.rpc();
+        let poll = || async {
+            let reply = rpc.handle(json!({"method": "torrent-get", "arguments": {
+                "ids": [id.0], "fields": [
+                    "status", "isFinished", "eta", "haveValid", "downloadedEver", "rateDownload", "rateUpload"
+                ]
+            }})).await;
+            assert_eq!(reply["result"], "success", "{reply}");
+            reply["arguments"]["torrents"][0].clone()
+        };
+        assert_eq!(poll().await["status"], 0);
+        let verified = rpc
+            .handle(json!({"method": "torrent-verify", "arguments": {"ids": [id.0]}}))
+            .await;
+        assert_eq!(verified["result"], "success", "{verified}");
+        timeout(WATCHDOG, async {
+            loop {
+                let row = poll().await;
+                let status = row["status"].as_u64().unwrap();
+                assert!(
+                    matches!(status, 0..=2),
+                    "a paused check must not enter a transfer state: {row}"
+                );
+                assert_eq!(row["isFinished"], false);
+                assert_eq!(row["eta"], -1);
+                assert_eq!(row["downloadedEver"], 0);
+                assert_eq!(row["rateDownload"], 0);
+                assert_eq!(row["rateUpload"], 0);
+                if status == 0 && row["haveValid"] == 7 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("verification completes and restores paused presentation");
+        let snapshot = daemon.context().engine.snapshot();
+        let row = &snapshot.torrents[&id].row;
+        assert_eq!(row.state, TorrentState::Paused);
+        assert_eq!(row.verification, nt_api::snapshot::VerificationState::Idle);
+        assert_eq!(
+            std::fs::read(daemon.download_dir().join("verify.bin")).unwrap(),
+            b"payload"
+        );
+        daemon.stop().await;
+    }
+
     async fn assert_reads_during_removal(delete_files: bool) {
         let daemon = TestDaemon::start_without_sockets();
         let ctx = daemon.context();

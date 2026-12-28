@@ -138,6 +138,7 @@ fn bounded_range_reads_and_eof_work_across_runtimes() {
     let engine = start(root, settings());
 
     let id = runtime().block_on(add(&engine, root, &built, false));
+    runtime().block_on(wait_state(&engine, id, TorrentState::Seeding));
     let mut reader = runtime().block_on(open(&engine, id, FileIndex(1), ReadMode::Passive));
     std::thread::spawn(move || {
         runtime().block_on(async {
