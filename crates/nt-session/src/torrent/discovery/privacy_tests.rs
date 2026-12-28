@@ -129,6 +129,7 @@ fn actor_for_magnet(session: &Session, root: &Path, magnet: Magnet) -> Actor {
             defer_check_for_move: false,
             tracker_override: None,
             pending_added_at: None,
+            output_mutations: None,
         },
         root.to_path_buf(),
         events,

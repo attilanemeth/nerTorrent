@@ -93,6 +93,25 @@ pub trait Storage: Send + Sync {
         Ok(())
     }
 
+    /// Existing payload indices stored under incomplete physical names. These files
+    /// require fresh piece verification rather than resume-only trust before publication.
+    fn partial_file_indices(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Publish files whose every covering piece the caller has freshly verified.
+    /// Call on a disk worker after those piece writes finish. Empty files may be
+    /// included explicitly. Implementations must make data durable before publication.
+    /// An error can follow a successful rename whose directory sync failed.
+    /// Retain and retry the submitted indices until success, even if they no longer
+    /// appear in [`Self::partial_file_indices`].
+    ///
+    /// # Errors
+    /// A file cannot be synced or safely published without replacing another entry.
+    fn publish_verified_files(&self, _indices: &[usize]) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Runs the backend's BEP 47 symlink work on a disk thread (creating,
     /// persisting or removing links, as the owner of the storage decided).
     /// Backends with no links have nothing to do.
@@ -160,10 +179,12 @@ pub struct FileStorage {
     sync_threshold: u64,
     /// Syncs triggered by the threshold.
     background_syncs: AtomicU64,
-    /// First failure of a threshold-triggered sync, reported by the next [`Storage::flush`].
+    /// First writeback failure, reported by every later [`Storage::flush`] on this binding.
     /// Retrying the sync is not enough: after a failed `fsync` some kernels drop the dirty
     /// pages, so a later successful sync would not prove the data reached the disk.
     sync_error: Mutex<Option<io::Error>>,
+    #[cfg(test)]
+    fail_sync: Mutex<Option<io::Error>>,
 }
 
 /// Default for [`FileStorage::with_sync_threshold`]: 128 MiB of unsynced writes.
@@ -192,6 +213,8 @@ impl FileStorage {
             sync_threshold: DEFAULT_SYNC_THRESHOLD,
             background_syncs: AtomicU64::new(0),
             sync_error: Mutex::new(None),
+            #[cfg(test)]
+            fail_sync: Mutex::new(None),
         }
     }
 
@@ -233,20 +256,49 @@ impl FileStorage {
         // Bytes written during the sync are counted again by the next round.
         self.dirty_bytes.swap(0, Ordering::Relaxed);
         self.background_syncs.fetch_add(1, Ordering::Relaxed);
-        // The handles stay dirty for the retry, and the error is kept for the next flush.
-        if let Err(e) = self.pool.sync_storage(self.id, &self.root, &self.layout) {
-            self.sync_error
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get_or_insert(e);
+        // A successful retry cannot establish that an earlier failed writeback survived.
+        let _ = self.sync_storage();
+    }
+
+    fn sync_storage(&self) -> io::Result<()> {
+        self.pool
+            .sync_storage_with(self.id, &self.root, &self.layout, |file| {
+                self.sync_file(file)
+            })?;
+        self.sync_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map_or(Ok(()), |error| Err(copy_sync_error(error)))
+    }
+
+    fn sync_file(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        let injected = self
+            .fail_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        #[cfg(not(test))]
+        let injected: Option<io::Error> = None;
+        let result = injected.map_or_else(|| file.sync_data(), Err);
+        let mut failure = self
+            .sync_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = result {
+            failure.get_or_insert_with(|| copy_sync_error(&error));
+            return Err(error);
         }
+        Ok(())
     }
 
     /// Flushes pending writes, then releases this storage's payload handles and cached
     /// upload data. Later I/O reopens files on demand. Call this off async workers.
     ///
     /// # Errors
-    /// If syncing fails, the handles and pending writes remain available for retry.
+    /// If syncing fails, the handles remain available. A writeback error stays latched
+    /// until the caller opens a new storage and revalidates the payload.
     pub fn close_files(&mut self) -> io::Result<()> {
         self.flush()?;
         self.pool.close_storage(self.id);
@@ -530,16 +582,7 @@ impl Storage for FileStorage {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         self.dirty_bytes.store(0, Ordering::Relaxed);
-        let result = self.pool.sync_storage(self.id, &self.root, &self.layout);
-        let earlier = self
-            .sync_error
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        match earlier {
-            Some(e) => Err(e),
-            None => result,
-        }
+        self.sync_storage()
     }
 
     fn create_empty_files(&self) -> io::Result<()> {
@@ -572,6 +615,13 @@ impl Storage for FileStorage {
     }
 }
 
+fn copy_sync_error(error: &io::Error) -> io::Error {
+    error.raw_os_error().map_or_else(
+        || io::Error::new(error.kind(), error.to_string()),
+        io::Error::from_raw_os_error,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,6 +638,30 @@ mod tests {
             path: name.into(),
             length,
             pad,
+        }
+    }
+
+    #[test]
+    fn one_shot_writeback_failure_stays_visible_after_successful_syncs() {
+        for threshold in [0, 1] {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = FileStorage::new(
+                temp.path(),
+                StorageLayout::new(vec![lf("payload", 4, false)], 4).unwrap(),
+                Arc::new(FilePool::new(1)),
+            )
+            .with_sync_threshold(threshold);
+            *storage.fail_sync.lock().unwrap() = Some(io::Error::other("writeback failed once"));
+            storage
+                .write(PieceIndex(0), 0, &[Bytes::from_static(b"data")])
+                .unwrap();
+            for _ in 0..3 {
+                assert_eq!(
+                    storage.flush().unwrap_err().to_string(),
+                    "writeback failed once"
+                );
+            }
+            assert_eq!(std::fs::read(temp.path().join("payload")).unwrap(), b"data");
         }
     }
 

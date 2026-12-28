@@ -132,6 +132,56 @@ async fn torrent_add_follows_a_magnet_redirect() {
 }
 
 #[tokio::test]
+async fn renamed_root_url_add_and_magnet_redirect() {
+    let daemon = daemon_allowing_local_urls();
+    let rpc = daemon.rpc();
+    for redirect in [false, true] {
+        let (listener, url) = listener().await;
+        let server = async {
+            let (mut stream, _) = receive_request(&listener).await;
+            if redirect {
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: magnet:?xt=urn:btih:{MAGNET_HASH}\r\nContent-Length: 0\r\n\r\n"
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            } else {
+                let bytes = super::renamed_root_tests::torrent();
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len(),
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&bytes).await.unwrap();
+            }
+        };
+        let add = rpc.handle(json!({"method": "torrent-add", "arguments": {
+            "filename": url, "paused": true, "nt-root-name": "Existing folder"
+        }}));
+        let (reply, ()) = timeout(WATCHDOG, async { tokio::join!(add, server) })
+            .await
+            .unwrap();
+        if redirect {
+            assert_eq!(
+                reply["result"],
+                "nt-root-name requires torrent metainfo, not a magnet"
+            );
+        } else {
+            assert_eq!(reply["result"], "success", "{reply}");
+            let reply = rpc
+                .handle(json!({"method": "torrent-get", "arguments": {
+                    "ids": [reply["arguments"]["torrent-added"]["id"]], "fields": ["files"]
+                }}))
+                .await;
+            assert_eq!(
+                reply["arguments"]["torrents"][0]["files"][0]["name"],
+                "Existing folder/x.bin"
+            );
+        }
+    }
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn url_add_preserves_label_destination() {
     let daemon = daemon_allowing_local_urls();
     let rpc = daemon.rpc();

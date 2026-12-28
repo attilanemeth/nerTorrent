@@ -63,6 +63,8 @@ async fn rejects_paused_and_running_adds_that_overlap_library_outputs() {
     for paused in [false, true] {
         let error = actor
             .command(Command::AddTorrent {
+                root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(second.clone()),
                 incomplete_path: None,
                 save_path: save.join("."),
@@ -142,7 +144,11 @@ async fn restore_overlapping_paused_torrents(
     let mut legacy = old_state.torrents[0].clone();
     legacy.id = TorrentId(owner.0 + 1);
     let legacy_id = legacy.id;
-    legacy.source = StoredSource::File { path: legacy_file };
+    legacy.source = StoredSource::File {
+        path: legacy_file,
+        root_name: None,
+        path_mappings: Vec::new(),
+    };
     old_state.next_id = legacy_id.0 + 1;
     old_state.torrents.push(legacy);
     actor.stop().await;
@@ -449,6 +455,8 @@ async fn v2_add_checks_piece_layers_on_the_blocking_worker_for_both_sources() {
     fs::write(&good_file, &good).unwrap();
     fs::write(&bad_file, &bad).unwrap();
     let add = |source, save_path| Command::AddTorrent {
+        root_name: None,
+        path_mappings: Vec::new(),
         source,
         incomplete_path: None,
         save_path,
@@ -502,6 +510,8 @@ async fn remote_paused_add_refuses_a_symlink_planted_before_resume_after_restart
     actor
         .handle(Msg::ScopedCommand(
             Command::AddTorrent {
+                root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(torrent),
                 incomplete_path: None,
                 save_path: save.clone(),
@@ -529,7 +539,7 @@ async fn remote_paused_add_refuses_a_symlink_planted_before_resume_after_restart
     let error = actor.command(Command::Resume { id }).await.unwrap_err();
     assert_eq!(error.code, CommandErrorCode::Io);
     assert!(
-        error.message.contains("save directory component"),
+        error.message.contains("cannot reconcile output ownership"),
         "{error:?}"
     );
     assert!(!outside.join("nested").exists());
@@ -563,6 +573,8 @@ async fn remote_payload_deletion_refuses_a_swapped_save_path_parent() {
     actor
         .handle(Msg::ScopedCommand(
             Command::AddTorrent {
+                root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(torrent),
                 incomplete_path: None,
                 save_path: save.clone(),
@@ -633,6 +645,8 @@ async fn local_payload_deletion_uses_the_root_captured_at_add() {
     let id = added(
         actor
             .command(Command::AddTorrent {
+                root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(build(
                     &original.join("payload.bin"),
                     "payload.bin",
@@ -730,7 +744,7 @@ async fn paused_add_rejects_an_existing_hard_link_across_roots() {
             .code,
         CommandErrorCode::InvalidState
     );
-    assert_disk_worker(worker);
+    assert_claim_worker(worker);
     assert_eq!(actor.entries.len(), 1);
     assert!(actor.entries[0].handle.is_none());
     actor.stop().await;
@@ -773,7 +787,7 @@ async fn moving_a_restored_paused_torrent_rejects_a_shared_source_before_startin
             .code,
         CommandErrorCode::InvalidState
     );
-    assert_disk_worker(worker);
+    assert_claim_worker(worker);
     for (id, name) in [(owner, "first.bin"), (moving, "second.bin")] {
         let entry = &actor.entries[actor.find(id).unwrap()];
         assert!(entry.handle.is_none());
@@ -832,7 +846,11 @@ async fn check_short_name_claims(
     let mut legacy = stored.torrents[0].clone();
     let alias = TorrentId(stored.next_id);
     legacy.id = alias;
-    legacy.source = StoredSource::File { path: metadata };
+    legacy.source = StoredSource::File {
+        path: metadata,
+        root_name: None,
+        path_mappings: Vec::new(),
+    };
     legacy.save_path = alias_root.to_path_buf();
     legacy.output_root = Some(capture_output_root(alias_root, None).await.unwrap());
     stored.next_id += 1;

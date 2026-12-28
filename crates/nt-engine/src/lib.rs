@@ -190,6 +190,8 @@ pub struct SavePathScope {
 
 impl SavePathScope {
     /// Creates the authorized directory on a blocking worker using the storage checks.
+    /// Use [`Engine::create_save_directory`] while an engine is running so the
+    /// creation also updates its output ownership index.
     ///
     /// # Errors
     /// Returns an error if a component is unsafe or cannot be accessed or created.
@@ -261,6 +263,7 @@ pub(crate) enum Msg {
         PathBuf,
         oneshot::Sender<Result<(), CommandError>>,
     ),
+    CreateSaveDirectory(SavePathScope, oneshot::Sender<Result<(), CommandError>>),
     ResumeReader(
         readers::ResumeReader,
         oneshot::Sender<Result<nt_session::TorrentHandle, nt_api::read::ReadError>>,
@@ -329,10 +332,14 @@ pub(crate) struct Shared {
     publication: Mutex<(Arc<Snapshot>, EngineStatus)>,
     #[cfg(any(test, feature = "test-util"))]
     save_gate: Mutex<Option<SaveGate>>,
+    #[cfg(any(test, feature = "test-util"))]
+    add_preparation_gate: Mutex<Option<AddPreparationGate>>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
 enum SaveMatch {
+    #[cfg(test)]
+    Addition(TorrentId),
     #[cfg(feature = "test-util")]
     Labels(TorrentId, Vec<String>),
     Removal(TorrentId, RemovalSavePhase),
@@ -341,6 +348,12 @@ enum SaveMatch {
 #[cfg(any(test, feature = "test-util"))]
 struct SaveGate {
     target: SaveMatch,
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<io::Result<()>>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+struct AddPreparationGate {
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<io::Result<()>>,
 }
@@ -361,6 +374,35 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn gate_add_preparation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        *self
+            .add_preparation_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(AddPreparationGate {
+            entered,
+            release: proceed,
+        });
+        (waiting, release)
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn wait_before_add_preparation(&self) -> io::Result<()> {
+        let gate = self
+            .add_preparation_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            gate.release.blocking_recv().unwrap_or(Ok(()))
+        } else {
+            Ok(())
+        }
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -394,6 +436,8 @@ impl Shared {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if !gate.as_ref().is_some_and(|gate| match &gate.target {
+                #[cfg(test)]
+                SaveMatch::Addition(id) => _state.torrents.iter().any(|entry| entry.id == *id),
                 #[cfg(feature = "test-util")]
                 SaveMatch::Labels(id, labels) => _state
                     .torrents
@@ -508,8 +552,8 @@ impl Engine {
     /// Resolves the state directory to an absolute path and locks it before reading any saved
     /// state. Cross-host exclusion requires the filesystem mount and server to propagate OS locks.
     /// Safe to call from any thread, including one that is inside another runtime.
-    /// An invalid list or a list over 64 MiB or 100,000 entries is reported and moved
-    /// aside as `torrents.json.corrupt` before starting with an empty library.
+    /// An invalid, unsupported, or oversized list (over 64 MiB or 100,000 entries)
+    /// fails startup without modifying the list or discarding its output claims.
     ///
     /// # Errors
     /// Returns [`StartError::StateDirInUse`] if another engine holds the lock.
@@ -563,6 +607,17 @@ impl Engine {
         })?;
         let runtime = engine.runtime.clone();
         Ok((engine, runtime))
+    }
+
+    /// Holds the next add's preparation on a blocking worker, before storage inspection.
+    ///
+    /// Available with `test-util`. The receiver signals that preparation has entered.
+    /// Send `Ok(())` or drop the release sender to proceed, or send an I/O error to fail
+    /// preparation. The engine can process commands and queries while this gate is held.
+    /// Arming another gate replaces any gate that has not entered yet.
+    #[cfg(feature = "test-util")]
+    pub fn gate_add_preparation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        self.shared.gate_add_preparation()
     }
 
     /// Holds this engine's next library save whose proposed row has exactly these labels.
@@ -683,9 +738,28 @@ impl Engine {
     ) -> Result<Option<OwnedSemaphorePermit>, CommandError> {
         let priorities = match cmd {
             Command::AddTorrent {
-                file_priorities, ..
+                file_priorities,
+                path_mappings,
+                root_name,
+                ..
+            } => {
+                let bytes = file_priorities
+                    .capacity()
+                    .saturating_mul(size_of::<(FileIndex, FilePriority)>())
+                    .saturating_add(store::path_mappings_heap_bytes(path_mappings))
+                    .saturating_add(root_name.as_ref().map_or(0, String::capacity));
+                return self.reserve_mailbox_bytes(bytes, "torrent import options exceed 16 MiB");
             }
-            | Command::AddMagnet {
+            Command::AddSeed {
+                path_mappings,
+                root_name,
+                ..
+            } => {
+                let bytes = store::path_mappings_heap_bytes(path_mappings)
+                    .saturating_add(root_name.as_ref().map_or(0, String::capacity));
+                return self.reserve_mailbox_bytes(bytes, "torrent import options exceed 16 MiB");
+            }
+            Command::AddMagnet {
                 file_priorities, ..
             } => file_priorities,
             Command::ConfirmFileSelection { files, .. }
@@ -830,6 +904,26 @@ impl Engine {
         scopes: SaveScopes,
     ) -> CommandResult {
         self.send_command(cmd, Some(scopes)).await
+    }
+
+    /// Creates a host-authorized save directory and accounts for its namespace
+    /// changes in the running engine's ownership index.
+    ///
+    /// # Errors
+    /// Returns an error if the engine has stopped, the mailbox budget is full,
+    /// or the authorized directory cannot be safely created.
+    pub async fn create_save_directory(&self, scope: SavePathScope) -> Result<(), CommandError> {
+        let bytes = scope
+            .allowed_root
+            .capacity()
+            .saturating_add(scope.resolved_path.capacity());
+        let budget = self.reserve_mailbox_bytes(bytes, "save directory scope exceeds 16 MiB")?;
+        Self::ask(&self.tx, |reply| QueuedMsg {
+            msg: Msg::CreateSaveDirectory(scope, reply),
+            _payload_budget: budget,
+        })
+        .await
+        .unwrap_or_else(|| Err(stopped()))
     }
 
     /// Adds a held magnet with a durable request for host-driven confirmation.
@@ -1483,6 +1577,8 @@ mod tests {
             (
                 Command::AddTorrent {
                     source: nt_api::command::MetainfoSource::Bytes(Vec::new()),
+                    root_name: None,
+                    path_mappings: Vec::new(),
                     incomplete_path: None,
                     save_path: PathBuf::new(),
                     paused: true,
@@ -1515,6 +1611,30 @@ mod tests {
             );
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn import_mapping_capacities_count_towards_mailbox_budget() {
+        let (engine, _rx, _queries) = engine_with_unread_mailbox();
+        let command = Command::AddTorrent {
+            source: nt_api::command::MetainfoSource::Bytes(Vec::new()),
+            root_name: None,
+            path_mappings: vec![("a".into(), String::with_capacity(MAILBOX_PAYLOAD_BYTES))],
+            save_path: PathBuf::new(),
+            incomplete_path: None,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        };
+        assert_eq!(
+            engine.reserve_command_bytes(&command).unwrap_err().code,
+            CommandErrorCode::InvalidInput
+        );
+        assert_eq!(
+            engine.mailbox_payload.available_permits(),
+            MAILBOX_PAYLOAD_BYTES
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nt_core::PeerId;
-use nt_storage::{Preallocation, SymlinkPolicy};
+use nt_storage::{OutputMutationTracker, Preallocation, SymlinkPolicy};
 
 use crate::portmap::PortmapGateway;
 use crate::tuning::Tuning;
@@ -137,6 +137,9 @@ pub enum SaveLocation {
 /// Options applied when adding either a torrent file or a magnet.
 #[derive(Debug, Default, Clone)]
 pub struct AddTorrentOptions {
+    /// Verify and seed existing complete files without modifying or downloading payload.
+    /// Only other seed-only torrents may share these output paths. Magnets are unsupported.
+    pub seed_only: bool,
     /// The binding saved alongside the path by the caller's torrent library.
     pub save_location: SaveLocation,
     /// Unix-second add time supplied by the library. With [`SaveLocation::Library`],
@@ -165,6 +168,9 @@ pub struct AddTorrentOptions {
     /// Tracker tiers configured by the library. An empty override clears the source trackers.
     /// Use [crate::validate_tracker_tiers] for user-supplied values.
     pub tracker_override: Option<Vec<Vec<String>>>,
+    /// Owner-scoped synchronous payload namespace mutation notifications.
+    /// The library callback normally captures its engine `TorrentId`.
+    pub output_mutations: Option<OutputMutationTracker>,
 }
 
 #[cfg(test)]

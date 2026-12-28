@@ -206,6 +206,9 @@ fn write_output(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), Create
     if overwrite {
         crate::store::write_atomic(path, bytes).map_err(err)
     } else {
+        // Open (and create) the parent chain before the file exists so a just-created
+        // directory is committed before the new name is published into it.
+        let directory = crate::store::open_parent_for_output(path).map_err(err)?;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -214,7 +217,12 @@ fn write_output(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), Create
         f.write_all(bytes).map_err(|e| {
             let _ = std::fs::remove_file(path);
             err(e)
-        })
+        })?;
+        f.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            err(e)
+        })?;
+        directory.sync_entries().map_err(err)
     }
 }
 

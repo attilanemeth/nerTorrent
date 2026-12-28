@@ -618,6 +618,8 @@ async fn hybrid_content_size_matches_general_after_add_and_restore() {
     let mut actor = offline_actor(state.clone()).await;
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes.to_vec()),
             incomplete_path: None,
             save_path: work.path().join("downloads"),
@@ -649,7 +651,8 @@ async fn hybrid_content_size_matches_general_after_add_and_restore() {
 
     let mut restored = offline_actor(state.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored, false).await;
+    restored.restore(stored, false).await.unwrap();
+    restored.outputs.initialize_index().unwrap();
     restored.publish();
     check_size(&restored);
     restored.stop().await;
@@ -751,8 +754,11 @@ async fn real_tick_retries_a_failed_list_write_without_stats_updates() {
     actor.list_dirty = true;
     assert!(actor.try_persist(ListSaveMode::Ordered).await.is_err());
     let shared = Arc::clone(&actor.shared);
+    // Add may already have published while waiting for disk work. Wait for the
+    // tick that publishes this save failure, not merely for any publication.
+    let before_run_version = shared.snapshot().version;
     let (engine, task) = run_actor(actor);
-    wait_for_tick(|| shared.snapshot().version > 0).await;
+    wait_for_tick(|| shared.snapshot().version > before_run_version).await;
     let before_retry = shared.snapshot();
     assert_eq!(before_retry.session.memory.alert_queue_len, 2);
     assert!(list.is_dir());
@@ -774,10 +780,19 @@ async fn goal_pause_sampled_by_move_completion_is_saved_by_the_real_tick() {
     let dst = work.path().join("dst");
     let (tx, rx) = oneshot::channel();
     actor.begin_move(id, dst.clone(), None, tx).await;
-    let prepared = tokio::time::timeout(Duration::from_secs(20), actor.moves_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    // The durable intent journals payload identities during the relocation, so the first
+    // events are RelocationEvidence; drain them until the prepared stage is reached.
+    let prepared = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let event = actor.moves_rx.recv().await.unwrap();
+            match event {
+                MoveEvent::Done(done) => break MoveEvent::Done(done),
+                relocation => actor.on_move_done(relocation).await,
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert!(
         matches!(&prepared, MoveEvent::Done(done) if matches!(done.stage, MoveStage::Prepared(_)))
     );

@@ -147,11 +147,27 @@ export const STATES = {
   seeding: { label: 'Seeding', color: 'var(--seeding)', order: 1 },
   paused: { label: 'Paused', color: 'var(--paused)', order: 2 },
   checking: { label: 'Checking', color: 'var(--checking)', order: 3 },
+  queued_verification: { label: 'Queued for verification', color: 'var(--checking)', order: 3.5 },
   queued: { label: 'Queued', color: 'var(--paused)', order: 4 },
   error: { label: 'Error', color: 'var(--error)', order: 5 },
   fetching_metadata: { label: 'Fetching metadata', color: 'var(--metadata)', order: 6 },
   moving: { label: 'Moving', color: 'var(--checking)', order: 7 },
 };
+
+/** Verification is presentation state; pause/resume intent remains in the operational state. */
+export function presentationState(row) {
+  if (row.state === 'error' || row.state === 'moving') return row.state;
+  if (row.verification === 'queued') return 'queued_verification';
+  if (row.verification === 'checking') return 'checking';
+  return row.state;
+}
+
+export function isVerifying(row) {
+  return ['checking', 'queued_verification'].includes(presentationState(row));
+}
+
+export const canPause = (row) => !row.awaiting_file_selection && row.state !== 'paused' && row.state !== 'error';
+export const canResume = (row) => !row.awaiting_file_selection && (row.state === 'paused' || row.state === 'error');
 
 export function basename(p) {
   return p.split(/[\\/]/).filter(Boolean).pop() ?? p;

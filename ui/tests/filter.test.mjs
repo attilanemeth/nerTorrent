@@ -21,6 +21,7 @@ test('state filters group engine states; All keeps every row', () => {
   assert.deepEqual(ids(applyFilter(rows, NO_FILTER)), ['1', '2', '3', '4', '5', '6']);
   assert.deepEqual(ids(applyFilter(rows, { ...NO_FILTER, state: 'downloading' })), ['1', '5']);
   assert.deepEqual(ids(applyFilter(rows, { ...NO_FILTER, state: 'seeding' })), ['2']);
+  assert.deepEqual(ids(applyFilter(rows, { ...NO_FILTER, state: 'checking' })), ['6']);
   assert.deepEqual(ids(applyFilter(rows, { ...NO_FILTER, state: 'paused' })), ['3']);
   assert.deepEqual(ids(applyFilter(rows, { ...NO_FILTER, state: 'error' })), ['4']);
 });
@@ -33,9 +34,9 @@ test('label filter ignores case; name search is a trimmed case-insensitive subst
 });
 
 test('counts follow the label and name filters but not the state filter', () => {
-  assert.deepEqual(stateCounts(rows, NO_FILTER), { all: 6, downloading: 2, seeding: 1, paused: 1, error: 1 });
+  assert.deepEqual(stateCounts(rows, NO_FILTER), { all: 6, downloading: 2, seeding: 1, checking: 1, paused: 1, error: 1 });
   assert.deepEqual(stateCounts(rows, { state: 'paused', label: 'linux', query: '' }),
-    { all: 2, downloading: 1, seeding: 1, paused: 0, error: 0 });
+    { all: 2, downloading: 1, seeding: 1, checking: 0, paused: 0, error: 0 });
 });
 
 test('allLabels is unique ignoring case (first spelling) and sorted ignoring case', () => {
@@ -71,7 +72,7 @@ test('an open menu choice resolves to the current spelling after a snapshot chan
   const render = pickLabelAfterSnapshot(([debian, ...rest]) => [{ ...debian, labels: ['LINUX'] }, ...rest]);
   assert.deepEqual(render, {
     filter: { state: 'downloading', label: 'LINUX', query: 'iso' },
-    counts: { all: 1, downloading: 1, seeding: 0, paused: 0, error: 0 },
+    counts: { all: 1, downloading: 1, seeding: 0, checking: 0, paused: 0, error: 0 },
     visible: ['1'],
   });
 });
@@ -82,7 +83,7 @@ test('a vanished menu choice restores rows and state counts on the first render'
   ]);
   assert.deepEqual(render, {
     filter: { state: 'downloading', label: '', query: 'iso' },
-    counts: { all: 3, downloading: 2, seeding: 0, paused: 1, error: 0 },
+    counts: { all: 3, downloading: 2, seeding: 0, checking: 0, paused: 1, error: 0 },
     visible: ['1', '2'],
   });
 });

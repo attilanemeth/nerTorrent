@@ -16,6 +16,7 @@ base64.workspace = true
 nt-api.workspace = true
 nt-engine.workspace = true
 nt-metainfo.workspace = true
+nt-storage.workspace = true
 serde = { workspace = true, features = ["rc"] }
 tokio.workspace = true
 jiff.workspace = true

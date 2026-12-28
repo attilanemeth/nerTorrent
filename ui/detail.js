@@ -7,7 +7,7 @@ import { PieceMapView } from './detail-pieces.js';
 import { DEFAULT_SPEED_RANGE, isSpeedRange, SpeedHistory, SpeedView } from './detail-speed.js';
 import { contentBanner } from './suspicious-files.js';
 import { editTrackersSheet } from './sheets.js';
-import { STATES, completionMoveText, fmtBytes, fmtDate, fmtEta, fmtGoals, fmtInt, fmtRate, h, setText, toast } from './util.js';
+import { STATES, completionMoveText, fmtBytes, fmtDate, fmtEta, fmtGoals, fmtInt, fmtRate, h, presentationState, setText, toast } from './util.js';
 
 const TABS = [['general', 'General'], ['speed', 'Speed'], ['files', 'Files'], ['trackers', 'Trackers'], ['peers', 'Peers']];
 // Trackers also shows web seeds and Peers shows a summary from the torrent stats.
@@ -96,7 +96,7 @@ class GeneralView {
     const s = d.stats;
     const rows = [
       ['name', 'Name', d.name, { wide: true }],
-      ['status', 'Status', r?.awaiting_file_selection ? 'Choose files…' : r ? (STATES[r.state]?.label ?? r.state) : null],
+      ['status', 'Status', r?.awaiting_file_selection ? 'Choose files…' : r ? (STATES[presentationState(r)]?.label ?? r.state) : null],
       ['format', 'Format', d.format ?? null],
     ];
     if (d.info_hash_v1) rows.push(['h1', 'Info hash (v1)', d.info_hash_v1, { wide: true, mono: true }]);

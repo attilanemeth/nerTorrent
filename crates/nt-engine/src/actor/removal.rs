@@ -6,8 +6,10 @@ use std::sync::{Arc, OnceLock};
 
 use nt_api::command::{CommandError, CommandErrorCode};
 use nt_session::{PreparedPayloadRemoval, TorrentHandle};
+use nt_storage::Storage;
 use nt_storage::bound::{
-    BoundFileStorage, FileIdentity, RemovalAttempt, RemovalKind, SaveDirectory,
+    BoundFileStorage, FileIdentity, OffLengthCopies, OutputMutationTracker, RemovalAttempt,
+    RemovalKind, SaveDirectory,
 };
 
 use super::{Entry, Magnet, Metainfo, OutputPaths, OutputRoot, Outputs, Path, PathBuf, Session};
@@ -30,6 +32,7 @@ struct EvidenceInput {
     meta: Option<Arc<Metainfo>>,
     magnet: Option<Magnet>,
     completion_volume: Option<nt_session::SaveVolume>,
+    off_length_copies: OffLengthCopies,
 }
 
 /// Take only the inputs needed by the worker. The library entry stays on the engine actor.
@@ -56,6 +59,17 @@ pub(super) fn prepare(
         record: StoredDelete {
             id: entry.id,
             key: entry.key.clone(),
+            root_name: match &entry.source {
+                StoredSource::File { root_name, .. } | StoredSource::Seed { root_name, .. } => {
+                    root_name.clone()
+                }
+                StoredSource::Magnet { .. } => None,
+            },
+            path_mappings: match &entry.source {
+                StoredSource::File { path_mappings, .. }
+                | StoredSource::Seed { path_mappings, .. } => path_mappings.clone(),
+                StoredSource::Magnet { .. } => Vec::new(),
+            },
             other_key: None,
             roots,
             evidence: None,
@@ -69,6 +83,11 @@ pub(super) fn prepare(
             .as_ref()
             .filter(|completion| completion.target.started)
             .map(|completion| completion.target.volume.clone()),
+        off_length_copies: entry
+            .interrupted_move
+            .as_ref()
+            .map(|record| record.off_length_copies.clone())
+            .unwrap_or_default(),
     };
     async move {
         let id = input.record.id;
@@ -153,6 +172,7 @@ async fn capture(
         meta,
         magnet,
         completion_volume,
+        off_length_copies,
     } = input;
     let meta = match (meta, magnet) {
         (None, Some(magnet)) => {
@@ -167,7 +187,20 @@ async fn capture(
     let heap_bytes = record.heap_bytes()
         + dir.capacity()
         + match &source {
-            StoredSource::File { path } => path.capacity(),
+            StoredSource::File {
+                path,
+                root_name,
+                path_mappings,
+            }
+            | StoredSource::Seed {
+                path,
+                root_name,
+                path_mappings,
+            } => {
+                path.capacity()
+                    + root_name.as_ref().map_or(0, String::capacity)
+                    + crate::store::path_mappings_heap_bytes(path_mappings)
+            }
             StoredSource::Magnet { uri } => uri.capacity(),
         }
         + session_dir.as_ref().map_or(0, PathBuf::capacity);
@@ -244,7 +277,9 @@ async fn capture(
                         "the saved completion volume is unavailable",
                     ));
                 }
-                evidence.push(capture_root(&save, &meta, None, &BTreeMap::new())?);
+                let other = capture_root(&save, &meta, None, &BTreeMap::new())?;
+                verify_split_roots(&evidence[0], &other, &off_length_copies)?;
+                evidence.push(other);
             }
             record.evidence = Some(evidence);
             record.validate_evidence(&meta)?;
@@ -254,8 +289,8 @@ async fn capture(
                 ));
             }
             let kept = record.metadata_path(&dir)?;
-            record.info_dictionary = !matches!(source, StoredSource::File { path } if path == kept
-            && std::fs::symlink_metadata(kept).is_ok_and(|meta| meta.is_file()));
+            record.info_dictionary = !matches!(source, StoredSource::File { path, .. } | StoredSource::Seed { path, .. } if path == kept
+            && std::fs::symlink_metadata(&kept).is_ok_and(|meta| meta.is_file()));
             Ok((record, meta))
         })
         .await
@@ -275,17 +310,57 @@ pub(super) fn capture_root(
     let live = storage
         .map(BoundFileStorage::removal_reservations)
         .unwrap_or_default();
+    // v2 inserts virtual padding into the storage layout, so its indices need
+    // not match metainfo indices.
+    let physical_indices: BTreeMap<_, _> = storage
+        .into_iter()
+        .flat_map(|storage| storage.layout().files().iter().enumerate())
+        .filter(|(_, file)| !file.pad)
+        .map(|(index, file)| (file.path.as_path(), index))
+        .collect();
     let mut entries = Vec::with_capacity(removal_entries(meta).count());
     for (index, file) in removal_entries(meta) {
-        let path = removal_path(meta, file)?;
+        let logical = removal_path(meta, index)?;
+        let path = if file.is_symlink() {
+            logical.clone()
+        } else if let Some(storage) = storage {
+            let physical_index = physical_indices
+                .get(logical.as_path())
+                .ok_or(io::ErrorKind::InvalidData)?;
+            storage.physical_file_path(*physical_index)?
+        } else {
+            let partial = nt_storage::partial_file_path(&logical);
+            match (
+                save.removal_entry_evidence(&logical)?,
+                save.removal_entry_evidence(&partial)?,
+            ) {
+                (Some(_), Some(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("payload index {index} has both canonical and partial files"),
+                    ));
+                }
+                (None, Some(_)) => partial,
+                _ => logical.clone(),
+            }
+        };
+        let partial = path != logical;
+        if partial && path != nt_storage::partial_file_path(&logical) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("payload index {index} has an unexpected physical path"),
+            ));
+        }
         let evidence = save.removal_entry_evidence(&path)?;
         let reservation = live.get(path.as_path()).copied();
         let saved_link = saved_links.get(&path).copied();
         if let Some(evidence) = evidence
-            && (reservation.is_some_and(|(id, kind)| {
-                !evidence.matches_identity(id)
-                    || (kind == RemovalKind::File && evidence.kind != RemovalKind::File)
-            }) || saved_link.is_some_and(|id| !evidence.matches_identity(id)))
+            && ((storage.is_some() && !file.is_symlink() && reservation.is_none())
+                || reservation.is_some_and(|(id, kind)| {
+                    !evidence.matches_identity(id)
+                        || (kind == RemovalKind::File && evidence.kind != RemovalKind::File)
+                })
+                || saved_link.is_some_and(|id| !evidence.matches_identity(id)))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -294,6 +369,7 @@ pub(super) fn capture_root(
         }
         entries.push(DeleteEntry {
             index: u32::try_from(index).map_err(io::Error::other)?,
+            partial,
             evidence,
             owned_link: evidence.is_some()
                 && (reservation.is_some_and(|(_, kind)| kind == RemovalKind::Symlink)
@@ -302,6 +378,48 @@ pub(super) fn capture_root(
     }
     save.verify_removal_root(root, RemovalAttempt::Live)?;
     Ok(RootEvidence { root, entries })
+}
+
+/// Rejects a delete-with-files when an interrupted move left a file at the secondary
+/// root that cannot be proven ours. A file present only at the secondary root, or at
+/// both roots with different identities, is deletable only with durable proof: either
+/// it is demonstrably the same file as the primary, or its identity is a journaled
+/// payload with matching length. A collision leaves a destination-only file (the move refuses to
+/// touch a conflicting destination); deleting it would erase data this torrent never
+/// owned. Files absent at the secondary root never need proof. Genuine split roots
+/// whose files lack proof conservatively refuse delete-with-files until recovery
+/// re-establishes ownership; remove-without-data stays available.
+fn verify_split_roots(
+    primary: &RootEvidence,
+    also: &RootEvidence,
+    copies: &OffLengthCopies,
+) -> io::Result<()> {
+    for (primary_entry, also_entry) in primary.entries.iter().zip(&also.entries) {
+        debug_assert_eq!(primary_entry.index, also_entry.index);
+        let Some(also) = also_entry.evidence else {
+            continue;
+        };
+        let index = also_entry.index as usize;
+        // The same file observed at both roots: a hard link or an adopted payload.
+        let same_primary = primary_entry
+            .evidence
+            .is_some_and(|primary| primary == also);
+        // A journaled payload copy establishes both the identity and length created by the move.
+        let recorded = copies
+            .get(&index)
+            .is_some_and(|(identity, len)| also.matches_identity(*identity) && also.len == *len);
+        if same_primary || recorded {
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "payload index {index} exists at the secondary storage root without move \
+                 evidence; refusing delete-with-files"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Complete multi-file seeds can come from an existing directory tree. Keep the
@@ -318,11 +436,11 @@ fn remember_seed_directories(
         .iter()
         .map(|(path, _, _)| path.clone())
         .collect();
-    for ((_, file), entry) in removal_entries(meta).zip(&evidence.entries) {
+    for ((index, file), entry) in removal_entries(meta).zip(&evidence.entries) {
         if file.is_symlink() || entry.evidence.is_none() {
             continue;
         }
-        let Ok(path) = removal_path(meta, file) else {
+        let Ok(path) = removal_path(meta, index) else {
             continue;
         };
         if path.parent().is_some_and(|parent| seen.contains(parent)) {
@@ -376,9 +494,11 @@ pub(super) async fn run(
     deletion: Option<(StoredDelete, Arc<Metainfo>)>,
     active_keys: Vec<String>,
     held: Option<nt_session::CommittedPayloadRemoval>,
+    mutations: OutputMutationTracker,
 ) -> io::Result<()> {
     if let Some((record, meta)) = deletion {
-        let prepared = prepare_live_cleanup(session, held.is_some(), record, meta).await;
+        let prepared =
+            prepare_live_cleanup(session, held.is_some(), record, meta, mutations.clone()).await;
         entry.stop_with_removal(held).await;
         let (record, meta, primary) = prepared?;
         return delete_payload(
@@ -388,6 +508,7 @@ pub(super) async fn run(
             active_keys,
             primary,
             RemovalAttempt::Live,
+            mutations,
         )
         .await;
     }
@@ -413,7 +534,7 @@ pub(super) async fn run(
                 .await,
         );
     }
-    if let StoredSource::File { path } = entry.source {
+    if let StoredSource::File { path, .. } | StoredSource::Seed { path, .. } = entry.source {
         blocking(move || {
             let _ = std::fs::remove_file(path);
             Ok(())
@@ -431,45 +552,18 @@ pub(super) async fn recover(
     active_keys: Vec<String>,
     synced: Arc<OnceLock<()>>,
 ) -> io::Result<()> {
+    let mutations = outputs.mutation_tracker(record.id);
     let heap_bytes = record.heap_bytes() + dir.capacity();
     let (record, meta) = session
         .run_disk_maintenance(heap_bytes, move || {
-            record.validate_roots()?;
-            if record.evidence.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "legacy pending deletion has no filesystem identity evidence",
-                ));
-            }
-            let bytes = read_capped(&record.metadata_path(&dir)?, metainfo_limit())?;
-            let meta = if record.info_dictionary {
-                Metainfo::from_info_bytes(&bytes)
-            } else {
-                Metainfo::from_bytes(&bytes)
-            }
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if !meta
-                .info_hash
-                .swarm_ids()
-                .any(|(_, id)| id.to_hex() == record.key)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "pending deletion metadata does not match",
-                ));
-            }
-            record.validate_evidence(&meta)?;
-            // Refresh the restored library's filesystem identities before narrowing the
-            // reservation or touching payload, links or state files.
-            let paths = OutputPaths::for_removal(&meta, &record)?;
-            outputs.recover_removal(record.id, paths)?;
+            let meta = restore_claim(&dir, &record, &outputs)?;
             // A process restart can see a rename whose directory sync failed. Make it
             // durable before replay touches data. One successful sync covers startup recovery.
             if synced.get().is_none() {
                 sync_state_dir(&dir)?;
                 synced.get_or_init(|| ());
             }
-            Ok((record, Arc::new(meta)))
+            Ok((record, meta))
         })
         .await?;
     delete_payload(
@@ -479,8 +573,51 @@ pub(super) async fn recover(
         active_keys,
         None,
         RemovalAttempt::Replay,
+        mutations,
     )
     .await
+}
+
+/// Validates saved deletion metadata and narrows its claim without modifying payload.
+/// Startup uses this before admitting any shared seed; replay revalidates it before deletion.
+pub(super) fn restore_claim(
+    dir: &Path,
+    record: &StoredDelete,
+    outputs: &Outputs,
+) -> io::Result<Arc<Metainfo>> {
+    record.validate_roots()?;
+    if record.evidence.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy pending deletion has no filesystem identity evidence",
+        ));
+    }
+    let bytes = read_capped(&record.metadata_path(dir)?, metainfo_limit())?;
+    let mut meta = if record.info_dictionary {
+        Metainfo::from_info_bytes(&bytes)
+    } else {
+        Metainfo::from_bytes(&bytes)
+    }
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if let Some(name) = &record.root_name {
+        meta.set_storage_root_name(name.clone())
+            .map_err(io::Error::other)?;
+    }
+    meta.set_storage_path_mappings(record.path_mappings.clone())
+        .map_err(io::Error::other)?;
+    if !meta
+        .info_hash
+        .swarm_ids()
+        .any(|(_, id)| id.to_hex() == record.key)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending deletion metadata does not match",
+        ));
+    }
+    record.validate_evidence(&meta)?;
+    outputs.recover_removal(record.id, OutputPaths::for_removal(&meta, record)?)?;
+    Ok(Arc::new(meta))
 }
 
 type BoundCleanup = io::Result<(SaveDirectory, io::Result<()>)>;
@@ -490,6 +627,7 @@ async fn prepare_live_cleanup(
     live: bool,
     record: StoredDelete,
     meta: Arc<Metainfo>,
+    mutations: OutputMutationTracker,
 ) -> io::Result<(StoredDelete, Arc<Metainfo>, Option<BoundCleanup>)> {
     if !live || !meta.files.iter().any(|file| file.is_symlink()) {
         return Ok((record, meta, None));
@@ -497,8 +635,13 @@ async fn prepare_live_cleanup(
     session
         .run_disk_maintenance(record.heap_bytes(), move || {
             let evidence = record.validate_evidence(&meta)?;
-            let primary =
-                bind_and_remove_links(&record.roots[0], &evidence[0], &meta, RemovalAttempt::Live);
+            let primary = bind_and_remove_links(
+                &record.roots[0],
+                &evidence[0],
+                &meta,
+                RemovalAttempt::Live,
+                mutations,
+            );
             Ok((record, meta, Some(primary)))
         })
         .await
@@ -511,6 +654,7 @@ async fn delete_payload(
     active_keys: Vec<String>,
     mut primary: Option<BoundCleanup>,
     attempt: RemovalAttempt,
+    mutations: OutputMutationTracker,
 ) -> io::Result<()> {
     let id = record
         .key
@@ -523,9 +667,9 @@ async fn delete_payload(
             let evidence = record.validate_evidence(&meta)?;
             let mut first = None;
             for (root, evidence) in record.roots.iter().zip(evidence) {
-                let bound = primary
-                    .take()
-                    .unwrap_or_else(|| bind_and_remove_links(root, evidence, &meta, attempt));
+                let bound = primary.take().unwrap_or_else(|| {
+                    bind_and_remove_links(root, evidence, &meta, attempt, mutations.clone())
+                });
                 let result = bound.and_then(|(save, links)| {
                     save.verify_removal_root(evidence.root, attempt)?;
                     let files =
@@ -564,13 +708,19 @@ fn bind_and_remove_links(
     evidence: &RootEvidence,
     meta: &Metainfo,
     attempt: RemovalAttempt,
+    mutations: OutputMutationTracker,
 ) -> BoundCleanup {
-    let save = open_root(root)?;
+    let save = SaveDirectory::open_within_tracked(
+        &root.path,
+        Some(&root.allowed_root),
+        false,
+        Some(mutations),
+    )?;
     save.verify_removal_root(evidence.root, attempt)?;
     let owned_links = removal_entries(meta)
         .zip(&evidence.entries)
-        .filter_map(|((_, file), entry)| entry.owned_link.then_some((file, entry.evidence)))
-        .map(|(file, evidence)| Ok((removal_path(meta, file)?, evidence)))
+        .filter_map(|((index, _), entry)| entry.owned_link.then_some((index, entry.evidence)))
+        .map(|(index, evidence)| Ok((removal_path(meta, index)?, evidence)))
         .collect::<io::Result<BTreeMap<_, _>>>()?;
     let links = if owned_links.is_empty() {
         Ok(())
@@ -597,5 +747,58 @@ pub(super) fn discard_metadata(dir: &Path, record: &StoredDelete) {
         && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!("cannot delete the metadata of a removed torrent: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nt_storage::{LayoutFile, StorageLayout};
+
+    fn root_evidence(save: &SaveDirectory) -> RootEvidence {
+        RootEvidence {
+            root: save.removal_evidence().unwrap(),
+            entries: vec![DeleteEntry {
+                index: 0,
+                partial: false,
+                evidence: save
+                    .removal_entry_evidence(std::path::Path::new("payload"))
+                    .unwrap(),
+                owned_link: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn secondary_delete_proof_requires_matching_identity_and_length() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let primary = SaveDirectory::open(primary_dir.path()).unwrap();
+        let secondary = SaveDirectory::open(secondary_dir.path()).unwrap();
+        let payload = secondary_dir.path().join("payload");
+        std::fs::write(&payload, b"data").unwrap();
+        let layout = StorageLayout::new(
+            vec![LayoutFile {
+                path: "payload".into(),
+                length: 4,
+                pad: false,
+            }],
+            4,
+        )
+        .unwrap();
+        let prepared = layout.output_path_keys_in(&secondary).unwrap();
+        let identity = prepared.keys().next().unwrap().file_identity().unwrap();
+        let primary = root_evidence(&primary);
+        let secondary = root_evidence(&secondary);
+        let mut copies = OffLengthCopies::new();
+
+        copies.insert(0, (identity, 4));
+        assert!(verify_split_roots(&primary, &secondary, &copies).is_ok());
+
+        // The identity still matches, but the journaled length does not describe the live file.
+        copies.insert(0, (identity, 3));
+        let error = verify_split_roots(&primary, &secondary, &copies).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(payload).unwrap(), b"data");
     }
 }

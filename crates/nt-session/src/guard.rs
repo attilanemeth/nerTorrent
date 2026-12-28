@@ -103,6 +103,14 @@ impl<S: Storage + ?Sized> Storage for GuardedStorage<S> {
         self.inner.flush()
     }
 
+    fn partial_file_indices(&self) -> Vec<usize> {
+        self.inner.partial_file_indices()
+    }
+
+    fn publish_verified_files(&self, files: &[usize]) -> io::Result<()> {
+        self.inner.publish_verified_files(files)
+    }
+
     fn create_empty_files(&self) -> io::Result<()> {
         self.inner.create_empty_files()
     }

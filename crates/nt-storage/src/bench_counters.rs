@@ -23,6 +23,9 @@ pub struct Counts {
     pub metadata: u64,
     /// Comparisons of an opened payload's identity with its reservation.
     pub identity_checks: u64,
+    /// Reads of reservation identities that are still unknown. This detects
+    /// admission paths that revisit pending keys instead of using event updates.
+    pub pending_identity_reads: u64,
 }
 
 thread_local! {

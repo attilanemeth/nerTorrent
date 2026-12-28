@@ -141,3 +141,126 @@ fn v2_uses_raw_tree_paths() {
     let paths = TorrentPaths::from_metainfo(&meta).unwrap();
     assert_eq!(paths.file_url(&seed, 0).unwrap().path(), "/root/%FF%3F");
 }
+
+#[test]
+fn local_file_and_root_mappings_leave_raw_bep19_urls_unchanged_in_all_formats() {
+    let seed = SeedUrl::parse("https://seed.test/base/?token=a%2Fb").unwrap();
+    for (v1, v2) in [(true, false), (false, true), (true, true)] {
+        let raw_file = b"file\xff?.bin".as_slice();
+        let mut info = B::dict()
+            .with("name", "wire:root")
+            .with("piece length", 16384);
+        if v1 {
+            info = info.with("pieces", vec![0; 20]).with(
+                "files",
+                vec![
+                    B::dict()
+                        .with("length", 1)
+                        .with("path", vec![B::from("folder?"), B::from(raw_file)]),
+                ],
+            );
+        }
+        if v2 {
+            info = info.with("meta version", 2).with(
+                "file tree",
+                B::dict().with(
+                    "folder?",
+                    B::dict().with(
+                        raw_file,
+                        B::dict().with(
+                            "",
+                            B::dict().with("length", 1).with("pieces root", vec![1; 32]),
+                        ),
+                    ),
+                ),
+            );
+        }
+        let mut meta = Metainfo::from_info_bytes(&info.to_bytes()).unwrap();
+        let original = TorrentPaths::from_metainfo(&meta)
+            .unwrap()
+            .file_url(&seed, 0)
+            .unwrap();
+        assert_eq!(
+            original.as_str(),
+            "https://seed.test/base/wire%3Aroot/folder%3F/file%FF%3F.bin?token=a%2Fb"
+        );
+        let source = meta.files[0].path.join("/");
+        meta.set_storage_path_mappings(vec![
+            ("folder_".into(), "local-folder".into()),
+            (source, "nested/local.bin".into()),
+        ])
+        .unwrap();
+        assert_eq!(
+            meta.storage_file_path(0),
+            ["wire_root", "nested", "local.bin"]
+        );
+        assert_eq!(
+            TorrentPaths::from_metainfo(&meta)
+                .unwrap()
+                .file_url(&seed, 0)
+                .unwrap(),
+            original
+        );
+        meta.set_storage_root_name("independent-root".into())
+            .unwrap();
+        assert_eq!(
+            meta.storage_file_path(0),
+            ["independent-root", "nested", "local.bin"]
+        );
+        assert_eq!(
+            TorrentPaths::from_metainfo(&meta)
+                .unwrap()
+                .file_url(&seed, 0)
+                .unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn nested_single_file_mapping_keeps_original_bep19_filename_in_all_formats() {
+    let seed = SeedUrl::parse("https://seed.test/base/").unwrap();
+    for (v1, v2) in [(true, false), (false, true), (true, true)] {
+        let mut info = B::dict()
+            .with("name", "wire:name?.bin")
+            .with("piece length", 16384);
+        if v1 {
+            info = info.with("length", 1).with("pieces", vec![0; 20]);
+        }
+        if v2 {
+            info = info.with("meta version", 2).with(
+                "file tree",
+                B::dict().with(
+                    "wire:name?.bin",
+                    B::dict().with(
+                        "",
+                        B::dict().with("length", 1).with("pieces root", vec![1; 32]),
+                    ),
+                ),
+            );
+        }
+        let mut meta = Metainfo::from_info_bytes(&info.to_bytes()).unwrap();
+        assert!(meta.is_single_file());
+        let original = TorrentPaths::from_metainfo(&meta)
+            .unwrap()
+            .file_url(&seed, 0)
+            .unwrap();
+        assert_eq!(
+            original.as_str(),
+            "https://seed.test/base/wire%3Aname%3F.bin"
+        );
+        meta.set_storage_path_mappings(vec![(
+            meta.files[0].path.join("/"),
+            "nested/local.bin".into(),
+        )])
+        .unwrap();
+        assert_eq!(meta.storage_file_path(0), ["nested", "local.bin"]);
+        assert_eq!(
+            TorrentPaths::from_metainfo(&meta)
+                .unwrap()
+                .file_url(&seed, 0)
+                .unwrap(),
+            original
+        );
+    }
+}

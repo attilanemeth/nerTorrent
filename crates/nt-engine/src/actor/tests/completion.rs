@@ -78,10 +78,12 @@ impl LayoutOnDisk {
         file_priorities: Vec<(FileIndex, FilePriority)>,
     ) -> Command {
         let meta = Metainfo::from_bytes(&content).unwrap();
-        for (file, path) in meta.files.iter().zip(&self.files) {
-            assert_eq!(removal_path(&meta, file).unwrap(), *path);
+        for (index, path) in self.files.iter().enumerate() {
+            assert_eq!(removal_path(&meta, index).unwrap(), *path);
         }
         Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(content),
             save_path: self.final_dir.clone(),
             incomplete_path: Some(self.incomplete.clone()),
@@ -493,9 +495,7 @@ async fn completion_move_recovers_a_split_layout_before_checking() {
         )
         .unwrap();
         let meta = Metainfo::from_bytes(&built.torrent).unwrap();
-        let skipped = layout
-            .incomplete
-            .join(removal_path(&meta, &meta.files[2]).unwrap());
+        let skipped = layout.incomplete.join(removal_path(&meta, 2).unwrap());
         // Only the first eight bytes of the skipped file are needed, at the end of piece 1.
         // Recreate the parts-store slot that a completed selective download leaves behind.
         let mut slot = vec![0; PIECE_LEN as usize - 8];
@@ -507,8 +507,21 @@ async fn completion_move_recovers_a_split_layout_before_checking() {
         fs::write(parts.join(format!("{key}.parts")), slot).unwrap();
         fs::write(parts.join(format!("{key}.idx")), 1_u32.to_le_bytes()).unwrap();
 
-        let gate = Arc::new(MoveGate::default());
-        let _release_gate = OpenGateOnDrop(&gate);
+        // Crash after the first payload rename so its identity is journaled and the move
+        // leaves a provable split layout (file 0 at final, files 1 and the skipped file 2
+        // at incomplete), rather than an out-of-band rename without durable proof.
+        let gate = Arc::new(MoveGate::with_relocate_hook({
+            let renames = std::sync::atomic::AtomicUsize::new(0);
+            move |step| {
+                if step == RelocateStep::RenamePayload
+                    && renames.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                {
+                    std::process::exit(CRASH_EXIT);
+                }
+                Ok(())
+            }
+        }));
+        gate.open();
         let mut actor = layout.start(Some(gate.clone())).await;
         add(
             &mut actor,
@@ -521,15 +534,16 @@ async fn completion_move_recovers_a_split_layout_before_checking() {
         .await;
         wait_finished(&mut actor).await;
         actor.on_tick().await;
+        // The completion move renames and journals file 0, then crashes at file 1's rename.
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !gate.reached() {
-                tokio::task::yield_now().await;
+            while actor.entries[0].moving {
+                let event = actor.moves_rx.recv().await.unwrap();
+                actor.on_move_done(event).await;
             }
         })
         .await
         .unwrap();
-        assert!(layout.saved().completion.unwrap().started);
-        std::process::exit(CRASH_EXIT);
+        panic!("the completion move did not crash during the relocation");
     }
 
     let work = tempfile::tempdir().unwrap();
@@ -548,11 +562,15 @@ async fn completion_move_recovers_a_split_layout_before_checking() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(CRASH_EXIT));
-    let expected = layout
-        .files
-        .each_ref()
-        .map(|file| fs::read(layout.incomplete.join(file)).unwrap());
-    layout.split();
+    // The crash left file 0 at final (journaled) and file 1 at incomplete.
+    let expected: [Vec<u8>; 2] = std::array::from_fn(|i| {
+        let root = if i == 0 {
+            &layout.final_dir
+        } else {
+            &layout.incomplete
+        };
+        fs::read(root.join(&layout.files[i])).unwrap()
+    });
 
     // An unavailable target must leave the interrupted source held even across Resume.
     let saved = load_state(&layout.state).unwrap();
@@ -591,7 +609,7 @@ async fn completion_move_recovers_a_split_layout_before_checking() {
 }
 
 #[tokio::test]
-async fn removal_after_failed_recovery_deletes_both_started_roots() {
+async fn removal_after_failed_recovery_refuses_an_unproven_split_root() {
     let work = tempfile::tempdir().unwrap();
     let layout = LayoutOnDisk::new(work.path());
     let mut actor = layout.start(None).await;
@@ -626,7 +644,17 @@ async fn removal_after_failed_recovery_deletes_both_started_roots() {
     assert!(layout.saved().completion.unwrap().started);
     assert_eq!(count_files(&layout.incomplete), 1);
     assert_eq!(count_files(&layout.final_dir), 1);
-    run_command(
+    // The destination-only file was renamed out-of-band with no journaled identity, so the
+    // recovery fails closed and delete-with-files is refused; both roots survive.
+    // Let the failed recovery's storage handle drain before testing deletion evidence.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(done) = restored.ownership.stops.join_next().await {
+            restored.on_ownership_stopped(done);
+        }
+    })
+    .await
+    .unwrap();
+    let error = run_command(
         &mut restored,
         Command::Remove {
             id,
@@ -634,9 +662,22 @@ async fn removal_after_failed_recovery_deletes_both_started_roots() {
         },
     )
     .await
+    .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(
+        error.message.contains("refusing delete-with-files"),
+        "{error:?}"
+    );
+    assert_eq!(count_files(&layout.incomplete), 1);
+    assert_eq!(count_files(&layout.final_dir), 1);
+    run_command(
+        &mut restored,
+        Command::Remove {
+            id,
+            delete_files: false,
+        },
+    )
+    .await
     .unwrap();
-    settle_removals(&mut restored).await;
-    assert_eq!(count_files(&layout.incomplete), 0);
-    assert_eq!(count_files(&layout.final_dir), 0);
     restored.stop().await;
 }

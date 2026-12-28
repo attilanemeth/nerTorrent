@@ -17,7 +17,7 @@ import { createTorrentHeader } from './torrent-header.js';
 import { loadColumns, loadSort, saveColumns, saveSort } from './torrent-list-prefs.js';
 import { createRow, updateRow } from './torrent-row.js';
 import { startUpdates } from './updates.js';
-import { fmtBytes, h, parseLinkBatch, setText, toast, trackerIssueMessages } from './util.js';
+import { canPause, canResume, fmtBytes, h, parseLinkBatch, setText, toast, trackerIssueMessages } from './util.js';
 import { loadWebSettings, readAppearance, readContentPreferences } from './webprefs.js';
 
 const $ = (id) => document.getElementById(id);
@@ -240,9 +240,6 @@ viewport.addEventListener('keydown', (e) => {
 });
 
 // ---- Actions ----
-const canPause = (r) => !r.awaiting_file_selection && r.state !== 'paused' && r.state !== 'error';
-const canResume = (r) => !r.awaiting_file_selection && (r.state === 'paused' || r.state === 'error');
-
 async function act(cmd, args) {
   try { await invoke(cmd, args); } catch (e) { toast(errText(e), true); }
   await pull();
