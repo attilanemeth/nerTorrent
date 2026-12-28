@@ -1,24 +1,65 @@
 //! Slow add preparation runs independently; only the engine publishes the library.
 
+use std::collections::{HashMap, HashSet};
+
 use tokio::sync::OwnedSemaphorePermit;
+use tokio::task::Id as TaskId;
 
 use super::*;
 
+/// Concurrent add preparations. Small candidates share these slots, so a single
+/// slow (many-file) candidate no longer blocks every later import.
+const MAX_ACTIVE_ADDS: usize = 4;
+/// Concurrent "large" (many-file) candidates. Their ownership probe walks two
+/// paths per file (the logical name and its `.part` form) and can hold a
+/// blocking worker for minutes on a slow share. Reserve the remaining slots for
+/// small candidates so a queue of large adds cannot starve unrelated small ones.
+const MAX_LARGE_ADDS: usize = 1;
+/// Concurrent metainfo loads (parse plus root-name/path-mapping application).
+/// Loads are cheap compared to the ownership probe, but still bound the retained
+/// metainfo while they run.
+const MAX_LOADING_ADDS: usize = 4;
+/// Files (excluding pads) at or above this count classify a torrent as "large".
+const LARGE_FILE_THRESHOLD: usize = 1024;
+
 #[derive(Default)]
 pub(super) struct Additions {
+    /// Adds waiting to be loaded (parsed), in arrival order.
     pending: VecDeque<Request>,
+    /// Retained-metainfo estimate of the `pending` and `ready` backlogs.
     pending_bytes: usize,
-    active: Option<Active>,
-    pub(super) jobs: JoinSet<Stage>,
+    /// Loaded adds waiting for a preparation slot, in arrival order.
+    ready: VecDeque<Ready>,
+    /// Replies and payload permits for jobs still in flight (loading or
+    /// preparing), keyed by the task id the job reports. Keeping these in the
+    /// actor rather than the task lets a panicked task still reply and release
+    /// its budget.
+    active: HashMap<TaskId, Active>,
+    /// Info-hash keys of adds that left the mailbox but have not yet published
+    /// or been rejected, so a parallel duplicate cannot double-claim an output.
+    inflight: HashSet<String>,
+    pub(super) jobs: JoinSet<AddJob>,
 }
 
 struct Active {
+    /// Wire info-hash key in hex; empty until the add is loaded.
+    key: String,
+    /// Whether the candidate is "large" (see [`LARGE_FILE_THRESHOLD`]).
+    large: bool,
+    /// Retained-metainfo estimate, carried across the load/prepare split.
+    bytes: usize,
     reply: oneshot::Sender<CommandResult>,
     // Admission must continue accounting for a request after it leaves the mailbox.
     _payload_budget: Option<OwnedSemaphorePermit>,
 }
 
-pub(super) enum Stage {
+struct Ready {
+    loaded: Box<Loaded>,
+    id: TorrentId,
+    active: Active,
+}
+
+pub(super) enum AddJob {
     Loaded(Result<Box<Loaded>, CommandError>),
     Prepared(Result<Box<Prepared>, CommandError>),
 }
@@ -44,7 +85,6 @@ struct Request {
     scopes: Option<SaveScopes>,
     auto_confirm: bool,
     active: Active,
-    bytes: usize,
 }
 
 impl Request {
@@ -65,10 +105,12 @@ impl Request {
             scopes,
             auto_confirm,
             active: Active {
+                key: String::new(),
+                large: false,
+                bytes,
                 reply,
                 _payload_budget,
             },
-            bytes,
         }
     }
 }
@@ -148,6 +190,23 @@ fn request_bytes(command: &Command, scopes: Option<&SaveScopes>) -> usize {
     bytes
 }
 
+impl Additions {
+    fn loading(&self) -> usize {
+        self.active.values().filter(|a| a.key.is_empty()).count()
+    }
+
+    fn preparing(&self) -> usize {
+        self.active.values().filter(|a| !a.key.is_empty()).count()
+    }
+
+    fn large_preparing(&self) -> usize {
+        self.active
+            .values()
+            .filter(|a| !a.key.is_empty() && a.large)
+            .count()
+    }
+}
+
 impl Actor {
     pub(super) async fn handle_queued(&mut self, queued: QueuedMsg, pending_limit: usize) {
         if !is_add_message(&queued.msg) {
@@ -159,13 +218,14 @@ impl Actor {
             return;
         }
         let request = Request::new(queued);
-        if self.additions.active.is_none() {
-            self.start_add(request);
-            return;
-        }
-        if self.additions.pending.len() >= pending_limit
-            || request.bytes
-                > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes)
+        // Bound the not-yet-prepared backlog by count and retained metainfo. A
+        // lone import always fits (its metainfo may exceed the byte budget);
+        // once adds begin to queue, the budget bounds the whole backlog.
+        let backlog = !self.additions.pending.is_empty() || !self.additions.ready.is_empty();
+        if self.additions.pending.len() + self.additions.ready.len() >= pending_limit
+            || (backlog
+                && request.active.bytes
+                    > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes))
         {
             let _ = request.active.reply.send(Err(cmd_err(
                 CommandErrorCode::Busy,
@@ -173,68 +233,144 @@ impl Actor {
             )));
             return;
         }
-        self.additions.pending_bytes += request.bytes;
+        self.additions.pending_bytes += request.active.bytes;
         self.additions.pending.push_back(request);
+        self.start_loads();
     }
 
-    fn start_next_add(&mut self) {
-        if self.additions.active.is_some() {
-            return;
+    fn start_loads(&mut self) {
+        while self.additions.loading() < MAX_LOADING_ADDS {
+            let Some(request) = self.additions.pending.pop_front() else {
+                break;
+            };
+            self.additions.pending_bytes -= request.active.bytes;
+            let Request {
+                command,
+                scopes,
+                auto_confirm,
+                active,
+            } = request;
+            self.spawn_loading(active, command, scopes, auto_confirm);
         }
-        let Some(request) = self.additions.pending.pop_front() else {
-            return;
-        };
-        self.additions.pending_bytes -= request.bytes;
-        self.start_add(request);
     }
 
-    fn start_add(&mut self, request: Request) {
-        let Request {
-            command,
-            scopes,
-            auto_confirm,
-            active,
-            bytes: _,
-        } = request;
-        self.additions.active = Some(active);
-        self.additions.jobs.spawn(async move {
-            Stage::Loaded(
-                Loaded::load(command, scopes, auto_confirm)
-                    .await
-                    .map(Box::new),
-            )
+    fn spawn_loading(
+        &mut self,
+        active: Active,
+        command: Command,
+        scopes: Option<SaveScopes>,
+        auto_confirm: bool,
+    ) {
+        let task = self.additions.jobs.spawn(async move {
+            AddJob::Loaded(Loaded::load(command, scopes, auto_confirm).await.map(Box::new))
         });
+        self.additions.active.insert(task.id(), active);
     }
 
-    pub(super) async fn on_add_prepared(&mut self, done: Result<Stage, JoinError>) {
-        let result = match done {
-            Ok(Stage::Loaded(Ok(loaded))) => {
-                let admission = self
-                    .check_new(&loaded.key(), loaded.admission_path(), loaded.is_magnet())
-                    .and_then(|()| self.new_id());
-                match admission {
-                    Ok(id) => {
-                        let context = Context::new(self);
-                        self.additions.jobs.spawn(async move {
-                            Stage::Prepared(loaded.prepare(id, context).await.map(Box::new))
-                        });
-                        return;
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-            Ok(Stage::Prepared(Ok(prepared))) => self.commit_add(*prepared).await,
-            Ok(Stage::Loaded(Err(error)) | Stage::Prepared(Err(error))) => Err(error),
-            Err(error) => Err(cmd_err(
-                CommandErrorCode::Io,
-                format!("add preparation failed: {error}"),
-            )),
-        };
-        self.publish_command_effects();
-        if let Some(active) = self.additions.active.take() {
-            let _ = active.reply.send(result);
+    fn can_prepare(&self, large: bool) -> bool {
+        self.additions.preparing() < MAX_ACTIVE_ADDS
+            && (!large || self.additions.large_preparing() < MAX_LARGE_ADDS)
+    }
+
+    fn start_prepares(&mut self) {
+        while let Some(index) = self
+            .additions
+            .ready
+            .iter()
+            .position(|ready| self.can_prepare(ready.active.large))
+        {
+            let Some(ready) = self.additions.ready.remove(index) else {
+                continue;
+            };
+            self.additions.pending_bytes -= ready.active.bytes;
+            let Ready { loaded, id, active } = ready;
+            self.spawn_preparing(active, id, loaded);
         }
-        self.start_next_add();
+    }
+
+    fn spawn_preparing(&mut self, active: Active, id: TorrentId, loaded: Box<Loaded>) {
+        let context = Context::new(self);
+        let task = self
+            .additions
+            .jobs
+            .spawn(async move { AddJob::Prepared(loaded.prepare(id, context).await.map(Box::new)) });
+        self.additions.active.insert(task.id(), active);
+    }
+
+    pub(super) async fn on_add_prepared(&mut self, done: Result<(TaskId, AddJob), JoinError>) {
+        let (task, job) = match done {
+            Ok(pair) => pair,
+            Err(error) => {
+                // The task panicked: its `Active` is still keyed by the task id.
+                if let Some(active) = self.additions.active.remove(&error.id()) {
+                    let _ = active.reply.send(Err(cmd_err(
+                        CommandErrorCode::Io,
+                        format!("add preparation failed: {error}"),
+                    )));
+                }
+                self.start_prepares();
+                self.start_loads();
+                return;
+            }
+        };
+        let Some(active) = self.additions.active.remove(&task) else {
+            return;
+        };
+        match job {
+            AddJob::Loaded(Ok(loaded)) => self.on_add_loaded(active, *loaded).await,
+            AddJob::Loaded(Err(error)) => {
+                self.publish_command_effects();
+                let _ = active.reply.send(Err(error));
+                self.start_loads();
+            }
+            AddJob::Prepared(result) => {
+                self.additions.inflight.remove(&active.key);
+                let result = match result {
+                    Ok(prepared) => self.commit_add(*prepared).await,
+                    Err(error) => Err(error),
+                };
+                self.publish_command_effects();
+                let _ = active.reply.send(result);
+                self.start_prepares();
+                self.start_loads();
+            }
+        }
+    }
+
+    async fn on_add_loaded(&mut self, mut active: Active, loaded: Loaded) {
+        let key = loaded.key();
+        let admission = self
+            .check_new(&key, loaded.admission_path(), loaded.is_magnet())
+            .and_then(|()| {
+                if self.additions.inflight.contains(&key) {
+                    Err(cmd_err(
+                        CommandErrorCode::Duplicate,
+                        "torrent already added",
+                    ))
+                } else {
+                    self.new_id()
+                }
+            });
+        match admission {
+            Ok(id) => {
+                self.additions.inflight.insert(key.clone());
+                active.key = key;
+                active.large = loaded.is_large();
+                self.additions.pending_bytes += active.bytes;
+                self.additions.ready.push_back(Ready {
+                    loaded: Box::new(loaded),
+                    id,
+                    active,
+                });
+                self.start_prepares();
+                self.start_loads();
+            }
+            Err(error) => {
+                self.publish_command_effects();
+                let _ = active.reply.send(Err(error));
+                self.start_loads();
+            }
+        }
     }
 
     // Direct actor callers use the same preparation and commit path. The mailbox
@@ -301,16 +437,18 @@ impl Actor {
 
     pub(super) async fn shutdown_additions(&mut self) {
         self.additions.pending.clear();
+        self.additions.ready.clear();
         self.additions.pending_bytes = 0;
+        self.additions.inflight.clear();
         // Do not abort a submitted filesystem closure: it can still acquire a
         // claim or create a metainfo file after its async waiter is cancelled.
-        // Drain the single preparation and discard its result without publishing.
+        // Drain every preparation and discard its result without publishing.
         while let Some(done) = self.additions.jobs.join_next().await {
-            if let Ok(Stage::Prepared(Ok(prepared))) = done {
+            if let Ok(AddJob::Prepared(Ok(prepared))) = done {
                 prepared.discard().await;
             }
         }
-        self.additions.active = None;
+        self.additions.active.clear();
     }
 }
 
@@ -497,6 +635,18 @@ impl Loaded {
         matches!(self.kind, Kind::Magnet { .. })
     }
 
+    /// Whether the ownership probe will walk enough paths to classify this
+    /// candidate as "large" for lane admission. Magnets resolve lazily and never
+    /// observe a full file layout during preparation.
+    fn is_large(&self) -> bool {
+        match &self.kind {
+            Kind::Torrent { meta, .. } => {
+                meta.files.iter().filter(|file| !file.pad).count() >= LARGE_FILE_THRESHOLD
+            }
+            Kind::Magnet { .. } => false,
+        }
+    }
+
     fn admission_path(&self) -> &Path {
         if self.is_magnet() {
             self.settings
@@ -509,14 +659,15 @@ impl Loaded {
     }
 
     async fn prepare(mut self, id: TorrentId, context: Context) -> Result<Prepared, CommandError> {
+        let key = self.key();
         #[cfg(any(test, feature = "test-util"))]
         {
             let shared = Arc::clone(&context.shared);
-            blocking(move || shared.wait_before_add_preparation())
+            let gate_key = key.clone();
+            blocking(move || shared.wait_before_add_preparation(&gate_key))
                 .await
                 .map_err(|error| io_err(&error))?;
         }
-        let key = self.key();
         let AddSettings {
             save_path,
             save_scope,

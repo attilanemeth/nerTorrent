@@ -95,22 +95,27 @@ async fn add_claim_worker_serves_reads_before_release_and_keeps_commands_ordered
         added.try_recv(),
         Err(oneshot::error::TryRecvError::Empty)
     ));
-    assert!(matches!(
-        duplicate.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
+    // The duplicate is either still queued or already rejected as a duplicate of
+    // the in-flight add; it must never be admitted before the first is released.
+    let duplicate_already_rejected = match duplicate.try_recv() {
+        Ok(Ok(_)) => panic!("the duplicate was admitted while its twin was in flight"),
+        Ok(Err(_)) | Err(oneshot::error::TryRecvError::Closed) => true,
+        Err(oneshot::error::TryRecvError::Empty) => false,
+    };
     release.send(()).unwrap();
     assert!(matches!(
         tokio::time::timeout(WATCHDOG, added).await.unwrap().unwrap(),
         Ok(CommandOutcome::Added { id }) if id == pending
     ));
-    assert!(
-        tokio::time::timeout(WATCHDOG, duplicate)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
-    );
+    if !duplicate_already_rejected {
+        assert!(
+            tokio::time::timeout(WATCHDOG, duplicate)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+    }
     engine.shutdown().await;
     task.await.unwrap();
 }

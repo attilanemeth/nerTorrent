@@ -334,6 +334,8 @@ pub(crate) struct Shared {
     save_gate: Mutex<Option<SaveGate>>,
     #[cfg(any(test, feature = "test-util"))]
     add_preparation_gate: Mutex<Option<AddPreparationGate>>,
+    #[cfg(any(test, feature = "test-util"))]
+    add_preparation_hold: Mutex<Option<Arc<AddPreparationHold>>>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -354,8 +356,20 @@ struct SaveGate {
 
 #[cfg(any(test, feature = "test-util"))]
 struct AddPreparationGate {
+    /// Match only this info-hash key, or every add when `None`.
+    key: Option<String>,
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<io::Result<()>>,
+}
+
+/// Blocks every add preparation until the test releases it, so a bounded queue
+/// of loaded candidates can be observed deterministically.
+#[cfg(any(test, feature = "test-util"))]
+struct AddPreparationHold {
+    /// Locked by the test to hold, unlocked (dropped) to release.
+    latch: std::sync::Mutex<()>,
+    /// Preparations currently blocked on the latch.
+    blocked: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -377,32 +391,77 @@ impl Shared {
     }
 
     #[cfg(any(test, feature = "test-util"))]
-    fn gate_add_preparation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+    fn gate_add_preparation_for(
+        &self,
+        key: Option<String>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
         let (entered, waiting) = oneshot::channel();
         let (release, proceed) = oneshot::channel();
         *self
             .add_preparation_gate
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(AddPreparationGate {
+            key,
             entered,
             release: proceed,
         });
         (waiting, release)
     }
 
+    /// Blocks every add preparation until the returned handle's latch is
+    /// unlocked, so a bounded backlog of prepared candidates can be observed.
     #[cfg(any(test, feature = "test-util"))]
-    fn wait_before_add_preparation(&self) -> io::Result<()> {
-        let gate = self
-            .add_preparation_gate
+    #[allow(dead_code)] // Exercised by the addition lifecycle tests.
+    fn hold_add_preparations(&self) -> Arc<AddPreparationHold> {
+        let hold = Arc::new(AddPreparationHold {
+            latch: std::sync::Mutex::new(()),
+            blocked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        *self
+            .add_preparation_hold
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&hold));
+        hold
+    }
+
+    #[cfg(any(test, feature = "test-util"))]
+    fn wait_before_add_preparation(&self, key: &str) -> io::Result<()> {
+        let gate = {
+            let mut slot = self
+                .add_preparation_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if slot
+                .as_ref()
+                .is_some_and(|gate| match gate.key.as_deref() {
+                    Some(gate_key) => gate_key == key,
+                    None => true,
+                })
+            {
+                slot.take()
+            } else {
+                None
+            }
+        };
         if let Some(gate) = gate {
             let _ = gate.entered.send(());
-            gate.release.blocking_recv().unwrap_or(Ok(()))
-        } else {
-            Ok(())
+            return gate.release.blocking_recv().unwrap_or(Ok(()));
         }
+        let hold = self
+            .add_preparation_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            use std::sync::atomic::Ordering::SeqCst;
+            hold.blocked.fetch_add(1, SeqCst);
+            let _guard = hold
+                .latch
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            hold.blocked.fetch_sub(1, SeqCst);
+        }
+        Ok(())
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -617,7 +676,21 @@ impl Engine {
     /// Arming another gate replaces any gate that has not entered yet.
     #[cfg(feature = "test-util")]
     pub fn gate_add_preparation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
-        self.shared.gate_add_preparation()
+        self.shared.gate_add_preparation_for(None)
+    }
+
+    /// Holds the next add preparation whose info-hash key matches `key`, before
+    /// storage inspection.
+    ///
+    /// Available with `test-util`. Unlike [`Self::gate_add_preparation`], adds
+    /// with a different key pass through, so a slow candidate can be paused
+    /// deterministically while unrelated small adds are admitted.
+    #[cfg(feature = "test-util")]
+    pub fn gate_add_preparation_for(
+        &self,
+        key: String,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<io::Result<()>>) {
+        self.shared.gate_add_preparation_for(Some(key))
     }
 
     /// Holds this engine's next library save whose proposed row has exactly these labels.

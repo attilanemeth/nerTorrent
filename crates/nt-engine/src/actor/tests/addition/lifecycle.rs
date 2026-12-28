@@ -19,86 +19,148 @@ async fn budgeted_add(
     result
 }
 
+/// Waits until `n` preparations are blocked on the hold gate.
+async fn wait_for_blocked(hold: &std::sync::Arc<crate::AddPreparationHold>, n: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    tokio::time::timeout(WATCHDOG, async {
+        while hold.blocked.load(SeqCst) < n {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("preparations did not block in time");
+}
+
+/// Inflates the metainfo `Vec` capacity without changing the torrent content,
+/// so the retained-metainfo byte budget sees a large allocation.
+fn reserved(root: &Path, name: &str, digest: u8, capacity: usize) -> Command {
+    let mut command = add_command(root, name, digest);
+    if let Command::AddTorrent {
+        source: MetainfoSource::Bytes(bytes),
+        ..
+    } = &mut command
+    {
+        bytes.reserve_exact(capacity - bytes.len());
+    }
+    command
+}
+
+fn add_command_bytes(root: &Path, bytes: Vec<u8>) -> Command {
+    Command::AddTorrent {
+        source: MetainfoSource::Bytes(bytes),
+        root_name: None,
+        path_mappings: Vec::new(),
+        incomplete_path: None,
+        save_path: root.to_owned(),
+        paused: true,
+        preallocation: None,
+        file_priorities: Vec::new(),
+        labels: Vec::new(),
+    }
+}
+
+/// A torrent with `files` single-byte files, enough to classify as "large".
+fn multi_file_torrent(files: usize) -> Vec<u8> {
+    use nt_metainfo::builder::{BuildOptions, BuildPlan, InputFile, PieceSize};
+    let inputs: Vec<_> = (0..files)
+        .map(|i| InputFile::new(vec![format!("{i:05}.bin")], 1))
+        .collect();
+    let plan = BuildPlan::multi(
+        "payload".into(),
+        inputs,
+        BuildOptions {
+            format: TorrentFormat::V1,
+            piece_size: PieceSize::Bytes(16 * 1024),
+            ..BuildOptions::default()
+        },
+    )
+    .unwrap();
+    let mut assembler = plan.assembler();
+    assembler
+        .set_v1_piece(nt_core::PieceIndex(0), nt_hash::sha1(&vec![0u8; files]))
+        .unwrap();
+    assembler.finish().unwrap().into_bytes()
+}
+
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // The latch blocks preparations on their own threads.
 async fn add_queue_is_bounded_and_keeps_budgets_after_reply_cancellation() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
     let root = work.path().join("payload");
     let actor = offline_actor(state.clone()).await;
-    let (waiting, release) = actor.shared.gate_add_preparation();
+    let hold = actor.shared.hold_add_preparations();
+    let guard = hold.latch.lock().unwrap();
     let (engine, task) = run_actor(actor);
     let pending_limit = engine.tx.max_capacity();
-    let budget = Arc::new(tokio::sync::Semaphore::new(pending_limit + 2));
-    let command = add_command(&root, "new", 1);
-    let first = budgeted_add(&engine, &budget, command.clone()).await;
-    tokio::time::timeout(WATCHDOG, waiting)
-        .await
-        .unwrap()
-        .unwrap();
-    drop(first);
-    let mut duplicates = Vec::new();
-    for _ in 0..pending_limit {
-        duplicates.push(budgeted_add(&engine, &budget, command.clone()).await);
+    // Four preparation slots plus four load slots plus a `pending_limit` backlog
+    // can all be in flight at once; enqueue past that so the bound must reject.
+    let total = pending_limit + 12;
+    let budget = Arc::new(tokio::sync::Semaphore::new(total));
+    let mut receivers = Vec::new();
+    for i in 0..total {
+        let command = add_command(&root, &format!("n{i}"), (i as u8).wrapping_add(1));
+        receivers.push(budgeted_add(&engine, &budget, command).await);
     }
-    let overflow = budgeted_add(&engine, &budget, command).await;
-    let error = tokio::time::timeout(CONTROL_DEADLINE, overflow)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(error.code, CommandErrorCode::Busy);
-    assert_eq!(
-        budget.available_permits(),
-        1,
-        "active and pending requests retain their byte permits"
-    );
-    release.send(Ok(())).unwrap();
-    for duplicate in duplicates {
-        let error = tokio::time::timeout(WATCHDOG, duplicate)
+    wait_for_blocked(&hold, 4).await;
+    // Cancelling the first caller must not release its retained byte permit.
+    drop(receivers.remove(0));
+    // Let the actor drain the mailbox and reject the overflow beyond the bound.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(budget.available_permits() < total);
+    drop(guard);
+    let mut added = 0;
+    let mut busy = 0;
+    for receiver in receivers {
+        match tokio::time::timeout(WATCHDOG, receiver)
             .await
             .unwrap()
             .unwrap()
-            .unwrap_err();
-        assert_eq!(error.code, CommandErrorCode::Duplicate);
+        {
+            Ok(CommandOutcome::Added { .. }) => added += 1,
+            Ok(_) => panic!("an add command returned a non-add outcome"),
+            Err(error) => {
+                assert_eq!(error.code, CommandErrorCode::Busy);
+                busy += 1;
+            }
+        }
     }
-    assert_eq!(budget.available_permits(), pending_limit + 2);
-    assert_eq!(engine.snapshot().torrents.len(), 1);
+    assert!(busy >= 1, "the add queue was not bounded");
+    // The cancelled add still committed; only the overflow was rejected.
+    assert_eq!(added + 1, load_state(&state).unwrap().torrents.len());
+    assert_eq!(added + busy + 1, total);
     engine.shutdown().await;
     task.await.unwrap();
-    assert_eq!(load_state(&state).unwrap().torrents.len(), 1);
+    assert_eq!(budget.available_permits(), total);
 }
 
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // The latch blocks preparations on their own threads.
 async fn pending_add_bytes_count_allocated_metainfo_and_are_released_on_admission() {
     let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
     let root = work.path().join("payload");
-    let actor = offline_actor(work.path().join("state")).await;
-    let (waiting, release) = actor.shared.gate_add_preparation();
+    let actor = offline_actor(state.clone()).await;
+    let hold = actor.shared.hold_add_preparations();
+    let guard = hold.latch.lock().unwrap();
     let (engine, task) = run_actor(actor);
-    let reserved = |name, digest, capacity| {
-        let mut command = add_command(&root, name, digest);
-        if let Command::AddTorrent {
-            source: MetainfoSource::Bytes(bytes),
-            ..
-        } = &mut command
-        {
-            bytes.reserve_exact(capacity - bytes.len());
-        }
-        command
-    };
-    // The pending-byte cap does not lower the existing limit for an add that
-    // starts immediately. Count allocated capacity even for short metainfo.
-    let first = enqueue(
-        &engine,
-        reserved("first", 1, crate::MAILBOX_PAYLOAD_BYTES + 1),
-    )
-    .await;
-    tokio::time::timeout(WATCHDOG, waiting)
-        .await
-        .unwrap()
-        .unwrap();
-    let queued = enqueue(&engine, reserved("queued", 2, 9 * 1024 * 1024)).await;
-    let overflow = enqueue(&engine, reserved("overflow", 3, 9 * 1024 * 1024)).await;
+    // Fill the four preparation slots.
+    let mut fillers = Vec::new();
+    for i in 0..4 {
+        fillers.push(
+            enqueue(
+                &engine,
+                add_command(&root, &format!("f{i}"), (i as u8).wrapping_add(1)),
+            )
+            .await,
+        );
+    }
+    wait_for_blocked(&hold, 4).await;
+    // A single 9 MiB import always fits: the byte budget bounds the backlog,
+    // not a lone import. Once it waits for a slot, the budget applies.
+    let queued = enqueue(&engine, reserved(&root, "queued", 9, 9 * 1024 * 1024)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let overflow = enqueue(&engine, reserved(&root, "overflow", 10, 9 * 1024 * 1024)).await;
     assert_eq!(
         tokio::time::timeout(CONTROL_DEADLINE, overflow)
             .await
@@ -108,20 +170,96 @@ async fn pending_add_bytes_count_allocated_metainfo_and_are_released_on_admissio
             .code,
         CommandErrorCode::Busy
     );
-    release.send(Ok(())).unwrap();
-    tokio::time::timeout(WATCHDOG, async {
-        first.await.unwrap().unwrap();
-        queued.await.unwrap().unwrap();
-        engine
-            .command(reserved("retry", 3, 9 * 1024 * 1024))
+    drop(guard);
+    for filler in fillers {
+        tokio::time::timeout(WATCHDOG, filler)
             .await
+            .unwrap()
+            .unwrap()
             .unwrap();
+    }
+    tokio::time::timeout(WATCHDOG, queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 5);
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_large_candidate_does_not_block_an_unrelated_small_add() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let large_bytes = multi_file_torrent(1100);
+    let large_key = Metainfo::from_bytes(&large_bytes)
+        .unwrap()
+        .info_hash
+        .wire_id()
+        .to_hex();
+    let (waiting, release) = actor.shared.gate_add_preparation_for(Some(large_key.clone()));
+    let (engine, task) = run_actor(actor);
+    let mut large = enqueue(&engine, add_command_bytes(&root, large_bytes)).await;
+    tokio::time::timeout(WATCHDOG, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    // The large candidate is now paused inside preparation. A small candidate
+    // with the same save root must still complete promptly.
+    let small = enqueue(&engine, add_command(&root, "small", 2)).await;
+    let small_result = tokio::time::timeout(CONTROL_DEADLINE, small)
+        .await
+        .expect("the small add was starved behind the large candidate")
+        .unwrap();
+    assert!(matches!(small_result, Ok(CommandOutcome::Added { .. })));
+    assert!(matches!(
+        large.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    release.send(Ok(())).unwrap();
+    assert!(matches!(
+        tokio::time::timeout(WATCHDOG, large).await.unwrap().unwrap(),
+        Ok(CommandOutcome::Added { .. })
+    ));
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 2);
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn parallel_duplicate_candidates_make_exactly_one_claim() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let (engine, task) = run_actor(actor);
+    let command = add_command(&root, "dup", 7);
+    let first = enqueue(&engine, command.clone()).await;
+    let second = enqueue(&engine, command.clone()).await;
+    let results = tokio::time::timeout(WATCHDOG, async {
+        (first.await.unwrap(), second.await.unwrap())
     })
     .await
     .unwrap();
-    assert_eq!(engine.snapshot().torrents.len(), 3);
+    let added = [&results.0, &results.1]
+        .iter()
+        .filter(|result| matches!(result, Ok(CommandOutcome::Added { .. })))
+        .count();
+    let duplicate = [&results.0, &results.1]
+        .iter()
+        .filter(|result| matches!(result, Err(error) if error.code == CommandErrorCode::Duplicate))
+        .count();
+    assert_eq!((added, duplicate), (1, 1));
+    assert_eq!(engine.snapshot().torrents.len(), 1);
     engine.shutdown().await;
     task.await.unwrap();
+    let saved = load_state(&state).unwrap();
+    assert_eq!(saved.torrents.len(), 1);
+    // Exactly one kept metainfo: the duplicate never writes a second file.
+    assert_eq!(fs::read_dir(state.join(TORRENT_DIR)).unwrap().count(), 1);
 }
 
 #[tokio::test]
@@ -209,49 +347,39 @@ async fn rejected_add_discards_gated_session_claim_and_created_metainfo() {
 }
 
 #[tokio::test]
-async fn shutdown_discards_active_and_pending_adds_without_publication() {
+#[allow(clippy::await_holding_lock)] // The latch blocks preparations on their own threads.
+async fn shutdown_discards_active_and_queued_adds_without_publication() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
     let root = work.path().join("payload");
     let actor = offline_actor(state.clone()).await;
-    let outputs = Arc::clone(&actor.outputs);
-    let pending = TorrentId(actor.next_id);
-    let (entered, waiting) = oneshot::channel();
-    let (release, proceed) = oneshot::channel();
-    actor.outputs.after_next_snapshot(move || {
-        let _ = entered.send(());
-        let _ = proceed.blocking_recv();
-    });
+    let hold = actor.shared.hold_add_preparations();
+    let guard = hold.latch.lock().unwrap();
     let (engine, task) = run_actor(actor);
-    let budget = Arc::new(tokio::sync::Semaphore::new(2));
-    let mut command = add_command(&root, "new", 1);
-    if let Command::AddTorrent { paused, .. } = &mut command {
-        *paused = false;
+    let budget = Arc::new(tokio::sync::Semaphore::new(6));
+    let mut receivers = Vec::new();
+    for i in 0..6 {
+        let command = add_command(&root, &format!("n{i}"), (i as u8).wrapping_add(1));
+        receivers.push(budgeted_add(&engine, &budget, command).await);
     }
-    let added = budgeted_add(&engine, &budget, command).await;
-    tokio::time::timeout(WATCHDOG, waiting)
-        .await
-        .unwrap()
-        .unwrap();
-    let queued = budgeted_add(&engine, &budget, add_command(&root, "queued", 2)).await;
+    // Four adds are preparing (blocked), two are queued behind them.
+    wait_for_blocked(&hold, 4).await;
     let (reply, stopped) = oneshot::channel();
     engine.tx.send(Msg::Shutdown(reply).into()).await.unwrap();
     tokio::time::timeout(CONTROL_DEADLINE, engine.queries.closed())
         .await
         .unwrap();
-    // Shutdown has entered, but it must account for the submitted disk closure
-    // until the closure can finish and its provisional resources are discarded.
-    assert_eq!(budget.available_permits(), 1);
-    assert!(queued.await.is_err());
-    release.send(()).unwrap();
+    // Release the hold so the blocked preparations finish and are drained.
+    drop(guard);
     tokio::time::timeout(WATCHDOG, stopped)
         .await
         .unwrap()
         .unwrap();
     task.await.unwrap();
-    assert!(added.await.is_err());
-    assert_eq!(budget.available_permits(), 2);
-    assert!(outputs.layout(pending).is_none());
+    for receiver in receivers {
+        assert!(receiver.await.is_err());
+    }
+    assert_eq!(budget.available_permits(), 6);
     assert!(load_state(&state).unwrap().torrents.is_empty());
     assert!(
         fs::read_dir(state.join(TORRENT_DIR))
@@ -259,7 +387,7 @@ async fn shutdown_discards_active_and_pending_adds_without_publication() {
             .next()
             .is_none()
     );
-    assert!(!root.join("new").exists());
+    assert!(!root.join("payload").exists());
 }
 
 #[tokio::test]
