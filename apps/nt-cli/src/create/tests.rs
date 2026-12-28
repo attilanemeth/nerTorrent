@@ -238,3 +238,71 @@ fn top_level_symlink_input_is_followed() {
     let c = execute(&args(&link, &out), &CancellationToken::default(), |_| {}).unwrap();
     assert!(c.meta.total_length > 0);
 }
+#[test]
+fn forced_outputs_use_independent_staging_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("result.torrent");
+    let old_staging = temp.path().join("result.torrent.part");
+    std::fs::write(&old_staging, b"unrelated").unwrap();
+    let payloads = [vec![b'a'; 128 * 1024], vec![b'b'; 128 * 1024]];
+    let barrier = std::sync::Barrier::new(payloads.len());
+    std::thread::scope(|scope| {
+        for payload in &payloads {
+            let output = &output;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                super::write_output(output, payload, true).unwrap();
+            });
+        }
+    });
+    let actual = std::fs::read(&output).unwrap();
+    assert!(payloads.contains(&actual));
+    assert_eq!(std::fs::read(old_staging).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn output_directory_sync_failure_reports_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("result.torrent");
+    std::fs::write(&output, b"old").unwrap();
+    let error = super::write_output_synced(&output, b"new", true, |_| {
+        Err(std::io::Error::other("directory sync failed"))
+    })
+    .unwrap_err();
+    assert!(matches!(error, CreateError::Published { .. }));
+    assert_eq!(std::fs::read(output).unwrap(), b"new");
+}
+
+#[test]
+fn execute_reports_a_published_torrent_when_the_directory_barrier_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = make_tree(temp.path());
+    let output = temp.path().join("result.torrent");
+    let error = super::execute_with_writer(
+        &args(&data, &output),
+        &CancellationToken::default(),
+        |_| {},
+        |path, bytes, force| {
+            super::write_output_synced(path, bytes, force, |_| {
+                Err(std::io::Error::other("directory sync failed"))
+            })
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(error, CreateError::Published { output: ref path, .. } if *path == output));
+    Metainfo::from_bytes(&std::fs::read(output).unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn output_accepts_a_trusted_symlinked_parent() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("real");
+    let alias = temp.path().join("alias");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    super::write_output(&alias.join("output"), b"complete", false).unwrap();
+    assert_eq!(std::fs::read(real.join("output")).unwrap(), b"complete");
+}

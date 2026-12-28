@@ -974,8 +974,21 @@ mod tests {
             })
             .await
             .expect("want the missing file while paused for the goal");
+        // Expanding a diverted selection rechecks its backing data before restoring
+        // verified progress. The priority reply acknowledges the edit, not that scan.
+        let rechecked = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let row = read().await;
+                if row["haveValid"] == PIECE {
+                    break row;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the paused selection finished rechecking");
         assert_eq!(
-            read().await,
+            rechecked,
             json!({
                 "percentDone": 0.5, "percentComplete": 0.5, "sizeWhenDone": 2 * PIECE,
                 "leftUntilDone": PIECE, "desiredAvailable": 0, "haveValid": PIECE,

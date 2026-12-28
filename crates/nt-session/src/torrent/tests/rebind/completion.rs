@@ -56,6 +56,110 @@ async fn paused_recheck_keeps_diverted_boundary_bytes_and_directory_ownership() 
     );
 }
 
+fn materialize_files() -> Arc<Metainfo> {
+    let file = |name: &str, length: usize| {
+        OwnedValue::dict()
+            .with("path", OwnedValue::List(vec![OwnedValue::from(name)]))
+            .with("length", length as i64)
+    };
+    let pieces: Vec<u8> = (0..3).flat_map(|_| nt_hash::sha1(&[1; PIECE]).0).collect();
+    let info = OwnedValue::dict()
+        .with("name", "materialize")
+        .with("piece length", PIECE as i64)
+        .with("pieces", pieces)
+        .with(
+            "files",
+            OwnedValue::List(vec![
+                file("a", PIECE / 2),
+                file("b", 2 * PIECE),
+                file("c", PIECE / 2),
+            ]),
+        );
+    Arc::new(Metainfo::from_bytes(&OwnedValue::dict().with("info", info).to_bytes()).unwrap())
+}
+
+#[tokio::test]
+async fn interior_write_invalidates_resume_before_materialize_and_rechecks_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let session = Session::new(config(state.path())).await.unwrap();
+    let meta = materialize_files();
+    let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), Arc::clone(&meta));
+    actor.set_state(TorrentState::Downloading);
+    select_file(&mut actor, &mut io, Priority::Skip)
+        .await
+        .unwrap();
+    for piece in [0, 2] {
+        actor
+            .ctx
+            .storage
+            .write(PieceIndex(piece), 0, &[Bytes::from(vec![1; PIECE])])
+            .unwrap();
+        actor.mark_checked_piece(piece);
+    }
+    actor.ctx.storage.flush().unwrap();
+    actor.lengths_ok = true;
+    actor.durable = true;
+    actor.set_state(TorrentState::Finished);
+    let payload = root.path().join("materialize/b");
+    assert!(!payload.exists());
+
+    let error = actor
+        .ctx
+        .storage
+        .write(PieceIndex(1), 0, &[Bytes::from(vec![1; PIECE])])
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    let error = DiskErr::payload(None, "test materialize", None, &error, false);
+    actor.disk_error(&error);
+    assert!(actor.recheck_drain);
+    assert_eq!(actor.state, TorrentState::Checking);
+
+    let mut invalidated = false;
+    loop {
+        if actor.recheck_drain {
+            actor.restart_check();
+        }
+        if !actor.recheck_drain
+            && !actor.full_recheck
+            && actor.state != TorrentState::Checking
+            && !actor.selecting()
+        {
+            break;
+        }
+        let event = io.recv().await.unwrap();
+        if matches!(&event, IoEvent::RecordInvalidated) {
+            assert!(
+                record(state.path(), &meta).unwrap().data.have.none(),
+                "the old have-set survived until after the merge"
+            );
+            assert!(
+                !payload.exists(),
+                "the merge ran before record invalidation"
+            );
+            invalidated = true;
+        }
+        actor.on_io(event);
+    }
+
+    assert!(invalidated);
+    assert_eq!(actor.pieces_rechecked, 3);
+    assert!(actor.picker.have(PieceIndex(0)));
+    assert!(!actor.picker.have(PieceIndex(1)));
+    assert!(actor.picker.have(PieceIndex(2)));
+    assert!(
+        !actor
+            .select
+            .selection
+            .as_ref()
+            .unwrap()
+            .materialize_pending()
+    );
+    assert!(payload.exists());
+    drop(actor);
+    session.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn recheck_waits_for_a_missing_or_replaced_save_root() {
@@ -655,9 +759,33 @@ async fn select_file(
 ) -> Result<(), crate::FilePriorityError> {
     let (reply, result) = oneshot::channel();
     actor.on_select(Change::One(1, priority), reply);
-    let applied = io.recv().await.unwrap();
-    assert!(matches!(applied, IoEvent::SelectionApplied { .. }));
-    actor.on_io(applied);
+    if actor.select.merge_recheck_verified.is_none() {
+        let applied = io.recv().await.unwrap();
+        assert!(matches!(applied, IoEvent::SelectionApplied { .. }));
+        actor.on_io(applied);
+        return result.await.unwrap();
+    }
+
+    // A diverted merge first drains and invalidates the old resume trust, then applies the
+    // edit and finishes its full check. Drive that existing state machine rather than assuming
+    // SelectionApplied is the next event.
+    let mut applied = false;
+    loop {
+        if actor.state == TorrentState::Error
+            || (applied
+                && !actor.full_recheck
+                && actor.state != TorrentState::Checking
+                && !actor.selecting())
+        {
+            break;
+        }
+        if actor.recheck_drain {
+            actor.restart_check();
+        }
+        let event = io.recv().await.unwrap();
+        applied |= matches!(&event, IoEvent::SelectionApplied { .. });
+        actor.on_io(event);
+    }
     result.await.unwrap()
 }
 
@@ -677,8 +805,9 @@ async fn moving_after_selecting_a_missing_file_still_drains_the_completion_flush
     let root = tempfile::tempdir().unwrap();
     let old = root.path().join("old");
     let new = root.path().join("new");
+    // Keep b on disk: this test isolates completion-flush generations from the diverted-merge
+    // recheck, which has its own integration coverage.
     write_payload(&old, &data);
-    fs::remove_file(old.join("pay/b")).unwrap();
     let session = session().await;
     let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, &old, meta);
     let (entered, running) = oneshot::channel();
@@ -726,9 +855,9 @@ async fn moving_after_selecting_a_missing_file_still_drains_the_completion_flush
 async fn an_earlier_flush_cannot_make_a_later_completion_durable_on_the_same_binding() {
     let (meta, data) = two_files();
     let root = tempfile::tempdir().unwrap();
+    // An existing skipped file exercises the same completion generation without starting the
+    // separate diverted-merge recheck.
     write_payload(root.path(), &data);
-    let missing = root.path().join("pay/b");
-    fs::remove_file(&missing).unwrap();
     let session = session().await;
     let (mut actor, _rx, mut io, _) = actor_with_metainfo(&session, root.path(), meta);
     start_partial_completion(&mut actor, &mut io).await;
@@ -751,7 +880,7 @@ async fn an_earlier_flush_cannot_make_a_later_completion_durable_on_the_same_bin
         actor.mark_checked_piece(piece);
     }
     actor.on_complete();
-    let lengths = io.recv().await.unwrap();
+    let lengths = next_disk_event(&mut io).await;
     assert!(matches!(
         lengths,
         IoEvent::LengthsVerified { result: Ok(()), .. }
@@ -764,7 +893,7 @@ async fn an_earlier_flush_cannot_make_a_later_completion_durable_on_the_same_bin
         !actor.durable,
         "an earlier flush did not cover the newly completed file"
     );
-    let current = io.recv().await.unwrap();
+    let current = next_disk_event(&mut io).await;
     assert!(matches!(
         current,
         IoEvent::CompleteSynced { error: None, .. }
@@ -1067,7 +1196,18 @@ async fn recheck_repairs_the_storage_selection_after_a_partially_applied_edit() 
     selection.fail_next_selection_stat(io::Error::from_raw_os_error(super::checkpoint::BAD_HANDLE));
     let (reply, result) = oneshot::channel();
     actor.on_select(Change::All(vec![Priority::Normal, Priority::Skip]), reply);
-    actor.on_io(io.recv().await.unwrap());
+    while !actor.select.busy {
+        if actor.recheck_drain {
+            actor.restart_check();
+        }
+        if actor.select.busy {
+            break;
+        }
+        actor.on_io(next_disk_event(&mut io).await);
+    }
+    let applied = next_disk_event(&mut io).await;
+    assert!(matches!(applied, IoEvent::SelectionApplied { .. }));
+    actor.on_io(applied);
     assert!(matches!(
         result.await.unwrap(),
         Err(crate::FilePriorityError::Storage(_))

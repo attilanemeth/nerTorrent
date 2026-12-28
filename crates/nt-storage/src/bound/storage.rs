@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -86,6 +86,8 @@ pub struct BoundFileStorage {
     pub(super) read_calls: AtomicU64,
     // Synced payloads whose names still need verification at an explicit flush.
     sync: Mutex<BTreeSet<usize>>,
+    // Skipped boundary files may stay short, but may not lose an observed or written extent.
+    skipped_lengths: Mutex<BTreeMap<usize, u64>>,
     writeback_error: OnceLock<WritebackFailure>,
     #[cfg(any(test, feature = "test-writeback"))]
     fail_sync_data: Mutex<Option<io::Error>>,
@@ -129,6 +131,7 @@ impl BoundFileStorage {
             #[cfg(test)]
             read_calls: AtomicU64::new(0),
             sync: Mutex::default(),
+            skipped_lengths: Mutex::default(),
             writeback_error: OnceLock::new(),
             #[cfg(any(test, feature = "test-writeback"))]
             fail_sync_data: Mutex::new(None),
@@ -422,6 +425,11 @@ impl BoundFileStorage {
     /// # Errors
     /// A wanted file is missing, has the wrong length, or cannot be opened safely.
     pub fn verify_file_lengths_except(&self, skipped: &[bool]) -> io::Result<()> {
+        // Selection changes revoke old short-file exceptions even if validation fails.
+        self.skipped_lengths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|index, _| skipped.get(*index).copied().unwrap_or(false));
         for (index, file) in self.layout().files().iter().enumerate() {
             if !file.pad && !skipped.get(index).copied().unwrap_or(false) {
                 self.verify_length(index, false)?;
@@ -496,8 +504,10 @@ impl BoundFileStorage {
         self.relocate_reversibly_with_recovery(new_root, destination, None)
     }
 
-    /// Like [Self::relocate_reversibly], using the supplied copy evidence and
-    /// persisting newly published off-length copies before removing their sources.
+    /// Like [Self::relocate_reversibly], using the supplied ownership evidence.
+    /// Journaled moves persist identities at every length before renaming payloads
+    /// or removing copied sources. With recovery enabled, destination-only payloads
+    /// require matching evidence; their expected length alone does not establish ownership.
     ///
     /// # Errors
     /// Returns the relocation error and journal, including on persistence failures.
@@ -886,6 +896,21 @@ impl BoundFileStorage {
                 self.write_call_bytes
                     .fetch_add(writer.offset - slice.file_offset, Ordering::Relaxed);
             }
+            {
+                let mut lengths = self
+                    .skipped_lengths
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if skipped.get(slice.file).copied().unwrap_or(false) {
+                    let minimum = info.len.max(writer.offset);
+                    lengths
+                        .entry(slice.file)
+                        .and_modify(|length| *length = (*length).max(minimum))
+                        .or_insert(minimum);
+                } else {
+                    lengths.remove(&slice.file);
+                }
+            }
             self.finish_write(slice.file, &handle, result)?;
         }
         self.note_written(total);
@@ -1016,8 +1041,33 @@ impl Storage for BoundFileStorage {
         // Without preallocation, checkpoints can sync a partial payload
         // before later writes reach its declared end.
         let allow_short = self.preallocation == Preallocation::None;
+        let skipped = self
+            .skipped_lengths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for &index in synced.iter() {
-            self.verify_length(index, allow_short)?;
+            if let Some(&minimum) = skipped.get(&index) {
+                let (_, info) = self.prepared.open_file(index, Access::Inspect)?;
+                let file = &self.layout().files()[index];
+                if info.len < minimum {
+                    return Err(super::output_error(
+                        &file.path,
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "expected at least {minimum} written bytes, found {}",
+                                info.len
+                            ),
+                        ),
+                    ));
+                }
+                if info.len > file.length {
+                    return check_length(info.len, file.length)
+                        .map_err(|error| super::output_error(&file.path, error));
+                }
+            } else {
+                self.verify_length(index, allow_short)?;
+            }
         }
         synced.clear();
         Ok(())

@@ -153,7 +153,9 @@ pub(crate) struct StoredTorrent {
     /// The other root of an unsettled move. Keep both claims until it settles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_move_root: Option<DeleteRoot>,
-    /// Forward recovery is available when the engine journaled an off-length copy.
+    /// Durable manual-move intent: written before a move mutates payload, so a crash
+    /// leaves the destination known. Forward recovery is available once the engine
+    /// journaled an off-length copy; the intent itself may carry zero copy entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_move: Option<InterruptedMove>,
     /// Final binding and write-ahead marker for an automatic completion move.
@@ -573,9 +575,48 @@ pub(crate) fn load_state(dir: &Path) -> io::Result<StoredState> {
     }
 }
 
+/// Opens the parent directory of `path` for a standalone output, creating a missing
+/// directory chain and committing it before the caller publishes the file. An existing
+/// trusted alias (e.g. `/tmp` on macOS) is canonicalized so the no-follow open resolves to
+/// the real directory; a missing suffix is created by [`SaveDirectory::open_within`],
+/// which canonicalizes its existing ancestor itself.
+pub(crate) fn open_parent_for_output(path: &Path) -> io::Result<SaveDirectory> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let opened = match parent.canonicalize() {
+        Ok(resolved) => SaveDirectory::open_within(&resolved, None, false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            SaveDirectory::open_within(parent, None, true)
+        }
+        Err(error) => return Err(error),
+    };
+    let directory = opened?;
+    // Commit a just-created directory chain before the file is published into it.
+    directory.sync_new_root_parents()?;
+    Ok(directory)
+}
+
 /// Writes `bytes` to `path` through a temporary file and a rename, durably on its own.
+/// Syncs the destination directory and any directory chain it created before reporting success.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_replacing(path, bytes, fs::File::sync_all)
+    write_atomic_synced(path, bytes, SaveDirectory::sync_entries)
+}
+
+fn write_atomic_synced(
+    path: &Path,
+    bytes: &[u8],
+    sync_directory: impl FnOnce(&SaveDirectory) -> io::Result<()>,
+) -> io::Result<()> {
+    let directory = open_parent_for_output(path)?;
+    write_replacing(path, bytes, fs::File::sync_all)?;
+    sync_directory(&directory).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("output was published but its directory sync failed: {error}"),
+        )
+    })
 }
 
 /// Like [`write_atomic`], leaving the drive-cache flush to [`sync_state_dir`].
@@ -770,6 +811,36 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn standalone_output_reports_failed_directory_sync_after_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("output");
+        fs::write(&path, b"old").unwrap();
+        let error = write_atomic_synced(&path, b"complete new output", |_| {
+            Err(io::Error::other("injected directory error"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("published"));
+        assert_eq!(fs::read(&path).unwrap(), b"complete new output");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+        write_atomic(&path, b"durable retry").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"durable retry");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_output_accepts_trusted_parent_aliases_and_missing_suffixes() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        let alias = temp.path().join("alias");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        for suffix in ["output", "new/nested/output"] {
+            write_atomic(&alias.join(suffix), b"complete").unwrap();
+            assert_eq!(fs::read(real.join(suffix)).unwrap(), b"complete");
+        }
+    }
 
     fn captured(root: &SaveDirectory, meta: &Metainfo) -> io::Result<Vec<DeleteEntry>> {
         removal_entries(meta)
