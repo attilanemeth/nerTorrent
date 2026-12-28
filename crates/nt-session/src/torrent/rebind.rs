@@ -613,10 +613,11 @@ impl Actor {
         old: &super::Bound,
         probed: Probed,
     ) -> Result<(), nt_core::Id20> {
-        let mutation_guards = crate::session::guard_storage_roots(&[
-            old.storage.save_directory(),
-            probed.storage.save_directory(),
-        ]);
+        let mutation_guards = crate::session::guard_storage_roots(
+            &self.shared.outputs,
+            &[self.ctx.info_hash],
+            &[old.storage.as_ref(), probed.storage.as_ref()],
+        );
         self.shared
             .with_outputs(|table| table.replace(self.ctx.info_hash, &probed.keys))?;
         self.save_volume = Some(probed.volume);

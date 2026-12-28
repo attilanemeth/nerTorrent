@@ -334,6 +334,17 @@ impl OutputTable {
         self.identity_conflict_matching(id, |owner| self.conflicts(owner, read_only))
     }
 
+    /// Whether a logical candidate already conflicts with a different owner's held key.
+    /// Same-owner reservations and move shadows can be excluded by the caller.
+    pub(crate) fn has_held_conflict(&self, excluded: &[Id20], key: &OutputPathKey) -> bool {
+        let other = |owner: &Id20| !excluded.contains(owner);
+        let identity = key.file_identity();
+        path_conflict(&self.root, key.ordered(), other)
+            .or_else(|| path_conflict(&self.anchor, key.ordered_anchor(), other))
+            .or_else(|| identity.and_then(|id| self.identity_conflict_matching(id, other)))
+            .is_some()
+    }
+
     /// Reserves `keys` for `owner`, or returns a torrent that holds a conflicting key.
     /// All-or-nothing; reserving again for the same owner is a no-op.
     pub(crate) fn reserve(&mut self, owner: Id20, keys: &[OutputPathKey]) -> Result<(), Id20> {
@@ -392,8 +403,10 @@ impl OutputTable {
             let scope = &observed.scope;
             let Some(observation) = observed.observation.as_ref() else {
                 if let Some(root) = scope.root.identity {
-                    owners.extend(path_owners(&self.root, (root, &[])));
-                    owners.extend(path_owners(&self.anchor, (root, &[])));
+                    let relative = scope.relative.as_deref().unwrap_or(Path::new(""));
+                    let key = nt_storage::OutputPathKey::from_path(relative);
+                    owners.extend(path_owners(&self.root, (root, key.components())));
+                    owners.extend(path_owners(&self.anchor, (root, key.components())));
                 }
                 continue;
             };
@@ -661,8 +674,9 @@ impl OutputTable {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use nt_storage::bound::{ClaimProbe, SaveDirectory};
+    use nt_storage::bound::{BoundFileStorage, ClaimProbe, OutputMutationTracker, SaveDirectory};
     use nt_storage::{LayoutFile, StorageLayout};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
@@ -739,6 +753,76 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[derive(Default)]
+    struct EngineLike {
+        in_flight: HashMap<u64, Vec<PathBuf>>,
+    }
+
+    impl EngineLike {
+        fn apply(&mut self, event: &OutputMutationEvent) {
+            match event.phase {
+                OutputMutationPhase::Begin => {
+                    let paths =
+                        event
+                            .scopes
+                            .iter()
+                            .map(|observed| {
+                                observed.scope.root.path.join(
+                                    observed.scope.relative.as_deref().unwrap_or(Path::new("")),
+                                )
+                            })
+                            .collect();
+                    self.in_flight.insert(event.mutation_id, paths);
+                }
+                OutputMutationPhase::Finish(_) => {
+                    self.in_flight.remove(&event.mutation_id);
+                }
+            }
+        }
+
+        fn conflicts(&self, candidate: &Path) -> bool {
+            self.in_flight
+                .values()
+                .flatten()
+                .any(|scope| candidate.starts_with(scope) || scope.starts_with(candidate))
+        }
+    }
+
+    fn partial_storage(
+        root: &SaveDirectory,
+        path: &Path,
+    ) -> (BoundFileStorage, Vec<OutputPathKey>) {
+        let layout = StorageLayout::new(
+            vec![LayoutFile {
+                path: path.to_path_buf(),
+                length: 1,
+                pad: false,
+            }],
+            1,
+        )
+        .unwrap();
+        let prepared = layout.output_path_keys_in_partial(root).unwrap();
+        let keys = prepared.keys().cloned().collect();
+        (BoundFileStorage::new(prepared, Default::default()), keys)
+    }
+
+    fn tracked(
+        table: &Arc<Mutex<OutputTable>>,
+        engine: &Arc<Mutex<EngineLike>>,
+        owner: Id20,
+    ) -> (OutputMutationTracker, Arc<Mutex<Vec<OutputMutationEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let table = Arc::clone(table);
+        let engine = Arc::clone(engine);
+        let captured = Arc::clone(&events);
+        let tracker = OutputMutationTracker::new(move |event| {
+            table.lock().unwrap().apply_mutation(owner, &event);
+            engine.lock().unwrap().apply(&event);
+            captured.lock().unwrap().push(event);
+        });
+        (tracker, events)
     }
 
     #[test]
@@ -1103,6 +1187,245 @@ mod tests {
         table.replace(b, &keys(temp.path(), &["b"])).unwrap();
         assert!(!table.is_uncertain(&a));
         assert!(!table.is_uncertain(&b));
+    }
+
+    #[test]
+    fn simultaneous_disjoint_logical_rechecks_use_candidate_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = Arc::new(Mutex::new(OutputTable::default()));
+        let mut owners = Vec::new();
+        let mut storages = Vec::new();
+        let mut reservations = Vec::new();
+        let mut trackers = Vec::new();
+        let mut engines = Vec::new();
+        let mut logs = Vec::new();
+
+        for index in 0..4u8 {
+            let owner = Id20([index + 1; 20]);
+            let engine = Arc::new(Mutex::new(EngineLike::default()));
+            let (tracker, events) = tracked(&table, &engine, owner);
+            let root =
+                SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+                    .unwrap();
+            let path = PathBuf::from(format!("verify-{index}.bin"));
+            let (storage, keys) = partial_storage(&root, &path);
+            table.lock().unwrap().reserve(owner, &keys).unwrap();
+            owners.push(owner);
+            storages.push(storage);
+            reservations.push(keys);
+            trackers.push(tracker);
+            engines.push(engine);
+            logs.push(events);
+        }
+
+        let mut guards = Vec::new();
+        for (index, storage) in storages.iter().enumerate() {
+            guards.extend(crate::session::guard_storage_roots(
+                &table,
+                &[owners[index]],
+                &[storage, storage],
+            ));
+            let events = logs[index].lock().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].phase, OutputMutationPhase::Begin);
+            let mut paths: Vec<_> = events[0]
+                .scopes
+                .iter()
+                .map(|observed| observed.scope.relative.as_deref().unwrap())
+                .collect();
+            paths.sort_unstable();
+            let canonical = PathBuf::from(format!("verify-{index}.bin"));
+            let partial = PathBuf::from(format!("verify-{index}.bin.part"));
+            assert_eq!(paths, vec![canonical.as_path(), partial.as_path()]);
+            assert!(
+                events[0]
+                    .scopes
+                    .iter()
+                    .all(|observed| observed.observation.is_none())
+            );
+        }
+        assert_eq!(guards.len(), 4);
+
+        // Every logical guard remains active while all four disjoint rechecks commit.
+        for index in 0..4 {
+            table
+                .lock()
+                .unwrap()
+                .replace(owners[index], &reservations[index])
+                .unwrap();
+        }
+        for candidate in 0..4 {
+            for suffix in [".bin", ".bin.part"] {
+                let path = temp.path().join(format!("verify-{candidate}{suffix}"));
+                for (index, engine) in engines.iter().enumerate() {
+                    if index != candidate {
+                        assert!(!engine.lock().unwrap().conflicts(&path));
+                    }
+                }
+            }
+        }
+
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (_overlap, overlap) = partial_storage(&root, Path::new("verify-0.bin"));
+        assert!(
+            table
+                .lock()
+                .unwrap()
+                .reserve(Id20([5; 20]), &overlap)
+                .is_err()
+        );
+        let (_disjoint, disjoint) = partial_storage(&root, Path::new("verify-4.bin"));
+        table
+            .lock()
+            .unwrap()
+            .reserve(Id20([6; 20]), &disjoint)
+            .unwrap();
+        assert!(
+            engines[0]
+                .lock()
+                .unwrap()
+                .conflicts(&temp.path().join("verify-0.bin"))
+        );
+        assert!(
+            engines[0]
+                .lock()
+                .unwrap()
+                .conflicts(&temp.path().join("verify-0.bin.part"))
+        );
+        assert!(
+            !engines[1]
+                .lock()
+                .unwrap()
+                .conflicts(&temp.path().join("verify-0.bin"))
+        );
+
+        crate::session::finish_storage_guards(guards);
+        for tracker in trackers {
+            assert!(!tracker.is_frozen());
+        }
+        for events in logs {
+            let events = events.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(
+                events[1].phase,
+                OutputMutationPhase::Finish(OutputMutationOutcome::Invalidated)
+            );
+        }
+        for engine in engines {
+            assert!(engine.lock().unwrap().in_flight.is_empty());
+        }
+    }
+
+    #[test]
+    fn conflicting_logical_candidate_retains_whole_root_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("original.bin"), b"x").unwrap();
+        std::fs::hard_link(
+            temp.path().join("original.bin"),
+            temp.path().join("alias.bin"),
+        )
+        .unwrap();
+        let table = Arc::new(Mutex::new(OutputTable::default()));
+
+        let first_owner = Id20([1; 20]);
+        let first_engine = Arc::new(Mutex::new(EngineLike::default()));
+        let (first_tracker, _first_events) = tracked(&table, &first_engine, first_owner);
+        let first_root =
+            SaveDirectory::open_within_tracked(temp.path(), None, false, Some(first_tracker))
+                .unwrap();
+        let (_first_storage, first_keys) = partial_storage(&first_root, Path::new("original.bin"));
+        table
+            .lock()
+            .unwrap()
+            .reserve(first_owner, &first_keys)
+            .unwrap();
+
+        let second_owner = Id20([2; 20]);
+        let second_engine = Arc::new(Mutex::new(EngineLike::default()));
+        let (second_tracker, second_events) = tracked(&table, &second_engine, second_owner);
+        let second_root = SaveDirectory::open_within_tracked(
+            temp.path(),
+            None,
+            false,
+            Some(second_tracker.clone()),
+        )
+        .unwrap();
+        let (second_storage, second_keys) = partial_storage(&second_root, Path::new("alias.bin"));
+        let guards =
+            crate::session::guard_storage_roots(&table, &[second_owner], &[&second_storage]);
+
+        assert_eq!(guards.len(), 1);
+        let events = second_events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].scopes.len(), 1);
+        assert!(events[0].scopes[0].scope.relative.is_none());
+        drop(events);
+        assert!(
+            second_engine
+                .lock()
+                .unwrap()
+                .conflicts(&temp.path().join("unrelated.bin"))
+        );
+        assert!(
+            table
+                .lock()
+                .unwrap()
+                .reserve(second_owner, &second_keys)
+                .is_err()
+        );
+
+        let plain = SaveDirectory::open(temp.path()).unwrap();
+        let (_unique, unique) = partial_storage(&plain, Path::new("unique.bin"));
+        assert!(
+            table
+                .lock()
+                .unwrap()
+                .reserve(Id20([3; 20]), &unique)
+                .is_err()
+        );
+
+        crate::session::finish_storage_guards(guards);
+        assert!(!second_tracker.is_frozen());
+        assert!(second_engine.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn real_whole_root_mutation_still_blocks_disjoint_candidates() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = Arc::new(Mutex::new(OutputTable::default()));
+        let engine = Arc::new(Mutex::new(EngineLike::default()));
+        let owner = Id20([1; 20]);
+        let (tracker, _events) = tracked(&table, &engine, owner);
+        let root =
+            SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+                .unwrap();
+        let (_storage, keys) = partial_storage(&root, Path::new("owned.bin"));
+        table.lock().unwrap().reserve(owner, &keys).unwrap();
+
+        let plain = SaveDirectory::open(temp.path()).unwrap();
+        let (_before, before) = partial_storage(&plain, Path::new("before.bin"));
+        table
+            .lock()
+            .unwrap()
+            .reserve(Id20([2; 20]), &before)
+            .unwrap();
+        let during = temp.path().join("during.bin");
+        assert!(!engine.lock().unwrap().conflicts(&during));
+
+        let guard = tracker.guard(vec![root.mutation_scope(None)]).unwrap();
+        assert!(engine.lock().unwrap().conflicts(&during));
+        let (_during, during_keys) = partial_storage(&plain, Path::new("during.bin"));
+        assert!(
+            table
+                .lock()
+                .unwrap()
+                .reserve(Id20([3; 20]), &during_keys)
+                .is_err()
+        );
+
+        drop(guard);
+        assert!(tracker.is_frozen());
+        assert!(!engine.lock().unwrap().conflicts(&during));
     }
 
     #[test]

@@ -822,10 +822,11 @@ impl Actor {
         let keys: Vec<_> = prepared.keys().cloned().collect();
         self.log_preallocation_fallback();
         let storage = self.shared.bound_storage(prepared, self.preallocation);
-        let mutation_guards = crate::session::guard_storage_roots(&[
-            bound.storage.save_directory(),
-            storage.save_directory(),
-        ]);
+        let mutation_guards = crate::session::guard_storage_roots(
+            &self.shared.outputs,
+            &[owner, shadow_owner(owner)],
+            &[bound.storage.as_ref(), storage.as_ref()],
+        );
         self.shared
             .with_outputs(|table| table.promote(owner, &shadow_owner(owner), &keys));
         self.swap_storage(&bound, storage, dir);

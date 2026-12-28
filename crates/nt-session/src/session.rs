@@ -351,26 +351,49 @@ impl Shared {
     }
 }
 
-/// Guards the old and new roots of an ownership-binding swap without doing I/O
-/// on the async actor. Scopes sharing a tracker are coalesced. These guards have
-/// no filesystem mutation permit: Finish emits `Invalidated`, marks the affected
-/// topology dirty, and does not freeze the tracker while the engine completes
-/// fresh worker-side recovery.
-pub(crate) fn guard_storage_roots(roots: &[&SaveDirectory]) -> Vec<OutputMutationGuard> {
+/// Guards the old and new storage bindings of an ownership swap without doing I/O
+/// on the async actor. Unique candidates use exact reserved paths, so disjoint
+/// owners sharing a save root do not block one another. Existing conflicts retain
+/// a conservative whole-root scope for alias safety. Scopes sharing a tracker are
+/// coalesced. These guards have no filesystem mutation permit: Finish emits
+/// `Invalidated`, marks the affected topology dirty, and does not freeze the tracker
+/// while the engine completes fresh worker-side recovery.
+pub(crate) fn guard_storage_roots(
+    outputs: &Mutex<OutputTable>,
+    excluded: &[Id20],
+    storages: &[&BoundFileStorage],
+) -> Vec<OutputMutationGuard> {
     let mut groups: Vec<(OutputMutationTracker, Vec<nt_storage::OutputMutationScope>)> = Vec::new();
-    for root in roots {
+    for storage in storages {
+        let root = storage.save_directory();
         let Some(tracker) = root.output_mutations() else {
             continue;
         };
-        let scope = root.mutation_scope(None);
+        let candidate_scopes = storage.logical_invalidation_scopes(|key| {
+            with_output_table(outputs, |table| table.has_held_conflict(excluded, key))
+        });
+        if candidate_scopes.is_empty() {
+            continue;
+        }
         if let Some((_, scopes)) = groups
             .iter_mut()
             .find(|(candidate, _)| candidate.shares_tracker(tracker))
         {
-            scopes.push(scope);
+            scopes.extend(candidate_scopes);
         } else {
-            groups.push((tracker.clone(), vec![scope]));
+            groups.push((tracker.clone(), candidate_scopes));
         }
+    }
+    for (_, scopes) in &mut groups {
+        let mut seen = HashSet::new();
+        scopes.retain(|scope| {
+            seen.insert((
+                scope.root.identity,
+                scope.root.path.clone(),
+                scope.root.allowed.clone(),
+                scope.relative.clone(),
+            ))
+        });
     }
     let mut guards = Vec::with_capacity(groups.len());
     for (tracker, scopes) in groups {
