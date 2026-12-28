@@ -465,6 +465,9 @@ struct InFlightMutation {
 #[derive(Default)]
 struct ClaimTable {
     revision: u64,
+    /// Retiring or rebinding a claim can invalidate a candidate's observed aliases.
+    /// Publishing another new claim cannot: it is checked against the current index.
+    binding_revision: u64,
     claims: HashMap<TorrentId, Claim>,
     lexical: LexicalIndex,
     physical: OwnershipIndex<FileIdentity>,
@@ -727,6 +730,7 @@ impl ClaimTable {
             }
         }
         if let Some(claim) = self.claims.remove(&id) {
+            self.binding_revision += 1;
             if claim.unresolved {
                 self.unresolved_count -= 1;
             }
@@ -743,6 +747,7 @@ impl ClaimTable {
         old: &[(PathKind, ResolvedOutput)],
         new: &[(PathKind, ResolvedOutput)],
     ) {
+        self.binding_revision += 1;
         for (kind, output) in old {
             self.lexical.remove(id, *kind, &output.full_paths());
         }
@@ -1017,9 +1022,18 @@ pub(super) struct Outputs {
     table: Mutex<ClaimTable>,
     #[cfg(test)]
     after_snapshot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_admission_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_recovery_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Outputs {
+    #[cfg(test)]
+    pub(super) fn after_next_recovery(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.after_recovery_observation.lock().unwrap() = Some(Box::new(hook));
+    }
+
     #[cfg(test)]
     pub(super) fn after_next_snapshot(&self, hook: impl FnOnce() + Send + 'static) {
         *self.after_snapshot.lock().unwrap() = Some(Box::new(hook));
@@ -1283,30 +1297,54 @@ impl Outputs {
         paths: ResolvedOutput,
         read_only: bool,
     ) -> Result<(), CommandError> {
-        self.transact(
-            |_table| {
-                Ok(vec![Admission::new(
-                    id,
+        for _ in 0..MAX_CLAIM_ATTEMPTS {
+            let binding_revision = self.lock().binding_revision;
+            let mut admission = Admission::new(
+                id,
+                read_only,
+                vec![Arc::clone(&paths)],
+                Check::Admission { pending: true },
+            );
+            #[cfg(test)]
+            {
+                let hook = self.after_snapshot.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            admission.observe()?;
+            #[cfg(test)]
+            {
+                let hook = self.after_admission_observation.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            // Check newly published competitors against the current index, without
+            // restarting a slow scan for unrelated additions. A retired or rebound
+            // claim can change the candidate's aliases, so retain retries for those.
+            let mut table = self.lock();
+            if table.binding_revision != binding_revision {
+                continue;
+            }
+            table.decide(&admission)?;
+            table.insert_claim(
+                id,
+                Claim {
                     read_only,
-                    vec![Arc::clone(&paths)],
-                    Check::Admission { pending: true },
-                )])
-            },
-            &[],
-            |table, _, _, mut observations| {
-                table.insert_claim(
-                    id,
-                    Claim {
-                        read_only,
-                        root: Some(paths.root.clone()),
-                        paths: vec![Arc::clone(&paths)],
-                        observation: observations.pop(),
-                        ..Claim::default()
-                    },
-                );
-                Ok(())
-            },
-        )
+                    root: Some(paths.root.clone()),
+                    paths: vec![Arc::clone(&paths)],
+                    observation: Some(admission.observed),
+                    ..Claim::default()
+                },
+            );
+            table.revision += 1;
+            return Ok(());
+        }
+        Err(cmd_err(
+            CommandErrorCode::Busy,
+            "output bindings changed during inspection; retry the command",
+        ))
     }
 
     pub(super) fn restore(
@@ -2055,6 +2093,13 @@ impl Outputs {
         }
         let mut probe = ClaimProbe::ignoring_inaccessible();
         let observation = observe_outputs(&kinded, &mut probe)?;
+        #[cfg(test)]
+        {
+            let hook = self.after_recovery_observation.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let post_generation = {
             let mut table = self.lock();
             if table

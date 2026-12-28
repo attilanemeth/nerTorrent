@@ -108,6 +108,9 @@ impl Entry {
 impl Actor {
     pub(super) async fn begin_completion_move(&mut self, i: usize) {
         let entry = &self.entries[i];
+        if self.rechecks.contains(entry.id) {
+            return;
+        }
         let Some(completion) = &entry.completion else {
             return;
         };
@@ -137,6 +140,7 @@ impl Actor {
     }
 
     pub(super) async fn resume_with_completion(&mut self, i: usize) -> Result<(), CommandError> {
+        self.rechecks.require_settled(self.entries[i].id)?;
         let Some(completion) = &self.entries[i].completion else {
             return self.resume(i).await;
         };

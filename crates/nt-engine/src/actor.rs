@@ -56,6 +56,7 @@ mod move_recovery;
 use completion::{CompletionMove, IncompletePath};
 mod queries;
 mod readers;
+mod recheck;
 mod removal;
 use queries::{Replies, Response};
 use readers::EntryReaders;
@@ -837,35 +838,56 @@ impl Entry {
 
     async fn start(
         &mut self,
-        session: &Session,
+        session: &Arc<Session>,
         outputs: Arc<Outputs>,
         start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
     ) -> Result<(), AddTorrentError> {
-        let handle = match (&self.meta, self.magnet_selection, start) {
-            (Some(meta), MagnetSelection::Default, Some(start)) => {
-                session
-                    .add_shared_torrent_gated(
-                        Arc::clone(meta),
-                        self.storage_path(),
-                        self.add_options(&outputs),
-                        start,
-                    )
-                    .await?
-            }
-            (Some(meta), MagnetSelection::Default, None) => {
-                session
-                    .add_shared_torrent_async_with_options(
-                        Arc::clone(meta),
-                        self.storage_path(),
-                        self.add_options(&outputs),
-                    )
-                    .await?
-            }
-            (_, _, start) => self.start_magnet(session, outputs, start)?,
-        };
+        let handle = self
+            .prepare_start(Arc::clone(session), outputs, start, false)
+            .await?;
         self.apply_limits(&handle);
         self.attach(handle);
         Ok(())
+    }
+
+    fn prepare_start(
+        &self,
+        session: Arc<Session>,
+        outputs: Arc<Outputs>,
+        start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
+        start_paused: bool,
+    ) -> impl Future<Output = Result<TorrentHandle, AddTorrentError>> + Send + use<> {
+        let meta = self.meta.clone();
+        let selection = self.magnet_selection;
+        let path = self.storage_path().to_path_buf();
+        let mut options = self.add_options(&outputs);
+        options.start_paused = start_paused;
+        let magnet = self.magnet.clone();
+        let id = self.id;
+        async move {
+            match (meta, selection, start) {
+                (Some(meta), MagnetSelection::Default, Some(start)) => {
+                    session
+                        .add_shared_torrent_gated(meta, &path, options, start)
+                        .await
+                }
+                (Some(meta), MagnetSelection::Default, None) => {
+                    session
+                        .add_shared_torrent_async_with_options(meta, &path, options)
+                        .await
+                }
+                (_, _, start) => {
+                    let magnet = magnet.ok_or(AddTorrentError::Unsupported("no source"))?;
+                    let check =
+                        move |meta: &Arc<Metainfo>, root: &Path| outputs.adopt(id, meta, root);
+                    if let Some(start) = start {
+                        session.add_magnet_gated(magnet, &path, options, check, start)
+                    } else {
+                        session.add_magnet_with_shared_output_check(magnet, &path, options, check)
+                    }
+                }
+            }
+        }
     }
 
     fn apply_limits(&self, handle: &TorrentHandle) {
@@ -1193,6 +1215,7 @@ pub(crate) struct Actor {
     relocation_slots: Arc<tokio::sync::Semaphore>,
     additions: addition::Additions,
     ownership: ownership::OwnershipChecks,
+    rechecks: recheck::Rechecks,
     removal_preparations: JoinSet<removal::Preparation>,
     auto_confirmation: auto_confirmation::AutoConfirmation,
     /// Published removals report here when cleanup finishes.
@@ -1312,6 +1335,7 @@ impl Actor {
             relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
             additions: addition::Additions::default(),
             ownership: ownership::OwnershipChecks::default(),
+            rechecks: recheck::Rechecks::default(),
             removal_preparations: JoinSet::new(),
             auto_confirmation: auto_confirmation::AutoConfirmation::default(),
             removals_tx,
@@ -1779,9 +1803,10 @@ impl Actor {
                     }
                     Some(queued) => self.handle_queued(queued, pending_add_limit).await,
                 },
-                Some(done) = self.additions.jobs.join_next() => self.on_add_prepared(done).await,
+                Some(done) = self.additions.jobs.join_next_with_id() => self.on_add_prepared(done).await,
                 Some(done) = self.ownership.checks.join_next() => self.on_ownership_checked(done),
                 Some(done) = self.ownership.stops.join_next() => self.on_ownership_stopped(done),
+                Some(done) = self.rechecks.jobs.join_next_with_id() => self.on_recheck_done(done).await,
                 Some(d) = self.moves_rx.recv() => self.on_move_done(d).await,
                 Some(d) = self.removal_preparations.join_next_with_id() => self.on_removal_prepared(d).await,
                 Some(done) = self.auto_confirmation.jobs.join_next() => self.finish_auto_confirmation(done).await,
@@ -1820,6 +1845,7 @@ impl Actor {
 
     async fn handle(&mut self, msg: Msg) {
         match msg {
+            Msg::Command(Command::Recheck { id }, reply) => self.begin_recheck(id, reply),
             Msg::Command(Command::MoveStorage { id, save_path }, reply) => {
                 self.begin_move(id, save_path, None, reply).await;
             }
@@ -1838,6 +1864,8 @@ impl Actor {
                     }
                     self.begin_move(id, save_path, Some(scopes.save), reply)
                         .await;
+                } else if let Command::Recheck { id } = cmd {
+                    self.begin_recheck(id, reply);
                 } else {
                     let result = self.command_scoped(cmd, Some(scopes), false).await;
                     self.publish_command_effects();
@@ -2058,6 +2086,12 @@ impl Actor {
     }
 
     fn require(&self, id: TorrentId) -> Result<usize, CommandError> {
+        let i = self.require_read(id)?;
+        self.rechecks.require_settled(id)?;
+        Ok(i)
+    }
+
+    fn require_read(&self, id: TorrentId) -> Result<usize, CommandError> {
         let i = self.find_or_error(id)?;
         // The session actor can be holding for our publication decision.
         if matches!(
@@ -2500,7 +2534,7 @@ impl Actor {
     }
 
     fn metainfo(&self, id: TorrentId) -> Result<Option<Arc<Metainfo>>, CommandError> {
-        Ok(self.entries[self.require(id)?].verified_metainfo())
+        Ok(self.entries[self.require_read(id)?].verified_metainfo())
     }
 
     fn file_status(
@@ -2508,7 +2542,7 @@ impl Actor {
         id: TorrentId,
         indices: &[FileIndex],
     ) -> Result<Response<Vec<FileStatus>>, CommandError> {
-        let entry = &self.entries[self.require(id)?];
+        let entry = &self.entries[self.require_read(id)?];
         if entry.moving {
             return Err(move_err(&nt_session::MoveError::InProgress));
         }
@@ -2650,7 +2684,7 @@ impl Actor {
         include: nt_api::command::DetailParts,
         max_files: usize,
     ) -> Result<Response<(nt_api::snapshot::TorrentDetail, usize)>, CommandError> {
-        let entry = &self.entries[self.require(id)?];
+        let entry = &self.entries[self.require_read(id)?];
         let preview = entry.awaiting_file_selection() && include.files;
         // A forwarded reply uses the engine context captured at admission, even
         // if a later command changes or removes this entry.
@@ -4355,7 +4389,13 @@ impl Actor {
                 (cached.row.queue_position, cached.row.auto_managed) != queue_fields
             });
             if rebuild {
-                e.cached_row = Some(e.build_row(queue_fields));
+                let mut row = e.build_row(queue_fields);
+                if self.rechecks.contains(e.id)
+                    && row.row.verification == nt_api::snapshot::VerificationState::Idle
+                {
+                    row.row.verification = nt_api::snapshot::VerificationState::Queued;
+                }
+                e.cached_row = Some(row);
                 self.sampling.rows_rebuilt += 1;
                 if let Some(alert) = e.content.take_alert(e.id) {
                     push_alert(&mut self.alerts, alert);
@@ -4460,6 +4500,7 @@ impl Actor {
         while self.queries.try_recv().is_ok() {}
         self.query_replies.shutdown().await;
         self.ownership.checks.shutdown().await;
+        self.shutdown_rechecks().await;
         self.reader_bounds.shutdown.send_replace(true);
         // Release any workers waiting for a list save before shutting down the session.
         self.moves_rx.close();

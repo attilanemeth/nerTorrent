@@ -7,12 +7,14 @@ use super::*;
 
 // Bound each job by path variants, not torrent count. A large multi-file torrent
 // yields between chunks instead of monopolizing a worker for a complete scan.
-const CHECK_PATH_BUDGET: u32 = 64;
+pub(super) const CHECK_PATH_BUDGET: u32 = 64;
 
 /// Periodic checks only read the filesystem and update this engine's in-memory
 /// index. Keep them outside Tokio's blocking pool: its runtime drop must drain
 /// state writes, but need not wait for a stalled read-only filesystem probe.
-async fn run_structure_check(work: impl FnOnce() -> CheckOutcome + Send + 'static) -> CheckOutcome {
+pub(super) async fn run_structure_check(
+    work: impl FnOnce() -> CheckOutcome + Send + 'static,
+) -> CheckOutcome {
     let (reply, result) = oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("nt-ownership".into())
@@ -97,7 +99,7 @@ impl OwnershipChecks {
         next
     }
 
-    fn completed(&mut self, id: TorrentId) {
+    pub(super) fn completed(&mut self, id: TorrentId) {
         let now = tokio::time::Instant::now();
         self.checked.insert(id, now);
         self.scheduled.insert(id, now);
@@ -140,7 +142,11 @@ impl Actor {
         }
         let active = self.entries.iter().filter_map(|entry| {
             let stats = entry.last.as_ref()?;
-            if entry.handle.is_none() || entry.moving || entry.pending_remove.is_some() {
+            if entry.handle.is_none()
+                || entry.moving
+                || entry.pending_remove.is_some()
+                || self.rechecks.contains(entry.id)
+            {
                 return None;
             }
             let checking = stats.verification == nt_session::VerificationState::Checking;
@@ -229,6 +235,7 @@ impl Actor {
     }
 
     pub(super) fn require_ownership_settled(&self, id: TorrentId) -> Result<(), CommandError> {
+        self.rechecks.require_settled(id)?;
         if self.ownership.stopping.contains(&id) {
             return Err(cmd_err(
                 CommandErrorCode::Busy,

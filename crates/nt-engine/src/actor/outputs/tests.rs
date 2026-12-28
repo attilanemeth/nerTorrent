@@ -714,6 +714,155 @@ fn unrelated_mutation_between_probe_and_commit_does_not_retry() {
 }
 
 #[test]
+fn unrelated_access_change_does_not_repeat_candidate_observation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    std::fs::write(base.join("existing"), b"x").unwrap();
+    std::fs::write(base.join("candidate"), b"y").unwrap();
+    outputs
+        .insert(TorrentId(1), paths(&base, "existing"))
+        .unwrap();
+    let concurrent = Arc::clone(&outputs);
+    outputs.after_next_snapshot(move || concurrent.set_read_only(TorrentId(1)));
+
+    OBSERVATIONS.with(|count| count.set(0));
+    outputs
+        .insert(TorrentId(2), paths(&base, "candidate"))
+        .unwrap();
+    assert_eq!(
+        OBSERVATIONS.with(|count| count.get()),
+        2,
+        "an unrelated access change must not repeat network filesystem reads"
+    );
+}
+
+#[test]
+fn admission_checks_claims_published_after_its_observation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    for alias in [false, true] {
+        let outputs = Arc::new(Outputs::default());
+        std::fs::write(base.join("candidate"), b"x").unwrap();
+        let other = if alias {
+            std::fs::hard_link(base.join("candidate"), base.join("alias")).unwrap();
+            paths(&base, "alias")
+        } else {
+            paths(&base, "candidate")
+        };
+        let concurrent = Arc::clone(&outputs);
+        *outputs.after_admission_observation.lock().unwrap() = Some(Box::new(move || {
+            concurrent.insert(TorrentId(2), other).unwrap();
+        }));
+
+        assert_eq!(
+            outputs
+                .insert(TorrentId(1), paths(&base, "candidate"))
+                .unwrap_err()
+                .code,
+            CommandErrorCode::InvalidState
+        );
+        let table = outputs.lock();
+        assert!(!table.claims.contains_key(&TorrentId(1)));
+        assert!(table.claims.contains_key(&TorrentId(2)));
+    }
+}
+
+#[test]
+fn concurrent_disjoint_admission_keeps_the_completed_observation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    std::fs::write(base.join("candidate"), b"x").unwrap();
+    std::fs::write(base.join("other"), b"y").unwrap();
+    let concurrent = Arc::clone(&outputs);
+    let other = paths(&base, "other");
+    *outputs.after_admission_observation.lock().unwrap() = Some(Box::new(move || {
+        concurrent.insert(TorrentId(2), other).unwrap();
+    }));
+
+    OBSERVATIONS.with(|count| count.set(0));
+    outputs
+        .insert(TorrentId(1), paths(&base, "candidate"))
+        .unwrap();
+    assert_eq!(outputs.lock().claims.len(), 2);
+    assert_eq!(
+        OBSERVATIONS.with(|count| count.get()),
+        4,
+        "each candidate's two variants must be observed only once"
+    );
+}
+
+#[test]
+fn retired_claim_rebinding_an_observed_alias_requires_fresh_observation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    std::fs::write(base.join("old"), b"x").unwrap();
+    std::fs::write(base.join("retained"), b"y").unwrap();
+    std::fs::hard_link(base.join("old"), base.join("candidate")).unwrap();
+    outputs.insert(TorrentId(1), paths(&base, "old")).unwrap();
+    outputs
+        .insert(TorrentId(2), paths(&base, "retained"))
+        .unwrap();
+    let concurrent = Arc::clone(&outputs);
+    let rebound = base.clone();
+    *outputs.after_admission_observation.lock().unwrap() = Some(Box::new(move || {
+        concurrent.release(TorrentId(1));
+        // Model retirement followed by rebinding a candidate alias to another
+        // managed file. The old observation must not authorize the new alias.
+        std::fs::remove_file(rebound.join("candidate")).unwrap();
+        std::fs::hard_link(rebound.join("retained"), rebound.join("candidate")).unwrap();
+    }));
+    OBSERVATIONS.with(|count| count.set(0));
+    assert_eq!(
+        outputs
+            .insert(TorrentId(3), paths(&base, "candidate"))
+            .unwrap_err()
+            .code,
+        CommandErrorCode::InvalidState
+    );
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 4);
+    assert!(!outputs.lock().claims.contains_key(&TorrentId(3)));
+}
+
+#[test]
+fn move_away_rebinding_a_candidate_requires_fresh_observation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let destination = base.join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    std::fs::write(base.join("retained"), b"y").unwrap();
+    let outputs = Arc::new(Outputs::default());
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    outputs
+        .insert(TorrentId(2), paths(&base, "retained"))
+        .unwrap();
+    let concurrent = Arc::clone(&outputs);
+    let moved = base.clone();
+    *outputs.after_admission_observation.lock().unwrap() = Some(Box::new(move || {
+        concurrent
+            .begin_move(TorrentId(1), root(&destination))
+            .unwrap();
+        std::fs::copy(moved.join("payload"), destination.join("payload")).unwrap();
+        std::fs::remove_file(moved.join("payload")).unwrap();
+        concurrent.finish_move(TorrentId(1), true, false).unwrap();
+        std::fs::hard_link(moved.join("retained"), moved.join("payload")).unwrap();
+    }));
+    assert_eq!(
+        outputs
+            .insert(TorrentId(3), paths(&base, "payload"))
+            .unwrap_err()
+            .code,
+        CommandErrorCode::InvalidState
+    );
+    assert!(!outputs.lock().claims.contains_key(&TorrentId(3)));
+}
+
+#[test]
 fn check_active_without_observation_fails_closed_not_livelock() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().canonicalize().unwrap();

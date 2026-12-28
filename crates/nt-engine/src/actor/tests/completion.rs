@@ -136,6 +136,40 @@ async fn settle_move(actor: &mut Actor, mut after_event: impl FnMut(&Actor)) {
 }
 
 #[tokio::test]
+async fn verification_preparation_defers_completion_and_recovering_resume() {
+    let work = tempfile::tempdir().unwrap();
+    let layout = LayoutOnDisk::new(work.path());
+    let content = layout.build(&layout.incomplete);
+    let mut actor = layout.start(None).await;
+    let id = add(&mut actor, layout.add(content, true, Vec::new())).await;
+    let i = actor.find(id).unwrap();
+    actor.entries[i].completion.as_mut().unwrap().recovering = true;
+    let (waiting, _never_release) = actor.rechecks.gate(id);
+    let (reply, result) = oneshot::channel();
+    actor.begin_recheck(id, reply);
+    waiting.await.unwrap();
+
+    actor.begin_completion_move(i).await;
+    assert!(!actor.entries[i].moving);
+    assert!(
+        actor.entries[i]
+            .completion
+            .as_ref()
+            .unwrap()
+            .error
+            .is_none()
+    );
+    assert_eq!(
+        actor.resume_with_completion(i).await.unwrap_err().code,
+        CommandErrorCode::Busy
+    );
+    assert!(actor.entries[i].paused);
+    assert!(layout.saved().paused);
+    actor.stop().await;
+    assert!(result.await.unwrap().is_err());
+}
+
+#[tokio::test]
 async fn durable_wanted_files_move_and_publish_the_new_path_with_the_marker_cleared() {
     let work = tempfile::tempdir().unwrap();
     let layout = LayoutOnDisk::new(work.path());

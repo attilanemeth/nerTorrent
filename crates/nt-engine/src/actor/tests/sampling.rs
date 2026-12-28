@@ -434,9 +434,12 @@ async fn recheck_publishes_the_session_observation_before_replying() {
     actor
         .handle(Msg::Command(Command::Recheck { id }, reply))
         .await;
+    let prepared = actor.rechecks.jobs.join_next_with_id().await.unwrap();
+    actor.on_recheck_done(prepared).await;
     result.await.unwrap().unwrap();
     let after = snapshot(&actor);
-    assert_eq!(after.version, before.version + 1);
+    // Admission publishes queued intent; completion publishes the session state.
+    assert_eq!(after.version, before.version + 2);
     assert_eq!(after.torrents[&id].row.state, TorrentState::Checking);
     actor.stop().await;
 }

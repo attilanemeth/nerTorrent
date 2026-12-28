@@ -17,6 +17,7 @@ mod initial_selection;
 mod move_recovery;
 mod ownership;
 mod partial_files;
+mod recheck;
 mod removal;
 mod removal_identity;
 mod renamed_paths;
@@ -117,6 +118,7 @@ async fn offline_actor_session(
         relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
         additions: super::addition::Additions::default(),
         ownership: super::ownership::OwnershipChecks::default(),
+        rechecks: super::recheck::Rechecks::default(),
         removal_preparations: JoinSet::new(),
         auto_confirmation: Default::default(),
         session: Arc::new(session),
