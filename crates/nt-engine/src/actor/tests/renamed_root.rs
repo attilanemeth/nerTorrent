@@ -377,7 +377,8 @@ async fn renamed_root_bep47_links_survive_restart_and_remove_from_local_paths() 
     .await;
     actor
         .restore(load_state(&state).unwrap().torrents.pop().unwrap(), false)
-        .await;
+        .await
+        .unwrap();
     actor
         .command(Command::Remove {
             id,
