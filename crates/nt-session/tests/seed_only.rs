@@ -40,6 +40,44 @@ fn options() -> AddTorrentOptions {
     }
 }
 
+#[tokio::test]
+async fn seed_only_recheck_recovers_repaired_missing_and_corrupt_payload() {
+    for initial in [None, Some(b"wrong".as_slice())] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("shared.bin");
+        if let Some(bytes) = initial {
+            fs::write(&path, bytes).unwrap();
+        }
+        let session = Session::new(config()).await.unwrap();
+        let mut handle = session
+            .add_torrent_with_options(torrent("repair", b"right"), root.path(), options())
+            .unwrap();
+        let before = settled(&handle).await;
+        assert_eq!(before.state, TorrentState::Error);
+        fs::write(&path, b"right").unwrap();
+        handle.recheck().await.unwrap();
+        let after = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let stats = handle.stats();
+                if stats.state == TorrentState::Seeding && stats.is_durable_complete() {
+                    break stats;
+                }
+                assert!(
+                    handle.changed().await,
+                    "torrent stopped before repaired data was checked"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(before.pieces_have, 0);
+        assert_eq!(after.pieces_rechecked, after.pieces_total);
+        assert_eq!(after.downloaded, 0);
+        assert_eq!(fs::read(path).unwrap(), b"right");
+        session.shutdown().await;
+    }
+}
+
 async fn settled(handle: &TorrentHandle) -> nt_session::TorrentStats {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
