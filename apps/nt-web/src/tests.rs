@@ -181,6 +181,112 @@ fn web_with_add_defaults(
 
 const ADD: &str = "/api/v1/torrents";
 
+#[tokio::test]
+async fn renamed_root_native_uploads_preserve_the_mapping() {
+    for json_upload in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path();
+        let (web, engine, _) = web_with_add_defaults(root, true, Preallocation::Sparse);
+        let cookie = issued_cookie(&web).await;
+        let bytes =
+            preview_fixture::files_with_directories("original", 2, "", false, |_| Some("sub"));
+        let request = if json_upload {
+            json_post(
+                ADD,
+                json!({
+                    "metainfo": STANDARD.encode(&bytes), "savePath": root,
+                    "rootName": "Existing folder", "pathMappings": [["sub", "renamed/sub"]], "paused": true
+                }),
+            )
+        } else {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("save_path", root.to_str().unwrap())
+                .append_pair("root_name", "Existing folder")
+                .append_pair("path_mappings", r#"[["sub","renamed/sub"]]"#)
+                .append_pair("paused", "true")
+                .finish();
+            raw_add_query(&query, Full::new(Bytes::from(bytes)))
+        };
+        let reply = web
+            .handle(PEER, with_cookie(request, &cookie))
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let added: Value = serde_json::from_slice(&body(reply).await).unwrap();
+        let id = serde_json::from_value(added["id"].clone()).unwrap();
+        let meta = engine.metainfo(id).await.unwrap().unwrap();
+        assert_eq!(meta.name, "original");
+        assert_eq!(meta.storage_root_name(), "Existing folder");
+        assert!(
+            meta.storage_file_path(0)
+                .join("/")
+                .starts_with("Existing folder/renamed/sub/")
+        );
+        assert_eq!(
+            last_saved_torrent(root)["source"]["path_mappings"],
+            json!([["sub", "renamed/sub"]])
+        );
+        assert_eq!(
+            last_saved_torrent(root)["source"]["root_name"],
+            "Existing folder"
+        );
+        assert_eq!(engine.snapshot().torrents[&id].row.name, "Existing folder");
+        assert!(!root.join("original").exists());
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn seed_only_native_uploads_share_data_and_report_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (web, engine, _) = web_with_add_defaults(dir.path(), true, Preallocation::Full);
+    std::fs::write(dir.path().join("x"), b"x").unwrap();
+    let cookie = issued_cookie(&web).await;
+    for (source, raw) in [('a', true), ('b', false)] {
+        let bytes = format!(
+            "d4:infod6:lengthi1e4:name1:x12:piece lengthi16384e6:pieces20:000000000000000000006:source1:{source}ee"
+        );
+        let mut req = if raw {
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query.append_pair("save_path", dir.path().to_str().unwrap());
+            query.append_pair("seed_only", "true");
+            let mut req = post(
+                &format!("{ADD}?{}", query.finish()),
+                Full::new(Bytes::from(bytes)),
+            );
+            req.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/x-bittorrent"),
+            );
+            req
+        } else {
+            let data = serde_json::json!({
+                "metainfo": STANDARD.encode(bytes),
+                "savePath": dir.path(),
+                "seedOnly": true,
+                "paused": true,
+            });
+            let mut req = post(ADD, Full::new(Bytes::from(data.to_string())));
+            req.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            req
+        };
+        req = with_cookie(req, &cookie);
+        let reply = web.handle(PEER, req).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    let snapshot = engine.snapshot();
+    assert_eq!(snapshot.torrents.len(), 2);
+    assert!(
+        snapshot
+            .torrents
+            .values()
+            .all(|torrent| torrent.row.seed_only)
+    );
+    assert_eq!(std::fs::read(dir.path().join("x")).unwrap(), b"x");
+    engine.shutdown().await;
+}
+
 fn unique_metainfo(suffix: char) -> Bytes {
     Bytes::from(format!(
         "d4:infod6:lengthi1e4:name5:test{suffix}12:piece lengthi16384e6:pieces20:abcdefghijklmnopqrstee"
@@ -1199,6 +1305,8 @@ async fn file_browser_commands_round_trip() {
     let bytes = preview_fixture::files_with_directories("browse", 121, "", false, |_| Some("a"));
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes),
             save_path: dir.path().join("downloads"),
             incomplete_path: None,

@@ -141,13 +141,17 @@ pub(crate) fn folder_prefix<'a>(
 
 fn resolve_folder<'a>(meta: &'a Metainfo, folder: Option<&PreviewFolder>) -> Result<&'a [String]> {
     let Some(folder) = folder else { return Ok(&[]) };
-    let file = selectable_file(meta, folder.index)
+    selectable_file(meta, folder.index)
         .filter(|file| !file.is_symlink())
         .ok_or_else(|| invalid("Invalid torrent folder."))?;
     if folder.folder_depth == 0 {
         return Ok(&[]);
     }
-    folder_prefix(meta, file, folder.folder_depth).ok_or_else(|| invalid("Invalid torrent folder."))
+    let path = meta.storage_relative_path(folder.index.0 as usize);
+    if folder.folder_depth >= path.len() {
+        return Err(invalid("Invalid torrent folder."));
+    }
+    Ok(&path[..folder.folder_depth])
 }
 
 pub(crate) fn fits_priority_batch(count: usize) -> bool {
@@ -189,7 +193,7 @@ fn page(
             continue;
         }
         total_files += 1;
-        let Some([name, rest @ ..]) = file.path.strip_prefix(prefix) else {
+        let Some([name, rest @ ..]) = meta.storage_relative_path(raw).strip_prefix(prefix) else {
             continue;
         };
         let folder_slot = if rest.is_empty() {
@@ -315,11 +319,9 @@ fn folder_priorities(
 ) -> Result<Vec<(FileIndex, FilePriority)>> {
     let prefix = resolve_folder(meta, Some(folder))?;
     let indices = meta.files.iter().enumerate().filter_map(|(index, file)| {
-        (!file.pad
-            && !file.is_symlink()
-            && file.path.len() > prefix.len()
-            && file.path.starts_with(prefix))
-        .then_some(FileIndex(index as u64))
+        let path = meta.storage_relative_path(index);
+        (!file.pad && !file.is_symlink() && path.len() > prefix.len() && path.starts_with(prefix))
+            .then_some(FileIndex(index as u64))
     });
     let count = indices.clone().count();
     if !fits_priority_batch(count) {
@@ -365,11 +367,7 @@ pub async fn file_path_for_open(
             "The file is not fully downloaded yet",
         ));
     }
-    let relative_path = if meta.is_single_file() {
-        file.path.join("/")
-    } else {
-        format!("{}/{}", meta.name, file.path.join("/"))
-    };
+    let relative_path = meta.storage_file_path(index.0 as usize).join("/");
     if !confirmed {
         let permit = file_worker()?;
         project_on_worker(permit, move || {
@@ -467,7 +465,10 @@ pub struct PlaybackCandidates {
 
 fn playable_file(meta: &Metainfo, index: FileIndex) -> Option<(&FileEntry, MediaType)> {
     let file = selectable_file(meta, index).filter(|file| file.length > 0 && !file.is_symlink())?;
-    let (stem, extension) = file.path.last()?.rsplit_once('.')?;
+    let (stem, extension) = meta
+        .storage_relative_path(index.0 as usize)
+        .last()?
+        .rsplit_once('.')?;
     let media = MEDIA_TYPES
         .iter()
         .find(|media| !stem.is_empty() && extension.eq_ignore_ascii_case(media.extension))?;
@@ -542,11 +543,7 @@ fn project_playback(
             content_reason = Some(reason);
         }
     });
-    let relative_path = if meta.is_single_file() {
-        file.path.join("/")
-    } else {
-        format!("{}/{}", meta.name, file.path.join("/"))
-    };
+    let relative_path = meta.storage_file_path(index.0 as usize).join("/");
     let candidate = PlaybackCandidate {
         index,
         length: file.length,

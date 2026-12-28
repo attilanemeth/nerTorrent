@@ -100,6 +100,8 @@ pub struct FileEntry {
     /// Sanitised path components relative to the download root. For a single-file torrent this
     /// is `[name]`; for a multi-file torrent the files live under a directory called
     /// [`Metainfo::name`], which is *not* part of this path.
+    /// These original paths remain unchanged by local mappings; use
+    /// [`Metainfo::storage_file_path`] when addressing payload on disk.
     pub path: Vec<String>,
     /// Length in bytes. Symlinks always have length zero.
     pub length: u64,
@@ -168,6 +170,10 @@ pub struct Metainfo {
     pub info_hash: InfoHash,
     /// Name (sanitised): the file name for single-file torrents, the root directory otherwise.
     pub name: String,
+    /// Local multi-file root override. Never encoded into the wire metadata.
+    storage_root_name: Option<String>,
+    /// Validated local paths, indexed like `files`; wire paths remain in `FileEntry`.
+    pub(crate) storage_paths: Option<Vec<Vec<String>>>,
     /// Piece length in bytes.
     pub piece_length: u32,
     /// Length of the piece space in bytes. v1/hybrid: all files including pad files. v2-only:
@@ -683,6 +689,8 @@ impl Metainfo {
         Ok(Self {
             info_hash,
             name,
+            storage_root_name: None,
+            storage_paths: None,
             piece_length,
             total_length,
             private: info.get_int(b"private") == Some(1),
@@ -745,6 +753,27 @@ impl Metainfo {
     #[must_use]
     pub const fn is_single_file(&self) -> bool {
         self.single_file
+    }
+
+    /// Directory name used for a multi-file torrent on disk. The original
+    /// [`Self::name`] remains authoritative for network metadata and web seeds.
+    #[must_use]
+    pub fn storage_root_name(&self) -> &str {
+        self.storage_root_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// Adopt an existing multi-file root without changing metadata or info hashes.
+    /// The caller must set this before binding storage. Names must already be
+    /// portable path components; invalid names are rejected rather than sanitized.
+    pub fn set_storage_root_name(&mut self, name: String) -> Result<(), &'static str> {
+        if self.is_single_file() {
+            return Err("a local root name requires a multi-file torrent");
+        }
+        if !crate::path::is_sanitized_component(&name) {
+            return Err("local root name must be a portable directory name");
+        }
+        self.storage_root_name = Some(name);
+        Ok(())
     }
 
     /// Byte offset of a piece in piece space (`index * piece_length`).

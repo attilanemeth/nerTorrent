@@ -89,6 +89,18 @@ async fn disk_reply<T>(mut reply: oneshot::Receiver<T>) -> T {
 }
 
 fn seed(actor: &mut Actor) {
+    // Publish the payload through the reservation, then establish the same on-disk length
+    // invariant that production requires before a complete torrent can checkpoint or finish.
+    actor
+        .ctx
+        .storage
+        .write(PieceIndex(0), 0, &[bytes::Bytes::from_static(b"x")])
+        .expect("seed data");
+    actor
+        .ctx
+        .storage
+        .verify_file_lengths()
+        .expect("seed lengths");
     actor.set_state(TorrentState::Seeding);
     actor.picker.set_have(PieceIndex(0));
     actor.durable = true;
@@ -115,7 +127,9 @@ async fn select_file(
 ) {
     let (reply, mut applied) = oneshot::channel();
     actor.on_select(Change::One(0, priority), reply);
-    while actor.selecting() {
+    // Selection can finish its storage phase and immediately start VerifyLengths. Do not let
+    // the next candidate assertion race that verdict or the completion work it triggers.
+    while actor.selecting() || actor.lengths_pending {
         actor.on_io(next_disk_event(io).await);
     }
     applied

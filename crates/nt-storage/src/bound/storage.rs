@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io;
@@ -73,6 +73,7 @@ struct WritebackFailure {
 /// A writeback error remains visible to flush for the life of the storage.
 #[derive(Debug)]
 pub struct BoundFileStorage {
+    read_only: bool,
     pub(super) prepared: Arc<PreparedLayout>,
     pool: Arc<BoundFilePool>,
     id: u64,
@@ -85,6 +86,8 @@ pub struct BoundFileStorage {
     pub(super) read_calls: AtomicU64,
     // Synced payloads whose names still need verification at an explicit flush.
     sync: Mutex<BTreeSet<usize>>,
+    // Skipped boundary files may stay short, but may not lose an observed or written extent.
+    skipped_lengths: Mutex<BTreeMap<usize, u64>>,
     writeback_error: OnceLock<WritebackFailure>,
     #[cfg(any(test, feature = "test-writeback"))]
     fail_sync_data: Mutex<Option<io::Error>>,
@@ -116,6 +119,7 @@ impl BoundFileStorage {
         #[cfg(windows)]
         let sparse_fs = prepared.root.sparse_fs;
         Self {
+            read_only: false,
             prepared,
             pool,
             id,
@@ -127,6 +131,7 @@ impl BoundFileStorage {
             #[cfg(test)]
             read_calls: AtomicU64::new(0),
             sync: Mutex::default(),
+            skipped_lengths: Mutex::default(),
             writeback_error: OnceLock::new(),
             #[cfg(any(test, feature = "test-writeback"))]
             fail_sync_data: Mutex::new(None),
@@ -147,6 +152,29 @@ impl BoundFileStorage {
     #[must_use]
     pub fn has_writeback_error(&self) -> bool {
         self.writeback_error.get().is_some()
+    }
+
+    /// Restrict this binding to existing payload reads. Call before sharing it.
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Whether this binding prohibits payload mutation.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(super) fn require_writable(&self) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "seed-only storage cannot modify payload files",
+            ));
+        }
+        Ok(())
     }
 
     /// Prepare fresh payload reservations on the same verified root for a full recheck.
@@ -213,7 +241,8 @@ impl BoundFileStorage {
         let storage = Self::from_prepared(Arc::clone(&self.prepared), Arc::clone(&self.pool))
             .with_sync_threshold(self.sync_threshold)
             .with_sparse_support(self.sparse_fs)
-            .with_preallocation(self.preallocation);
+            .with_preallocation(self.preallocation)
+            .with_read_only(self.read_only);
         #[cfg(any(test, feature = "test-preallocation"))]
         let storage = {
             let mut storage = storage;
@@ -315,6 +344,9 @@ impl BoundFileStorage {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        if self.read_only {
+            return self.verify_length(index, false);
+        }
         match self.verify_length(index, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let (descriptor, info) = self.prepared.open_file(index, Access::Write)?;
@@ -347,6 +379,9 @@ impl BoundFileStorage {
     /// A wanted file cannot be opened, created, allocated or synced. In full
     /// mode the error contains a [`PrepareFileError`] with the path and original cause.
     pub fn prepare_files_except(&self, skipped: &[bool]) -> io::Result<()> {
+        if self.read_only {
+            return self.verify_file_lengths_except(skipped);
+        }
         if self.preallocation != Preallocation::Full {
             return self.create_empty_files_except(skipped);
         }
@@ -373,6 +408,7 @@ impl BoundFileStorage {
     }
 
     fn preallocate_file(&self, index: usize, len: u64) -> io::Result<()> {
+        self.require_writable()?;
         if self.file_stat(index)?.is_some_and(|stat| stat.len >= len) {
             return Ok(());
         }
@@ -389,6 +425,11 @@ impl BoundFileStorage {
     /// # Errors
     /// A wanted file is missing, has the wrong length, or cannot be opened safely.
     pub fn verify_file_lengths_except(&self, skipped: &[bool]) -> io::Result<()> {
+        // Selection changes revoke old short-file exceptions even if validation fails.
+        self.skipped_lengths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|index, _| skipped.get(*index).copied().unwrap_or(false));
         for (index, file) in self.layout().files().iter().enumerate() {
             if !file.pad && !skipped.get(index).copied().unwrap_or(false) {
                 self.verify_length(index, false)?;
@@ -463,8 +504,10 @@ impl BoundFileStorage {
         self.relocate_reversibly_with_recovery(new_root, destination, None)
     }
 
-    /// Like [Self::relocate_reversibly], using the supplied copy evidence and
-    /// persisting newly published off-length copies before removing their sources.
+    /// Like [Self::relocate_reversibly], using the supplied ownership evidence.
+    /// Journaled moves persist identities at every length before renaming payloads
+    /// or removing copied sources. With recovery enabled, destination-only payloads
+    /// require matching evidence; their expected length alone does not establish ownership.
     ///
     /// # Errors
     /// Returns the relocation error and journal, including on persistence failures.
@@ -479,6 +522,7 @@ impl BoundFileStorage {
             new_root,
             destination,
             || {
+                self.require_writable()?;
                 self.flush()?;
                 self.close_handles();
                 Ok(())
@@ -527,6 +571,9 @@ impl BoundFileStorage {
     }
 
     fn handle(&self, index: usize, access: Access) -> io::Result<BorrowedHandle<'_>> {
+        if access == Access::Write {
+            self.require_writable()?;
+        }
         let key = (self.id, index);
         let writable = access == Access::Write;
         if let Some(handle) = self.pool.get(key, writable) {
@@ -849,6 +896,21 @@ impl BoundFileStorage {
                 self.write_call_bytes
                     .fetch_add(writer.offset - slice.file_offset, Ordering::Relaxed);
             }
+            {
+                let mut lengths = self
+                    .skipped_lengths
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if skipped.get(slice.file).copied().unwrap_or(false) {
+                    let minimum = info.len.max(writer.offset);
+                    lengths
+                        .entry(slice.file)
+                        .and_modify(|length| *length = (*length).max(minimum))
+                        .or_insert(minimum);
+                } else {
+                    lengths.remove(&slice.file);
+                }
+            }
             self.finish_write(slice.file, &handle, result)?;
         }
         self.note_written(total);
@@ -979,8 +1041,33 @@ impl Storage for BoundFileStorage {
         // Without preallocation, checkpoints can sync a partial payload
         // before later writes reach its declared end.
         let allow_short = self.preallocation == Preallocation::None;
+        let skipped = self
+            .skipped_lengths
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for &index in synced.iter() {
-            self.verify_length(index, allow_short)?;
+            if let Some(&minimum) = skipped.get(&index) {
+                let (_, info) = self.prepared.open_file(index, Access::Inspect)?;
+                let file = &self.layout().files()[index];
+                if info.len < minimum {
+                    return Err(super::output_error(
+                        &file.path,
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "expected at least {minimum} written bytes, found {}",
+                                info.len
+                            ),
+                        ),
+                    ));
+                }
+                if info.len > file.length {
+                    return check_length(info.len, file.length)
+                        .map_err(|error| super::output_error(&file.path, error));
+                }
+            } else {
+                self.verify_length(index, allow_short)?;
+            }
         }
         synced.clear();
         Ok(())

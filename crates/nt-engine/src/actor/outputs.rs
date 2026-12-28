@@ -25,13 +25,10 @@ fn output_layout(meta: &Metainfo) -> io::Result<Arc<StorageLayout>> {
     let mut files: Vec<_> = meta
         .files
         .iter()
-        .filter(|file| !file.pad)
-        .map(|file| {
-            let mut path = PathBuf::new();
-            if !meta.is_single_file() {
-                path.push(&meta.name);
-            }
-            path.extend(&file.path);
+        .enumerate()
+        .filter(|(_, file)| !file.pad)
+        .map(|(index, _)| {
+            let path = meta.storage_file_path(index).iter().collect();
             // The claim tracks locations, including empty and skipped files and BEP 47 links.
             LayoutFile {
                 path,
@@ -144,9 +141,11 @@ impl OutputPaths {
             .flat_map(|layout| layout.files())
             .map(|file| Some(file.path.as_path()));
         let whole = self.layout.is_none().then_some(None);
-        paths
-            .chain(whole)
-            .map(|path| probe.observe(&self.root.path, &self.root.allowed, path))
+        paths.chain(whole).map(|path| {
+            #[cfg(test)]
+            tests::OBSERVATIONS.with(|count| count.set(count.get() + 1));
+            probe.observe(&self.root.path, &self.root.allowed, path)
+        })
     }
 
     fn conflicts_with(&self, other: &Self) -> bool {
@@ -201,6 +200,7 @@ impl OutputPaths {
 
 #[derive(Default)]
 struct Claim {
+    read_only: bool,
     root: Option<OutputRoot>,
     paths: Vec<ResolvedOutput>,
     moving_to: Option<MoveClaim>,
@@ -252,6 +252,7 @@ struct ClaimTable {
 impl ClaimTable {
     fn compare(&self, id: TorrentId, candidates: Vec<ResolvedOutput>, check: Check) -> Comparison {
         let mut comparison = Comparison {
+            read_only: false,
             candidates,
             competitors: Vec::new(),
             pending: Vec::new(),
@@ -272,6 +273,7 @@ impl ClaimTable {
                 continue;
             }
             let competitor = |paths: &ResolvedOutput| Competitor {
+                read_only: claim.read_only,
                 id: other,
                 paths: Arc::clone(paths),
                 removing: claim.removal != RemovalState::Active,
@@ -384,20 +386,122 @@ impl Outputs {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn insert(&self, id: TorrentId, paths: ResolvedOutput) -> Result<(), CommandError> {
+        self.insert_with_access(id, paths, false)
+    }
+
+    pub(super) fn set_read_only(&self, id: TorrentId) {
+        self.update(|claims| {
+            if let Some(claim) = claims.get_mut(&id) {
+                claim.read_only = true;
+            }
+        });
+    }
+
+    /// Validates the complete restored graph before any torrent or deletion starts.
+    pub(super) fn validate_read_only(&self) -> Result<(), CommandError> {
+        let mut comparisons = Vec::new();
+        {
+            let table = self.lock();
+            let seeds: Vec<_> = table
+                .claims
+                .iter()
+                .filter(|(_, claim)| claim.read_only)
+                .collect();
+            for (_, claim) in &seeds {
+                if claim.unresolved || claim.paths.is_empty() || claim.moving_to.is_some() {
+                    return Err(cmd_err(
+                        CommandErrorCode::InvalidState,
+                        "cannot resolve restored seed-only output claims",
+                    ));
+                }
+            }
+            // Active seeds may overlap each other and have the same set of writer
+            // competitors. Compare their union once, rather than observing every
+            // writer again for each seed. Observations live only for this check.
+            // Exceptional removal states keep their per-ID exclusions.
+            let batch = seeds.iter().all(|(_, claim)| {
+                claim.removal == RemovalState::Active && claim.pending_roots.is_empty()
+            });
+            let groups: Vec<_> = if batch {
+                seeds.first().map_or_else(Vec::new, |(id, _)| {
+                    vec![(
+                        **id,
+                        seeds
+                            .iter()
+                            .flat_map(|(_, claim)| claim.paths.clone())
+                            .collect(),
+                    )]
+                })
+            } else {
+                seeds
+                    .iter()
+                    .map(|(id, claim)| (**id, claim.paths.clone()))
+                    .collect()
+            };
+            tracing::info!(
+                seed_only_torrents = seeds.len(),
+                ownership_passes = groups.len(),
+                "validating restored seed-only ownership"
+            );
+            for (id, candidates) in groups {
+                let mut comparison =
+                    table.compare(id, candidates, Check::Admission { pending: true });
+                comparison.read_only = true;
+                // Unknown writer layouts reserve their whole root during restoration.
+                for (&other, writer) in &table.claims {
+                    if other != id
+                        && !writer.read_only
+                        && writer.pending_roots.is_empty()
+                        && (writer.unresolved || writer.paths.is_empty())
+                    {
+                        let root = writer.root.clone().ok_or_else(|| {
+                            cmd_err(
+                                CommandErrorCode::InvalidState,
+                                "cannot resolve restored writer output claims",
+                            )
+                        })?;
+                        comparison.competitors.push(Competitor {
+                            read_only: false,
+                            id: other,
+                            paths: OutputPaths::whole_root(root),
+                            removing: writer.removal != RemovalState::Active,
+                        });
+                    }
+                }
+                comparisons.push(comparison);
+            }
+        }
+        for mut comparison in comparisons {
+            comparison.check()?;
+        }
+        tracing::info!("restored seed-only ownership validated");
+        Ok(())
+    }
+
+    pub(super) fn insert_with_access(
+        &self,
+        id: TorrentId,
+        paths: ResolvedOutput,
+        read_only: bool,
+    ) -> Result<(), CommandError> {
         self.transact(
             |table| {
-                Ok([table.compare(
+                let mut comparison = table.compare(
                     id,
                     vec![Arc::clone(&paths)],
                     Check::Admission { pending: true },
-                )])
+                );
+                comparison.read_only = read_only;
+                Ok([comparison])
             },
             &[],
             |claims, _, _| {
                 claims.insert(
                     id,
                     Claim {
+                        read_only,
                         root: Some(paths.root.clone()),
                         paths: vec![Arc::clone(&paths)],
                         ..Claim::default()
@@ -711,3 +815,6 @@ impl Outputs {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod admission_bench;

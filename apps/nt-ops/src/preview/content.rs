@@ -81,7 +81,7 @@ impl PreviewContent {
                 .take(MAX_PREVIEW_SAMPLES)
                 .map(|finding| {
                     let flag = flags_by_index[finding.index].expect("sampled finding was visited");
-                    let path = meta.files[finding.index].path.join("/");
+                    let path = meta.storage_relative_path(finding.index).join("/");
                     let path = display_path(&path);
                     let path = if path.len() > MAX_SAMPLE_PATH_BYTES {
                         let start = path.ceil_char_boundary(

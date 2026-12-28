@@ -239,11 +239,22 @@ impl FilePool {
 
     /// `fdatasync`s every file of `storage` written since the last sync: cached handles,
     /// and evicted ones (reopened for the purpose).
-    pub(crate) fn sync_storage(
+    #[cfg(test)]
+    fn sync_storage(
         &self,
         storage: u64,
         root: &SaveDirectory,
         layout: &StorageLayout,
+    ) -> io::Result<()> {
+        self.sync_storage_with(storage, root, layout, File::sync_data)
+    }
+
+    pub(crate) fn sync_storage_with(
+        &self,
+        storage: u64,
+        root: &SaveDirectory,
+        layout: &StorageLayout,
+        sync: impl Fn(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         let (files, evicted): (Vec<Arc<OpenFile>>, Vec<(Key, Unsynced)>) = {
             let g = self.lock();
@@ -263,7 +274,7 @@ impl FilePool {
         };
         let mut first_err = None;
         for f in files {
-            if let Err(e) = self.sync_if_dirty(&f, File::sync_data) {
+            if let Err(e) = self.sync_if_dirty(&f, &sync) {
                 first_err.get_or_insert(e);
             }
         }
@@ -275,7 +286,7 @@ impl FilePool {
                     io::Error::new(io::ErrorKind::InvalidInput, "file index outside layout")
                 })
                 .and_then(|file| root.open_payload(&file.path, file.length, Access::Sync))
-                .and_then(|file| file.sync_data());
+                .and_then(|file| sync(&file));
             match r {
                 Ok(()) => {
                     let mut g = self.lock();

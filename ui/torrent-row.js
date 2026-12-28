@@ -2,7 +2,7 @@
 import { labelsText } from './filter.js';
 import { torrentWarningGlyph, updateTorrentWarning } from './suspicious-files.js';
 import { columnByKey, PHONE_COLUMN_KEYS } from './torrent-columns.js';
-import { STATES, completionMoveText, fmtBytes, fmtEta, fmtRate, h, setText } from './util.js';
+import { STATES, completionMoveText, fmtBytes, fmtEta, fmtRate, h, isVerifying, presentationState, setText } from './util.js';
 
 const PHONE_COLUMNS = PHONE_COLUMN_KEYS.map(columnByKey);
 const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'long' });
@@ -110,14 +110,16 @@ const updateCell = {
     }
   },
   state({ dot, state }, r) {
-    const st = STATES[r.state] ?? { label: r.state, color: 'var(--paused)' };
+    const key = presentationState(r);
+    const st = STATES[key] ?? { label: key, color: 'var(--paused)' };
     setText(state, r.awaiting_file_selection ? 'Choose files…' : st.label);
+    state.title = state.textContent;
     if (dot._c !== st.color) { dot._c = st.color; dot.style.background = st.color; }
   },
   down({ el }, r) { na(el, fmtRate(r.download_rate)); },
   up({ el }, r) { na(el, fmtRate(r.upload_rate)); },
   peers({ el }, r) { na(el, r.state === 'paused' ? null : String(r.peers)); },
-  eta({ el }, r) { na(el, fmtEta(r.eta_secs)); },
+  eta({ el }, r) { na(el, fmtEta(isVerifying(r) ? null : r.eta_secs)); },
   added: updateDate,
   completed: updateDate,
   ratio({ el }, r, get) {

@@ -83,6 +83,25 @@ pub enum TorrentState {
     Moving,
 }
 
+/// Payload verification activity, independent of pause and transfer-queue state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationState {
+    /// No verification is requested or running.
+    #[default]
+    Idle,
+    /// Verification is waiting for admission, resources or earlier work to drain.
+    Queued,
+    /// Verification work has been admitted, including a check at zero progress.
+    Checking,
+}
+
+impl VerificationState {
+    fn is_idle(&self) -> bool {
+        *self == Self::Idle
+    }
+}
+
 /// Heuristic severity based on the torrent's name and file list, ordered from
 /// [`None`](Self::None) through [`Caution`](Self::Caution) to [`Danger`](Self::Danger).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -437,6 +456,10 @@ patchable! {
             save_path: PathBuf,
             /// What the torrent is doing.
             state: TorrentState,
+            /// Verification activity. A paused torrent can still verify its payload;
+            /// clients should display this phase without changing pause controls.
+            #[serde(default, skip_serializing_if = "VerificationState::is_idle")]
+            verification: VerificationState,
             /// Fraction of the torrent's bytes that are verified, skipped files included, so a
             /// finished torrent with skipped files stays below 100%.
             progress: Progress,
@@ -460,6 +483,15 @@ patchable! {
             /// Connected peers we currently send payload to (nonzero per-peer upload rate).
             #[serde(default)]
             peers_receiving: u64,
+            /// Web seeds with a running download task; zero outside downloading.
+            #[serde(default)]
+            webseeds_sending: u64,
+            /// Settled decisions in the current check, including failed, trusted, and skipped pieces.
+            #[serde(default)]
+            pieces_checked: u32,
+            /// Piece space covered by the current check, or zero when not checking.
+            #[serde(default)]
+            pieces_check_total: u32,
             /// Verified pieces.
             pieces_have: u32,
             /// Pieces in the torrent (0 until the metadata is known).
@@ -479,6 +511,9 @@ patchable! {
             /// run during this hold. Payload work waits for confirmation.
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             awaiting_file_selection: bool,
+            /// Payload is read-only and may be shared with other seed-only torrents.
+            #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+            seed_only: bool,
             /// Highest suspicious-content risk, or `None` if no warning is available.
             #[serde(default, skip_serializing_if = "ContentRisk::is_none")]
             content_risk: ContentRisk,
@@ -546,6 +581,9 @@ patchable! {
             added_at: i64,
             /// Unix seconds when the torrent first completed, if it did.
             completed_at: i64,
+            /// Unix seconds of the most recently sampled payload transfer, if any.
+            /// Not persisted across engine restarts.
+            activity_date: i64,
         }
     }
 }
@@ -559,6 +597,7 @@ impl TorrentRow {
             name,
             save_path,
             state,
+            verification: VerificationState::Idle,
             progress: Progress::ZERO,
             download_rate: 0,
             upload_rate: 0,
@@ -568,6 +607,9 @@ impl TorrentRow {
             seeds: 0,
             peers_sending: 0,
             peers_receiving: 0,
+            webseeds_sending: 0,
+            pieces_checked: 0,
+            pieces_check_total: 0,
             pieces_have: 0,
             pieces_total: 0,
             verified_bytes: 0,
@@ -577,6 +619,7 @@ impl TorrentRow {
             wanted_verified_bytes: 0,
             awaiting_file_selection: false,
             content_risk: ContentRisk::None,
+            seed_only: false,
             seeding_goal_reached: false,
             auto_managed: false,
             sequential: false,
@@ -595,6 +638,7 @@ impl TorrentRow {
             queue_position: None,
             added_at: None,
             completed_at: None,
+            activity_date: None,
         }
     }
 }

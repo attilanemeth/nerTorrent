@@ -1493,6 +1493,21 @@ async fn failed_selection_replies_to_running_and_queued_callers() {
     let (running, mut running_result) = oneshot::channel();
     let (queued, mut queued_result) = oneshot::channel();
     actor.on_select(Change::One(1, Priority::Normal), running);
+    // The merge first drains and invalidates the old resume trust. Wait until its storage
+    // phase is running, then queue the competing edit before delivering the apply result.
+    while !actor.select.busy {
+        if actor.recheck_drain {
+            actor.restart_check();
+        }
+        if actor.select.busy {
+            break;
+        }
+        let event = tokio::time::timeout(Duration::from_secs(10), io.recv())
+            .await
+            .expect("merge recheck should reach its storage phase")
+            .unwrap();
+        actor.on_io(event);
+    }
     let event = tokio::time::timeout(Duration::from_secs(10), io.recv())
         .await
         .expect("selection I/O should finish")

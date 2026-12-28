@@ -44,6 +44,7 @@ use crate::{
     TorrentSettings, TorrentSettingsSnapshot,
 };
 
+mod addition;
 mod auto_confirmation;
 mod outputs;
 use outputs::{OutputPaths, OutputRoot, Outputs, RestoredOutput};
@@ -52,8 +53,10 @@ mod content;
 use content::TorrentContent;
 mod move_recovery;
 use completion::{CompletionMove, IncompletePath};
+mod queries;
 mod readers;
 mod removal;
+use queries::{Replies, Response};
 use readers::EntryReaders;
 
 #[cfg(test)]
@@ -242,6 +245,8 @@ fn keep_metainfo(
 
 async fn load_torrent(
     source: MetainfoSource,
+    root_name: Option<String>,
+    path_mappings: Vec<(String, String)>,
     mut content: TorrentContent,
 ) -> Result<(Vec<u8>, Metainfo, TorrentContent), CommandError> {
     #[cfg(test)]
@@ -255,12 +260,14 @@ async fn load_torrent(
         };
         #[cfg(test)]
         assert_ne!(std::thread::current().id(), caller, "parsing on the caller");
-        let meta = Metainfo::from_bytes(&bytes).map_err(|e| {
+        let mut meta = Metainfo::from_bytes(&bytes).map_err(|e| {
             cmd_err(
                 CommandErrorCode::InvalidInput,
                 format!("not a valid torrent: {e}"),
             )
         })?;
+        apply_root_name(&mut meta, root_name)?;
+        apply_path_mappings(&mut meta, path_mappings)?;
         content.check(&meta);
         Ok((bytes, meta, content))
     })
@@ -318,13 +325,38 @@ fn metainfo_limit() -> u64 {
     nt_metainfo::MetainfoLimits::default().bencode.max_input_len as u64
 }
 
-async fn load_kept_torrent(path: PathBuf) -> Result<(Metainfo, TorrentContent), CommandError> {
+async fn load_kept_torrent(
+    path: PathBuf,
+    root_name: Option<String>,
+    path_mappings: Vec<(String, String)>,
+) -> Result<(Metainfo, TorrentContent), CommandError> {
     let bytes = blocking(move || read_capped(&path, metainfo_limit()))
         .await
         .map_err(|error| io_err(&error))?;
-    let (_, meta, content) =
-        load_torrent(MetainfoSource::Bytes(bytes), TorrentContent::Restored).await?;
+    let (_, meta, content) = load_torrent(
+        MetainfoSource::Bytes(bytes),
+        root_name,
+        path_mappings,
+        TorrentContent::Restored,
+    )
+    .await?;
     Ok((meta, content))
+}
+
+fn apply_root_name(meta: &mut Metainfo, root_name: Option<String>) -> Result<(), CommandError> {
+    if let Some(name) = root_name {
+        meta.set_storage_root_name(name)
+            .map_err(|message| cmd_err(CommandErrorCode::InvalidInput, message))?;
+    }
+    Ok(())
+}
+
+fn apply_path_mappings(
+    meta: &mut Metainfo,
+    mappings: Vec<(String, String)>,
+) -> Result<(), CommandError> {
+    meta.set_storage_path_mappings(mappings)
+        .map_err(|error| cmd_err(CommandErrorCode::InvalidInput, error.to_string()))
 }
 
 fn storage_path<'a>(path: &'a Path, scope: Option<&'a SavePathScope>) -> &'a Path {
@@ -462,6 +494,10 @@ enum PendingRemove {
 }
 
 impl Entry {
+    fn seed_only(&self) -> bool {
+        matches!(self.source, StoredSource::Seed { .. })
+    }
+
     fn verified_metainfo(&self) -> Option<Arc<Metainfo>> {
         self.meta
             .clone()
@@ -506,7 +542,12 @@ impl Entry {
 
     fn name(&self) -> String {
         if let Some(m) = &self.meta {
-            m.name.clone()
+            // Remote importers and desktop Reveal resolve this name under save_path.
+            if m.is_single_file() {
+                m.storage_relative_path(0).join("/")
+            } else {
+                m.storage_root_name().to_owned()
+            }
         } else if let Some(n) = self.magnet.as_ref().and_then(|m| m.display_name.clone()) {
             n
         } else {
@@ -560,6 +601,7 @@ impl Entry {
             &self.sample(),
         );
         row.awaiting_file_selection = self.awaiting_file_selection();
+        row.seed_only = self.seed_only();
         row.content_size = self.content_size;
         row.content_risk = self.content.risk();
         row.info_hash.clone_from(&self.key);
@@ -734,6 +776,7 @@ impl Entry {
             Preallocation::None => nt_session::Preallocation::None,
         });
         AddTorrentOptions {
+            seed_only: self.seed_only(),
             added_at: self.totals.added_at,
             defer_check_for_move: self.interrupted_move.is_some() || self.completion_started(),
             save_location: nt_session::SaveLocation::Library {
@@ -764,6 +807,12 @@ impl Entry {
         &mut self,
         stopped: Option<(Arc<Metainfo>, nt_session::StoppedSelection)>,
     ) {
+        if self.seed_only() {
+            self.verified_bytes = 0;
+            self.selection = None;
+            self.offline_files = None;
+            return;
+        }
         let Some((meta, stopped)) = stopped else {
             return;
         };
@@ -879,7 +928,8 @@ impl Entry {
         self.observer = None;
         self.tracker_issues.clear();
         self.cached_row = None;
-        let stats = h.stats();
+        let mut stats = h.stats();
+        stats.verification = nt_session::VerificationState::Idle;
         if stats.seeding_goal_reached && !stats.moving {
             self.paused = true;
             self.seeding_goal_reached = true;
@@ -950,16 +1000,12 @@ impl Entry {
         let files = meta
             .filter(|_| include_files)
             .map(|m| {
-                let single = m.is_single_file();
                 m.files
                     .iter()
-                    .filter(|f| !f.pad)
-                    .map(|f| FileDetail {
-                        path: if single {
-                            m.name.clone()
-                        } else {
-                            format!("{}/{}", m.name, f.path.join("/"))
-                        },
+                    .enumerate()
+                    .filter(|(_, f)| !f.pad)
+                    .map(|(index, f)| FileDetail {
+                        path: m.storage_file_path(index).join("/"),
                         size: f.length,
                     })
                     .collect()
@@ -1092,6 +1138,7 @@ struct RemovalDone {
 #[derive(Clone, Copy)]
 enum ListSaveMode {
     Ordered,
+    Add,
     MoveJournal,
     Remove(TorrentId),
     RemovalJournal,
@@ -1099,6 +1146,10 @@ enum ListSaveMode {
 
 impl ListSaveMode {
     fn serves_queries(self) -> bool {
+        matches!(self, Self::Add | Self::Remove(_) | Self::RemovalJournal)
+    }
+
+    fn removal(self) -> bool {
         matches!(self, Self::Remove(_) | Self::RemovalJournal)
     }
 }
@@ -1138,10 +1189,12 @@ struct SamplingCounters {
 
 pub(crate) struct Actor {
     queries: mpsc::Receiver<QueuedMsg<Query>>,
+    query_replies: Replies,
     tick: tokio::time::Interval,
     moves_tx: mpsc::UnboundedSender<MoveEvent>,
     moves_rx: mpsc::UnboundedReceiver<MoveEvent>,
     relocation_slots: Arc<tokio::sync::Semaphore>,
+    additions: addition::Additions,
     removal_preparations: JoinSet<removal::Preparation>,
     auto_confirmation: auto_confirmation::AutoConfirmation,
     /// Published removals report here when cleanup finishes.
@@ -1252,10 +1305,12 @@ impl Actor {
         let (removals_tx, removals_rx) = mpsc::unbounded_channel();
         let mut actor = Self {
             queries: mpsc::channel(1).1,
+            query_replies: Replies::default(),
             tick: Self::sample_interval(),
             moves_tx,
             moves_rx,
             relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
+            additions: addition::Additions::default(),
             removal_preparations: JoinSet::new(),
             auto_confirmation: auto_confirmation::AutoConfirmation::default(),
             removals_tx,
@@ -1293,13 +1348,41 @@ impl Actor {
             sampling: SamplingCounters::default(),
         };
         let migrate_seed_time = !stored.seed_time_migrated;
-        for t in stored.torrents {
-            actor.restore(t, migrate_seed_time).await;
+        let seed_ids: Vec<_> = stored
+            .torrents
+            .iter()
+            .filter(|torrent| matches!(torrent.source, StoredSource::Seed { .. }))
+            .map(|torrent| torrent.id)
+            .collect();
+        let restore_total = stored.torrents.len();
+        tracing::info!(torrents = restore_total, "restoring torrent library");
+        for (index, t) in stored.torrents.into_iter().enumerate() {
+            if let Err(error) = actor.restore(t, migrate_seed_time).await {
+                actor.session.shutdown().await;
+                return Err(error);
+            }
+            if (index + 1) % 128 == 0 || index + 1 == restore_total {
+                tracing::info!(
+                    restored = index + 1,
+                    total = restore_total,
+                    "restoring torrent library"
+                );
+            }
         }
-        // Write the marker only after the resume records have been migrated. Replaying a
-        // partial migration is safe: the correction sets an absolute lower bound.
-        if migrate_seed_time {
-            actor.persist(ListSaveMode::Ordered).await;
+        for id in seed_ids {
+            if !actor.entries.iter().any(|entry| {
+                entry.id == id
+                    && entry.seed_only()
+                    && entry.meta.is_some()
+                    && entry.completion.is_none()
+                    && entry.interrupted_move.is_none()
+                    && !entry.awaiting_file_selection()
+            }) {
+                actor.session.shutdown().await;
+                return Err(io::Error::other(format!(
+                    "cannot restore seed-only torrent {id:?}: missing metainfo or incompatible storage state"
+                )));
+            }
         }
         for deletion in &actor.pending_deletes {
             actor.next_id = actor.next_id.max(deletion.id.0.saturating_add(1));
@@ -1308,36 +1391,71 @@ impl Actor {
             // Invalid records are reported by replay without inspecting their metainfo.
             let _ = actor.outputs.reserve_pending(deletion);
         }
+        let outputs = Arc::clone(&actor.outputs);
+        let pending = actor
+            .entries
+            .iter()
+            .any(Entry::seed_only)
+            .then(|| (actor.state_dir.clone(), actor.pending_deletes.clone()));
+        if let Err(error) = blocking(move || {
+            if let Some((dir, records)) = pending {
+                for record in records {
+                    removal::restore_claim(&dir, &record, &outputs)?;
+                }
+            }
+            outputs
+                .validate_read_only()
+                .map_err(|error| io::Error::other(error.message))
+        })
+        .await
+        {
+            actor.session.shutdown().await;
+            return Err(error);
+        }
+        // Persist migrations only after all read-only ownership constraints are valid.
+        if migrate_seed_time {
+            actor.persist(ListSaveMode::Ordered).await;
+        }
         // Install claims even for paused entries before any magnet can adopt cached metadata.
+        tracing::info!(torrents = actor.entries.len(), "starting restored torrents");
         for i in 0..actor.entries.len() {
             actor.start_restored(i).await;
         }
         actor.publish();
         actor.start_recovery();
+        tracing::info!("torrent library ready");
         Ok(actor)
     }
 
-    async fn restore(&mut self, t: StoredTorrent, migrate_seed_time: bool) {
+    async fn restore(&mut self, t: StoredTorrent, migrate_seed_time: bool) -> io::Result<()> {
         let (meta, magnet, content) = match &t.source {
-            StoredSource::File { path } => {
-                let parsed = load_kept_torrent(path.clone()).await;
+            StoredSource::File {
+                path,
+                root_name,
+                path_mappings,
+            }
+            | StoredSource::Seed {
+                path,
+                root_name,
+                path_mappings,
+            } => {
+                let parsed =
+                    load_kept_torrent(path.clone(), root_name.clone(), path_mappings.clone()).await;
                 match parsed {
                     Ok((m, content)) => (Some(Arc::new(m)), None, content),
                     Err(e) => {
-                        tracing::warn!(
-                            "dropping torrent {}: {}: {}",
-                            t.id.0,
-                            path.display(),
-                            e.message
-                        );
-                        push_alert(
-                            &mut self.alerts,
-                            Alert::TorrentError {
-                                id: t.id,
-                                code: e.code,
-                            },
-                        );
-                        return;
+                        // Never drop a library entry over a metainfo that merely failed to
+                        // load: the list and its output claims must survive startup intact so
+                        // a transient read error cannot permanently orphan the payload.
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "cannot restore torrent {}: kept metainfo {}: {}",
+                                t.id.0,
+                                path.display(),
+                                e.message
+                            ),
+                        ));
                     }
                 }
             }
@@ -1349,22 +1467,25 @@ impl Actor {
                     (None, Some(m), TorrentContent::Restored)
                 }
                 Err(e) => {
-                    tracing::warn!("dropping magnet {}: {e}", t.id.0);
-                    push_alert(
-                        &mut self.alerts,
-                        Alert::TorrentError {
-                            id: t.id,
-                            code: CommandErrorCode::InvalidInput,
-                        },
-                    );
-                    return;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("cannot restore magnet {}: {e}", t.id.0),
+                    ));
                 }
             },
         };
         let hash = match (&meta, &magnet) {
             (Some(m), _) => m.info_hash.wire_id(),
             (None, Some(g)) => g.info_hash.wire_id(),
-            (None, None) => return,
+            (None, None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "cannot restore torrent {}: no metainfo or magnet source",
+                        t.id.0
+                    ),
+                ));
+            }
         };
         let output_root = match t.output_root {
             Some(root) => Some(root),
@@ -1429,6 +1550,7 @@ impl Actor {
         self.restore_output(&mut e, migrate_seed_time).await;
         self.next_id = self.next_id.max(t.id.0.saturating_add(1));
         self.entries.push(e);
+        Ok(())
     }
 
     async fn restore_output(&mut self, e: &mut Entry, migrate_seed_time: bool) {
@@ -1565,6 +1687,9 @@ impl Actor {
             output,
             other,
         );
+        if e.seed_only() {
+            self.outputs.set_read_only(e.id);
+        }
     }
 
     async fn start_restored(&mut self, i: usize) {
@@ -1618,6 +1743,7 @@ impl Actor {
     }
 
     pub(crate) async fn run(mut self, mut rx: mpsc::Receiver<QueuedMsg>) {
+        let pending_add_limit = rx.max_capacity();
         self.history_started = tokio::time::Instant::now();
         self.tick.reset_immediately();
         loop {
@@ -1629,13 +1755,15 @@ impl Actor {
                         let _ = done.send(());
                         break;
                     }
-                    Some(QueuedMsg { msg, _payload_budget }) => self.handle(msg).await,
+                    Some(queued) => self.handle_queued(queued, pending_add_limit).await,
                 },
+                Some(done) = self.additions.jobs.join_next() => self.on_add_prepared(done).await,
                 Some(d) = self.moves_rx.recv() => self.on_move_done(d).await,
                 Some(d) = self.removal_preparations.join_next_with_id() => self.on_removal_prepared(d).await,
                 Some(done) = self.auto_confirmation.jobs.join_next() => self.finish_auto_confirmation(done).await,
                 Some(d) = self.removals_rx.recv() => self.on_removals_ready(d).await,
                 Some(query) = self.queries.recv() => self.handle_query(query).await,
+                _ = self.query_replies.reap(), if !self.query_replies.is_empty() => {}
                 _ = self.tick.tick() => self.on_tick().await,
             }
         }
@@ -1671,7 +1799,10 @@ impl Actor {
                 self.begin_move(id, save_path, None, reply).await;
             }
             Msg::ScopedCommand(cmd, scopes, reply) => {
-                if let Err(error) = Self::check_command_scopes(&scopes).await {
+                if let Err(error) = self
+                    .wait_with_queries(Self::check_command_scopes(&scopes))
+                    .await
+                {
                     let _ = reply.send(Err(error));
                     return;
                 }
@@ -1698,7 +1829,9 @@ impl Actor {
             }
             Msg::AutoConfirmMagnet(cmd, scopes, reply) => {
                 if let Some(scopes) = &scopes
-                    && let Err(error) = Self::check_command_scopes(scopes).await
+                    && let Err(error) = self
+                        .wait_with_queries(Self::check_command_scopes(scopes))
+                        .await
                 {
                     let _ = reply.send(Err(error));
                     return;
@@ -1747,7 +1880,8 @@ impl Actor {
                 reply,
             } => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.torrent_detail(id, include, max_files).await);
+                    let response = self.prepare_detail(id, include, max_files);
+                    self.query_replies.send(response, reply, _payload_budget);
                 }
             }
             Query::HeldMagnetMetainfo(id, reply) => {
@@ -1762,12 +1896,14 @@ impl Actor {
             }
             Query::FileStatus(id, indices, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.file_status(id, &indices).await);
+                    let response = self.file_status(id, &indices);
+                    self.query_replies.send(response, reply, _payload_budget);
                 }
             }
             Query::FileTable(id, request, reply) => {
                 if !reply.is_closed() {
-                    let _ = reply.send(self.file_table(id, request).await);
+                    let response = self.file_table(id, request);
+                    self.query_replies.send(response, reply, _payload_budget);
                 }
             }
             Query::OpenReader(id, file, mode, reply) => {
@@ -1975,7 +2111,10 @@ impl Actor {
         auto_confirm: bool,
     ) -> CommandResult {
         if scopes.is_some()
-            && !matches!(cmd, Command::AddTorrent { .. } | Command::AddMagnet { .. })
+            && !matches!(
+                cmd,
+                Command::AddTorrent { .. } | Command::AddSeed { .. } | Command::AddMagnet { .. }
+            )
         {
             return Err(cmd_err(
                 CommandErrorCode::InvalidInput,
@@ -1983,56 +2122,118 @@ impl Actor {
             ));
         }
         match cmd {
-            Command::AddTorrent {
-                source,
-                save_path,
-                incomplete_path,
-                paused,
-                preallocation,
-                file_priorities,
-                labels,
-            } => {
-                let (save_scope, incomplete) = completion::split_scopes(scopes, incomplete_path)?;
-                self.add_torrent(
-                    source,
-                    AddSettings {
-                        save_path,
-                        save_scope,
-                        incomplete,
-                        paused,
-                        preallocation,
-                        file_priorities,
-                        labels,
-                    },
-                )
-                .await
-            }
-            Command::AddMagnet {
-                uri,
-                save_path,
-                incomplete_path,
-                paused,
-                preallocation,
-                select_files_before_download,
-                file_priorities,
-                labels,
-            } => {
-                let (save_scope, incomplete) = completion::split_scopes(scopes, incomplete_path)?;
-                self.add_magnet(
-                    uri,
-                    select_files_before_download,
-                    auto_confirm,
-                    AddSettings {
-                        save_path,
-                        save_scope,
-                        incomplete,
-                        paused,
-                        preallocation,
-                        file_priorities,
-                        labels,
-                    },
-                )
-                .await
+            cmd @ (Command::AddTorrent { .. }
+            | Command::AddSeed { .. }
+            | Command::AddMagnet { .. }) => self.add_inline(cmd, scopes, auto_confirm).await,
+            Command::SetSeedOnly { id } => {
+                let i = self.require(id)?;
+                if self.entries[i].seed_only() {
+                    return Ok(CommandOutcome::Accepted);
+                }
+                let entry = &self.entries[i];
+                entry.require_settled_storage()?;
+                entry.require_confirmed_selection()?;
+                if entry
+                    .file_priorities
+                    .iter()
+                    .any(|(_, priority)| *priority == FilePriority::Skip)
+                {
+                    return Err(cmd_err(
+                        CommandErrorCode::InvalidState,
+                        "select all payload files before enabling seed-only mode",
+                    ));
+                }
+                if !entry.paused
+                    || entry.moving
+                    || entry.completion.is_some()
+                    || entry.pending_remove.is_some()
+                    || entry.output_root.is_none()
+                {
+                    return Err(cmd_err(
+                        CommandErrorCode::InvalidState,
+                        "pause the torrent and finish its storage operations before enabling seed-only mode",
+                    ));
+                }
+                let StoredSource::File {
+                    path,
+                    root_name,
+                    path_mappings,
+                } = &entry.source
+                else {
+                    return Err(cmd_err(
+                        CommandErrorCode::InvalidInput,
+                        "seed-only mode requires a torrent added from metainfo",
+                    ));
+                };
+                if !entry.handle.as_ref().is_some_and(|handle| {
+                    let stats = handle.stats();
+                    stats.is_durable_complete()
+                        && stats.error.is_none()
+                        && stats.state != nt_session::TorrentState::Checking
+                        && stats.verification == nt_session::VerificationState::Idle
+                }) {
+                    return Err(cmd_err(
+                        CommandErrorCode::InvalidState,
+                        "verify all payload files while paused before enabling seed-only mode",
+                    ));
+                }
+                let source = StoredSource::Seed {
+                    path: path.clone(),
+                    root_name: root_name.clone(),
+                    path_mappings: path_mappings.clone(),
+                };
+                let info_hash = entry
+                    .meta
+                    .as_ref()
+                    .expect("verified metainfo")
+                    .info_hash
+                    .wire_id();
+                let detail = entry
+                    .handle
+                    .as_ref()
+                    .expect("verified handle")
+                    .detail(nt_session::DetailInclude {
+                        files: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(stopped_err)?;
+                if detail
+                    .files
+                    .iter()
+                    .any(|file| file.priority == nt_session::FilePriority::Skip)
+                {
+                    return Err(cmd_err(
+                        CommandErrorCode::InvalidState,
+                        "select all payload files before enabling seed-only mode",
+                    ));
+                }
+                self.entries[i].stop().await;
+                if self.session.has_output_reservation(info_hash) {
+                    return Err(cmd_err(
+                        CommandErrorCode::Busy,
+                        "payload I/O is still draining; verify again before retrying conversion",
+                    ));
+                }
+                let mut commit = self
+                    .save_proposed_entry(i, |stored| {
+                        stored.source = source.clone();
+                        stored.create_save_root = false;
+                    })
+                    .await;
+                if commit.keeps_proposal() {
+                    self.entries[i].source = source;
+                    self.entries[i].create_save_root = false;
+                    self.entries[i].cached_row = None;
+                    self.outputs.set_read_only(id);
+                }
+                if let ListCommit::Published(error) = &mut commit {
+                    error.message.push_str(
+                        "; seed-only conversion took effect; inspect the torrent before retrying",
+                    );
+                }
+                commit.into_result()?;
+                Ok(CommandOutcome::Accepted)
             }
             Command::SetLabels { id, labels } => {
                 let labels = normalize_labels(labels)?;
@@ -2261,11 +2462,11 @@ impl Actor {
         Ok(self.entries[self.require(id)?].verified_metainfo())
     }
 
-    async fn file_status(
+    fn file_status(
         &self,
         id: TorrentId,
         indices: &[FileIndex],
-    ) -> Result<Vec<FileStatus>, CommandError> {
+    ) -> Result<Response<Vec<FileStatus>>, CommandError> {
         let entry = &self.entries[self.require(id)?];
         if entry.moving {
             return Err(move_err(&nt_session::MoveError::InProgress));
@@ -2277,17 +2478,23 @@ impl Actor {
         if let Some(handle) = &entry.handle
             && !entry.awaiting_file_selection()
         {
-            return Ok(indices
-                .iter()
-                .copied()
-                .zip(
-                    handle
-                        .file_status(raw_indices)
-                        .await
-                        .map_err(priority_err)?,
-                )
-                .map(|(index, file)| file_status(index, file.size, file.downloaded, file.priority))
-                .collect());
+            let handle = handle.clone();
+            let indices = indices.to_vec();
+            return Ok(Response::pending(async move {
+                Ok(indices
+                    .iter()
+                    .copied()
+                    .zip(
+                        handle
+                            .file_status(raw_indices)
+                            .await
+                            .map_err(priority_err)?,
+                    )
+                    .map(|(index, file)| {
+                        file_status(index, file.size, file.downloaded, file.priority)
+                    })
+                    .collect())
+            }));
         }
         indices
             .iter()
@@ -2319,14 +2526,15 @@ impl Actor {
                 };
                 Ok(file_status(index, file.length, 0, priority))
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+            .map(Response::Ready)
     }
 
-    async fn file_table(
+    fn file_table(
         &self,
         id: TorrentId,
         request: nt_session::FileTableRequest,
-    ) -> Result<nt_session::FileTable, CommandError> {
+    ) -> Result<Response<nt_session::FileTable>, CommandError> {
         use nt_session::FileTable;
 
         let entry = &self.entries[self.find_or_error(id)?];
@@ -2346,32 +2554,41 @@ impl Actor {
                     "the torrent is being removed",
                 ));
             }
-            return handle.file_table(request).await.map_err(stopped_err);
+            let handle = handle.clone();
+            return Ok(Response::pending(async move {
+                handle.file_table(request).await.map_err(stopped_err)
+            }));
         }
         if let Some(files) = &entry.offline_files {
-            return Ok(files.selection.file_table(&files.meta, request));
+            return Ok(Response::Ready(
+                files.selection.file_table(&files.meta, request),
+            ));
         }
         let meta = entry
             .meta
             .clone()
             .or_else(|| entry.handle.as_ref()?.metainfo());
         let Some(meta) = meta else {
-            return Ok(FileTable::default());
+            return Ok(Response::Ready(FileTable::default()));
         };
         let mut overrides = None;
-        Ok(FileTable::from_metainfo(&meta, request, |index| {
-            let overrides = overrides.get_or_insert_with(|| {
-                entry
-                    .file_priorities
-                    .iter()
+        Ok(Response::Ready(FileTable::from_metainfo(
+            &meta,
+            request,
+            |index| {
+                let overrides = overrides.get_or_insert_with(|| {
+                    entry
+                        .file_priorities
+                        .iter()
+                        .copied()
+                        .collect::<BTreeMap<_, _>>()
+                });
+                overrides
+                    .get(&FileIndex(index as u64))
                     .copied()
-                    .collect::<BTreeMap<_, _>>()
-            });
-            overrides
-                .get(&FileIndex(index as u64))
-                .copied()
-                .map_or_else(Default::default, session_priority)
-        }))
+                    .map_or_else(Default::default, session_priority)
+            },
+        )))
     }
 
     /// Samples the requested detail tables. A torrent without a running handle (added paused or
@@ -2383,65 +2600,79 @@ impl Actor {
         include: nt_api::command::DetailParts,
         max_files: usize,
     ) -> Result<(nt_api::snapshot::TorrentDetail, usize), CommandError> {
+        self.prepare_detail(id, include, max_files)?.await
+    }
+
+    fn prepare_detail(
+        &self,
+        id: TorrentId,
+        include: nt_api::command::DetailParts,
+        max_files: usize,
+    ) -> Result<Response<(nt_api::snapshot::TorrentDetail, usize)>, CommandError> {
         let entry = &self.entries[self.require(id)?];
-        let ((data, files_total), stats) = if let Some(h) = &entry.handle {
-            let preview = entry.awaiting_file_selection() && include.files;
-            let (mut data, mut total) = if include.peers
-                || include.trackers
-                || include.pieces
-                || (include.files && !preview)
-            {
-                h.detail_with_file_limit(
-                    nt_session::DetailInclude {
-                        peers: include.peers,
-                        trackers: include.trackers,
-                        files: include.files && !preview,
-                        pieces: include.pieces,
-                    },
-                    max_files,
-                )
-                .await
-                .map_err(stopped_err)?
-            } else {
-                (nt_session::TorrentDetailData::default(), 0)
-            };
-            if preview {
-                let (offline, count) = offline_detail(
-                    entry,
-                    nt_api::command::DetailParts {
-                        files: true,
-                        ..Default::default()
-                    },
-                    max_files,
-                );
-                data.files = offline.files;
-                total = count;
-            }
-            ((data, total), Some(h.stats()))
-        } else {
-            (offline_detail(entry, include, max_files), None)
+        let preview = entry.awaiting_file_selection() && include.files;
+        // A forwarded reply uses the engine context captured at admission, even
+        // if a later command changes or removes this entry.
+        let limits = entry.limits;
+        let goals = self.seeding_goals_view(entry);
+        let warning = entry.content.warning().cloned();
+        let history = include.rate_history.then(|| entry.rate_history.snapshot());
+        let symlinks = entry
+            .last
+            .as_ref()
+            .map_or_else(SymlinkCounts::default, |stats| SymlinkCounts {
+                created: stats.symlinks_created,
+                skipped: stats.symlinks_skipped,
+                errors: stats.symlink_errors,
+            });
+        let finish = move |data, count, stats: Option<TorrentStats>| {
+            let symlinks = stats.as_ref().map_or(symlinks, |stats| SymlinkCounts {
+                created: stats.symlinks_created,
+                skipped: stats.symlinks_skipped,
+                errors: stats.symlink_errors,
+            });
+            let mut detail = detail_snapshot(id, data, limits, goals, symlinks, warning.as_ref());
+            detail.rate_history = history;
+            (detail, count)
         };
-        let symlinks =
-            stats
-                .as_ref()
-                .or(entry.last.as_ref())
-                .map_or_else(SymlinkCounts::default, |stats| SymlinkCounts {
-                    created: stats.symlinks_created,
-                    skipped: stats.symlinks_skipped,
-                    errors: stats.symlink_errors,
-                });
-        let mut detail = detail_snapshot(
-            id,
-            data,
-            entry.limits,
-            self.seeding_goals_view(entry),
-            symlinks,
-            entry.content.warning(),
-        );
-        if include.rate_history {
-            detail.rate_history = Some(entry.rate_history.snapshot());
+        let Some(handle) = &entry.handle else {
+            let (data, count) = offline_detail(entry, include, max_files);
+            return Ok(Response::Ready(finish(data, count, None)));
+        };
+        let preview_files = preview.then(|| {
+            offline_detail(
+                entry,
+                nt_api::command::DetailParts {
+                    files: true,
+                    ..Default::default()
+                },
+                max_files,
+            )
+        });
+        if include.peers || include.trackers || include.pieces || (include.files && !preview) {
+            let handle = handle.clone();
+            return Ok(Response::pending(async move {
+                let (mut data, mut count) = handle
+                    .detail_with_file_limit(
+                        nt_session::DetailInclude {
+                            peers: include.peers,
+                            trackers: include.trackers,
+                            files: include.files && !preview,
+                            pieces: include.pieces,
+                        },
+                        max_files,
+                    )
+                    .await
+                    .map_err(stopped_err)?;
+                if let Some((offline, total)) = preview_files {
+                    data.files = offline.files;
+                    count = total;
+                }
+                Ok(finish(data, count, Some(handle.stats())))
+            }));
         }
-        Ok((detail, files_total))
+        let (data, count) = preview_files.unwrap_or_default();
+        Ok(Response::Ready(finish(data, count, Some(handle.stats()))))
     }
 
     fn seeding_goals_view(&self, entry: &Entry) -> SeedingGoalsView {
@@ -2599,6 +2830,12 @@ impl Actor {
         i: usize,
         files: &[(FileIndex, FilePriority)],
     ) -> Result<(), CommandError> {
+        if self.entries[i].seed_only() {
+            return Err(cmd_err(
+                CommandErrorCode::InvalidState,
+                "seed-only mode requires all payload files",
+            ));
+        }
         self.entries[i].require_confirmed_selection()?;
         // The session can defer priority changes until this actor settles the move.
         if self.entries[i].moving {
@@ -2792,6 +3029,14 @@ impl Actor {
                 return;
             }
         };
+        if delete_files && self.entries[i].seed_only() {
+            self.publish_command_effects();
+            let _ = reply.send(Err(cmd_err(
+                CommandErrorCode::InvalidState,
+                "seed-only torrents cannot delete shared payload; remove without deleting files",
+            )));
+            return;
+        }
         if self.entries[i].moving {
             self.defer_remove(id, delete_files, reply);
             self.publish_command_effects();
@@ -2849,6 +3094,20 @@ impl Actor {
         i: usize,
         prepared: Option<removal::Prepared>,
     ) -> CommandResult {
+        if self.entries[i].seed_only() && prepared.is_some() {
+            self.outputs.set_removing(self.entries[i].id, false);
+            if let Some(removal::Prepared {
+                held: Some(held), ..
+            }) = prepared
+            {
+                held.restore().await;
+            }
+            self.entries[i].pending_remove = None;
+            return Err(cmd_err(
+                CommandErrorCode::InvalidState,
+                "seed-only storage cannot delete shared payload",
+            ));
+        }
         let id = self.entries[i].id;
         let (prepared, held) = match prepared {
             Some(removal::Prepared { plan, held }) => (Some(plan), held),
@@ -3127,6 +3386,12 @@ impl Actor {
         let completion_move = matches!(origin, MoveOrigin::Completion);
         let started = async {
             let i = self.require(id)?;
+            if self.entries[i].seed_only() {
+                return Err(cmd_err(
+                    CommandErrorCode::InvalidState,
+                    "seed-only torrents cannot move shared payload",
+                ));
+            }
             self.entries[i].require_confirmed_selection()?;
             if self.entries[i].moving {
                 return Err(move_err(&nt_session::MoveError::InProgress));
@@ -3274,6 +3539,46 @@ impl Actor {
             }
             if let Some(completion) = &mut self.entries[i].completion {
                 completion.target.started = true;
+            }
+        }
+        if !completion_move && !recovering {
+            // A manual move mutates payload with no completion write-ahead marker. Persist
+            // the two-root intent first so a crash leaves the destination known and both
+            // roots reserved on restart, instead of orphaning the already-moved files.
+            let interrupted = InterruptedMove {
+                save_path: save_path.clone(),
+                save_scope: save_scope.clone(),
+                off_length_copies: BTreeMap::new(),
+            };
+            let intent_root = output_root.clone();
+            let stored_interrupted = interrupted.clone();
+            let stored_root = intent_root.clone();
+            let commit = self
+                .save_proposed_entry_in_mode(i, ListSaveMode::MoveJournal, move |stored| {
+                    stored.interrupted_move_root = Some(stored_root);
+                    stored.interrupted_move = Some(stored_interrupted);
+                })
+                .await;
+            match commit {
+                ListCommit::Durable => {
+                    self.entries[i].interrupted_move_root = Some(intent_root);
+                    self.entries[i].interrupted_move = Some(interrupted);
+                }
+                ListCommit::Rejected(error) => {
+                    // Nothing reached disk; the move must not touch payload.
+                    self.outputs.finish_move(id, false, false);
+                    return Err((origin, error));
+                }
+                ListCommit::Published(error) => {
+                    // The intent is visible on disk even though its directory sync failed
+                    // (and republishing the old list failed too). Keep the in-memory intent
+                    // and both root claims so a crash recovers from the disk-visible intent;
+                    // report the sync failure to the caller.
+                    self.entries[i].interrupted_move_root = Some(intent_root);
+                    self.entries[i].interrupted_move = Some(interrupted);
+                    self.outputs.finish_move(id, false, true);
+                    return Err((origin, error));
+                }
             }
         }
         self.entries[i].moving = true;
@@ -3579,367 +3884,6 @@ impl Actor {
         Ok(id)
     }
 
-    async fn add_torrent(
-        &mut self,
-        source: MetainfoSource,
-        settings: AddSettings,
-    ) -> CommandResult {
-        let AddSettings {
-            save_path,
-            save_scope,
-            incomplete,
-            paused,
-            preallocation,
-            file_priorities,
-            labels,
-        } = settings;
-        let labels = normalize_labels(labels)?;
-        let (bytes, meta, content) = load_torrent(source, TorrentContent::New).await?;
-        validate_file_priorities(meta.files.len(), &file_priorities)?;
-        let meta = Arc::new(meta);
-        let key = meta.info_hash.wire_id().to_hex();
-        self.check_new(&key, &save_path, false)?;
-        let (location, completion) =
-            completion::add_location(save_path, save_scope, incomplete, Some(&meta)).await?;
-        let StoredCompletion {
-            path: save_path,
-            scope: save_scope,
-            output_root,
-            volume: save_volume,
-            create_missing: create_save_root,
-            ..
-        } = location;
-        let stopped = if paused {
-            let meta = Arc::clone(&meta);
-            let root = output_root.path.clone();
-            let session = Arc::clone(&self.session);
-            let priorities = session_priorities(&file_priorities);
-            blocking(move || {
-                Ok(session
-                    .stopped_selection(&meta, &root, &[], &priorities)
-                    .map(|selection| (meta, selection)))
-            })
-            .await
-            .map_err(|error| add_err(&AddTorrentError::Output(error)))?
-        } else {
-            None
-        };
-        let id = self.new_id()?;
-        self.insert_output(id, &meta, &output_root).await?;
-        let (file, created) = match blocking({
-            let dir = self.state_dir.join(TORRENT_DIR);
-            let key = key.clone();
-            move || keep_metainfo(&dir, &key, id, &bytes)
-        })
-        .await
-        {
-            Ok(kept) => kept,
-            Err(e) => {
-                self.outputs.release(id);
-                return Err(io_err(&e));
-            }
-        };
-        let created_copy = created.then(|| file.clone());
-        let mut e = Entry {
-            id,
-            key,
-            source: StoredSource::File { path: file },
-            magnet: None,
-            content_size: Some(meta.content_length()),
-            meta: Some(meta),
-            content,
-            save_path,
-            save_scope,
-            output_root: Some(output_root),
-            interrupted_move_root: None,
-            interrupted_move: None,
-            completion,
-            save_volume: Some(save_volume),
-            create_save_root,
-            paused,
-            preallocation,
-            file_priorities: sort_file_priorities(file_priorities),
-            magnet_selection: MagnetSelection::Default,
-            auto_confirm: false,
-            auto_confirmation_queued: false,
-            offline_files: None,
-            handle: None,
-            observer: None,
-            cached_row: None,
-            tracker_issues: Vec::new(),
-            tracker_revision: TrackerRevision(RandomState::new().hash_one(id)),
-            tracker_override: None,
-            limits: Limits::default(),
-            seeding_override: None,
-            sequential: false,
-            sequential_override: None,
-            last: None,
-            rate_history: RateHistoryBuffer::default(),
-            verified_bytes: 0,
-            selection: None,
-            seeding_goal_reached: false,
-            totals: StoredTotals::default(),
-            labels,
-            error: None,
-            moving: false,
-            pending_remove: None,
-            readers: None,
-        };
-        e.remember_stopped_selection(stopped);
-        self.add_entry(e, created_copy).await
-    }
-
-    async fn add_magnet(
-        &mut self,
-        uri: String,
-        awaiting_file_selection: bool,
-        auto_confirm: bool,
-        settings: AddSettings,
-    ) -> CommandResult {
-        let AddSettings {
-            save_path,
-            save_scope,
-            incomplete,
-            paused,
-            preallocation,
-            file_priorities,
-            labels,
-        } = settings;
-        let labels = normalize_labels(labels)?;
-        let magnet = Magnet::parse(uri.trim()).map_err(|e| {
-            cmd_err(
-                CommandErrorCode::InvalidInput,
-                format!("not a valid magnet link: {e}"),
-            )
-        })?;
-        let key = magnet.info_hash.wire_id().to_hex();
-        let initial_path = incomplete.as_ref().map_or(&save_path, |(path, _)| path);
-        self.check_new(&key, initial_path, true)?;
-        let (location, completion) =
-            completion::add_location(save_path, save_scope, incomplete, None).await?;
-        let StoredCompletion {
-            path: save_path,
-            scope: save_scope,
-            output_root,
-            volume: save_volume,
-            create_missing: create_save_root,
-            ..
-        } = location;
-        let (cached, stopped, file_priorities) = if awaiting_file_selection {
-            if !file_priorities.is_empty() {
-                return Err(cmd_err(
-                    CommandErrorCode::InvalidInput,
-                    "set file priorities when confirming the selection",
-                ));
-            }
-            (None, None, file_priorities)
-        } else {
-            blocking({
-                let session = Arc::clone(&self.session);
-                let magnet = magnet.clone();
-                let root = output_root.path.clone();
-                move || {
-                    let mut stopped = None;
-                    let cached = session.cached_magnet_metainfo(&magnet).map(|meta| {
-                        validate_file_priorities(meta.files.len(), &file_priorities)?;
-                        let meta = Arc::new(meta);
-                        if paused {
-                            stopped = session
-                                .stopped_selection(
-                                    &meta,
-                                    &root,
-                                    &magnet.select_only,
-                                    &session_priorities(&file_priorities),
-                                )
-                                .map(|selection| (Arc::clone(&meta), selection));
-                        }
-                        let mut content = TorrentContent::New;
-                        content.check(&meta);
-                        Ok((meta, content))
-                    });
-                    Ok(cached
-                        .transpose()
-                        .map(|cached| (cached, stopped, file_priorities)))
-                }
-            })
-            .await
-            .map_err(|e| io_err(&e))??
-        };
-        let id = self.new_id()?;
-        let (content, content_size) = if let Some((meta, content)) = cached {
-            self.insert_output(id, &meta, &output_root).await?;
-            (content, Some(meta.content_length()))
-        } else {
-            self.outputs
-                .register_unresolved(id, Some(OutputRoot::from(&output_root)));
-            (TorrentContent::New, None)
-        };
-        let mut e = Entry {
-            id,
-            key,
-            source: StoredSource::Magnet {
-                uri: uri.trim().to_owned(),
-            },
-            magnet: Some(magnet),
-            meta: None,
-            content_size,
-            content,
-            save_path,
-            save_scope,
-            output_root: Some(output_root),
-            interrupted_move_root: None,
-            interrupted_move: None,
-            completion,
-            save_volume: Some(save_volume),
-            create_save_root,
-            paused,
-            preallocation,
-            file_priorities: sort_file_priorities(file_priorities),
-            magnet_selection: if awaiting_file_selection {
-                MagnetSelection::Awaiting
-            } else {
-                MagnetSelection::Default
-            },
-            auto_confirm,
-            auto_confirmation_queued: false,
-            offline_files: None,
-            handle: None,
-            observer: None,
-            cached_row: None,
-            tracker_issues: Vec::new(),
-            tracker_revision: TrackerRevision(RandomState::new().hash_one(id)),
-            tracker_override: None,
-            limits: Limits::default(),
-            seeding_override: None,
-            sequential: false,
-            sequential_override: None,
-            last: None,
-            rate_history: RateHistoryBuffer::default(),
-            verified_bytes: 0,
-            selection: None,
-            seeding_goal_reached: false,
-            totals: StoredTotals::default(),
-            labels,
-            error: None,
-            moving: false,
-            pending_remove: None,
-            readers: None,
-        };
-        e.remember_stopped_selection(stopped);
-        self.add_entry(e, None).await
-    }
-
-    async fn insert_output(
-        &self,
-        id: TorrentId,
-        meta: &Arc<Metainfo>,
-        root: &DeleteRoot,
-    ) -> Result<(), CommandError> {
-        let outputs = Arc::clone(&self.outputs);
-        let root = OutputRoot::from(root);
-        let meta = Arc::clone(meta);
-        if !self.removal_preparations.is_empty() {
-            // A conflicting add can be rejected while removal waits for a disk worker.
-            blocking({
-                let root = root.clone();
-                let meta = Arc::clone(&meta);
-                let outputs = Arc::clone(&outputs);
-                move || {
-                    let output = OutputPaths::for_metainfo(&meta, root)?;
-                    Ok(outputs.check_removing_overlap(&output))
-                }
-            })
-            .await
-            .map_err(|error| io_err(&error))??;
-        }
-        self.session
-            .run_disk_maintenance(root.heap_bytes(), move || {
-                let result = OutputPaths::for_metainfo(&meta, root)
-                    .map_err(|error| io_err(&error))
-                    .and_then(|output| outputs.insert(id, output));
-                Ok(result)
-            })
-            .await
-            .map_err(|error| io_err(&error))?
-    }
-
-    async fn add_entry(
-        &mut self,
-        mut entry: Entry,
-        created_copy: Option<PathBuf>,
-    ) -> CommandResult {
-        let id = entry.id;
-        let info_hash = entry.meta.as_ref().map(|meta| meta.info_hash);
-        let magnet = entry.magnet.clone();
-        let session = Arc::clone(&self.session);
-        let saved_added_at = blocking(move || {
-            let hash = info_hash.or_else(|| {
-                let magnet = magnet.as_ref()?;
-                Some(
-                    session
-                        .cached_magnet_metainfo(magnet)
-                        .map_or(magnet.info_hash, |meta| meta.info_hash),
-                )
-            });
-            Ok(hash.and_then(|hash| session.saved_added_at(hash)))
-        })
-        .await
-        .unwrap_or_default();
-        entry
-            .totals
-            .added_at
-            .get_or_insert_with(|| saved_added_at.unwrap_or_else(crate::create::unix_now));
-        let add = async {
-            let start = if entry.paused && !entry.awaiting_file_selection() {
-                None
-            } else {
-                let (start, ready) = oneshot::channel();
-                entry
-                    .start(&self.session, Arc::clone(&self.outputs), Some(ready))
-                    .await
-                    .map_err(|error| add_err(&error))?;
-                Some(start)
-            };
-            let stored = entry.stored();
-            let result = self
-                .save_proposed_list(|state| state.torrents.push(stored))
-                .await;
-            if let ListCommit::Rejected(error) = result {
-                // Stop while the gate is still closed so no payload or checkpoint is written.
-                if let Some(handle) = &entry.handle {
-                    handle.shutdown().await;
-                }
-                return Err(error);
-            }
-            if let Some(start) = start {
-                let (ready, registered) = oneshot::channel();
-                let _ = start.send(ready);
-                let _ = registered.await;
-            }
-            Ok(result)
-        }
-        .await;
-        match add {
-            Ok(result) => {
-                self.entries.push(entry);
-                if let ListCommit::Published(mut error) = result {
-                    error
-                        .message
-                        .push_str(". The torrent remains in the library");
-                    return Err(error);
-                }
-                Ok(CommandOutcome::Added { id })
-            }
-            Err(error) => {
-                self.outputs.release(id);
-                if let Some(path) = created_copy {
-                    let _ = blocking(move || std::fs::remove_file(path)).await;
-                }
-                Err(error)
-            }
-        }
-    }
-
     async fn replace_trackers(
         &mut self,
         id: TorrentId,
@@ -4002,7 +3946,7 @@ impl Actor {
         let tiers = (e.tracker_override.is_some() || e.magnet.is_some()).then(|| e.tracker_tiers());
         blocking(move || {
             let bytes = match source {
-                StoredSource::File { path } => {
+                StoredSource::File { path, .. } | StoredSource::Seed { path, .. } => {
                     let original = std::fs::read(path)?;
                     if let Some(tiers) = tiers {
                         replace_torrent_trackers(&original, &tiers).map_err(io::Error::other)?
@@ -4194,7 +4138,7 @@ impl Actor {
             Ok(ListSave::Durable)
         });
         let result = if mode.serves_queries() {
-            self.wait_for_removal_save(write).await
+            self.wait_with_queries(write).await
         } else {
             write.await
         };
@@ -4217,14 +4161,14 @@ impl Actor {
         }
         self.list_save_failed = !durable;
         self.list_dirty |= !durable;
-        self.retry_removal_save = !durable && (mode.serves_queries() || self.retry_removal_save);
+        self.retry_removal_save = !durable && (mode.removal() || self.retry_removal_save);
         result
     }
 
-    async fn wait_for_removal_save(
-        &mut self,
-        write: impl Future<Output = io::Result<ListSave>>,
-    ) -> io::Result<ListSave> {
+    /// Keep read queries responsive while one ordered operation owns mutation.
+    /// Only sampling/publication is allowed here: no command or completion handler
+    /// may publish another proposed list or change the operation's claim ownership.
+    async fn wait_with_queries<T>(&mut self, write: impl Future<Output = T>) -> T {
         tokio::pin!(write);
         loop {
             tokio::select! {
@@ -4237,6 +4181,7 @@ impl Actor {
                     self.publish_tick(second);
                 }
                 Some(query) = self.queries.recv() => self.handle_query(query).await,
+                _ = self.query_replies.reap(), if !self.query_replies.is_empty() => {}
             }
         }
     }
@@ -4441,6 +4386,9 @@ impl Actor {
     }
 
     async fn stop(&mut self) {
+        self.queries.close();
+        while self.queries.try_recv().is_ok() {}
+        self.query_replies.shutdown().await;
         self.reader_bounds.shutdown.send_replace(true);
         // Release any workers waiting for a list save before shutting down the session.
         self.moves_rx.close();
@@ -4448,6 +4396,7 @@ impl Actor {
         // These removals have not been published. Drop their session holds (including any
         // already returned by a worker) before asking the torrents to shut down.
         self.removal_preparations.shutdown().await;
+        self.shutdown_additions().await;
         for entry in &mut self.entries {
             if matches!(entry.pending_remove, Some(PendingRemove::Preparing { .. })) {
                 entry.pending_remove = None;
@@ -4525,7 +4474,6 @@ fn offline_detail(
     };
     let mut files_total = 0;
     if include.files {
-        let single = m.is_single_file();
         let max_files = if entry.awaiting_file_selection() {
             held_detail_file_limit(m, max_files)
         } else {
@@ -4538,11 +4486,7 @@ fn offline_detail(
             .filter_map(|(index, f)| {
                 Some(FileDetail {
                     index: u32::try_from(index).ok()?,
-                    path: if single {
-                        m.name.clone()
-                    } else {
-                        format!("{}/{}", m.name, f.path.join("/"))
-                    },
+                    path: m.storage_file_path(index).join("/"),
                     size: f.length,
                     downloaded: 0,
                     priority: offline
@@ -4573,18 +4517,19 @@ fn held_detail_file_limit(meta: &Metainfo, max_files: usize) -> usize {
     const ROW_OVERHEAD: usize = 160;
     const ARRAY_OVERHEAD: usize = 2;
     let mut remaining = MAX_BYTES - ARRAY_OVERHEAD;
-    let root_cost = ROW_OVERHEAD + meta.name.len().saturating_mul(6);
     meta.files
         .iter()
-        .filter(|file| !file.pad)
+        .enumerate()
+        .filter(|(_, file)| !file.pad)
         .take(max_files.min(MAX_ROWS))
-        .take_while(|file| {
-            let mut cost = root_cost;
+        .take_while(|(index, _)| {
+            let mut cost = ROW_OVERHEAD;
             if !meta.is_single_file() {
-                for part in &file.path {
-                    // Bound JSON escaping and include the slash before each component.
-                    cost = cost.saturating_add(part.len().saturating_mul(6) + 1);
-                }
+                cost = cost.saturating_add(meta.storage_root_name().len().saturating_mul(6) + 1);
+            }
+            for part in meta.storage_relative_path(*index) {
+                // Bound JSON escaping and include separators.
+                cost = cost.saturating_add(part.len().saturating_mul(6) + 1);
             }
             let Some(left) = remaining.checked_sub(cost) else {
                 return false;

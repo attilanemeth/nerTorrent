@@ -49,6 +49,39 @@ fn upload_block(storage: &BoundFileStorage, piece: u32, offset: u32, len: u32) -
 }
 
 #[test]
+fn seed_only_storage_never_creates_allocates_writes_or_relocates() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("payload"), b"data").unwrap();
+    let root = SaveDirectory::open(temp.path()).unwrap();
+    let files = layout(vec![file("payload", 4), file("empty", 0)]);
+    let prepared = files.clone().output_path_keys_in(&root).unwrap();
+    let storage = BoundFileStorage::new(prepared, Arc::new(BoundFilePool::default()))
+        .with_preallocation(super::Preallocation::Full)
+        .with_read_only(true);
+    assert_eq!(storage.read(PieceIndex(0), 0, 4).unwrap(), b"data"[..]);
+    assert!(storage.prepare_files().is_err());
+    assert!(!temp.path().join("empty").exists());
+    assert!(
+        storage
+            .write(PieceIndex(0), 0, &[Bytes::from_static(b"oops")])
+            .is_err()
+    );
+    let fresh = storage.reopen_for_recheck().unwrap();
+    assert!(fresh.is_read_only());
+    assert!(
+        fresh
+            .write(PieceIndex(0), 0, &[Bytes::from_static(b"oops")])
+            .is_err()
+    );
+    let destination = tempfile::tempdir().unwrap();
+    let new_root = SaveDirectory::open(destination.path()).unwrap();
+    let target = files.output_path_keys_in(&new_root).unwrap();
+    assert!(storage.relocate(&new_root, &target).is_err());
+    assert_eq!(fs::read(temp.path().join("payload")).unwrap(), b"data");
+    assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn random_upload_blocks_bound_disk_read_amplification() {
     use std::sync::atomic::Ordering;
 

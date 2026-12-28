@@ -585,6 +585,7 @@ impl Api {
                 ntops::pause_with(engine, args!(), |id| self.host.pause_torrent(engine, id)).await,
             )?,
             "resume" => run!(resume),
+            "set_seed_only" => run!(set_seed_only),
             "remove" => op_reply(
                 ntops::remove_with(engine, args!(), |id, delete_files| {
                     self.host.remove_torrent(engine, id, delete_files)
@@ -718,62 +719,81 @@ impl Api {
     {
         let (parts, body) = request.into_parts();
         let content_type = content_type(&parts.headers);
-        let (bytes, explicit, paused, preallocation, file_priorities, labels, from_sheet) =
-            if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case(TORRENT_CONTENT_TYPE)) {
-                let args = UploadQuery::parse(parts.uri.query().unwrap_or_default())?;
-                let bytes = torrent_body(&parts.headers, body).await?;
-                (
-                    bytes,
-                    args.save_path,
-                    args.paused,
-                    None,
-                    Vec::new(),
-                    args.labels,
-                    false,
-                )
-            } else if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case("application/json")) {
-                if parts.uri.query().is_some_and(|query| !query.is_empty()) {
-                    return Err(ApiError::plain(
-                        StatusCode::BAD_REQUEST,
-                        "Send upload options in the JSON body.".into(),
-                    ));
-                }
-                let args: UploadJson = read_json_object(
-                    &parts.headers,
-                    body,
-                    MAX_TORRENT_BASE64_BYTES + MAX_SELECTION_BYTES,
-                    "JSON torrent upload is too large.",
-                    BODY_READ_TIMEOUT,
-                )
-                .await?;
-                let from_sheet = args.preview_info_hash.is_some();
-                let (bytes, file_priorities) = ntops::prepare_torrent_upload(
-                    decode_metainfo(&args.metainfo)?,
-                    args.preview_info_hash,
-                    args.file_priorities,
-                    args.skip_default,
-                    args.selection_rules,
-                )
-                .await?;
-                (
-                    bytes,
-                    args.save_path,
-                    args.paused,
-                    args.preallocation,
-                    file_priorities,
-                    args.labels,
-                    from_sheet,
-                )
-            } else {
+        let (
+            bytes,
+            root_name,
+            path_mappings,
+            seed_only,
+            explicit,
+            paused,
+            preallocation,
+            file_priorities,
+            labels,
+            from_sheet,
+        ) = if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case(TORRENT_CONTENT_TYPE)) {
+            let args = UploadQuery::parse(parts.uri.query().unwrap_or_default())?;
+            let bytes = torrent_body(&parts.headers, body).await?;
+            (
+                bytes,
+                args.root_name,
+                args.path_mappings,
+                args.seed_only,
+                args.save_path,
+                args.paused,
+                None,
+                Vec::new(),
+                args.labels,
+                false,
+            )
+        } else if content_type.is_some_and(|ty| ty.eq_ignore_ascii_case("application/json")) {
+            if parts.uri.query().is_some_and(|query| !query.is_empty()) {
                 return Err(ApiError::plain(
-                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                    "Expected application/x-bittorrent or application/json.".into(),
+                    StatusCode::BAD_REQUEST,
+                    "Send upload options in the JSON body.".into(),
                 ));
-            };
+            }
+            let args: UploadJson = read_json_object(
+                &parts.headers,
+                body,
+                MAX_TORRENT_BASE64_BYTES + MAX_SELECTION_BYTES,
+                "JSON torrent upload is too large.",
+                BODY_READ_TIMEOUT,
+            )
+            .await?;
+            let from_sheet = args.preview_info_hash.is_some();
+            let (bytes, file_priorities) = ntops::prepare_torrent_upload(
+                decode_metainfo(&args.metainfo)?,
+                args.preview_info_hash,
+                args.file_priorities,
+                args.skip_default,
+                args.selection_rules,
+            )
+            .await?;
+            (
+                bytes,
+                args.root_name,
+                args.path_mappings,
+                args.seed_only,
+                args.save_path,
+                args.paused,
+                args.preallocation,
+                file_priorities,
+                args.labels,
+                from_sheet,
+            )
+        } else {
+            return Err(ApiError::plain(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected application/x-bittorrent or application/json.".into(),
+            ));
+        };
         let host = self.host.get_session_settings();
         let (checked, labels) = self.checked_add_path(&host, explicit, labels).await?;
         let (incomplete_path, incomplete) = self.checked_incomplete_path(&host, &checked).await?;
         let args = AddTorrentFileArgs {
+            root_name,
+            path_mappings,
+            seed_only,
             bytes,
             save_path: checked.path,
             incomplete_path,
@@ -838,7 +858,12 @@ impl Api {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UploadJson {
+    #[serde(default)]
+    seed_only: bool,
     metainfo: String,
+    root_name: Option<String>,
+    #[serde(default)]
+    path_mappings: Vec<(String, String)>,
     #[serde(default, deserialize_with = "deserialize_save_path")]
     save_path: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_paused")]
@@ -898,18 +923,38 @@ fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
 }
 
 struct UploadQuery {
+    seed_only: bool,
     save_path: Option<PathBuf>,
+    root_name: Option<String>,
+    path_mappings: Vec<(String, String)>,
     paused: Option<bool>,
     labels: Vec<String>,
 }
 
 impl UploadQuery {
     fn parse(query: &str) -> Result<Self, ApiError> {
+        let mut seed_only = None;
         let mut save_path = None;
+        let mut root_name = None;
+        let mut path_mappings = None;
         let mut paused = None;
         let mut labels = None;
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
+                "root_name" if root_name.is_none() => root_name = Some(value.into_owned()),
+                "seed_only" if seed_only.is_none() => {
+                    seed_only = Some(value.parse().map_err(|_| {
+                        ApiError::plain(StatusCode::BAD_REQUEST, "Invalid seed_only value.".into())
+                    })?)
+                }
+                "path_mappings" if path_mappings.is_none() => {
+                    path_mappings = Some(serde_json::from_str(&value).map_err(|_| {
+                        ApiError::plain(
+                            StatusCode::BAD_REQUEST,
+                            "path_mappings must be a JSON array of [from, to] string pairs.".into(),
+                        )
+                    })?);
+                }
                 "save_path" if save_path.is_none() => {
                     save_path = Some(PathBuf::from(value.as_ref()))
                 }
@@ -937,7 +982,10 @@ impl UploadQuery {
             }
         }
         Ok(Self {
+            seed_only: seed_only.unwrap_or(false),
             save_path,
+            root_name,
+            path_mappings: path_mappings.unwrap_or_default(),
             paused,
             labels: labels.unwrap_or_default(),
         })
