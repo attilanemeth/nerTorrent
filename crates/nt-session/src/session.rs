@@ -3090,10 +3090,11 @@ impl TorrentHandle {
     /// removed, and only while the path still holds that very link; anything else at those
     /// paths is left alone. Returns how many links were removed. Call it before deleting
     /// the payload: the torrent creates no more links afterwards. Torrents that never
-    /// created a link return 0 (and drop a stale record).
+    /// created a link return 0 (and drop a stale record), unless they are seed-only.
     ///
     /// # Errors
-    /// An I/O error while unlinking (the remaining links stay owned and recorded), or
+    /// `PermissionDenied` for seed-only torrents, an I/O error while unlinking
+    /// (the remaining links stay owned and recorded), or
     /// `BrokenPipe` if the torrent was shut down before the removal ran.
     pub async fn remove_symlinks(&self) -> std::io::Result<usize> {
         let (tx, rx) = oneshot::channel();

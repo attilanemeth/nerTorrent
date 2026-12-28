@@ -274,6 +274,47 @@ async fn ownership_survives_a_restart_and_delete_removes_our_link() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_only_reopen_cannot_remove_previously_owned_links() {
+    let data = payload();
+    let (save, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_payload(save.path(), &data);
+    let m = meta(&data);
+    let writer = Session::new(cfg(SymlinkPolicy::Create, Some(state.path())))
+        .await
+        .unwrap();
+    let h = writer.add_torrent(m.clone(), save.path()).unwrap();
+    seeding(&h, |s| s.symlinks_created == 1).await;
+    writer.shutdown().await;
+    let record = record_path(state.path(), &m);
+    let before = std::fs::read(&record).unwrap();
+    let reader = Session::new(cfg(SymlinkPolicy::Skip, Some(state.path())))
+        .await
+        .unwrap();
+    let h = reader
+        .add_torrent_with_options(
+            m,
+            save.path(),
+            AddTorrentOptions {
+                seed_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    seeding(&h, |_| true).await;
+    assert_eq!(
+        h.remove_symlinks().await.unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(is_link(&link_path(save.path())));
+    assert_eq!(std::fs::read(&record).unwrap(), before);
+    assert_eq!(
+        std::fs::read(save.path().join(NAME).join("data/payload.bin")).unwrap(),
+        data
+    );
+    reader.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preexisting_identical_link_survives_delete() {
     let data = payload();
     let (save, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

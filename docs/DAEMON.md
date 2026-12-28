@@ -557,6 +557,10 @@ A paused seed-only add or restore reports zero verified bytes until Resume or
 Recheck performs its full check. Rechecking large libraries reads the full
 payload for each distinct torrent and can take substantial time. Send conversion
 in a separate `torrent-set` request; combining it with other edits is rejected.
+After repairing missing or corrupt seed-only data, Recheck retries verification
+without downloading. The library rejects removal of payload symlinks in this mode.
+The `nt verify` command also uses read-only verification and disables peer discovery
+and web seeds; missing files remain missing, including zero-length files.
 
 Startup checks the entire ownership graph before running torrents or pending
 deletions. Inaccessible seed metadata or unresolvable ownership/alias checks

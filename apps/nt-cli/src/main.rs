@@ -307,6 +307,11 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 listen_addr: None,
                 enable_trackers: false,
                 enable_dht: false,
+                enable_lsd: false,
+                enable_pex: false,
+                enable_holepunch: false,
+                enable_portmap: false,
+                enable_webseeds: false,
                 utp: nt_session::UtpPolicy::Disabled,
                 queue: nt_session::queue::QueueConfig::unlimited(),
                 ..SessionConfig::default()
@@ -314,7 +319,14 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
             let session = Session::new(cfg).await.map_err(|e| e.to_string())?;
             let started = Instant::now();
             let mut h = session
-                .add_torrent_async(m, &output)
+                .add_torrent_async_with_options(
+                    m,
+                    &output,
+                    nt_session::AddTorrentOptions {
+                        seed_only: true,
+                        ..Default::default()
+                    },
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             while h.stats().state == TorrentState::Checking {
@@ -331,7 +343,11 @@ async fn run(cli: Cli) -> Result<ExitCode, String> {
                 started.elapsed().as_secs_f64()
             );
             h.shutdown().await;
-            Ok(if st.is_complete() {
+            session.shutdown().await;
+            if let Some(error) = &st.error {
+                eprintln!("{}", terminal_text(error));
+            }
+            Ok(if st.is_durable_complete() && st.error.is_none() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(2)
@@ -1044,6 +1060,70 @@ fn human(b: u64) -> String {
 mod tests {
     use super::*;
     use nt_bencode::OwnedValue;
+
+    #[tokio::test]
+    async fn verify_preserves_missing_and_corrupt_payload_in_all_formats() {
+        use nt_metainfo::builder::{PieceSize, TorrentFormat};
+        use nt_storage::create::{BuildInput, BuildOptions, CancellationToken, build_torrent};
+        for format in [TorrentFormat::V1, TorrentFormat::V2, TorrentFormat::Hybrid] {
+            for missing in [Some("empty"), Some("data"), None] {
+                let webseed = std::net::TcpListener::bind("127.0.0.1:0").expect("web seed");
+                webseed.set_nonblocking(true).expect("nonblocking listener");
+                let dir = tempfile::tempdir().expect("temporary directory");
+                let payload = dir.path().join("payload");
+                std::fs::create_dir(&payload).expect("payload directory");
+                std::fs::write(payload.join("data"), b"right").expect("data");
+                std::fs::write(payload.join("empty"), b"").expect("empty");
+                let mut options = BuildOptions::default();
+                options.metainfo.format = format;
+                options.metainfo.piece_size = PieceSize::Bytes(16_384);
+                options.metainfo.url_list = vec![format!(
+                    "http://{}/",
+                    webseed.local_addr().expect("address")
+                )];
+                let built = build_torrent(
+                    BuildInput::Path(payload.clone()),
+                    options,
+                    &CancellationToken::default(),
+                    |_| {},
+                )
+                .expect("metainfo");
+                let torrent = dir.path().join("check.torrent");
+                std::fs::write(&torrent, built.torrent.bytes()).expect("save metainfo");
+                if let Some(name) = missing {
+                    std::fs::remove_file(payload.join(name)).expect("remove file");
+                } else {
+                    std::fs::write(payload.join("data"), b"wrong").expect("corrupt data");
+                }
+                let result = run(Cli {
+                    workers: None,
+                    cmd: Cmd::Verify {
+                        torrent,
+                        output: dir.path().to_path_buf(),
+                    },
+                })
+                .await
+                .expect("verification command");
+                assert_eq!(result, ExitCode::from(2));
+                assert_eq!(payload.join("empty").exists(), missing != Some("empty"));
+                if missing == Some("data") {
+                    assert!(!payload.join("data").exists());
+                } else {
+                    assert_eq!(
+                        std::fs::read(payload.join("data")).expect("read unchanged data"),
+                        if missing.is_some() {
+                            b"right"
+                        } else {
+                            b"wrong"
+                        }
+                    );
+                }
+                assert!(
+                    matches!(webseed.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+                );
+            }
+        }
+    }
 
     #[test]
     fn batch_parses_preallocation_and_disk_threads() {
