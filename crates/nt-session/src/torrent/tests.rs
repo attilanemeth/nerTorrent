@@ -571,6 +571,7 @@ pub(super) fn actor_with_metainfo(
             initial_priorities: None,
             tracker_override: None,
             defer_check_for_move: false,
+            start_paused: false,
             allowed_save_root: None,
             binding: crate::session::SaveBinding::Ready(resume::save_volume(&root, dir).unwrap()),
             output_mutations: None,

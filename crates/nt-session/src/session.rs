@@ -1392,6 +1392,7 @@ impl Session {
             initial_priorities,
             tracker_override,
             defer_check_for_move,
+            start_paused,
             allowed_save_root,
             binding,
             added_at,
@@ -1414,10 +1415,14 @@ impl Session {
             guard: Arc::clone(&guard),
         };
         let storage: Arc<dyn nt_storage::Storage> = Arc::new(GuardedStorage::new(selective, guard));
-        let mut stats =
-            TorrentStats::new(TorrentState::Checking, meta.num_pieces(), meta.total_length);
-        // The actor starts held back; the queue task compares this with what it wants.
-        stats.queued = true;
+        let initial_state = if start_paused {
+            TorrentState::Paused
+        } else {
+            TorrentState::Checking
+        };
+        let mut stats = TorrentStats::new(initial_state, meta.num_pieces(), meta.total_length);
+        // File torrents start queue-held unless the caller explicitly paused them.
+        stats.queued = !start_paused;
         stats.added_at = added_at;
         let (stats_tx, stats_rx) = watch::channel(stats);
         let (meta_tx, meta_rx) = watch::channel(Some(Arc::clone(&meta)));
@@ -1435,6 +1440,7 @@ impl Session {
                 initial_priorities,
                 tracker_override,
                 defer_check_for_move,
+                start_paused,
                 allowed_save_root,
                 binding,
                 output_mutations,
@@ -1820,6 +1826,7 @@ pub(crate) struct BoundAdd {
     pub(crate) initial_priorities: Option<Vec<FilePriority>>,
     tracker_override: Option<Vec<Vec<String>>>,
     defer_check_for_move: bool,
+    start_paused: bool,
     /// The confinement the save path was bound under (re-binding the location later keeps it).
     allowed_save_root: Option<PathBuf>,
     pub(crate) binding: SaveBinding,
@@ -2072,6 +2079,7 @@ pub(crate) fn bind_add(
     Ok(BoundAdd {
         tracker_override: options.tracker_override,
         defer_check_for_move: options.defer_check_for_move,
+        start_paused: options.start_paused,
         initial_priorities,
         keys,
         storage,

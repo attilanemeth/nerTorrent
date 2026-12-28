@@ -14,8 +14,8 @@ use nt_bencode::OwnedValue;
 use nt_metainfo::Metainfo;
 use nt_metainfo::builder::{PieceSize, TorrentFormat};
 use nt_session::{
-    AddTorrentError, AddTorrentOptions, FilePriority, Session, SessionConfig, TorrentHandle,
-    TorrentState, TorrentStats,
+    AddTorrentError, AddTorrentOptions, FilePriority, Preallocation, Session, SessionConfig,
+    TorrentHandle, TorrentState, TorrentStats, VerificationState,
 };
 use nt_storage::create::{BuildInput, BuildOptions, CancellationToken, build_torrent};
 
@@ -476,6 +476,107 @@ async fn recheck_of_deleted_hybrid_payload_stays_paused_with_missing_pieces() {
     assert_eq!(paused.downloaded, 0);
     assert!(!dir.join("b.bin").exists());
     h.try_shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_paused_defers_allocation_and_transfer_until_resume() {
+    assert!(!AddTorrentOptions::default().start_paused);
+    let all = files(70);
+    let torrent = make_torrent(&all);
+    let (_seed, full_h, _seed_dir, addr) = seeder(&all, &torrent).await;
+    let save = tempfile::tempdir().unwrap();
+    let root = save.path().join("control-test");
+    std::fs::create_dir_all(&root).unwrap();
+    let short = root.join("a.bin");
+    std::fs::write(&short, b"partial").unwrap();
+    let session = Session::new(cfg(false, None)).await.unwrap();
+    let h = session
+        .add_torrent_with_options(
+            Metainfo::from_bytes(&torrent).unwrap(),
+            save.path(),
+            AddTorrentOptions {
+                start_paused: true,
+                preallocation: Some(Preallocation::Full),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let initial = h.stats();
+    assert_eq!(initial.state, TorrentState::Paused);
+    assert!(!initial.queued);
+    assert_eq!(initial.downloaded, 0);
+    wait_state(&h, 10, |s| {
+        s.state == TorrentState::Paused && s.verification == VerificationState::Queued
+    })
+    .await;
+
+    // A complete peer is available, but the initial pause prevents file growth and all transfer.
+    h.add_peers(vec![addr]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let paused = h.stats();
+    assert_eq!(paused.state, TorrentState::Paused);
+    assert_eq!(
+        (
+            paused.peers,
+            paused.connecting,
+            paused.downloaded,
+            paused.uploaded
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(full_h.stats().uploaded, 0);
+    assert_eq!(std::fs::metadata(&short).unwrap().len(), 7);
+    assert!(!root.join("b.bin").exists());
+    assert!(!root.join("c.bin").exists());
+
+    h.resume().await.unwrap();
+    let downloaded = wait_state(&h, 30, |s| s.downloaded > 0).await;
+    assert_eq!(downloaded.verification, VerificationState::Idle);
+    assert_eq!(downloaded.pieces_rechecked, downloaded.pieces_total);
+    wait_state(&full_h, 10, |s| s.uploaded > 0).await;
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_paused_allows_explicit_recheck_without_transfer() {
+    let all = files(80);
+    let torrent = make_torrent(&all);
+    let save = tempfile::tempdir().unwrap();
+    write_files(save.path(), &partial(&all));
+    let session = Session::new(cfg(false, None)).await.unwrap();
+    let h = session
+        .add_torrent_with_options(
+            Metainfo::from_bytes(&torrent).unwrap(),
+            save.path(),
+            AddTorrentOptions {
+                start_paused: true,
+                preallocation: Some(Preallocation::None),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(h.stats().state, TorrentState::Paused);
+    wait_state(&h, 10, |s| {
+        s.state == TorrentState::Paused && s.verification == VerificationState::Queued
+    })
+    .await;
+
+    h.recheck().await.unwrap();
+    let checked = wait_state(&h, 30, |s| {
+        s.state == TorrentState::Paused
+            && s.verification == VerificationState::Idle
+            && s.pieces_rechecked == s.pieces_total
+    })
+    .await;
+    assert_eq!(checked.pieces_have, CUT_PIECES);
+    assert!(checked.pieces_have < checked.pieces_total);
+    assert_eq!(checked.downloaded, 0);
+    assert_eq!((checked.peers, checked.connecting), (0, 0));
+
+    h.resume().await.unwrap();
+    wait_state(&h, 10, |s| s.state == TorrentState::Downloading).await;
+    h.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

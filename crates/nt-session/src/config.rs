@@ -159,6 +159,10 @@ pub struct AddTorrentOptions {
     /// Reopens an explicitly confirmed magnet with the library's priorities and paused flag.
     /// The library selection takes precedence over BEP 53 and checkpoint priorities.
     pub confirmed_magnet_start_paused: Option<bool>,
+    /// Start a file torrent user-paused and defer its automatic initial check.
+    /// Explicit `recheck` still verifies while paused; `resume` starts the deferred check.
+    /// Automatic file preparation and network activity wait for one of those actions.
+    pub start_paused: bool,
     /// Keep a restored torrent paused and defer its initial check until the
     /// library has finished recovering an interrupted storage move.
     #[doc(hidden)]

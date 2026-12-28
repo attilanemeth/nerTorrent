@@ -1145,6 +1145,8 @@ struct Actor {
     /// The user's own pause (`TorrentHandle::pause`), the only part of `paused` the resume
     /// record keeps. `paused` is this or `queued`.
     user_paused: bool,
+    /// Defer the automatic initial check until resume or an explicit recheck.
+    start_paused: bool,
     seeding_goal_reached: bool,
     /// The queue manager holds the torrent back (no free slot); transient, not persisted. A
     /// torrent starts held back and runs once the queue grants its slot.
@@ -1360,6 +1362,7 @@ pub(crate) enum Origin {
         initial_priorities: Option<Vec<Priority>>,
         tracker_override: Option<Vec<Vec<String>>>,
         defer_check_for_move: bool,
+        start_paused: bool,
         /// Confinement of the save path, kept for re-binding it (`rebind.rs`).
         allowed_save_root: Option<PathBuf>,
         binding: SaveBinding,
@@ -1556,7 +1559,12 @@ fn make_actor(
             ..
         } => *defer_check_for_move,
     };
-    let start_paused = defer_check_for_move || confirmed_start.unwrap_or(false);
+    let file_start_paused = match &origin {
+        Origin::Torrent { start_paused, .. } => *start_paused,
+        Origin::Magnet { .. } => false,
+    };
+    let start_paused =
+        defer_check_for_move || confirmed_start.unwrap_or(false) || file_start_paused;
     let (preallocation, symlinks) = match &origin {
         Origin::Torrent {
             preallocation,
@@ -1824,15 +1832,16 @@ fn make_actor(
         restored_partial: BTreeMap::new(),
         paused: queued || start_paused,
         user_paused: start_paused,
+        start_paused: file_start_paused,
         seeding_goal_reached: false,
         queued,
         queue_generation: 0,
         metadata_handoff: false,
         pending_incoming: VecDeque::new(),
-        check_deferred: defer_check_for_move,
+        check_deferred: defer_check_for_move || file_start_paused,
         defer_check_for_move,
         slot_pending: queued,
-        pause_decided: defer_check_for_move || confirmed_start.is_some(),
+        pause_decided: defer_check_for_move || confirmed_start.is_some() || file_start_paused,
         recheck_drain: false,
         upload_only_sent: false,
         counted_downloading: true,
@@ -4301,6 +4310,14 @@ impl Actor {
     /// Starts the initial check: with a state dir, first load and validate the resume record
     /// on a blocking thread (`on_resume_loaded` continues); otherwise check the wanted pieces.
     fn start_check(&mut self) {
+        if self.start_paused && self.user_paused && !self.full_recheck {
+            // Pause and queue notifications must not prepare files or start network activity.
+            // Resume or an explicit recheck clears this one-time start gate below.
+            self.check_deferred = true;
+            self.publish_verification_change();
+            return;
+        }
+        self.start_paused = false;
         self.prepare_check();
         if self.full_recheck || self.rebind_known.is_some() || self.check_mask.is_some() {
             // An explicit check or an existing mask determines what must be read.
