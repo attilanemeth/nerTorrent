@@ -587,3 +587,27 @@ fn unrelated_mutation_between_probe_and_commit_does_not_retry() {
     // Only the candidate's two variants were observed: no retry, no library walk.
     assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
 }
+
+#[test]
+fn check_active_without_observation_fails_closed_not_livelock() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    // Restore a claim without running initialize_index, so it has no observation.
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    outputs.restore(
+        TorrentId(1),
+        Some(root(&base)),
+        Ok(RestoredOutput::Known(paths(&base, "payload"))),
+        None,
+    );
+    // Fail closed instead of returning InProgress forever.
+    for _ in 0..3 {
+        let outcome = outputs.check_active(TorrentId(1), 64);
+        assert!(
+            matches!(outcome, CheckOutcome::Frozen(_)),
+            "expected Frozen, got {outcome:?}"
+        );
+    }
+    assert!(outputs.is_frozen(TorrentId(1)));
+}

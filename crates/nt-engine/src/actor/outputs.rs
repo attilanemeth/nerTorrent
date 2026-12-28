@@ -1779,9 +1779,15 @@ impl Outputs {
                 return CheckOutcome::ReachedEnd;
             };
             let Some(observation) = &claim.observation else {
-                // Never observed: nothing to compare; mark dirty and retry.
-                table.mark_dirty(id);
-                return CheckOutcome::InProgress;
+                // Never observed: the baseline invariant is violated. Fail closed
+                // with an actionable error rather than returning InProgress forever
+                // (which would livelock the activation loop).
+                let reason = cmd_err(
+                    CommandErrorCode::InvalidState,
+                    "output ownership has not been established for this torrent; recheck it",
+                );
+                table.freeze(id, reason.clone());
+                return CheckOutcome::Frozen(reason);
             };
             for (base, entry, fresh) in &observed {
                 // Shape invariant: the observation must cover every current variant.
