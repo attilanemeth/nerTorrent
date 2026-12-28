@@ -6,10 +6,9 @@ use std::sync::PoisonError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::directory::Directory;
-use super::mutation::mutation_guards;
+use super::mutation::{mutation_guards, outcome_for_result};
 use super::{
-    BoundFileStorage, CreatedDirectory, FileIdentity, OutputMutationOutcome, SaveDirectory,
-    platform, reservation_changed,
+    BoundFileStorage, CreatedDirectory, FileIdentity, SaveDirectory, platform, reservation_changed,
 };
 use nt_metainfo::path::is_sanitized_component;
 
@@ -322,11 +321,7 @@ impl<'a> PayloadRemoval<'a> {
             if unlink {
                 let guards = mutation_guards(&[(self.root, Some(path))])?;
                 let result = platform::remove_payload(parent, name, expected, self.attempt);
-                let outcome = if result.is_ok() {
-                    OutputMutationOutcome::Applied
-                } else {
-                    OutputMutationOutcome::Uncertain
-                };
+                let outcome = outcome_for_result(&result, &[io::ErrorKind::NotFound]);
                 guards.finish_result(outcome, result)?;
             } else if let Some(current) = platform::entry_evidence(parent, name)? {
                 expected
@@ -407,11 +402,10 @@ fn prune(
     }
     let guards = mutation_guards(&[(root, Some(path))])?;
     let result = platform::remove_dir(parent, name);
-    let outcome = if result.is_ok() {
-        OutputMutationOutcome::Applied
-    } else {
-        OutputMutationOutcome::Uncertain
-    };
+    let outcome = outcome_for_result(
+        &result,
+        &[io::ErrorKind::NotFound, io::ErrorKind::DirectoryNotEmpty],
+    );
     match guards.finish_result(outcome, result) {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
         result => missing_ok(result).map(|()| true),

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -255,15 +256,35 @@ fn freeze_is_rechecked_after_the_pre_walk() {
 }
 
 #[test]
-fn uncertain_in_memory_commit_also_requires_recovery() {
+fn unobserved_ownership_commit_does_not_freeze_local_tracker() {
     let temp = tempfile::tempdir().unwrap();
-    let (tracker, _) = recorder();
+    let (tracker, events) = recorder();
     let guard = tracker.guard_uncertain(vec![OutputMutationScope::whole_root(
         temp.path(),
         temp.path(),
     )]);
     guard.finish_uncertain();
-    assert!(tracker.is_frozen());
+    assert!(!tracker.is_frozen());
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1].phase,
+        OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain)
+    );
+    assert!(!events[1].observations_current);
+    assert!(events[1].scopes[0].observation.is_none());
+    assert!(events[0].scopes[0].observation.is_none());
+    drop(events);
+
+    let guard = tracker
+        .guard(vec![OutputMutationScope::whole_root(
+            temp.path(),
+            temp.path(),
+        )])
+        .unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+    assert!(!tracker.is_frozen());
 }
 
 #[test]
@@ -654,6 +675,263 @@ fn reversible_move_and_undo_emit_both_root_scopes() {
             && event.scopes[0].scope.relative.as_deref() == Some(Path::new("payload"))
             && event.scopes[1].scope.relative.as_deref() == Some(Path::new("payload"))
     }));
+}
+
+#[test]
+fn exdev_rename_fallback_preserves_tracker_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old");
+    let new = temp.path().join("new");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::create_dir(&new).unwrap();
+    std::fs::write(old.join("payload"), b"x").unwrap();
+    let (tracker, events) = recorder();
+    let old_root =
+        SaveDirectory::open_within_tracked(&old, None, false, Some(tracker.clone())).unwrap();
+    let new_root =
+        SaveDirectory::open_within_tracked(&new, None, false, Some(tracker.clone())).unwrap();
+    let layout = StorageLayout::new(
+        vec![LayoutFile {
+            path: PathBuf::from("payload"),
+            length: 1,
+            pad: false,
+        }],
+        1,
+    )
+    .unwrap();
+    let prepared = layout
+        .clone()
+        .output_path_keys_in_partial(&old_root)
+        .unwrap();
+    let destination = layout.output_path_keys_in_partial(&new_root).unwrap();
+    let storage = BoundFileStorage::new(prepared, Arc::new(BoundFilePool::default()));
+    let calls = AtomicUsize::new(0);
+    RENAME_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(io::ErrorKind::CrossesDevices.into())
+            } else {
+                Ok(())
+            }
+        }));
+    });
+    let result = storage.relocate(&new_root, &destination);
+    RENAME_HOOK.with(|hook| *hook.borrow_mut() = None);
+    result.unwrap();
+
+    assert!(!tracker.is_frozen());
+    assert_eq!(std::fs::read(new.join("payload")).unwrap(), b"x");
+    assert!(!old.join("payload").exists());
+    let events = events.lock().unwrap();
+    assert_paired(&events);
+    assert_eq!(
+        events[1].phase,
+        OutputMutationPhase::Finish(OutputMutationOutcome::Applied)
+    );
+    assert!(events[1].observations_current);
+    drop(events);
+
+    let guard = tracker.guard(scopes(&new_root, &["after"])).unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+}
+
+#[test]
+fn unknown_rename_error_remains_uncertain() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("source"), b"x").unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let directory = crate::bound::directory::Directory::new(&root.handle, &root, Path::new(""));
+    let source = directory.entry(OsStr::new("source"));
+    let target = directory.entry(OsStr::new("target"));
+    RENAME_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| {
+            Err(io::Error::other("injected rename failure"))
+        }));
+    });
+    let result = source.rename_to(target, || {});
+    RENAME_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+    assert!(result.is_err());
+    assert!(tracker.is_frozen());
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1].phase,
+        OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain)
+    );
+}
+
+#[test]
+fn concurrent_parent_mkdir_collision_preserves_gate() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let parent = temp.path().join("parent");
+    MKDIR_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            std::fs::create_dir(&parent)?;
+            Ok(())
+        }));
+    });
+    let mut directories = Default::default();
+    let result =
+        root.with_created_parent(Path::new("parent/file"), &mut directories, |_, _| Ok(()));
+    MKDIR_HOOK.with(|hook| *hook.borrow_mut() = None);
+    result.unwrap();
+
+    assert!(!tracker.is_frozen());
+    assert!(temp.path().join("parent").is_dir());
+    let events = events.lock().unwrap();
+    assert_paired(&events);
+    assert_eq!(
+        events[1].phase,
+        OutputMutationPhase::Finish(OutputMutationOutcome::Applied)
+    );
+    drop(events);
+    let guard = tracker.guard(scopes(&root, &["after"])).unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+}
+
+#[test]
+fn staging_exists_retries_without_freezing_or_overwrite() {
+    let temp = tempfile::tempdir().unwrap();
+    let old = temp.path().join("old");
+    let new = temp.path().join("new");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::create_dir(&new).unwrap();
+    std::fs::write(old.join("payload"), b"x").unwrap();
+    let (tracker, events) = recorder();
+    let old_root =
+        SaveDirectory::open_within_tracked(&old, None, false, Some(tracker.clone())).unwrap();
+    let new_root =
+        SaveDirectory::open_within_tracked(&new, None, false, Some(tracker.clone())).unwrap();
+    let layout = StorageLayout::new(
+        vec![LayoutFile {
+            path: PathBuf::from("payload"),
+            length: 1,
+            pad: false,
+        }],
+        1,
+    )
+    .unwrap();
+    let prepared = layout
+        .clone()
+        .output_path_keys_in_partial(&old_root)
+        .unwrap();
+    let destination = layout.output_path_keys_in_partial(&new_root).unwrap();
+    let storage = BoundFileStorage::new(prepared, Arc::new(BoundFilePool::default()));
+
+    let renames = AtomicUsize::new(0);
+    RENAME_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            if renames.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(io::ErrorKind::CrossesDevices.into())
+            } else {
+                Ok(())
+            }
+        }));
+    });
+    let collisions = AtomicUsize::new(0);
+    let collision = Arc::new(Mutex::new(None));
+    let collision_path = Arc::clone(&collision);
+    STAGING_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |root, name| {
+            if collisions.fetch_add(1, Ordering::SeqCst) == 0 {
+                let path = root.join(name);
+                std::fs::write(&path, b"collision")?;
+                *collision_path.lock().unwrap() = Some(path);
+            }
+            Ok(())
+        }));
+    });
+    let result = storage.relocate(&new_root, &destination);
+    RENAME_HOOK.with(|hook| *hook.borrow_mut() = None);
+    STAGING_HOOK.with(|hook| *hook.borrow_mut() = None);
+    result.unwrap();
+
+    assert!(!tracker.is_frozen());
+    assert_eq!(std::fs::read(new.join("payload")).unwrap(), b"x");
+    let collision = collision.lock().unwrap().clone().unwrap();
+    assert_eq!(std::fs::read(collision).unwrap(), b"collision");
+    let events = events.lock().unwrap();
+    assert_paired(&events);
+    assert!(events.iter().all(|event| {
+        !matches!(
+            event.phase,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain)
+        )
+    }));
+}
+
+#[test]
+fn remove_not_found_is_applied_and_preserves_original_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let path = Path::new("missing-link");
+    let target = SymlinkTarget {
+        path: PathBuf::from("target"),
+        is_directory: false,
+    };
+    let parent = root.open_parent(path).unwrap();
+    let link = Link::new(
+        &root,
+        parent.as_ref().unwrap_or(&root.handle),
+        path,
+        &target,
+    )
+    .unwrap();
+    let result = link.remove();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(!tracker.is_frozen());
+
+    let events = events.lock().unwrap();
+    assert_paired(&events);
+    assert_eq!(
+        events[1].phase,
+        OutputMutationPhase::Finish(OutputMutationOutcome::Applied)
+    );
+    drop(events);
+    let guard = tracker.guard(scopes(&root, &["after"])).unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+}
+
+#[test]
+fn whole_root_observation_retains_surviving_ancestor_after_remove() {
+    let temp = tempfile::tempdir().unwrap();
+    let root_path = temp.path().join("root");
+    std::fs::create_dir(&root_path).unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(
+        &root_path,
+        Some(temp.path()),
+        false,
+        Some(tracker.clone()),
+    )
+    .unwrap();
+    let guard = tracker.guard(vec![root.mutation_scope(None)]).unwrap();
+    std::fs::remove_dir(&root_path).unwrap();
+    let result = guard.finish(OutputMutationOutcome::Applied);
+
+    assert!(result.is_ok(), "post-remove observation failed: {result:?}");
+    assert!(!tracker.is_frozen());
+    let events = events.lock().unwrap();
+    assert_paired(&events);
+    assert!(events[1].observations_current);
+    let observation = events[1].scopes[0]
+        .observation
+        .as_ref()
+        .expect("expected absence must have a structural observation");
+    assert!(observation.entry().is_none());
+    let (_, suffix) = observation
+        .locations()
+        .last()
+        .expect("surviving ancestor location");
+    assert_eq!(suffix, ["root"]);
 }
 
 #[cfg(unix)]

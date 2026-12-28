@@ -12,11 +12,10 @@ use std::sync::{Arc, PoisonError};
 use nt_metainfo::path::component_key;
 
 use super::directory::{Directory, Entry};
-use super::mutation::mutation_guards;
+use super::mutation::{mutation_guards, outcome_for_result};
 use super::{
-    Access, CreatedDirectories, CreationState, FileIdentity, FileInfo, FileStat,
-    OutputMutationOutcome, OutputPathKey, PreparedLayout, SaveDirectory, platform as bound_fs,
-    reservation_changed,
+    Access, CreatedDirectories, CreationState, FileIdentity, FileInfo, FileStat, OutputPathKey,
+    PreparedLayout, SaveDirectory, platform as bound_fs, reservation_changed,
 };
 
 const TEMP_PREFIX: &str = ".nt-relocate-";
@@ -773,11 +772,10 @@ fn remove_created_dir(
     drop(child);
     let guards = mutation_guards(&[(root, Some(path))])?;
     let result = bound_fs::remove_dir(parent, name);
-    let outcome = if result.is_ok() {
-        OutputMutationOutcome::Applied
-    } else {
-        OutputMutationOutcome::Uncertain
-    };
+    let outcome = outcome_for_result(
+        &result,
+        &[io::ErrorKind::NotFound, io::ErrorKind::DirectoryNotEmpty],
+    );
     match guards.finish_result(outcome, result) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
@@ -837,6 +835,8 @@ fn create_stage(
         let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let name = format!("{TEMP_PREFIX}{}-{serial}.tmp", std::process::id());
         if !temp_conflicts.contains(&name) {
+            #[cfg(test)]
+            super::mutation::staging_hook(directory.root.path(), OsStr::new(&name))?;
             match directory.entry(OsStr::new(&name)).open(Access::Create) {
                 Ok((file, _)) => return Ok((name, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}

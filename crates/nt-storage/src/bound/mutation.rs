@@ -35,6 +35,8 @@
 //! recipient keep that marker until a fresh, non-overlapped observation or
 //! recovery completes.
 
+#[cfg(test)]
+use std::ffi::OsStr;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -75,6 +77,36 @@ fn recovery_hook() {
             hook();
         }
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    static RENAME_HOOK: std::cell::RefCell<Option<Box<dyn Fn() -> io::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
+    static MKDIR_HOOK: std::cell::RefCell<Option<Box<dyn Fn() -> io::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
+    static STAGING_HOOK: std::cell::RefCell<
+        Option<Box<dyn Fn(&Path, &OsStr) -> io::Result<()>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn rename_hook() -> io::Result<()> {
+    RENAME_HOOK.with(|hook| hook.borrow().as_ref().map_or(Ok(()), |hook| hook()))
+}
+
+#[cfg(test)]
+pub(crate) fn mkdir_hook() -> io::Result<()> {
+    MKDIR_HOOK.with(|hook| hook.borrow().as_ref().map_or(Ok(()), |hook| hook()))
+}
+
+#[cfg(test)]
+pub(crate) fn staging_hook(root: &Path, name: &OsStr) -> io::Result<()> {
+    STAGING_HOOK.with(|hook| {
+        hook.borrow()
+            .as_ref()
+            .map_or(Ok(()), |hook| hook(root, name))
+    })
 }
 
 type Callback = Arc<dyn Fn(OutputMutationEvent) + Send + Sync + 'static>;
@@ -142,13 +174,44 @@ pub enum OutputMutationPhase {
     Finish(OutputMutationOutcome),
 }
 
-/// What is known about the namespace change when Finish is emitted.
+/// What is known about the resulting namespace when Finish is emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMutationOutcome {
-    /// The storage operation reached its known mutation point.
+    /// The resulting namespace is known. This includes a successful mutation
+    /// and an atomic syscall error that provably made no change, such as EXDEV,
+    /// EEXIST, or ENOENT. It does not mean the operation returned success or
+    /// that the namespace changed.
     Applied,
-    /// The operation failed or its exact mutation state is unknown.
+    /// The mutation may have occurred, or the resulting namespace cannot be
+    /// established. Recovery is required before further tracked mutations.
     Uncertain,
+}
+
+/// Classifies a result only at a single atomic syscall boundary. `known_no_change`
+/// must contain only errors for which that syscall guarantees no namespace change.
+/// Multi-step publication and cleanup must not use this helper to hide partial state.
+pub(crate) fn outcome_for_result<T>(
+    result: &io::Result<T>,
+    known_no_change: &[io::ErrorKind],
+) -> OutputMutationOutcome {
+    match result {
+        Ok(_) => OutputMutationOutcome::Applied,
+        Err(error) if known_no_change.contains(&error.kind()) => OutputMutationOutcome::Applied,
+        Err(_) => OutputMutationOutcome::Uncertain,
+    }
+}
+
+/// Classifies one atomic syscall error using the same rules as
+/// [`outcome_for_result`].
+pub(crate) fn outcome_for_error(
+    error: &io::Error,
+    known_no_change: &[io::ErrorKind],
+) -> OutputMutationOutcome {
+    if known_no_change.contains(&error.kind()) {
+        OutputMutationOutcome::Applied
+    } else {
+        OutputMutationOutcome::Uncertain
+    }
 }
 
 /// A synchronous notification delivered on the storage worker.
@@ -337,8 +400,11 @@ impl OutputMutationTracker {
 
     /// Emits a scoped Begin without filesystem I/O for an in-memory ownership
     /// commit on an async actor. Every observation is unknown and every Finish
-    /// is uncertain; recipients must retain dirty/frozen state until a storage
-    /// worker completes recovery. This is not a substitute for fresh mutation
+    /// is uncertain, but this constructor does not set the tracker-local freeze.
+    /// Recipients must retain dirty state until a storage worker completes
+    /// recovery. The engine can distinguish these commits from mutation failures
+    /// by recording whether Begin contained any observations; mutation-originated
+    /// uncertainty must still freeze. This is not a substitute for fresh mutation
     /// observations on the normal storage path.
     #[must_use]
     pub fn guard_uncertain(&self, scopes: Vec<OutputMutationScope>) -> OutputMutationGuard {
@@ -390,6 +456,7 @@ impl OutputMutationTracker {
             mutation_id,
             scopes,
             finished: false,
+            freeze_on_uncertain: observation_generation.is_some(),
         })
     }
 
@@ -399,6 +466,7 @@ impl OutputMutationTracker {
         outcome: OutputMutationOutcome,
         scopes: Vec<ObservedMutationScope>,
         observation_generation: u64,
+        freeze_on_uncertain: bool,
     ) {
         let mut emission = lock(&self.inner.emission);
         let active_mutations = emission.active;
@@ -409,7 +477,7 @@ impl OutputMutationTracker {
         // callback cannot leave the tracker permanently busy. Callback panic is
         // nevertheless outside the API contract.
         emission.active = emission.active.saturating_sub(1);
-        if outcome == OutputMutationOutcome::Uncertain {
+        if outcome == OutputMutationOutcome::Uncertain && freeze_on_uncertain {
             self.inner.frozen.store(true, Ordering::Release);
         }
         let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -456,6 +524,7 @@ pub struct OutputMutationGuard {
     mutation_id: u64,
     scopes: Vec<OutputMutationScope>,
     finished: bool,
+    freeze_on_uncertain: bool,
 }
 
 impl OutputMutationGuard {
@@ -470,8 +539,13 @@ impl OutputMutationGuard {
         } else {
             outcome
         };
-        self.tracker
-            .finish(self.mutation_id, outcome, scopes, observation_generation);
+        self.tracker.finish(
+            self.mutation_id,
+            outcome,
+            scopes,
+            observation_generation,
+            self.freeze_on_uncertain,
+        );
         error.map_or(Ok(()), Err)
     }
 
@@ -497,6 +571,7 @@ impl OutputMutationGuard {
             OutputMutationOutcome::Uncertain,
             scopes,
             self.tracker.generation(),
+            self.freeze_on_uncertain,
         );
     }
 }

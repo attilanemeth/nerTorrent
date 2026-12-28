@@ -4,10 +4,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::directory::Directory;
-use super::mutation::mutation_guards;
+use super::mutation::{mutation_guards, outcome_for_result};
 use super::{
-    Access, CreatedDirectories, CreatedDirectory, FileInfo, OutputMutationOutcome, SaveDirectory,
-    platform, reservation_changed,
+    Access, CreatedDirectories, CreatedDirectory, FileInfo, SaveDirectory, platform,
+    reservation_changed,
 };
 
 impl SaveDirectory {
@@ -217,12 +217,10 @@ fn create_dir_tracked(
     relative: &Path,
 ) -> io::Result<()> {
     let guards = mutation_guards(&[(root, Some(relative))])?;
+    #[cfg(test)]
+    super::mutation::mkdir_hook()?;
     let result = platform::create_dir(parent, name);
-    let outcome = if result.is_ok() {
-        OutputMutationOutcome::Applied
-    } else {
-        OutputMutationOutcome::Uncertain
-    };
+    let outcome = outcome_for_result(&result, &[io::ErrorKind::AlreadyExists]);
     guards.finish_result(outcome, result)
 }
 
@@ -234,11 +232,10 @@ fn remove_dir_tracked(
 ) -> io::Result<()> {
     let guards = mutation_guards(&[(root, Some(relative))])?;
     let result = platform::remove_dir(parent, name);
-    let outcome = if result.is_ok() {
-        OutputMutationOutcome::Applied
-    } else {
-        OutputMutationOutcome::Uncertain
-    };
+    let outcome = outcome_for_result(
+        &result,
+        &[io::ErrorKind::NotFound, io::ErrorKind::DirectoryNotEmpty],
+    );
     guards.finish_result(outcome, result)
 }
 

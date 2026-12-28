@@ -6,9 +6,35 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Stat, readlinkat, statat, symlinkat};
 
-use super::mutation::mutation_guards;
+use super::mutation::{mutation_guards, outcome_for_error, outcome_for_result};
 use super::{FileIdentity, OutputMutationOutcome, SaveDirectory, directory::Directory, platform};
 use crate::layout::SymlinkTarget;
+
+#[derive(Debug)]
+struct LinkError {
+    error: io::Error,
+    outcome: OutputMutationOutcome,
+}
+
+impl LinkError {
+    fn uncertain(error: io::Error) -> Self {
+        Self {
+            error,
+            outcome: OutputMutationOutcome::Uncertain,
+        }
+    }
+
+    fn from_publish(error: io::Error) -> Self {
+        let outcome = outcome_for_error(&error, &[io::ErrorKind::AlreadyExists]);
+        #[cfg(any(windows, test))]
+        let outcome = if privilege_not_held(&error) {
+            OutputMutationOutcome::Applied
+        } else {
+            outcome
+        };
+        Self { error, outcome }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Link<'a> {
@@ -49,19 +75,20 @@ impl Link<'_> {
             return Ok((identity, false));
         }
         let guards = mutation_guards(&[(self.root, Some(self.path))])?;
-        let result = (|| {
+        let (result, outcome) = match (|| {
             let created = match self.publish(target) {
                 Ok(()) => true,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-                Err(error) => return Err(error),
+                Err(error) => return Err(LinkError::from_publish(error)),
             };
-            let identity = self.matching(target)?.ok_or(io::ErrorKind::NotFound)?;
+            let identity = self
+                .matching(target)
+                .map_err(LinkError::uncertain)?
+                .ok_or_else(|| LinkError::uncertain(io::ErrorKind::NotFound.into()))?;
             Ok((identity, created))
-        })();
-        let outcome = if result.is_ok() {
-            OutputMutationOutcome::Applied
-        } else {
-            OutputMutationOutcome::Uncertain
+        })() {
+            Ok(value) => (Ok(value), OutputMutationOutcome::Applied),
+            Err(error) => (Err(error.error), error.outcome),
         };
         guards.finish_result(outcome, result)
     }
@@ -69,11 +96,7 @@ impl Link<'_> {
     pub(super) fn remove(self) -> io::Result<()> {
         let guards = mutation_guards(&[(self.root, Some(self.path))])?;
         let result = platform::remove_file(self.directory.handle, self.name);
-        let outcome = if result.is_ok() {
-            OutputMutationOutcome::Applied
-        } else {
-            OutputMutationOutcome::Uncertain
-        };
+        let outcome = outcome_for_result(&result, &[io::ErrorKind::NotFound]);
         guards.finish_result(outcome, result)
     }
 }
