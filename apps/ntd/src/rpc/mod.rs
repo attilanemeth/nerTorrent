@@ -319,12 +319,11 @@ impl Rpc {
 
 #[cfg(test)]
 mod tests {
-    use std::future::{poll_fn, ready};
-    use std::task::Poll;
+    use std::future::ready;
     use std::time::Duration;
 
     use base64::Engine as _;
-    use nt_api::command::{Command, CommandOutcome, FilePriority, LimitScope, Limits};
+    use nt_api::command::{Command, FilePriority, LimitScope, Limits};
     use nt_api::{FileIndex, TorrentId};
     use nt_engine::create::{CancelToken, CreateFormat, CreateOptions, create_torrent};
     use serde_json::{Value, json};
@@ -378,52 +377,17 @@ mod tests {
         let batch = rpc.handle(json!({"method": "torrent-set", "arguments": args, "tag": 465}));
         tokio::pin!(batch);
 
-        let ((second_entered, release_second), cold_id) = if explicit_ids {
-            // Admit an engine-only add after set preparation so this unrelated row is
-            // published with no daemon cache entry by the time the second edit starts.
-            let (entered, release_first) =
-                engine.gate_label_save(TorrentId(first), vec![label.into()]);
-            tokio::select! {
-                reply = &mut batch => panic!("set replied before its first save: {reply}"),
-                result = watchdog(clock, entered) => result.expect("first label save").unwrap(),
-            }
-            let cold = engine.command(Command::AddMagnet {
-                uri: format!("magnet:?xt=urn:btih:{}", "3".repeat(40)),
-                incomplete_path: None,
-                save_path: daemon.download_dir(),
-                paused: true,
-                preallocation: None,
-                select_files_before_download: false,
-                file_priorities: vec![],
-                labels: vec![],
-            });
-            tokio::pin!(cold);
-            poll_fn(|cx| {
-                assert!(cold.as_mut().poll(cx).is_pending());
-                Poll::Ready(())
-            })
-            .await;
-            let gate = engine.gate_label_save(TorrentId(second), vec![label.into()]);
-            release_first.send(Ok(())).unwrap();
-            let CommandOutcome::Added { id } =
-                watchdog(clock, cold).await.expect("add cold row").unwrap()
-            else {
-                panic!("expected an added cold row")
-            };
-            assert!(engine.snapshot().torrents[&id].row.labels.is_empty());
-            (gate, Some(id))
-        } else {
-            (
-                engine.gate_label_save(TorrentId(second), vec![label.into()]),
-                None,
-            )
-        };
+        // Commit ordering is tested independently of add preparation. A staged
+        // add may finish after the second edit starts; the separate cold-cache
+        // regression holds that lookup directly rather than assuming this order.
+        let (second_entered, release_second) =
+            engine.gate_label_save(TorrentId(second), vec![label.into()]);
         tokio::select! {
             reply = &mut batch => panic!("set replied before its second save: {reply}"),
             result = watchdog(clock, second_entered) => result.expect("second label save").unwrap(),
         }
         if explicit_ids {
-            // Exercise a daemon tick while the cold row is present and the engine is busy.
+            // Exercise a daemon tick while the second commit is held.
             tokio::time::advance(Duration::from_secs(1)).await;
         }
 
@@ -480,14 +444,11 @@ mod tests {
                 })
             );
         }
-        if let Some(id) = cold_id {
-            assert!(engine.snapshot().torrents[&id].row.labels.is_empty());
-        }
         watchdog(clock, daemon.stop()).await.expect("stop daemon");
     }
 
     #[tokio::test]
-    async fn explicit_bulk_set_keeps_snapshot_get_and_resolution_responsive_with_a_cold_row() {
+    async fn explicit_bulk_set_keeps_snapshot_get_and_resolution_responsive() {
         let wall_clock = Handle::current();
         tokio::task::spawn_blocking(move || {
             Builder::new_current_thread()

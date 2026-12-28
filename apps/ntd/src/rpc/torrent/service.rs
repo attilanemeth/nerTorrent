@@ -12,6 +12,7 @@ use nt_api::snapshot::{SeedingGoalsSource, Snapshot, TorrentRow, TorrentState};
 use nt_engine::{Engine, SaveScopes};
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::{JoinError, JoinSet};
 use tokio::time::Interval;
 
 use super::super::{Context, fields, files, ids};
@@ -35,7 +36,7 @@ async fn file_count(engine: &Engine, id: TorrentId) -> Result<Option<usize>, Com
 
 enum Work {
     Ready(oneshot::Sender<()>),
-    Add(AddRequest, oneshot::Sender<Reply>),
+    Add(AddRequest, oneshot::Sender<Reply>, OwnedSemaphorePermit),
     Set(Args, oneshot::Sender<Reply>, OwnedSemaphorePermit),
     Removed(TorrentId, Instant, oneshot::Sender<()>),
 }
@@ -48,7 +49,19 @@ enum AddRequest {
 enum Turn {
     Work(Work),
     Get(Get),
+    Added(Result<CompletedAdd, JoinError>),
     Sample,
+}
+
+struct PreparedAdd {
+    reply: Value,
+    added: Option<(TorrentId, Identity, Option<usize>)>,
+}
+
+struct CompletedAdd {
+    result: Result<PreparedAdd, String>,
+    reply: oneshot::Sender<Reply>,
+    _permit: OwnedSemaphorePermit,
 }
 
 struct Get {
@@ -109,6 +122,7 @@ pub(in crate::rpc) struct Service {
     tx: mpsc::Sender<Work>,
     read_tx: mpsc::Sender<Read>,
     detail_tx: mpsc::Sender<Get>,
+    add_slot: Arc<Semaphore>,
     set_slot: Arc<Semaphore>,
     removal_slots: Arc<Semaphore>,
 }
@@ -126,6 +140,7 @@ impl Service {
             tx,
             read_tx,
             detail_tx,
+            add_slot: Arc::new(Semaphore::new(1)),
             set_slot: Arc::new(Semaphore::new(1)),
             removal_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REMOVALS)),
         }
@@ -146,8 +161,14 @@ impl Service {
 
     pub async fn add(&self, args: Args) -> Reply {
         let Some(url) = add_url(&args)? else {
-            return Self::call(&self.tx, |reply| Work::Add(AddRequest::Direct(args), reply))
-                .await?;
+            let permit = Arc::clone(&self.add_slot)
+                .acquire_owned()
+                .await
+                .map_err(|_| STOPPED.to_owned())?;
+            return Self::call(&self.tx, |reply| {
+                Work::Add(AddRequest::Direct(args), reply, permit)
+            })
+            .await?;
         };
         let ctx = self.ctx.upgrade().ok_or(STOPPED)?;
         let options = AddOptions::parse(&args)?;
@@ -163,8 +184,16 @@ impl Service {
         })?;
         let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
         let scopes = paths.scopes;
+        let permit = Arc::clone(&self.add_slot)
+            .acquire_owned()
+            .await
+            .map_err(|_| STOPPED.to_owned())?;
         Self::call(&self.tx, |reply| {
-            Work::Add(AddRequest::Downloaded(Box::new((command, scopes))), reply)
+            Work::Add(
+                AddRequest::Downloaded(Box::new((command, scopes))),
+                reply,
+                permit,
+            )
         })
         .await?
     }
@@ -293,6 +322,7 @@ struct State {
     tracker_ids: trackers::TrackerIds,
     read: ReadState,
     pending_limits: Option<PendingLimits>,
+    additions: JoinSet<CompletedAdd>,
 }
 
 impl State {
@@ -308,7 +338,9 @@ impl State {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut active: Option<SetJob> = None;
         loop {
-            let turn = if active.is_some() {
+            let turn = if let Some(done) = self.additions.try_join_next() {
+                Turn::Added(done)
+            } else if active.is_some() {
                 // Serve at most one queued ordinary request before the next edit.
                 rx.try_recv().map_or(Turn::Sample, Turn::Work)
             } else {
@@ -318,6 +350,9 @@ impl State {
                         None => break,
                     },
                     Some(get) = details.recv() => Turn::Get(get),
+                    Some(done) = self.additions.join_next(), if !self.additions.is_empty() => {
+                        Turn::Added(done)
+                    }
                     Some(read) = reads.recv() => {
                         let Some(ctx) = ctx.upgrade() else { break };
                         self.read.handle(ctx.engine.snapshot(), read);
@@ -348,6 +383,7 @@ impl State {
                     self.handle_work(&ctx, work, &mut active, &mut inbox).await;
                 }
                 Turn::Get(get) => self.handle_get(&ctx, inbox.reads, get).await,
+                Turn::Added(done) => self.finish_add(&ctx.engine.snapshot(), done),
                 Turn::Sample if active.is_none() => {
                     let snapshot = ctx.engine.snapshot();
                     self.sample(&snapshot, Instant::now(), false, inbox.reads, |id| {
@@ -404,12 +440,18 @@ impl State {
             Work::Ready(reply) => {
                 let _ = reply.send(());
             }
-            Work::Add(request, reply) => {
+            Work::Add(request, reply, permit) => {
                 self.read
                     .pending
                     .retain(|id, _| !snapshot.torrents.contains_key(id));
-                let _ = reply.send(self.add(ctx, request, inbox).await);
-                self.refresh_if_due(&ctx.engine, inbox).await;
+                let ctx = Arc::clone(ctx);
+                self.additions.spawn(async move {
+                    CompletedAdd {
+                        result: Self::prepare_add(&ctx, request).await,
+                        reply,
+                        _permit: permit,
+                    }
+                });
             }
             Work::Set(args, reply, permit) => {
                 match self.prepare_set(ctx, &args, &snapshot, now).await {
@@ -552,6 +594,9 @@ impl State {
                     inbox.refresh_due = true;
                 }
                 result = &mut wait => return result,
+                Some(done) = self.additions.join_next(), if !self.additions.is_empty() => {
+                    self.finish_add(&ctx.engine.snapshot(), done);
+                }
                 Some(get) = inbox.details.recv() => {
                     if let Ok(read) = inbox.reads.requests.try_recv() {
                         self.read.handle(ctx.engine.snapshot(), read);
@@ -598,32 +643,18 @@ impl State {
         }
     }
 
-    async fn add(
-        &mut self,
-        ctx: &Context,
-        request: AddRequest,
-        inbox: &mut EditInbox<'_, '_, impl Fn() -> Arc<Snapshot>>,
-    ) -> Reply {
+    async fn prepare_add(ctx: &Context, request: AddRequest) -> Result<PreparedAdd, String> {
         let (command, scopes) = match request {
             AddRequest::Direct(args) => {
                 let options = AddOptions::parse(&args)?;
-                let paths = self
-                    .during_edit(ctx, inbox, add_paths(&args, ctx, options.labels.clone()))
-                    .await?;
+                let paths = add_paths(&args, ctx, options.labels.clone()).await?;
                 let metainfo = inline_metainfo(&args)?;
                 let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
                 (command, paths.scopes)
             }
             AddRequest::Downloaded(prepared) => *prepared,
         };
-        let id = match self
-            .during_edit(
-                ctx,
-                inbox,
-                ctx.engine.command_with_save_scopes(command, scopes),
-            )
-            .await
-        {
+        let id = match ctx.engine.command_with_save_scopes(command, scopes).await {
             Ok(CommandOutcome::Added { id }) => id,
             Ok(_) => return Err("engine did not return an added torrent".into()),
             Err(e) if e.code == CommandErrorCode::Duplicate => {
@@ -633,27 +664,50 @@ impl State {
                     .and_then(|id| snapshot.torrents.get(&id))
                     .map(|torrent| Identity::from_row(&torrent.row))
                     .ok_or(e.message)?;
-                return Ok(json!({"torrent-duplicate": identity_reply(&identity)}));
+                return Ok(PreparedAdd {
+                    reply: json!({"torrent-duplicate": identity_reply(&identity)}),
+                    added: None,
+                });
             }
             Err(e) => return Err(e.message),
         };
-        let detail = self
-            .during_edit(ctx, inbox, ctx.engine.detail_summary(id))
+        let detail = ctx
+            .engine
+            .detail_summary(id)
             .await
             .ok_or("added torrent detail is unavailable")?;
         let identity = Identity::from_detail(&detail).ok_or("added torrent has no info hash")?;
         let reply = json!({"torrent-added": identity_reply(&identity)});
-        self.read.pending.insert(id, identity);
         let count = if detail.has_metadata {
-            self.during_edit(ctx, inbox, file_count(&ctx.engine, id))
-                .await
-                .ok()
-                .flatten()
+            file_count(&ctx.engine, id).await.ok().flatten()
         } else {
             None
         };
-        self.cache.insert(id, count);
-        Ok(reply)
+        Ok(PreparedAdd {
+            reply,
+            added: Some((id, identity, count)),
+        })
+    }
+
+    fn finish_add(&mut self, snapshot: &Snapshot, completed: Result<CompletedAdd, JoinError>) {
+        let Ok(completed) = completed else {
+            // A failed task drops its reply and releases its admission permit.
+            return;
+        };
+        let result = completed.result.map(|prepared| {
+            if let Some((id, identity, count)) = prepared.added {
+                // Add publication precedes its engine reply. An absent row was
+                // removed while the worker obtained its detail or file count.
+                if snapshot.torrents.contains_key(&id) {
+                    self.read.pending.insert(id, identity);
+                    if self.cache.get(id).is_none() {
+                        self.cache.insert(id, count);
+                    }
+                }
+            }
+            prepared.reply
+        });
+        let _ = completed.reply.send(result);
     }
 
     async fn prepare_set(
@@ -889,6 +943,9 @@ mod seed_only_tests;
 
 #[cfg(test)]
 mod renamed_root_tests;
+
+#[cfg(test)]
+mod transgui_refresh_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1344,10 +1401,10 @@ mod tests {
             result = timeout(WATCHDOG, first_entered) => result.unwrap().unwrap(),
         }
 
-        // The isolated engine allocates IDs in order. Match the new row so an
-        // incorrectly reordered second edit cannot satisfy this gate.
+        // Preparation may overlap later edits; hold it independently of the
+        // ordered commit gates so the bulk edit must be able to finish.
         let added = TorrentId(third.0 + 1);
-        let (add_entered, release_add) = ctx.engine.gate_label_save(added, vec![]);
+        let (add_entered, release_add) = ctx.engine.gate_add_preparation();
         let add = rpc.handle(json!({"method": "torrent-add", "arguments": {
             "filename": format!("magnet:?xt=urn:btih:{:040x}", 4),
             "paused": true
@@ -1366,8 +1423,15 @@ mod tests {
         release_first.send(Ok(())).unwrap();
         timeout(WATCHDOG, add_entered)
             .await
-            .expect("queued add must reach its save between edits")
+            .expect("queued add must reach preparation")
             .unwrap();
+        assert_eq!(
+            timeout(WATCHDOG, set)
+                .await
+                .expect("bulk edit must finish while add preparation is held")
+                .unwrap(),
+            json!({})
+        );
 
         let hash = format!("{:040x}", 1);
         let get = rpc.handle(json!({"method": "torrent-get", "arguments": {
@@ -1376,29 +1440,30 @@ mod tests {
         assert_eq!(
             timeout(WATCHDOG, get)
                 .await
-                .expect("snapshot get during add save"),
+                .expect("snapshot get during add preparation"),
             json!({"result": "success", "arguments": {"torrents": [
-                {"id": first.0, "labels": [label]}, {"id": second.0, "labels": []}
+                {"id": first.0, "labels": [label]}, {"id": second.0, "labels": [label]}
             ]}}),
         );
         let selector = ids::parse(&json!({"ids": hash})).unwrap();
         assert_eq!(
             timeout(WATCHDOG, service.resolve(selector))
                 .await
-                .expect("ID resolution during add save")
+                .expect("ID resolution during add preparation")
                 .unwrap(),
             vec![first],
         );
 
-        let (second_entered, release_second) =
-            ctx.engine.gate_label_save(second, vec![label.into()]);
+        tokio::select! {
+            biased;
+            result = &mut add => panic!("add replied while preparation was held: {result}"),
+            () = ready(()) => {}
+        }
+        assert!(!ctx.engine.snapshot().torrents.contains_key(&added));
         release_add.send(Ok(())).unwrap();
-        timeout(WATCHDOG, second_entered).await.unwrap().unwrap();
         let reply = timeout(WATCHDOG, add).await.unwrap();
         assert_eq!(reply["result"], "success", "{reply}");
         assert_eq!(reply["arguments"]["torrent-added"]["id"], added.0);
-        release_second.send(Ok(())).unwrap();
-        assert_eq!(timeout(WATCHDOG, set).await.unwrap().unwrap(), json!({}));
         daemon.stop().await;
     }
 
@@ -1557,6 +1622,89 @@ mod tests {
         };
         tokio::join!(refresh, read);
         assert_eq!(state.cache.get(ID).unwrap().file_count(), 1);
+        assert!(state.cache.is_warm_for(snapshot.version));
+    }
+
+    #[tokio::test]
+    async fn cold_row_lookup_keeps_partial_bulk_snapshot_and_hash_resolution_readable() {
+        let second = TorrentId(2);
+        let cold = TorrentId(3);
+        let label = "bulk-edit";
+        // The RPC integration test holds the second real commit. Here, hold the
+        // unrelated cold row's lookup directly: no add/commit scheduling assumption
+        // can accidentally warm the cache before this regression is exercised.
+        let mut snapshot = snapshot();
+        snapshot.torrents.get_mut(&ID).unwrap().row.labels = vec![label.into()];
+        for id in [second, cold] {
+            let mut row = TorrentRow::new(
+                id,
+                format!("torrent-{}", id.0),
+                PathBuf::from("/data"),
+                TorrentState::Paused,
+            );
+            row.pieces_total = 1;
+            snapshot.torrents.insert(id, TorrentSnapshot::new(row));
+        }
+        for (&id, torrent) in &mut snapshot.torrents {
+            torrent.row.info_hash = format!("{:040x}", id.0);
+        }
+        let snapshot = Arc::new(snapshot);
+        let mut state = State::default();
+        for id in [ID, second] {
+            state.cache.insert(id, Some(1));
+        }
+        assert!(state.cache.get(cold).is_none());
+        let (read_tx, mut requests) = mpsc::channel(1);
+        let mut inbox = ReadInbox {
+            requests: &mut requests,
+            snapshot: || Arc::clone(&snapshot),
+        };
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let mut gate = Some((entered, proceed));
+        let refresh = state.sample(&snapshot, Instant::now(), false, &mut inbox, |id| {
+            assert_eq!(id, cold, "only the uncached row may request a file count");
+            let (entered, proceed) = gate.take().expect("one cold lookup");
+            async move {
+                entered.send(()).unwrap();
+                proceed.await.unwrap();
+                Ok(Some(1))
+            }
+        });
+        let read = async {
+            timeout(WATCHDOG, waiting).await.unwrap().unwrap();
+            for (id, labels, format) in [
+                (ID, json!([label]), "objects"),
+                (second, json!([]), "table"),
+                (cold, json!([]), "objects"),
+            ] {
+                let selector = ids::Ids::List(vec![ids::IdRef::Hash(format!("{:040x}", id.0))]);
+                let get = Service::call(&read_tx, |reply| {
+                    Read::Get(Get {
+                        selector: selector.clone(),
+                        projection: fields::Projection::parse(&args(json!({
+                            "fields": ["id", "labels"], "format": format
+                        })))
+                        .unwrap(),
+                        reply,
+                    })
+                });
+                let expected = if format == "table" {
+                    json!({"torrents": [["id", "labels"], [id.0, labels]]})
+                } else {
+                    json!({"torrents": [{"id": id.0, "labels": labels}]})
+                };
+                assert_eq!(
+                    timeout(WATCHDOG, get).await.unwrap().unwrap().unwrap(),
+                    expected
+                );
+                let resolved = Service::call(&read_tx, |reply| Read::Resolve(selector, reply));
+                assert_eq!(timeout(WATCHDOG, resolved).await.unwrap().unwrap(), [id]);
+            }
+            release.send(()).unwrap();
+        };
+        tokio::join!(refresh, read);
+        assert_eq!(state.cache.get(cold).unwrap().file_count(), 1);
         assert!(state.cache.is_warm_for(snapshot.version));
     }
 
