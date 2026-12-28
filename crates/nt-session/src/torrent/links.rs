@@ -412,6 +412,13 @@ impl Actor {
     /// Removes the owned links (for delete-with-files). The torrent creates no link after
     /// this. Waits for a running link job or move first.
     pub(super) fn on_remove_links(&mut self, reply: RemoveReply) {
+        if self.seed_only() {
+            let _ = reply.send(Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "seed-only payload links are read-only",
+            )));
+            return;
+        }
         self.links.removed = true;
         self.links.again = false;
         self.links.waiters.push(reply);
