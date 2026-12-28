@@ -180,6 +180,7 @@ impl Shared {
         tracker: &Option<OutputMutationTracker>,
     ) -> Option<OutputMutationTracker> {
         let tracker = tracker.as_ref()?;
+        self.with_outputs(|table| table.track_owner(owner));
         let subscription = (owner, tracker.id());
         if !self
             .output_mutation_subscriptions

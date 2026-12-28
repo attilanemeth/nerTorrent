@@ -29,6 +29,8 @@ use nt_storage::bound::{
 
 /// Path index: directory identity -> component path -> owners holding that exact path.
 type PathIndex = BTreeMap<FileIdentity, BTreeMap<Vec<String>, Vec<Id20>>>;
+/// Root identity and folded root-relative components identifying one output path.
+type PathIdentity = (FileIdentity, Vec<String>);
 
 /// The owner id under which a torrent's move target is reserved while its current files are
 /// still reserved too: every byte of the info hash inverted (a real info hash colliding with
@@ -63,15 +65,20 @@ pub(crate) struct OutputTable {
     root: PathIndex,
     anchor: PathIndex,
     identities: BTreeSet<(FileIdentity, Id20)>,
-    /// Held keys whose identity was not known when they were indexed.
-    pending: HashMap<Id20, Vec<OutputPathKey>>,
+    /// Legacy untracked owners whose lazy identities need a per-owner rebuild.
+    pending: HashSet<Id20>,
+    /// Owners whose tracker publishes identity changes synchronously.
+    tracked: HashSet<Id20>,
     /// Conservative per-owner freshness and active-mutation state.
     markers: HashMap<Id20, MutationMarkers>,
     /// Begin observations and affected owners, keyed by globally unique ID.
     active_mutations: HashMap<u64, ActiveMutation>,
-    /// Exact path identities supplied by current Finish events. These close
-    /// the interval before a lazy `IdentityCell` is published.
-    observed_identities: HashMap<Id20, BTreeMap<(FileIdentity, Vec<String>), FileIdentity>>,
+    /// Every held or observed path and its current identity. `None` retains a
+    /// pending path for a later scoped event without a global refresh.
+    path_identities: HashMap<Id20, BTreeMap<PathIdentity, Option<FileIdentity>>>,
+    /// Number of paths contributing each identity for one owner. The global
+    /// `(identity, owner)` pair is removed only when this count reaches zero.
+    identity_counts: HashMap<Id20, BTreeMap<FileIdentity, usize>>,
 }
 
 /// Some owner holding a path that is equal to, an ancestor of, or a descendant of `at`.
@@ -179,35 +186,114 @@ impl OutputTable {
     pub(crate) fn contains(&self, owner: &Id20) -> bool {
         self.held.contains_key(owner)
     }
-    /// Publishes identities that appeared since the keys were indexed. Only
-    /// owners with pending keys are visited, and stale identity tuples are
-    /// removed before current ones are inserted.
+    /// Marks an owner whose tracker publishes identity changes synchronously.
+    pub(crate) fn track_owner(&mut self, owner: Id20) {
+        self.tracked.insert(owner);
+    }
+
+    /// Rebuilds only legacy untracked owners with pending identities. Tracked
+    /// owners never enter this path because their events update exact paths.
     fn refresh_pending(&mut self) {
-        let owners: Vec<_> = self.pending.keys().copied().collect();
+        let owners: Vec<_> = self.pending.iter().copied().collect();
         for owner in owners {
-            self.refresh_identities(owner);
+            if self.tracked.contains(&owner) {
+                self.pending.remove(&owner);
+            } else {
+                self.refresh_identities(owner);
+            }
         }
     }
 
+    /// Legacy fallback for callers without a mutation tracker. The rebuild is
+    /// proportional to this owner's keys, never to the library's identity set.
     fn refresh_identities(&mut self, owner: Id20) {
-        let keys = self.held.get(&owner).cloned().unwrap_or_default();
-        self.identities.retain(|(_, held)| *held != owner);
+        self.clear_path_identities(owner);
         self.pending.remove(&owner);
-        let mut pending = Vec::new();
+        let keys = self.held.get(&owner).cloned().unwrap_or_default();
+        let mut has_pending = false;
         for key in keys {
-            if let Some(identity) = key.file_identity() {
-                self.identities.insert((identity, owner));
-            } else {
-                pending.push(key);
+            let identity = key.file_identity();
+            has_pending |= identity.is_none();
+            let (root, components) = key.ordered();
+            self.set_path_identity(owner, (root, components.to_vec()), identity);
+        }
+        if has_pending && !self.tracked.contains(&owner) {
+            self.pending.insert(owner);
+        }
+    }
+
+    /// Removes only this owner's path contributions and global identity pairs.
+    fn clear_path_identities(&mut self, owner: Id20) {
+        self.path_identities.remove(&owner);
+        if let Some(counts) = self.identity_counts.remove(&owner) {
+            for identity in counts.into_keys() {
+                self.identities.remove(&(identity, owner));
             }
         }
-        if let Some(observed) = self.observed_identities.get(&owner) {
-            for identity in observed.values() {
-                self.identities.insert((*identity, owner));
+    }
+
+    /// Updates one path and its identity reference count without scanning any
+    /// other owner's keys or the library-wide identity set.
+    fn set_path_identity(
+        &mut self,
+        owner: Id20,
+        path: PathIdentity,
+        identity: Option<FileIdentity>,
+    ) {
+        let previous = self
+            .path_identities
+            .get(&owner)
+            .and_then(|paths| paths.get(&path))
+            .copied()
+            .flatten();
+        let contains = self
+            .path_identities
+            .get(&owner)
+            .is_some_and(|paths| paths.contains_key(&path));
+        if contains && previous == identity {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.remove_identity_reference(owner, previous);
+        }
+        self.path_identities
+            .entry(owner)
+            .or_default()
+            .insert(path, identity);
+        if let Some(identity) = identity {
+            self.add_identity_reference(owner, identity);
+        }
+    }
+
+    fn add_identity_reference(&mut self, owner: Id20, identity: FileIdentity) {
+        let count = self
+            .identity_counts
+            .entry(owner)
+            .or_default()
+            .entry(identity)
+            .or_default();
+        *count += 1;
+        if *count == 1 {
+            self.identities.insert((identity, owner));
+        }
+    }
+
+    fn remove_identity_reference(&mut self, owner: Id20, identity: FileIdentity) {
+        let mut remove_pair = false;
+        if let Some(counts) = self.identity_counts.get_mut(&owner) {
+            if let Some(count) = counts.get_mut(&identity) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&identity);
+                    remove_pair = true;
+                }
+            }
+            if counts.is_empty() {
+                self.identity_counts.remove(&owner);
             }
         }
-        if !pending.is_empty() {
-            self.pending.insert(owner, pending);
+        if remove_pair {
+            self.identities.remove(&(identity, owner));
         }
     }
 
@@ -228,17 +314,24 @@ impl OutputTable {
             .is_some_and(|markers| markers.mutating == 0)
         {
             self.markers.remove(&owner);
-            self.observed_identities.remove(&owner);
         }
     }
 
-    fn identity_conflict(&self, id: FileIdentity, read_only: bool) -> Option<Id20> {
+    fn identity_conflict_matching(
+        &self,
+        id: FileIdentity,
+        conflicts: impl Fn(&Id20) -> bool,
+    ) -> Option<Id20> {
         let lo = (id, Id20([0; 20]));
         let hi = (id, Id20([0xff; 20]));
         self.identities
             .range(lo..=hi)
-            .find(|(_, owner)| self.conflicts(owner, read_only))
+            .find(|(_, owner)| conflicts(owner))
             .map(|&(_, owner)| owner)
+    }
+
+    fn identity_conflict(&self, id: FileIdentity, read_only: bool) -> Option<Id20> {
+        self.identity_conflict_matching(id, |owner| self.conflicts(owner, read_only))
     }
 
     /// Reserves `keys` for `owner`, or returns a torrent that holds a conflicting key.
@@ -257,38 +350,31 @@ impl OutputTable {
             return Ok(());
         }
         self.refresh_pending();
-        if let Some(other) = self.active_conflict(owner, keys) {
+        let key_identities: Vec<_> = keys.iter().map(OutputPathKey::file_identity).collect();
+        if let Some(other) = self.active_conflict(owner, keys, &key_identities) {
             return Err(other);
         }
         let conflicts = |owner: &Id20| self.conflicts(owner, read_only);
-        for k in keys {
-            if let Some(other) = path_conflict(&self.root, k.ordered(), conflicts)
-                .or_else(|| path_conflict(&self.anchor, k.ordered_anchor(), conflicts))
-                .or_else(|| {
-                    k.file_identity()
-                        .and_then(|id| self.identity_conflict(id, read_only))
-                })
+        for (key, identity) in keys.iter().zip(&key_identities) {
+            if let Some(other) = path_conflict(&self.root, key.ordered(), conflicts)
+                .or_else(|| path_conflict(&self.anchor, key.ordered_anchor(), conflicts))
+                .or_else(|| (*identity).and_then(|id| self.identity_conflict(id, read_only)))
             {
                 return Err(other);
             }
         }
-        for k in keys {
-            index_path(&mut self.root, k.ordered(), owner);
-            index_path(&mut self.anchor, k.ordered_anchor(), owner);
+        let mut has_pending = false;
+        for (key, identity) in keys.iter().zip(&key_identities) {
+            index_path(&mut self.root, key.ordered(), owner);
+            index_path(&mut self.anchor, key.ordered_anchor(), owner);
+            let (root, components) = key.ordered();
+            self.set_path_identity(owner, (root, components.to_vec()), *identity);
+            has_pending |= identity.is_none();
         }
-        // Identities read after the indexing loop: one published meanwhile is still caught
-        // by the next refresh, because unknown ones go to `pending`.
-        let mut pending = Vec::new();
-        for k in keys {
-            match k.file_identity() {
-                Some(id) => {
-                    self.identities.insert((id, owner));
-                }
-                None => pending.push(k.clone()),
-            }
-        }
-        if !pending.is_empty() {
-            self.pending.insert(owner, pending);
+        if has_pending && !self.tracked.contains(&owner) {
+            self.pending.insert(owner);
+        } else {
+            self.pending.remove(&owner);
         }
         self.held.insert(owner, keys.to_vec());
         if read_only {
@@ -337,7 +423,7 @@ impl OutputTable {
         owners
     }
 
-    fn update_observed_identities(&mut self, source: Id20, scopes: &[ObservedMutationScope]) {
+    fn update_path_identities(&mut self, source: Id20, scopes: &[ObservedMutationScope]) {
         if !self.held.contains_key(&source) {
             return;
         }
@@ -351,32 +437,19 @@ impl OutputTable {
             };
             let key = nt_storage::OutputPathKey::from_path(relative);
             let path = (root, key.components().to_vec());
-            let entries = self.observed_identities.entry(source).or_default();
-            if let Some(identity) = observation.entry() {
-                entries.insert(path, identity);
-            } else {
-                entries.remove(&path);
-            }
+            self.set_path_identity(source, path, observation.entry());
         }
     }
 
-    /// Checks only active mutations and their affected reservations. Live keys
-    /// close the lazy-identity window; exact event scopes also cover pending
-    /// owners whose keys are not installed yet.
-    fn active_conflict(&self, owner: Id20, keys: &[OutputPathKey]) -> Option<Id20> {
+    /// Checks active event identities and locations through the existing
+    /// indexes. It never walks every key held by an active owner.
+    fn active_conflict(
+        &self,
+        owner: Id20,
+        keys: &[OutputPathKey],
+        key_identities: &[Option<FileIdentity>],
+    ) -> Option<Id20> {
         for active in self.active_mutations.values() {
-            for held_owner in &active.owners {
-                if *held_owner == owner {
-                    continue;
-                }
-                if let Some(held) = self.held.get(held_owner)
-                    && keys
-                        .iter()
-                        .any(|candidate| held.iter().any(|key| key.conflicts_with(candidate)))
-                {
-                    return Some(*held_owner);
-                }
-            }
             if active.source == owner {
                 continue;
             }
@@ -386,10 +459,22 @@ impl OutputTable {
                 .next()
                 .copied()
                 .unwrap_or(active.source);
+            let is_active = |other: &Id20| *other == active.source || active.owners.contains(other);
+
+            for (key, identity) in keys.iter().zip(key_identities) {
+                if let Some(other) = path_conflict(&self.root, key.ordered(), &is_active)
+                    .or_else(|| path_conflict(&self.anchor, key.ordered_anchor(), &is_active))
+                    .or_else(|| {
+                        (*identity).and_then(|id| self.identity_conflict_matching(id, &is_active))
+                    })
+                {
+                    return Some(other);
+                }
+            }
             for observed in &active.scopes {
                 if let Some(observation) = observed.observation.as_ref()
                     && let Some(identity) = observation.entry()
-                    && keys.iter().any(|key| key.file_identity() == Some(identity))
+                    && key_identities.contains(&Some(identity))
                 {
                     return Some(blame);
                 }
@@ -406,6 +491,12 @@ impl OutputTable {
                 }) {
                     return Some(blame);
                 }
+                if let Some(observation) = observed.observation.as_ref()
+                    && let Some((directory, suffix)) = observation.locations().last()
+                    && path_conflict(&self.anchor, (directory, suffix), &is_active).is_some()
+                {
+                    return Some(blame);
+                }
             }
         }
         None
@@ -415,6 +506,7 @@ impl OutputTable {
     /// already owned by the event; this method performs no I/O and never calls
     /// back into session reservation code.
     pub(crate) fn apply_mutation(&mut self, source: Id20, event: &OutputMutationEvent) {
+        self.track_owner(source);
         match event.phase {
             OutputMutationPhase::Begin => {
                 if self.active_mutations.contains_key(&event.mutation_id) {
@@ -461,9 +553,11 @@ impl OutputTable {
                     event.observations_current && outcome == OutputMutationOutcome::Applied;
 
                 if current {
-                    self.update_observed_identities(source, &event.scopes);
+                    self.update_path_identities(source, &event.scopes);
                     for owner in &owners {
-                        self.refresh_identities(*owner);
+                        if !self.tracked.contains(owner) {
+                            self.refresh_identities(*owner);
+                        }
                     }
                 }
                 for owner in owners {
@@ -534,6 +628,8 @@ impl OutputTable {
     /// and promote operations use this to preserve conservative state on error.
     fn unindex(&mut self, owner: &Id20) {
         self.readers.remove(owner);
+        self.clear_path_identities(*owner);
+        self.pending.remove(owner);
         let Some(keys) = self.held.remove(owner) else {
             return;
         };
@@ -541,15 +637,12 @@ impl OutputTable {
             unindex_path(&mut self.root, key.ordered(), owner);
             unindex_path(&mut self.anchor, key.ordered_anchor(), owner);
         }
-        self.identities.retain(|(_, held)| held != owner);
-        self.pending.remove(owner);
     }
 
     /// Drops everything `owner` reserved and forgets its mutation markers.
     pub(crate) fn release(&mut self, owner: &Id20) {
         self.unindex(owner);
         self.markers.remove(owner);
-        self.observed_identities.remove(owner);
         for active in self.active_mutations.values_mut() {
             active.owners.remove(owner);
         }
@@ -560,7 +653,7 @@ impl OutputTable {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use nt_storage::bound::{BoundFilePool, BoundFileStorage, ClaimProbe, SaveDirectory};
+    use nt_storage::bound::{ClaimProbe, SaveDirectory};
     use nt_storage::{LayoutFile, StorageLayout};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
@@ -1098,81 +1191,131 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn active_create_rejects_new_out_of_root_identity_before_and_after_finish() {
+    fn active_internal_alias_uses_event_identity_and_scopes() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("source"), b"x").unwrap();
+        std::fs::hard_link(first.path().join("source"), second.path().join("alias")).unwrap();
+        let root = SaveDirectory::open(first.path()).unwrap();
         let (a, b) = (Id20([1; 20]), Id20([2; 20]));
-        let outputs = Arc::new(Mutex::new(OutputTable::default()));
-        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
-        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
-        let continue_rx = Mutex::new(continue_rx);
-        let published = Arc::new(Mutex::new(None::<OutputPathKey>));
-        let callback_key = Arc::clone(&published);
-        let tracker = nt_storage::OutputMutationTracker::new(move |event| {
-            if matches!(event.phase, OutputMutationPhase::Finish(_)) {
-                assert_eq!(
-                    callback_key
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .unwrap()
-                        .file_identity(),
-                    event.scopes[0].observation.as_ref().unwrap().entry()
-                );
-                finish_tx.send(()).unwrap();
-                continue_rx.lock().unwrap().recv().unwrap();
-            }
-        });
-        let listener_outputs = Arc::clone(&outputs);
-        let _ = tracker.subscribe(move |event| {
-            crate::session::notify_output_mutation(&listener_outputs, a, event);
-        });
-        let layout = StorageLayout::new(
-            vec![LayoutFile {
-                path: PathBuf::from("new"),
-                length: 0,
-                pad: false,
-            }],
-            1,
-        )
-        .unwrap();
-        let root =
-            SaveDirectory::open_within_tracked(first.path(), None, false, Some(tracker)).unwrap();
-        let prepared = layout.output_path_keys_in_partial(&root).unwrap();
-        let held_keys: Vec<_> = prepared.keys().cloned().collect();
-        *published.lock().unwrap() = held_keys
-            .iter()
-            .find(|key| {
-                key.ordered()
-                    .1
-                    .last()
-                    .is_some_and(|part| part == "new.part")
-            })
-            .cloned();
-        crate::session::with_output_table(&outputs, |table| {
-            table.reserve(a, &held_keys).unwrap();
-        });
-        let storage = BoundFileStorage::new(prepared, Arc::new(BoundFilePool::default()));
-        let worker = std::thread::spawn(move || storage.create_empty_file(0).unwrap());
-        finish_rx.recv().unwrap();
+        let mut table = OutputTable::default();
+        table.track_owner(a);
+        table
+            .reserve(a, &keys(first.path(), &["source", "target"]))
+            .unwrap();
 
-        std::fs::hard_link(first.path().join("new.part"), second.path().join("alias")).unwrap();
-        let alias = keys(second.path(), &["alias"]);
-        let during = crate::session::with_output_table(&outputs, |table| table.reserve(b, &alias));
-        assert_eq!(during, Err(a));
-        continue_tx.send(()).unwrap();
-        worker.join().unwrap();
-        let after = crate::session::with_output_table(&outputs, |table| table.reserve(b, &alias));
-        assert_eq!(after, Err(a));
-        assert!(
-            published
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .file_identity()
-                .is_some()
+        let begin = mutation(
+            &root,
+            30,
+            OutputMutationPhase::Begin,
+            true,
+            &["source", "target"],
         );
+        table.apply_mutation(a, &begin);
+        assert_eq!(table.reserve(b, &keys(second.path(), &["alias"])), Err(a));
+        assert_eq!(table.reserve(b, &keys(first.path(), &["target"])), Err(a));
+
+        let finish = mutation(
+            &root,
+            30,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Applied),
+            true,
+            &["source", "target"],
+        );
+        table.apply_mutation(a, &finish);
+        assert_eq!(table.reserve(b, &keys(second.path(), &["alias"])), Err(a));
+        assert_eq!(table.reserve(b, &keys(first.path(), &["target"])), Err(a));
+    }
+
+    #[test]
+    fn warm_disjoint_reserve_does_not_read_tracked_pending_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut table = OutputTable::default();
+        for index in 1..=64u8 {
+            let owner = Id20([index; 20]);
+            let name = format!("missing-{index}");
+            table.track_owner(owner);
+            table
+                .reserve(owner, &keys(temp.path(), &[name.as_str()]))
+                .unwrap();
+        }
+        std::fs::write(temp.path().join("candidate"), b"x").unwrap();
+        let candidate = keys(temp.path(), &["candidate"]);
+        nt_storage::bench_counters::take();
+
+        assert!(table.reserve(Id20([255; 20]), &candidate).is_ok());
+        let counts = nt_storage::bench_counters::take();
+        assert_eq!(counts.pending_identity_reads, 0);
+    }
+
+    #[test]
+    fn active_conflict_does_not_scan_active_owner_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("candidate"), b"x").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let active = Id20([1; 20]);
+        let mut table = OutputTable::default();
+        table.track_owner(active);
+        for index in 0..32 {
+            let name = format!("missing-{index}");
+            table
+                .reserve(active, &keys(temp.path(), &[name.as_str()]))
+                .unwrap();
+        }
+        let begin = mutation(&root, 40, OutputMutationPhase::Begin, true, &["moving"]);
+        table.apply_mutation(active, &begin);
+        let candidate = keys(temp.path(), &["candidate"]);
+        nt_storage::bench_counters::take();
+
+        assert!(table.reserve(Id20([2; 20]), &candidate).is_ok());
+        let counts = nt_storage::bench_counters::take();
+        assert_eq!(counts.pending_identity_reads, 0);
+    }
+
+    #[test]
+    fn removing_one_owner_preserves_other_identity_indices() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        std::fs::write(temp.path().join("b"), b"b").unwrap();
+        let (a, b, c) = (Id20([1; 20]), Id20([2; 20]), Id20([3; 20]));
+        let a_keys = keys(temp.path(), &["a"]);
+        let b_keys = keys(temp.path(), &["b"]);
+        let a_identity = a_keys[0].file_identity().unwrap();
+        let b_identity = b_keys[0].file_identity().unwrap();
+        let mut table = OutputTable::default();
+        table.reserve(a, &a_keys).unwrap();
+        table.reserve(b, &b_keys).unwrap();
+
+        table.release(&a);
+        assert!(!table.identities.contains(&(a_identity, a)));
+        assert!(table.identities.contains(&(b_identity, b)));
+        assert!(!table.path_identities.contains_key(&a));
+        assert!(table.path_identities.contains_key(&b));
+        assert_eq!(table.reserve(c, &b_keys), Err(b));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_identity_is_removed_only_after_its_last_path() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("original"), b"x").unwrap();
+        std::fs::hard_link(temp.path().join("original"), temp.path().join("alias")).unwrap();
+        let owner = Id20([1; 20]);
+        let original_keys = keys(temp.path(), &["original"]);
+        let alias_keys = keys(temp.path(), &["alias"]);
+        let keys = [original_keys, alias_keys].concat();
+        let identity = keys[0].file_identity().unwrap();
+        let mut table = OutputTable::default();
+        table.reserve(owner, &keys).unwrap();
+
+        for (index, key) in keys.iter().enumerate() {
+            let (root, components) = key.ordered();
+            table.set_path_identity(owner, (root, components.to_vec()), None);
+            if index + 1 < keys.len() {
+                assert!(table.identities.contains(&(identity, owner)));
+            }
+        }
+        assert!(!table.identities.contains(&(identity, owner)));
     }
 
     #[test]

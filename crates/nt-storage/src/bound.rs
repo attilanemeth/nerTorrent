@@ -630,7 +630,12 @@ impl OutputPathKey {
     /// alias detection, see [`Self::ordered`].
     #[must_use]
     pub fn file_identity(&self) -> Option<FileIdentity> {
-        self.identity.get()
+        let identity = self.identity.get();
+        #[cfg(feature = "bench-counters")]
+        if identity.is_none() {
+            crate::bench_counters::record(|counts| &mut counts.pending_identity_reads);
+        }
+        identity
     }
 
     /// True for an aliased file, the same destination, or overlapping file and

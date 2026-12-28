@@ -292,9 +292,7 @@ impl Entry<'_> {
     fn rename_to_inner(self, target: Self, on_publish: impl FnOnce()) -> Result<(), RenameFailure> {
         let (source, _source_dirs) = self.directory.pin_path()?;
         let (destination, _destination_dirs) = target.directory.pin_path()?;
-        let (_, info) = self
-            .open(Access::Inspect)
-            .map_err(RenameFailure::from)?;
+        let (_, info) = self.open(Access::Inspect).map_err(RenameFailure::from)?;
         if info.identity.volume != target.directory.identity()?.volume {
             return Err(RenameFailure::from_syscall(
                 io::ErrorKind::CrossesDevices.into(),
