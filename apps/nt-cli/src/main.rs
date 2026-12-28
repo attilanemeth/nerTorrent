@@ -898,6 +898,23 @@ mod download_tests {
         assert_eq!(storage_wait_message(&st, &mut waiting), None);
         assert!(!waiting);
     }
+
+    #[tokio::test]
+    async fn progress_status_uses_verification_admission_not_completed_pieces() {
+        let mut st = stats(TorrentState::Paused).await;
+        st.pieces_rechecked = 0;
+        st.verification = nt_session::VerificationState::Queued;
+        assert_eq!(progress_state(&st), Some("verify queued"));
+        st.verification = nt_session::VerificationState::Checking;
+        assert_eq!(progress_state(&st), Some("checking"));
+        st.verification = nt_session::VerificationState::Idle;
+        assert_eq!(progress_state(&st), Some("paused"));
+        st.state = TorrentState::Error;
+        st.verification = nt_session::VerificationState::Checking;
+        assert_eq!(progress_state(&st), Some("error"));
+        st.waiting_for_storage = true;
+        assert_eq!(progress_state(&st), None);
+    }
 }
 
 #[cfg(test)]
@@ -1054,19 +1071,35 @@ fn default_state_dir() -> Option<PathBuf> {
     }
 }
 
-fn print_progress(st: &TorrentStats, dht: Option<&nt_session::DhtStats>, waiting: &mut bool) {
-    if let Some(message) = storage_wait_message(st, waiting) {
-        eprintln!("\n{message}");
+fn progress_state(st: &TorrentStats) -> Option<&'static str> {
+    if st.state == TorrentState::Error {
+        return (!st.waiting_for_storage).then_some("error");
     }
-    let state = match st.state {
+    if st.moving {
+        return Some("moving");
+    }
+    match st.verification {
+        nt_session::VerificationState::Queued => return Some("verify queued"),
+        nt_session::VerificationState::Checking => return Some("checking"),
+        nt_session::VerificationState::Idle => {}
+    }
+    Some(match st.state {
         TorrentState::FetchingMetadata => "metadata",
         TorrentState::Checking => "checking",
         TorrentState::Downloading => "downloading",
         TorrentState::Paused => "paused",
         TorrentState::Seeding => "seeding",
         TorrentState::Finished => "finished",
-        TorrentState::Error if st.waiting_for_storage => return,
         TorrentState::Error => "error",
+    })
+}
+
+fn print_progress(st: &TorrentStats, dht: Option<&nt_session::DhtStats>, waiting: &mut bool) {
+    if let Some(message) = storage_wait_message(st, waiting) {
+        eprintln!("\n{message}");
+    }
+    let Some(state) = progress_state(st) else {
+        return;
     };
     let mut err = std::io::stderr().lock();
     let _ = write!(

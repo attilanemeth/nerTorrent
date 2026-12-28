@@ -335,10 +335,11 @@ async fn run(
             .get(&id)
             .map_or(r.seeding_secs, |&(_, seeding)| seeding);
         println!(
-            "{} ({}) | {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
+            "{} ({}) | {:?} | verification {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
             r.name,
             r.info_hash,
             r.state,
+            r.verification,
             f64::from(r.progress.as_ppm()) / 10_000.0,
             r.wanted_verified_bytes,
             r.wanted_bytes,

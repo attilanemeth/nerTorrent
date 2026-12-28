@@ -74,6 +74,14 @@ test('General reflects completion moves, errors and the new save path from row p
     assert.equal(value('Save path'), '/done');
     assert.equal(value('Completion move'), undefined);
     assert.equal(value('Move error'), undefined);
+    patch('4', { state: 'paused', verification: 'queued' });
+    assert.equal(value('Status'), 'Queued for verification');
+    patch('5', { verification: 'checking' });
+    assert.equal(value('Status'), 'Checking');
+    patch('6', { verification: 'idle' });
+    assert.equal(value('Status'), 'Paused');
+    patch('7', { state: 'error', error: 'Disk unavailable' });
+    assert.equal(value('Status'), 'Error');
   } finally {
     pane.view?.destroy?.();
     [globalThis.document, globalThis.ResizeObserver, globalThis.MutationObserver, globalThis.matchMedia] = saved;

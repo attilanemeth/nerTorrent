@@ -22,6 +22,7 @@ mod responsiveness;
 mod sampling;
 mod security;
 mod seed_only;
+mod verification_publication;
 
 impl Actor {
     async fn command(&mut self, cmd: Command) -> CommandResult {

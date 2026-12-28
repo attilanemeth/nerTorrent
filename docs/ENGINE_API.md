@@ -419,10 +419,11 @@ async fn run(
             .get(&id)
             .map_or(r.seeding_secs, |&(_, seeding)| seeding);
         println!(
-            "{} ({}) | {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
+            "{} ({}) | {:?} | verification {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
             r.name,
             r.info_hash,
             r.state,
+            r.verification,
             f64::from(r.progress.as_ppm()) / 10_000.0,
             r.wanted_verified_bytes,
             r.wanted_bytes,
@@ -1226,6 +1227,21 @@ including when a resume arrives before the disconnects.
 `TorrentRow::state`
 is a `TorrentState` (`FetchingMetadata`, `Checking`, `Queued`, `Paused`, `Downloading`,
 `Seeding`, `Error`, `Moving`); with `Error`, `TorrentRow::error` holds the message.
+
+`TorrentRow::verification` reports verification independently of the operational
+state: `Idle`, `Queued`, or `Checking` (serialized as `idle`, `queued`, or
+`checking`). Idle is omitted from JSON and is the default when reading older
+snapshots. A paused torrent can be checking its existing payload while its
+operational state remains `Paused`. Clients should display the verification
+phase without treating it as permission to resume transfers. When verification
+finishes, the phase returns to idle and the original pause setting still applies.
+An active check can have zero progress; use the phase rather than progress
+counters to distinguish it from a queued check.
+Snapshot patches explicitly carry `verification: "idle"` when a check ends;
+clients must apply that reset even though idle is omitted from full rows.
+Session active/paused totals retain operational meaning. A paused torrent doing
+verification can therefore count as paused in session totals and appear under
+Checking in the native client's filter.
 
 `TorrentRow::info_hash` is the torrent's 20-byte wire id as 40 lowercase hex digits.
 `uploaded` and `downloaded` count this run only; `total_uploaded` and `total_downloaded` are

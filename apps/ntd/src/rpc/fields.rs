@@ -3,7 +3,9 @@
 pub(super) mod detail;
 
 use nt_api::command::Limits;
-use nt_api::snapshot::{SeedingGoalsSource, SeedingGoalsView, TorrentRow, TorrentState};
+use nt_api::snapshot::{
+    SeedingGoalsSource, SeedingGoalsView, TorrentRow, TorrentState, VerificationState,
+};
 use nt_engine::files::FileTableRow;
 use serde_json::{Map, Value, json};
 
@@ -59,7 +61,10 @@ impl Values {
 
 pub(super) fn status(row: &TorrentRow) -> u8 {
     match row.state {
+        TorrentState::Error => 0,
         TorrentState::Moving => 1,
+        _ if row.verification == VerificationState::Queued => 1,
+        _ if row.verification == VerificationState::Checking => 2,
         // A magnet awaiting metadata also has zero bytes left until its selection is known.
         state
             if row.complete_path.is_some()
@@ -69,13 +74,18 @@ pub(super) fn status(row: &TorrentRow) -> u8 {
         {
             4
         }
-        TorrentState::Paused | TorrentState::Error => 0,
+        TorrentState::Paused => 0,
         TorrentState::Checking => 2,
         TorrentState::Queued if left_until_done(row) == 0 => 5,
         TorrentState::Queued => 3,
         TorrentState::FetchingMetadata | TorrentState::Downloading => 4,
         TorrentState::Seeding => 6,
     }
+}
+
+fn verifying(row: &TorrentRow) -> bool {
+    !matches!(row.state, TorrentState::Error | TorrentState::Moving)
+        && (row.verification != VerificationState::Idle || row.state == TorrentState::Checking)
 }
 
 pub(super) fn left_until_done(row: &TorrentRow) -> u64 {
@@ -170,11 +180,18 @@ fn lookup(name: &str) -> Option<Field> {
         "isFinished" => |row| {
             json!(
                 row.complete_path.is_none()
+                    && !verifying(row)
                     && row.seeding_goal_reached
                     && left_until_done(row) == 0
             )
         },
-        "eta" => |row| row.eta_secs.map_or_else(|| json!(-1), |eta| json!(eta)),
+        "eta" => |row| {
+            if verifying(row) {
+                json!(-1)
+            } else {
+                row.eta_secs.map_or_else(|| json!(-1), |eta| json!(eta))
+            }
+        },
         "rateDownload" => |row| json!(row.download_rate),
         "rateUpload" => |row| json!(row.upload_rate),
         "honorsSessionLimits" => |_| json!(true),
@@ -457,6 +474,73 @@ mod tests {
             assert_eq!(status(&row), complete, "{state:?}");
             assert_eq!(finished.render(&row, &values), false);
         }
+    }
+
+    #[test]
+    fn verification_phase_overrides_pause_queue_and_completion_presentation() {
+        let values = Values::new(None, Default::default(), Default::default());
+        for state in [
+            TorrentState::Paused,
+            TorrentState::Queued,
+            TorrentState::Downloading,
+            TorrentState::Seeding,
+        ] {
+            let mut row = TorrentRow::new(TorrentId(7), "example".into(), "/data".into(), state);
+            row.pieces_total = 10;
+            row.wanted_bytes = 100;
+            row.wanted_verified_bytes = 100;
+            row.seeding_goal_reached = true;
+            row.eta_secs = Some(8);
+            // Both phases can have zero progress. The scheduler's phase is authoritative.
+            for (verification, expected) in [
+                (VerificationState::Queued, 1),
+                (VerificationState::Checking, 2),
+            ] {
+                row.verification = verification;
+                assert_eq!(status(&row), expected, "{state:?} {verification:?}");
+                assert_eq!(lookup("isFinished").unwrap().render(&row, &values), false);
+                assert_eq!(lookup("eta").unwrap().render(&row, &values), -1);
+                row.complete_path = Some("/finished".into());
+                assert_eq!(
+                    status(&row),
+                    expected,
+                    "completion target must not hide verification"
+                );
+                row.complete_path = None;
+            }
+            row.verification = VerificationState::Idle;
+            assert_eq!(lookup("eta").unwrap().render(&row, &values), 8);
+            assert_eq!(lookup("isFinished").unwrap().render(&row, &values), true);
+        }
+    }
+
+    #[test]
+    fn errors_and_moves_take_precedence_over_a_stale_verification_phase() {
+        let mut row = TorrentRow::new(
+            TorrentId(7),
+            "example".into(),
+            "/data".into(),
+            TorrentState::Paused,
+        );
+        row.complete_path = Some("/finished".into());
+        row.pieces_total = 1;
+        row.wanted_bytes = 1;
+        row.wanted_verified_bytes = 1;
+        for verification in [VerificationState::Queued, VerificationState::Checking] {
+            row.verification = verification;
+            row.state = TorrentState::Error;
+            assert_eq!(status(&row), 0);
+            row.state = TorrentState::Moving;
+            assert_eq!(status(&row), 1);
+        }
+        row.state = TorrentState::Paused;
+        row.complete_path = None;
+        row.verification = VerificationState::Idle;
+        assert_eq!(
+            status(&row),
+            0,
+            "a completed paused recheck returns to stopped"
+        );
     }
 
     #[test]

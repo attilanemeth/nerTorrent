@@ -745,6 +745,11 @@ Mapping validation runs with metainfo parsing on the blocking worker, before
 content checks classify the effective local filenames.
 
 The underlying `nt-session` torrent stats publish about once a second for active torrents.
+The session reports verification phase separately from operational pause and queue
+state. The engine carries that phase into `TorrentRow::verification` and snapshot
+diffs. RPC and native clients use it to distinguish queued checks from active
+checks, including checks requested while paused. Presentation does not change
+pause intent or transfer admission.
 Settled, peerless torrents publish on change and at least every 10 s. Rates use the elapsed
 time between samples, and active and seeding times advance with the published snapshots.
 The torrent actor tracks dead entries in its address book and computes `TorrentStats::known_peers`

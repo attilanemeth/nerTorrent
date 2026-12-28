@@ -24,6 +24,18 @@ pub enum TorrentState {
     Error,
 }
 
+/// Verification activity independent of the torrent's pause and transfer-queue state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationState {
+    /// No verification is requested or running.
+    #[default]
+    Idle,
+    /// A check is waiting for admission, resources or earlier work to drain.
+    Queued,
+    /// Verification work has been admitted; no piece need have completed yet.
+    Checking,
+}
+
 /// Lifetime elapsed time for one transfer phase, with a monotonic anchor while running.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TransferClock {
@@ -67,6 +79,8 @@ impl TransferClock {
 pub struct TorrentStats {
     /// Current state.
     pub state: TorrentState,
+    /// Actual verification phase, including checks that run while user-paused.
+    pub verification: VerificationState,
     /// Verified pieces.
     pub pieces_have: u32,
     /// Total pieces.
@@ -228,6 +242,11 @@ impl TorrentStats {
     pub(crate) fn new(state: TorrentState, pieces_total: u32, total_bytes: u64) -> Self {
         Self {
             state,
+            verification: if state == TorrentState::Checking {
+                VerificationState::Queued
+            } else {
+                VerificationState::Idle
+            },
             pieces_have: 0,
             pieces_total,
             pieces_remaining: pieces_total,

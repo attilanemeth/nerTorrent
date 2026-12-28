@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Fixed
 
+- Show active verification and queued verification correctly in Transmission clients and the desktop/web UI, including rechecks of paused torrents. Completing a check preserves the torrent's pause setting.
 - Fix Tremotesf's torrent-list decoding error and expand Transmission RPC read compatibility for torrent details, peers, trackers, web seeds, and session preferences (#5).
 - Keep `transmission-remote`'s unauthenticated Basic-auth negotiation from consuming the failed-password budget.
 
