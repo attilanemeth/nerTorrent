@@ -190,6 +190,8 @@ async fn run(
     } else {
         AddSource::Torrent(MetainfoSource::Path(source.into()))
     };
+    // For read-only cross-seeding, use Command::AddSeed with source, save_path,
+    // paused, and labels. All overlapping owners must also be seed-only.
     let add = match source {
         AddSource::Magnet(uri) => Command::AddMagnet {
             uri,
@@ -212,8 +214,6 @@ async fn run(
         },
     };
     // Added confirms the library entry is saved. Progress arrives through snapshots.
-    // For existing complete data shared with other seeds, use Command::AddSeed.
-    // Its fields are source, save_path, paused, and labels; it never downloads payload.
     // Conflicting outputs, including filesystem aliases, can fail an add or later magnet adoption.
     let id = match engine.command(add).await {
         Ok(CommandOutcome::Added { id }) => id,
