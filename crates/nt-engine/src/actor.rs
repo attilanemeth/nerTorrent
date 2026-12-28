@@ -1333,10 +1333,19 @@ impl Actor {
             .filter(|torrent| matches!(torrent.source, StoredSource::Seed { .. }))
             .map(|torrent| torrent.id)
             .collect();
-        for t in stored.torrents {
+        let restore_total = stored.torrents.len();
+        tracing::info!(torrents = restore_total, "restoring torrent library");
+        for (index, t) in stored.torrents.into_iter().enumerate() {
             if let Err(error) = actor.restore(t, migrate_seed_time).await {
                 actor.session.shutdown().await;
                 return Err(error);
+            }
+            if (index + 1) % 128 == 0 || index + 1 == restore_total {
+                tracing::info!(
+                    restored = index + 1,
+                    total = restore_total,
+                    "restoring torrent library"
+                );
             }
         }
         for id in seed_ids {
@@ -1387,11 +1396,13 @@ impl Actor {
             actor.persist(ListSaveMode::Ordered).await;
         }
         // Install claims even for paused entries before any magnet can adopt cached metadata.
+        tracing::info!(torrents = actor.entries.len(), "starting restored torrents");
         for i in 0..actor.entries.len() {
             actor.start_restored(i).await;
         }
         actor.publish();
         actor.start_recovery();
+        tracing::info!("torrent library ready");
         Ok(actor)
     }
 
