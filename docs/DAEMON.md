@@ -501,6 +501,18 @@ cumulative = current until totals are persisted).
 
 ### torrent-add
 
+Slow add preparation runs outside the engine's command loop. Other torrents'
+controls and detail queries remain available while metainfo or payload-path
+inspection is pending. Adds keep a bounded FIFO, and the engine revalidates the
+current library before publishing each completed addition. An add reply follows
+library and snapshot publication.
+
+Filesystem-capacity queries have a one-second deadline and share two worker
+slots. A timed-out filesystem call retains its slot until it returns, so repeated
+GUI refreshes cannot accumulate unlimited blocked workers. Unavailable capacity
+is reported as `-1`. Durable writes still depend on the filesystem completing
+its operations.
+
 #### Importing an existing renamed folder
 
 The ntd extension `nt-root-name` supplies the existing top-level directory name
