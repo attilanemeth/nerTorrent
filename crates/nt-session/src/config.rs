@@ -137,6 +137,9 @@ pub enum SaveLocation {
 /// Options applied when adding either a torrent file or a magnet.
 #[derive(Debug, Default, Clone)]
 pub struct AddTorrentOptions {
+    /// Verify and seed existing complete files without modifying or downloading payload.
+    /// Only other seed-only torrents may share these output paths. Magnets are unsupported.
+    pub seed_only: bool,
     /// The binding saved alongside the path by the caller's torrent library.
     pub save_location: SaveLocation,
     /// Unix-second add time supplied by the library. With [`SaveLocation::Library`],

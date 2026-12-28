@@ -486,6 +486,89 @@ cumulative = current until totals are persisted).
 
 ### torrent-add
 
+#### Read-only cross-seeding
+
+Different torrent hashes can seed the same existing files in **seed-only** mode.
+Each torrent retains its metadata, trackers, statistics, and independent verification.
+Every owner of an overlapping path must be seed-only; ordinary writable torrents
+still require exclusive payload paths, including hardlink aliases.
+
+First request `session-get` with `fields: ["nt-seed-only-supported"]` and require
+`true`. Older daemons may ignore unknown add arguments.
+
+```json
+{
+  "method": "torrent-add",
+  "arguments": {
+    "metainfo": "<base64 .torrent bytes>",
+    "download-dir": "/srv/downloads",
+    "nt-seed-only": true,
+    "paused": true
+  }
+}
+```
+
+For an existing imported owner, pause it, run `torrent-verify`, and wait until all
+files verify successfully. Conversion requires a complete, flushed live check
+in the current daemon run. Then send:
+
+```json
+{"method":"torrent-set","arguments":{"ids":[42],"nt-seed-only":true}}
+```
+
+Conversion keeps its ID, labels, counters, settings, and output claim. The daemon
+stops its session handle, saves the new mode, then permits other seed-only
+entries to claim the data. In-flight work retains the session's writer reservation
+until drained. Finish or cancel pending storage moves and select all files before
+converting. Query `torrent-get` field `nt-seed-only` to inspect the mode.
+
+Add the other torrent paused, then run `torrent-verify` for each and inspect its
+verified bytes and errors before starting. Verification remains paused. Starting
+a seed-only session, including an active restore, checks its pieces again, even if a checkpoint
+claims they are complete. Missing, short, oversized, or corrupt payload produces
+an error; the daemon does not repair or redownload it.
+
+Seed-only mode supports single-file and multi-file v1/v2/hybrid metainfo and
+HTTP(S) metainfo sources. Magnets (including redirects), skipped-file selections,
+and separate incomplete directories are unsupported. Preallocation and BEP 47
+link creation are disabled. Files must remain available at their original paths.
+
+The mode is permanent for that library entry. Moves, file-priority changes, and
+delete-with-data requests are rejected even when only one seed remains. Remove
+without deleting files to drop an entry. To regain write access, remove every
+overlapping seed-only entry while keeping data, then add a normal torrent.
+Other programs modifying these files are outside the daemon's ownership checks.
+
+Native uploads accept JSON `seedOnly` or raw-query `seed_only`. The native
+`set_seed_only` command takes `{"id":"42"}`; desktop add commands also accept
+`seedOnly`. Embedded clients use `Command::AddSeed` and `Command::SetSeedOnly`.
+
+The library writes state version 2 and reads version 1. This daemon refuses
+invalid or unsupported library state without modifying it. Before upgrading,
+stop the daemon and back up the **entire state directory**, including resume
+checkpoints. Downgrading an upgraded state directory is unsupported: previous
+binaries quarantine the entire library as `torrents.json.corrupt` and start
+empty, losing every ownership claim, not just the shared seeds. They can then
+accept writable adds. Resume checkpoints alone do not encode read-only access.
+To roll back, stop the daemon and restore the complete pre-upgrade state backup
+before running the previous binary.
+
+A paused seed-only add or restore reports zero verified bytes until Resume or
+Recheck performs its full check. Rechecking large libraries reads the full
+payload for each distinct torrent and can take substantial time. Send conversion
+in a separate `torrent-set` request; combining it with other edits is rejected.
+After repairing missing or corrupt seed-only data, Recheck retries verification
+without downloading. The library rejects removal of payload symlinks in this mode.
+The `nt verify` command also uses read-only verification and disables peer discovery
+and web seeds; missing files remain missing, including zero-length files.
+
+Startup checks the entire ownership graph before running torrents or pending
+deletions. Inaccessible seed metadata or unresolvable ownership/alias checks
+stop startup rather than allowing a writer to run against an unknown shared
+path. Make the relevant mounts and directories accessible before starting.
+
+#### Standard arguments
+
 - `metainfo` (base64, standard alphabet, padding optional) → `AddTorrent { Bytes }`.
 - `filename` starting with `magnet:` → `AddMagnet`. An HTTP(S) `filename` downloads the
   `.torrent` before the add enters the edit queue. A redirect to a magnet URI adds the magnet.

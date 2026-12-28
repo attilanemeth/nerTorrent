@@ -167,7 +167,7 @@ async fn capture(
     let heap_bytes = record.heap_bytes()
         + dir.capacity()
         + match &source {
-            StoredSource::File { path } => path.capacity(),
+            StoredSource::File { path } | StoredSource::Seed { path } => path.capacity(),
             StoredSource::Magnet { uri } => uri.capacity(),
         }
         + session_dir.as_ref().map_or(0, PathBuf::capacity);
@@ -254,8 +254,8 @@ async fn capture(
                 ));
             }
             let kept = record.metadata_path(&dir)?;
-            record.info_dictionary = !matches!(source, StoredSource::File { path } if path == kept
-            && std::fs::symlink_metadata(kept).is_ok_and(|meta| meta.is_file()));
+            record.info_dictionary = !matches!(source, StoredSource::File { path } | StoredSource::Seed { path } if path == kept
+            && std::fs::symlink_metadata(&kept).is_ok_and(|meta| meta.is_file()));
             Ok((record, meta))
         })
         .await
@@ -413,7 +413,7 @@ pub(super) async fn run(
                 .await,
         );
     }
-    if let StoredSource::File { path } = entry.source {
+    if let StoredSource::File { path } | StoredSource::Seed { path } = entry.source {
         blocking(move || {
             let _ = std::fs::remove_file(path);
             Ok(())
@@ -434,42 +434,14 @@ pub(super) async fn recover(
     let heap_bytes = record.heap_bytes() + dir.capacity();
     let (record, meta) = session
         .run_disk_maintenance(heap_bytes, move || {
-            record.validate_roots()?;
-            if record.evidence.is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "legacy pending deletion has no filesystem identity evidence",
-                ));
-            }
-            let bytes = read_capped(&record.metadata_path(&dir)?, metainfo_limit())?;
-            let meta = if record.info_dictionary {
-                Metainfo::from_info_bytes(&bytes)
-            } else {
-                Metainfo::from_bytes(&bytes)
-            }
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-            if !meta
-                .info_hash
-                .swarm_ids()
-                .any(|(_, id)| id.to_hex() == record.key)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "pending deletion metadata does not match",
-                ));
-            }
-            record.validate_evidence(&meta)?;
-            // Refresh the restored library's filesystem identities before narrowing the
-            // reservation or touching payload, links or state files.
-            let paths = OutputPaths::for_removal(&meta, &record)?;
-            outputs.recover_removal(record.id, paths)?;
+            let meta = restore_claim(&dir, &record, &outputs)?;
             // A process restart can see a rename whose directory sync failed. Make it
             // durable before replay touches data. One successful sync covers startup recovery.
             if synced.get().is_none() {
                 sync_state_dir(&dir)?;
                 synced.get_or_init(|| ());
             }
-            Ok((record, Arc::new(meta)))
+            Ok((record, meta))
         })
         .await?;
     delete_payload(
@@ -481,6 +453,42 @@ pub(super) async fn recover(
         RemovalAttempt::Replay,
     )
     .await
+}
+
+/// Validates saved deletion metadata and narrows its claim without modifying payload.
+/// Startup uses this before admitting any shared seed; replay revalidates it before deletion.
+pub(super) fn restore_claim(
+    dir: &Path,
+    record: &StoredDelete,
+    outputs: &Outputs,
+) -> io::Result<Arc<Metainfo>> {
+    record.validate_roots()?;
+    if record.evidence.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy pending deletion has no filesystem identity evidence",
+        ));
+    }
+    let bytes = read_capped(&record.metadata_path(dir)?, metainfo_limit())?;
+    let meta = if record.info_dictionary {
+        Metainfo::from_info_bytes(&bytes)
+    } else {
+        Metainfo::from_bytes(&bytes)
+    }
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !meta
+        .info_hash
+        .swarm_ids()
+        .any(|(_, id)| id.to_hex() == record.key)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pending deletion metadata does not match",
+        ));
+    }
+    record.validate_evidence(&meta)?;
+    outputs.recover_removal(record.id, OutputPaths::for_removal(&meta, record)?)?;
+    Ok(Arc::new(meta))
 }
 
 type BoundCleanup = io::Result<(SaveDirectory, io::Result<()>)>;

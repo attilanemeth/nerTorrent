@@ -73,6 +73,9 @@ impl BoundFileStorage {
         &self,
         skipped: &[bool],
     ) -> (SymlinkCreation, Option<io::Error>) {
+        if self.is_read_only() {
+            return (SymlinkCreation::default(), None);
+        }
         let symlinks = &self.layout().symlinks;
         let mut result = SymlinkCreation::default();
         let mut first_error = None;
@@ -130,6 +133,9 @@ impl BoundFileStorage {
     /// Like [`Self::remove_symlinks`], but a failing link does not stop the pass: the
     /// counts come back with the first error, if any.
     pub fn remove_symlinks_counted(&self) -> (SymlinkRemoval, Option<io::Error>) {
+        if let Err(error) = self.require_writable() {
+            return (SymlinkRemoval::default(), Some(error));
+        }
         self.prepared.remove_symlinks()
     }
 
