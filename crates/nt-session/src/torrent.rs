@@ -1016,6 +1016,7 @@ struct Actor {
     hybrid_verified: bool,
     save_dir: PathBuf,
     allowed_save_root: Option<PathBuf>,
+    output_mutations: Option<nt_storage::OutputMutationTracker>,
     magnet_save_location: crate::SaveLocation,
     magnet_output_check: Option<MagnetOutputCheck>,
     magnet_select_only: Vec<std::ops::RangeInclusive<u32>>,
@@ -1362,6 +1363,7 @@ pub(crate) enum Origin {
         /// Confinement of the save path, kept for re-binding it (`rebind.rs`).
         allowed_save_root: Option<PathBuf>,
         binding: SaveBinding,
+        output_mutations: Option<nt_storage::OutputMutationTracker>,
     },
     /// A magnet link: fetch the metadata first. `placeholder` is storage over an empty
     /// layout that stands in until the real one is known.
@@ -1379,6 +1381,7 @@ pub(crate) enum Origin {
         defer_check_for_move: bool,
         tracker_override: Option<Vec<Vec<String>>>,
         pending_added_at: Option<i64>,
+        output_mutations: Option<nt_storage::OutputMutationTracker>,
     },
 }
 
@@ -1593,6 +1596,14 @@ fn make_actor(
             allowed_save_root, ..
         } => allowed_save_root.take(),
     };
+    let output_mutations = match &mut origin {
+        Origin::Magnet {
+            output_mutations, ..
+        }
+        | Origin::Torrent {
+            output_mutations, ..
+        } => output_mutations.take(),
+    };
     let magnet_output_check = match &mut origin {
         Origin::Magnet { output_check, .. } => output_check.take(),
         Origin::Torrent { .. } => None,
@@ -1731,6 +1742,7 @@ fn make_actor(
         meta,
         save_dir,
         allowed_save_root,
+        output_mutations,
         magnet_save_location,
         magnet_output_check,
         magnet_select_only: select_only,

@@ -19,9 +19,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound::{Included, Unbounded};
+use std::path::Path;
 
 use nt_core::Id20;
-use nt_storage::bound::{FileIdentity, OutputPathKey};
+use nt_storage::bound::{
+    FileIdentity, ObservedMutationScope, OutputMutationEvent, OutputMutationOutcome,
+    OutputMutationPhase, OutputPathKey,
+};
 
 /// Path index: directory identity -> component path -> owners holding that exact path.
 type PathIndex = BTreeMap<FileIdentity, BTreeMap<Vec<String>, Vec<Id20>>>;
@@ -38,6 +42,20 @@ pub(crate) fn shadow_owner(owner: Id20) -> Id20 {
 }
 
 #[derive(Default)]
+struct MutationMarkers {
+    dirty: bool,
+    topology_dirty: bool,
+    frozen: bool,
+    mutating: usize,
+}
+
+struct ActiveMutation {
+    source: Id20,
+    owners: HashSet<Id20>,
+    scopes: Vec<ObservedMutationScope>,
+}
+
+#[derive(Default)]
 pub(crate) struct OutputTable {
     readers: HashSet<Id20>,
     /// The reservation keys themselves: clones share the lazily published identities.
@@ -47,6 +65,13 @@ pub(crate) struct OutputTable {
     identities: BTreeSet<(FileIdentity, Id20)>,
     /// Held keys whose identity was not known when they were indexed.
     pending: HashMap<Id20, Vec<OutputPathKey>>,
+    /// Conservative per-owner freshness and active-mutation state.
+    markers: HashMap<Id20, MutationMarkers>,
+    /// Begin observations and affected owners, keyed by globally unique ID.
+    active_mutations: HashMap<u64, ActiveMutation>,
+    /// Exact path identities supplied by current Finish events. These close
+    /// the interval before a lazy `IdentityCell` is published.
+    observed_identities: HashMap<Id20, BTreeMap<(FileIdentity, Vec<String>), FileIdentity>>,
 }
 
 /// Some owner holding a path that is equal to, an ancestor of, or a descendant of `at`.
@@ -67,6 +92,28 @@ fn path_conflict(
         .range::<[String], _>((Included(comps), Unbounded))
         .take_while(|(path, _)| path.starts_with(comps))
         .find_map(|(_, owners)| owners.iter().find(|owner| conflicts(owner)).copied())
+}
+
+/// Every owner holding a path that overlaps `at`, including conservative
+/// ancestors and descendants. Unlike `path_conflict`, this does not stop at the
+/// first match because a mutation can affect several owners.
+fn path_owners(index: &PathIndex, (dir, comps): (FileIdentity, &[String])) -> HashSet<Id20> {
+    let mut result = HashSet::new();
+    let Some(paths) = index.get(&dir) else {
+        return result;
+    };
+    for len in 0..comps.len() {
+        if let Some(owners) = paths.get(&comps[..len]) {
+            result.extend(owners.iter().copied());
+        }
+    }
+    for (_, owners) in paths
+        .range::<[String], _>((Included(comps), Unbounded))
+        .take_while(|(path, _)| path.starts_with(comps))
+    {
+        result.extend(owners.iter().copied());
+    }
+    result
 }
 
 fn index_path(index: &mut PathIndex, (dir, comps): (FileIdentity, &[String]), owner: Id20) {
@@ -95,23 +142,94 @@ fn unindex_path(index: &mut PathIndex, (dir, comps): (FileIdentity, &[String]), 
     }
 }
 
+/// Whether verified directory chains or FAT naming evidence changed. Leaf
+/// identity and presence changes are intentionally excluded: those can be
+/// refreshed exactly without rebuilding path anchors.
+fn topology_changed(before: &[ObservedMutationScope], after: &[ObservedMutationScope]) -> bool {
+    if before.len() != after.len() {
+        return true;
+    }
+    before.iter().zip(after).any(|(before, after)| {
+        if before.scope != after.scope {
+            return true;
+        }
+        match (&before.observation, &after.observation) {
+            (Some(before), Some(after)) => {
+                let unclassified_creation = before.entry().is_none()
+                    && after.entry().is_some()
+                    && after.regular_file_parent().is_none();
+                let unclassified_removal = before.entry().is_some()
+                    && before.regular_file_parent().is_none()
+                    && after.entry().is_none();
+                let regular_parent_changed = before.entry().is_some()
+                    && after.entry().is_some()
+                    && before.regular_file_parent() != after.regular_file_parent();
+                unclassified_creation
+                    || unclassified_removal
+                    || regular_parent_changed
+                    || before.name_is_unresolved() != after.name_is_unresolved()
+                    || before.locations().ne(after.locations())
+            }
+            _ => true,
+        }
+    })
+}
+
 impl OutputTable {
     pub(crate) fn contains(&self, owner: &Id20) -> bool {
         self.held.contains_key(owner)
     }
-    /// Publishes identities that appeared since the keys were indexed.
+    /// Publishes identities that appeared since the keys were indexed. Only
+    /// owners with pending keys are visited, and stale identity tuples are
+    /// removed before current ones are inserted.
     fn refresh_pending(&mut self) {
-        let identities = &mut self.identities;
-        self.pending.retain(|owner, keys| {
-            keys.retain(|k| match k.file_identity() {
-                Some(id) => {
-                    identities.insert((id, *owner));
-                    false
-                }
-                None => true,
-            });
-            !keys.is_empty()
-        });
+        let owners: Vec<_> = self.pending.keys().copied().collect();
+        for owner in owners {
+            self.refresh_identities(owner);
+        }
+    }
+
+    fn refresh_identities(&mut self, owner: Id20) {
+        let keys = self.held.get(&owner).cloned().unwrap_or_default();
+        self.identities.retain(|(_, held)| *held != owner);
+        self.pending.remove(&owner);
+        let mut pending = Vec::new();
+        for key in keys {
+            if let Some(identity) = key.file_identity() {
+                self.identities.insert((identity, owner));
+            } else {
+                pending.push(key);
+            }
+        }
+        if let Some(observed) = self.observed_identities.get(&owner) {
+            for identity in observed.values() {
+                self.identities.insert((*identity, owner));
+            }
+        }
+        if !pending.is_empty() {
+            self.pending.insert(owner, pending);
+        }
+    }
+
+    fn is_uncertain(&self, owner: &Id20) -> bool {
+        self.markers.get(owner).is_some_and(|markers| {
+            markers.dirty || markers.topology_dirty || markers.frozen || markers.mutating != 0
+        })
+    }
+
+    fn conflicts(&self, owner: &Id20, read_only: bool) -> bool {
+        self.is_uncertain(owner) || !read_only || !self.readers.contains(owner)
+    }
+
+    fn clear_markers_if_idle(&mut self, owner: Id20) {
+        if self
+            .markers
+            .get(&owner)
+            .is_some_and(|markers| markers.mutating == 0)
+        {
+            self.markers.remove(&owner);
+            self.observed_identities.remove(&owner);
+        }
     }
 
     fn identity_conflict(&self, id: FileIdentity, read_only: bool) -> Option<Id20> {
@@ -119,7 +237,7 @@ impl OutputTable {
         let hi = (id, Id20([0xff; 20]));
         self.identities
             .range(lo..=hi)
-            .find(|(_, owner)| !read_only || !self.readers.contains(owner))
+            .find(|(_, owner)| self.conflicts(owner, read_only))
             .map(|&(_, owner)| owner)
     }
 
@@ -139,7 +257,10 @@ impl OutputTable {
             return Ok(());
         }
         self.refresh_pending();
-        let conflicts = |owner: &Id20| !read_only || !self.readers.contains(owner);
+        if let Some(other) = self.active_conflict(owner, keys) {
+            return Err(other);
+        }
+        let conflicts = |owner: &Id20| self.conflicts(owner, read_only);
         for k in keys {
             if let Some(other) = path_conflict(&self.root, k.ordered(), conflicts)
                 .or_else(|| path_conflict(&self.anchor, k.ordered_anchor(), conflicts))
@@ -176,6 +297,198 @@ impl OutputTable {
         Ok(())
     }
 
+    fn affected_owners(&self, source: Id20, scopes: &[ObservedMutationScope]) -> HashSet<Id20> {
+        let mut owners = HashSet::new();
+        if self.held.contains_key(&source) {
+            owners.insert(source);
+        }
+        for observed in scopes {
+            let scope = &observed.scope;
+            let Some(observation) = observed.observation.as_ref() else {
+                if let Some(root) = scope.root.identity {
+                    owners.extend(path_owners(&self.root, (root, &[])));
+                    owners.extend(path_owners(&self.anchor, (root, &[])));
+                }
+                continue;
+            };
+            if let Some(root) = scope.root.identity {
+                let relative = scope.relative.as_deref().unwrap_or(Path::new(""));
+                let key = nt_storage::OutputPathKey::from_path(relative);
+                owners.extend(path_owners(&self.root, (root, key.components())));
+            }
+            if let Some((directory, suffix)) = observation.locations().last() {
+                owners.extend(path_owners(&self.anchor, (directory, suffix)));
+                if observation.name_is_unresolved() {
+                    owners.extend(path_owners(&self.anchor, (directory, &[])));
+                }
+            }
+            if let Some(identity) = observation.entry() {
+                let lo = (identity, Id20([0; 20]));
+                let hi = (identity, Id20([0xff; 20]));
+                owners.extend(self.identities.range(lo..=hi).map(|(_, owner)| *owner));
+            }
+            if observation.name_is_unresolved()
+                && let Some(parent) = observation.regular_file_parent()
+            {
+                owners.extend(path_owners(&self.anchor, (parent, &[])));
+            }
+        }
+        owners.retain(|owner| self.held.contains_key(owner));
+        owners
+    }
+
+    fn update_observed_identities(&mut self, source: Id20, scopes: &[ObservedMutationScope]) {
+        if !self.held.contains_key(&source) {
+            return;
+        }
+        for observed in scopes {
+            let (Some(root), Some(relative), Some(observation)) = (
+                observed.scope.root.identity,
+                observed.scope.relative.as_deref(),
+                observed.observation.as_ref(),
+            ) else {
+                continue;
+            };
+            let key = nt_storage::OutputPathKey::from_path(relative);
+            let path = (root, key.components().to_vec());
+            let entries = self.observed_identities.entry(source).or_default();
+            if let Some(identity) = observation.entry() {
+                entries.insert(path, identity);
+            } else {
+                entries.remove(&path);
+            }
+        }
+    }
+
+    /// Checks only active mutations and their affected reservations. Live keys
+    /// close the lazy-identity window; exact event scopes also cover pending
+    /// owners whose keys are not installed yet.
+    fn active_conflict(&self, owner: Id20, keys: &[OutputPathKey]) -> Option<Id20> {
+        for active in self.active_mutations.values() {
+            for held_owner in &active.owners {
+                if *held_owner == owner {
+                    continue;
+                }
+                if let Some(held) = self.held.get(held_owner)
+                    && keys
+                        .iter()
+                        .any(|candidate| held.iter().any(|key| key.conflicts_with(candidate)))
+                {
+                    return Some(*held_owner);
+                }
+            }
+            if active.source == owner {
+                continue;
+            }
+            let blame = active
+                .owners
+                .iter()
+                .next()
+                .copied()
+                .unwrap_or(active.source);
+            for observed in &active.scopes {
+                if let Some(observation) = observed.observation.as_ref()
+                    && let Some(identity) = observation.entry()
+                    && keys.iter().any(|key| key.file_identity() == Some(identity))
+                {
+                    return Some(blame);
+                }
+                let Some(root) = observed.scope.root.identity else {
+                    continue;
+                };
+                let relative = observed.scope.relative.as_deref().unwrap_or(Path::new(""));
+                let scope = nt_storage::OutputPathKey::from_path(relative);
+                if keys.iter().any(|key| {
+                    let (candidate_root, components) = key.ordered();
+                    candidate_root == root
+                        && (components.starts_with(scope.components())
+                            || scope.components().starts_with(components))
+                }) {
+                    return Some(blame);
+                }
+            }
+        }
+        None
+    }
+
+    /// Applies one bounded in-memory notification. Filesystem observations are
+    /// already owned by the event; this method performs no I/O and never calls
+    /// back into session reservation code.
+    pub(crate) fn apply_mutation(&mut self, source: Id20, event: &OutputMutationEvent) {
+        match event.phase {
+            OutputMutationPhase::Begin => {
+                if self.active_mutations.contains_key(&event.mutation_id) {
+                    if self.held.contains_key(&source) {
+                        let markers = self.markers.entry(source).or_default();
+                        markers.dirty = true;
+                        markers.frozen = true;
+                    }
+                    return;
+                }
+                let owners = self.affected_owners(source, &event.scopes);
+                for owner in &owners {
+                    let markers = self.markers.entry(*owner).or_default();
+                    markers.mutating += 1;
+                    markers.dirty = true;
+                }
+                self.active_mutations.insert(
+                    event.mutation_id,
+                    ActiveMutation {
+                        source,
+                        owners,
+                        scopes: event.scopes.clone(),
+                    },
+                );
+            }
+            OutputMutationPhase::Finish(outcome) => {
+                let Some(active) = self.active_mutations.remove(&event.mutation_id) else {
+                    if self.held.contains_key(&source) {
+                        let markers = self.markers.entry(source).or_default();
+                        markers.dirty = true;
+                        markers.frozen = true;
+                    }
+                    return;
+                };
+                for owner in &active.owners {
+                    if let Some(markers) = self.markers.get_mut(owner) {
+                        markers.mutating = markers.mutating.saturating_sub(1);
+                    }
+                }
+                let mut owners = active.owners.clone();
+                owners.extend(self.affected_owners(source, &event.scopes));
+                let topology_changed = topology_changed(&active.scopes, &event.scopes);
+                let current =
+                    event.observations_current && outcome == OutputMutationOutcome::Applied;
+
+                if current {
+                    self.update_observed_identities(source, &event.scopes);
+                    for owner in &owners {
+                        self.refresh_identities(*owner);
+                    }
+                }
+                for owner in owners {
+                    if !self.held.contains_key(&owner) {
+                        continue;
+                    }
+                    let markers = self.markers.entry(owner).or_default();
+                    markers.dirty = true;
+                    if topology_changed {
+                        markers.topology_dirty = true;
+                    }
+                    if !current {
+                        markers.frozen = true;
+                    } else if owner == source
+                        && !topology_changed
+                        && !markers.topology_dirty
+                        && !markers.frozen
+                    {
+                        markers.dirty = false;
+                    }
+                }
+            }
+        }
+    }
+
     /// Makes `fresh` the reservation of `owner` in place of both its old keys and the keys
     /// held under `shadow` (the reservation taken for a move, see `torrent/relocate.rs`),
     /// in one step. `fresh` are the keys of the storage that now serves the torrent, so
@@ -189,8 +502,10 @@ impl OutputTable {
         );
         let accepted = self.held.get(shadow).cloned().unwrap_or_default();
         self.release(shadow);
-        self.release(&owner);
-        if self.reserve(owner, fresh).is_err() {
+        self.unindex(&owner);
+        if self.reserve(owner, fresh).is_ok() {
+            self.clear_markers_if_idle(owner);
+        } else {
             let _ = self.reserve(owner, &accepted);
         }
     }
@@ -202,9 +517,12 @@ impl OutputTable {
     pub(crate) fn replace(&mut self, owner: Id20, fresh: &[OutputPathKey]) -> Result<(), Id20> {
         let old = self.held.get(&owner).cloned().unwrap_or_default();
         let read_only = self.readers.contains(&owner);
-        self.release(&owner);
+        self.unindex(&owner);
         match self.reserve_with_access(owner, fresh, read_only) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.clear_markers_if_idle(owner);
+                Ok(())
+            }
             Err(other) => {
                 let _ = self.reserve_with_access(owner, &old, read_only);
                 Err(other)
@@ -212,20 +530,29 @@ impl OutputTable {
         }
     }
 
-    /// Drops everything `owner` reserved.
-    pub(crate) fn release(&mut self, owner: &Id20) {
+    /// Removes indexing without clearing freshness markers. Compound replace
+    /// and promote operations use this to preserve conservative state on error.
+    fn unindex(&mut self, owner: &Id20) {
         self.readers.remove(owner);
         let Some(keys) = self.held.remove(owner) else {
             return;
         };
-        for k in &keys {
-            unindex_path(&mut self.root, k.ordered(), owner);
-            unindex_path(&mut self.anchor, k.ordered_anchor(), owner);
-            if let Some(id) = k.file_identity() {
-                self.identities.remove(&(id, *owner));
-            }
+        for key in &keys {
+            unindex_path(&mut self.root, key.ordered(), owner);
+            unindex_path(&mut self.anchor, key.ordered_anchor(), owner);
         }
+        self.identities.retain(|(_, held)| held != owner);
         self.pending.remove(owner);
+    }
+
+    /// Drops everything `owner` reserved and forgets its mutation markers.
+    pub(crate) fn release(&mut self, owner: &Id20) {
+        self.unindex(owner);
+        self.markers.remove(owner);
+        self.observed_identities.remove(owner);
+        for active in self.active_mutations.values_mut() {
+            active.owners.remove(owner);
+        }
     }
 }
 
@@ -233,9 +560,10 @@ impl OutputTable {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use nt_storage::bound::SaveDirectory;
+    use nt_storage::bound::{BoundFilePool, BoundFileStorage, ClaimProbe, SaveDirectory};
     use nt_storage::{LayoutFile, StorageLayout};
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
 
     fn keys(root: &Path, paths: &[&str]) -> Vec<OutputPathKey> {
         let files = paths
@@ -251,6 +579,44 @@ mod tests {
             .output_path_keys_in(&SaveDirectory::open(root).unwrap())
             .unwrap();
         prepared.keys().cloned().collect()
+    }
+
+    fn mutation(
+        root: &SaveDirectory,
+        mutation_id: u64,
+        phase: OutputMutationPhase,
+        observations_current: bool,
+        paths: &[&str],
+    ) -> OutputMutationEvent {
+        let scopes = paths
+            .iter()
+            .map(|path| root.mutation_scope(Some(Path::new(path))))
+            .collect::<Vec<_>>();
+        let mut probe = ClaimProbe::default();
+        let scopes = scopes
+            .into_iter()
+            .map(|scope| {
+                let observation = probe
+                    .observe(
+                        root.path(),
+                        root.allowed_root().unwrap_or(root.path()),
+                        scope.relative.as_deref(),
+                    )
+                    .unwrap();
+                ObservedMutationScope {
+                    scope,
+                    observation: Some(observation),
+                }
+            })
+            .collect();
+        OutputMutationEvent {
+            mutation_id,
+            generation: mutation_id * 2,
+            phase,
+            active_mutations: 1,
+            observations_current,
+            scopes,
+        }
     }
 
     #[test]
@@ -524,6 +890,313 @@ mod tests {
                 t.reserve(b, &kb).is_err()
             );
         }
+    }
+
+    #[test]
+    fn mutation_marks_only_affected_owners_and_current_finish_clears() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        std::fs::write(temp.path().join("b"), b"b").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let mut table = OutputTable::default();
+        table.reserve(a, &keys(temp.path(), &["a"])).unwrap();
+        table.reserve(b, &keys(temp.path(), &["b"])).unwrap();
+
+        let begin = mutation(&root, 1, OutputMutationPhase::Begin, true, &["a"]);
+        table.apply_mutation(a, &begin);
+        assert!(table.is_uncertain(&a));
+        assert!(!table.is_uncertain(&b));
+        let finish = mutation(
+            &root,
+            1,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Applied),
+            true,
+            &["a"],
+        );
+        table.apply_mutation(a, &finish);
+        assert!(!table.is_uncertain(&a));
+        assert!(table.active_mutations.is_empty());
+    }
+
+    #[test]
+    fn stale_finish_retains_frozen_conflict_hint_until_idle_rebind() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let mut table = OutputTable::default();
+        table.reserve(a, &keys(temp.path(), &["a"])).unwrap();
+        let begin = mutation(&root, 2, OutputMutationPhase::Begin, true, &["a"]);
+        table.apply_mutation(a, &begin);
+        let finish = mutation(
+            &root,
+            2,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain),
+            false,
+            &["a"],
+        );
+        table.apply_mutation(a, &finish);
+
+        assert!(table.markers[&a].frozen);
+        assert_eq!(table.markers[&a].mutating, 0);
+        assert_eq!(table.reserve(b, &keys(temp.path(), &["a"])), Err(a));
+        table
+            .replace(a, &keys(temp.path(), &["replacement"]))
+            .unwrap();
+        assert!(!table.is_uncertain(&a));
+    }
+
+    #[test]
+    fn ancestor_change_stays_dirty_until_fresh_reservations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let mut table = OutputTable::default();
+        table
+            .reserve(a, &keys(temp.path(), &["parent/file"]))
+            .unwrap();
+        let begin = mutation(&root, 3, OutputMutationPhase::Begin, true, &["parent/file"]);
+        table.apply_mutation(a, &begin);
+        std::fs::create_dir(temp.path().join("parent")).unwrap();
+        std::fs::write(temp.path().join("parent/file"), b"a").unwrap();
+        let finish = mutation(
+            &root,
+            3,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Applied),
+            true,
+            &["parent/file"],
+        );
+        table.apply_mutation(a, &finish);
+
+        assert!(table.markers[&a].topology_dirty);
+        assert_eq!(
+            table.reserve(b, &keys(temp.path(), &["parent/file"])),
+            Err(a)
+        );
+        table
+            .replace(a, &keys(temp.path(), &["parent/file"]))
+            .unwrap();
+        assert!(!table.is_uncertain(&a));
+    }
+
+    #[test]
+    fn directory_leaf_creation_is_a_topology_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let a = Id20([1; 20]);
+        let mut table = OutputTable::default();
+        table
+            .reserve(a, &keys(temp.path(), &["parent/file"]))
+            .unwrap();
+        let begin = mutation(&root, 4, OutputMutationPhase::Begin, true, &["parent"]);
+        table.apply_mutation(a, &begin);
+        std::fs::create_dir(temp.path().join("parent")).unwrap();
+        let finish = mutation(
+            &root,
+            4,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Applied),
+            true,
+            &["parent"],
+        );
+        table.apply_mutation(a, &finish);
+        assert!(table.markers[&a].topology_dirty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_file_creation_is_an_identity_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let a = Id20([1; 20]);
+        let mut table = OutputTable::default();
+        table.reserve(a, &keys(temp.path(), &["file"])).unwrap();
+        let begin = mutation(&root, 5, OutputMutationPhase::Begin, true, &["file"]);
+        table.apply_mutation(a, &begin);
+        std::fs::write(temp.path().join("file"), b"a").unwrap();
+        let finish = mutation(
+            &root,
+            5,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Applied),
+            true,
+            &["file"],
+        );
+        table.apply_mutation(a, &finish);
+        assert!(!table.markers[&a].topology_dirty);
+        assert!(!table.is_uncertain(&a));
+    }
+
+    #[test]
+    fn overlapping_finishes_balance_counts_without_clearing_frozen() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let a = Id20([1; 20]);
+        let mut table = OutputTable::default();
+        table.reserve(a, &keys(temp.path(), &["a"])).unwrap();
+        for id in [10, 11] {
+            let begin = mutation(&root, id, OutputMutationPhase::Begin, true, &["a"]);
+            table.apply_mutation(a, &begin);
+        }
+        assert_eq!(table.markers[&a].mutating, 2);
+        let first = mutation(
+            &root,
+            10,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain),
+            false,
+            &["a"],
+        );
+        table.apply_mutation(a, &first);
+        assert_eq!(table.markers[&a].mutating, 1);
+        let second = mutation(
+            &root,
+            11,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Applied),
+            true,
+            &["a"],
+        );
+        table.apply_mutation(a, &second);
+        assert_eq!(table.markers[&a].mutating, 0);
+        assert!(table.markers[&a].frozen);
+        assert!(table.is_uncertain(&a));
+    }
+
+    #[test]
+    fn begin_waits_for_reserve_and_mutation_follows_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        std::fs::write(temp.path().join("b"), b"b").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let outputs = Arc::new(Mutex::new(OutputTable::default()));
+        crate::session::with_output_table(&outputs, |table| {
+            table.reserve(a, &keys(temp.path(), &["a"])).unwrap();
+        });
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let mut table = outputs.lock().unwrap();
+        let worker_outputs = Arc::clone(&outputs);
+        let worker_order = Arc::clone(&order);
+        let event = mutation(&root, 15, OutputMutationPhase::Begin, true, &["a"]);
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            crate::session::notify_output_mutation(&worker_outputs, a, event);
+            worker_order.lock().unwrap().push("mutation");
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let reserved = table.reserve(b, &keys(temp.path(), &["b"]));
+        order.lock().unwrap().push("reserve-commit");
+        assert!(reserved.is_ok());
+        assert!(done_rx.try_recv().is_err());
+        drop(table);
+        done_rx.recv().unwrap();
+        worker.join().unwrap();
+        assert_eq!(*order.lock().unwrap(), ["reserve-commit", "mutation"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_create_rejects_new_out_of_root_identity_before_and_after_finish() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let outputs = Arc::new(Mutex::new(OutputTable::default()));
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let continue_rx = Mutex::new(continue_rx);
+        let published = Arc::new(Mutex::new(None::<OutputPathKey>));
+        let callback_key = Arc::clone(&published);
+        let tracker = nt_storage::OutputMutationTracker::new(move |event| {
+            if matches!(event.phase, OutputMutationPhase::Finish(_)) {
+                assert_eq!(
+                    callback_key
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .file_identity(),
+                    event.scopes[0].observation.as_ref().unwrap().entry()
+                );
+                finish_tx.send(()).unwrap();
+                continue_rx.lock().unwrap().recv().unwrap();
+            }
+        });
+        let listener_outputs = Arc::clone(&outputs);
+        let _ = tracker.subscribe(move |event| {
+            crate::session::notify_output_mutation(&listener_outputs, a, event);
+        });
+        let layout = StorageLayout::new(
+            vec![LayoutFile {
+                path: PathBuf::from("new"),
+                length: 0,
+                pad: false,
+            }],
+            1,
+        )
+        .unwrap();
+        let root =
+            SaveDirectory::open_within_tracked(first.path(), None, false, Some(tracker)).unwrap();
+        let prepared = layout.output_path_keys_in_partial(&root).unwrap();
+        let held_keys: Vec<_> = prepared.keys().cloned().collect();
+        *published.lock().unwrap() = held_keys
+            .iter()
+            .find(|key| {
+                key.ordered()
+                    .1
+                    .last()
+                    .is_some_and(|part| part == "new.part")
+            })
+            .cloned();
+        crate::session::with_output_table(&outputs, |table| {
+            table.reserve(a, &held_keys).unwrap();
+        });
+        let storage = BoundFileStorage::new(prepared, Arc::new(BoundFilePool::default()));
+        let worker = std::thread::spawn(move || storage.create_empty_file(0).unwrap());
+        finish_rx.recv().unwrap();
+
+        std::fs::hard_link(first.path().join("new.part"), second.path().join("alias")).unwrap();
+        let alias = keys(second.path(), &["alias"]);
+        let during = crate::session::with_output_table(&outputs, |table| table.reserve(b, &alias));
+        assert_eq!(during, Err(a));
+        continue_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let after = crate::session::with_output_table(&outputs, |table| table.reserve(b, &alias));
+        assert_eq!(after, Err(a));
+        assert!(
+            published
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .file_identity()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn late_finish_after_release_does_not_recreate_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let a = Id20([1; 20]);
+        let mut table = OutputTable::default();
+        table.reserve(a, &keys(temp.path(), &["a"])).unwrap();
+        let begin = mutation(&root, 20, OutputMutationPhase::Begin, true, &["a"]);
+        table.apply_mutation(a, &begin);
+        table.release(&a);
+        let finish = mutation(
+            &root,
+            20,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain),
+            false,
+            &["a"],
+        );
+        table.apply_mutation(a, &finish);
+        assert!(!table.contains(&a));
+        assert!(!table.markers.contains_key(&a));
+        assert!(table.active_mutations.is_empty());
     }
 
     #[test]

@@ -42,7 +42,9 @@ use nt_metainfo::Metainfo;
 use nt_storage::bound::{
     BoundFilePool, BoundFileStorage, FileIdentity, RemovalEvidence, SaveDirectory,
 };
-use nt_storage::{FileCheck, IoCallback, OwnedLinks, Storage, StorageLayout, SymlinkPolicy};
+use nt_storage::{
+    FileCheck, IoCallback, OutputMutationTracker, OwnedLinks, Storage, StorageLayout, SymlinkPolicy,
+};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
@@ -173,22 +175,16 @@ fn write_record(dir: &Path, wire_id: Id20, bound: &BoundFileStorage) -> io::Resu
 /// is deleted, or rewritten with the links that could not be removed. Returns how many links
 /// were removed. No record (or a torrent without usable link entries) is `Ok(0)` with no
 /// disk work beyond reading the record. Blocking.
-pub(crate) fn remove_recorded(
-    state_dir: &Path,
-    meta: Arc<Metainfo>,
-    save_dir: &Path,
-    allowed_save_root: Option<&Path>,
-) -> io::Result<usize> {
-    let wire_id = meta.info_hash.wire_id();
-    remove_recorded_for_wire_id(state_dir, meta, wire_id, save_dir, allowed_save_root)
-}
-
-pub(crate) fn remove_recorded_for_wire_id(
+///
+/// Removes recorded links with an optional owner mutation tracker attached
+/// before the offline root is bound.
+pub(crate) fn remove_recorded_for_wire_id_tracked(
     state_dir: &Path,
     meta: Arc<Metainfo>,
     wire_id: Id20,
     save_dir: &Path,
     allowed_save_root: Option<&Path>,
+    output_mutations: Option<OutputMutationTracker>,
 ) -> io::Result<usize> {
     if !wants_links(&meta, SymlinkPolicy::Create) {
         return Ok(0);
@@ -198,7 +194,12 @@ pub(crate) fn remove_recorded_for_wire_id(
     if record.entries().len() == 0 {
         return Ok(0);
     }
-    let root = match SaveDirectory::open_within(save_dir, allowed_save_root, false) {
+    let root = match SaveDirectory::open_within_tracked(
+        save_dir,
+        allowed_save_root,
+        false,
+        output_mutations,
+    ) {
         Ok(root) => root,
         // The save directory is gone, and the links with it.
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),

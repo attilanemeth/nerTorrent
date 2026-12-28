@@ -514,6 +514,7 @@ impl Actor {
             create_missing: lost.create_missing,
             preallocation: self.preallocation,
             symlinks: self.symlinks,
+            output_mutations: self.output_mutations.clone(),
         };
         let layout = self.ctx.storage.layout().clone();
         let io = self.ctx.io.clone();
@@ -612,13 +613,15 @@ impl Actor {
         old: &super::Bound,
         probed: Probed,
     ) -> Result<(), nt_core::Id20> {
+        let mutation_guards = crate::session::guard_storage_roots(&[
+            old.storage.save_directory(),
+            probed.storage.save_directory(),
+        ]);
         self.shared
-            .outputs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .replace(self.ctx.info_hash, &probed.keys)?;
+            .with_outputs(|table| table.replace(self.ctx.info_hash, &probed.keys))?;
         self.save_volume = Some(probed.volume);
         self.swap_storage(old, probed.storage, self.save_dir.clone());
+        crate::session::finish_storage_guards(mutation_guards);
         self.stage_merge_replay();
         Ok(())
     }
@@ -659,6 +662,7 @@ struct ProbeJob {
     create_missing: bool,
     preallocation: nt_storage::Preallocation,
     symlinks: nt_storage::SymlinkPolicy,
+    output_mutations: Option<nt_storage::OutputMutationTracker>,
 }
 
 impl ProbeJob {
@@ -668,11 +672,12 @@ impl ProbeJob {
         if let Some(old) = &self.old {
             old.close_idle_handles();
         }
-        let root = resume::open_save_location(
+        let root = resume::open_save_location_tracked(
             &self.dir,
             self.allowed.as_deref(),
             self.expected.as_ref(),
             self.create_missing,
+            self.output_mutations.clone(),
         )?;
         let volume = resume::save_volume(&root, &self.dir)?;
         if self
