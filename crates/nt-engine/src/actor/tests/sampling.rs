@@ -652,6 +652,7 @@ async fn hybrid_content_size_matches_general_after_add_and_restore() {
     let mut restored = offline_actor(state.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state).unwrap().torrents.try_into().unwrap();
     restored.restore(stored, false).await.unwrap();
+    restored.outputs.initialize_index().unwrap();
     restored.publish();
     check_size(&restored);
     restored.stop().await;

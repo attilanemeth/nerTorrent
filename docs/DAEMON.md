@@ -142,6 +142,7 @@ tcp_recv_lowat = true              # reduce TCP Piece read wakeups on Linux and 
 announce_to_all_tiers = true       # public torrents announce to every tracker tier
 announce_to_all_trackers = false   # one working tracker per selected tier for public torrents
 metainfo_url_allow_local = false   # allow torrent URL downloads from private or local addresses
+ownership_check_secs = 60          # staggered active path/identity checks; 0 disables periodic checks
 ```
 
 Disable `announce_to_all_tiers` to use lower tracker tiers as fallbacks. Enable
@@ -626,7 +627,24 @@ The mode is permanent for that library entry. Moves, file-priority changes, and
 delete-with-data requests are rejected even when only one seed remains. Remove
 without deleting files to drop an entry. To regain write access, remove every
 overlapping seed-only entry while keeping data, then add a normal torrent.
-Other programs modifying these files are outside the daemon's ownership checks.
+External changes to payload files and directories while `ntd` is running are
+unsupported. This applies to normal torrents as well as read-only seeds, on local
+disks, removable volumes, and network filesystems. Stop `ntd` before renaming,
+replacing, linking, deleting, or otherwise modifying its payloads from another
+program; the next startup reconciles ownership against the filesystem.
+
+The engine maintains ownership in memory, including normal and `.part` paths.
+`[engine] ownership_check_secs = 60` controls background structure checks of
+active torrents; `0` disables them. These checks compare paths and file identities,
+not file contents. They run in bounded, staggered chunks, so the interval is a
+scheduling interval rather than a completion deadline. Paused torrents are not
+scanned periodically unless they are actively verifying data.
+
+A detected mismatch stops the affected torrent and reports an error. Resume or
+Recheck explicitly retries ownership reconciliation after the old storage work
+has stopped. Stop the daemon before repairing payloads externally. Periodic
+checks aid detection and recovery; they do not make concurrent external changes
+supported.
 
 Native uploads accept JSON `seedOnly` or raw-query `seed_only`. The native
 `set_seed_only` command takes `{"id":"42"}`; desktop add commands also accept

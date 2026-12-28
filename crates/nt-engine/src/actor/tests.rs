@@ -15,6 +15,7 @@ mod data_integrity;
 mod durability;
 mod initial_selection;
 mod move_recovery;
+mod ownership;
 mod partial_files;
 mod removal;
 mod removal_identity;
@@ -38,21 +39,16 @@ impl Actor {
     }
 }
 
-fn claim_worker(actor: &Actor) -> oneshot::Receiver<Option<String>> {
+fn claim_worker(actor: &Actor) -> oneshot::Receiver<std::thread::ThreadId> {
     let (observed, worker) = oneshot::channel();
     actor.outputs.after_next_snapshot(move || {
-        let _ = observed.send(std::thread::current().name().map(str::to_owned));
+        let _ = observed.send(std::thread::current().id());
     });
     worker
 }
 
-fn assert_disk_worker(mut worker: oneshot::Receiver<Option<String>>) {
-    let name = worker.try_recv().unwrap();
-    assert!(
-        name.as_deref()
-            .is_some_and(|name| name.starts_with("nt-disk-")),
-        "{name:?}"
-    );
+fn assert_claim_worker(mut worker: oneshot::Receiver<std::thread::ThreadId>) {
+    assert_ne!(worker.try_recv().unwrap(), std::thread::current().id());
 }
 
 async fn next_removal_done(actor: &mut Actor) -> RemovalDone {
@@ -120,6 +116,7 @@ async fn offline_actor_session(
         moves_rx,
         relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
         additions: super::addition::Additions::default(),
+        ownership: super::ownership::OwnershipChecks::default(),
         removal_preparations: JoinSet::new(),
         auto_confirmation: Default::default(),
         session: Arc::new(session),
@@ -297,6 +294,7 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
     restored.restore(stored, false).await.unwrap();
+    restored.outputs.initialize_index().unwrap();
     restored.start_restored(0).await;
     assert!(Arc::ptr_eq(
         restored.entries[0].meta.as_ref().unwrap(),
@@ -553,6 +551,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
     restored.restore(stored, false).await.unwrap();
+    restored.outputs.initialize_index().unwrap();
     restored.start_restored(0).await;
     assert_preallocated(
         restored.running_handle(0).unwrap().clone(),
@@ -1979,6 +1978,7 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
     legacy_list.selection = None;
     let mut restored = session_actor().await;
     restored.restore(legacy_list, false).await.unwrap();
+    restored.outputs.initialize_index().unwrap();
     restored.start_restored(0).await;
     assert_paused_progress(&mut restored, u64::from(PIECE));
 
@@ -2014,6 +2014,7 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
     // Load the list from before the selection change with its newer resume record.
     let mut restored = session_actor().await;
     restored.restore(complete_list, false).await.unwrap();
+    restored.outputs.initialize_index().unwrap();
     restored.start_restored(0).await;
     assert_paused_progress(&mut restored, u64::from(PIECE) + 7);
     restored.stop().await;
@@ -3023,6 +3024,7 @@ async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() 
     for torrent in saved.torrents {
         restored.restore(torrent, false).await.unwrap();
     }
+    restored.outputs.initialize_index().unwrap();
     restored.start_restored(0).await;
     assert_eq!(
         table(restored.torrent_detail(file, parts, 0).await.unwrap().0),

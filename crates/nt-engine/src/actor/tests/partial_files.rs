@@ -88,6 +88,7 @@ async fn paused_mapped_partial_recovery_requires_verification_before_publication
         .restore(load_state(&state).unwrap().torrents.remove(0), false)
         .await
         .unwrap();
+    actor.outputs.initialize_index().unwrap();
     actor.start_restored(0).await;
     assert!(actor.entries[0].handle.is_none());
     assert!(!root.join("local.bin").exists());
@@ -319,6 +320,7 @@ async fn paused_restart_retains_verified_partial_progress_and_offline_file_table
         .restore(load_state(&state).unwrap().torrents.remove(0), false)
         .await
         .unwrap();
+    actor.outputs.initialize_index().unwrap();
     actor.start_restored(0).await;
     assert!(actor.entries[0].handle.is_none());
     assert_eq!(actor.entries[0].verified_bytes, 16_384);

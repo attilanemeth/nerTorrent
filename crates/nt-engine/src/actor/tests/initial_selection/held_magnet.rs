@@ -466,7 +466,7 @@ async fn held_magnet_survives_restart_and_creates_only_selected_files_after_conf
         })
         .await
         .unwrap();
-    assert_disk_worker(worker);
+    assert_claim_worker(worker);
     actor.publish_command_effects();
     let resolved = held_metainfo_request(&mut actor, id).await.unwrap_err();
     assert_eq!(resolved.code, CommandErrorCode::InvalidState);

@@ -633,6 +633,45 @@ engine.shutdown().await;                // stop torrents cleanly, write resume d
 
 ## Settings
 
+External changes to managed payload files or directories while the engine runs
+are unsupported. Stop the engine before modifying those paths from another
+program, including replacing files or adding hardlinks. This ownership contract
+applies to local disks, removable volumes, and network filesystems alike.
+Hosts that create save directories while the engine runs use
+`Engine::create_save_directory(scope)` so those changes update the ownership index.
+The standalone `SavePathScope::create_directory()` helper is for setup before
+starting the engine.
+
+`EngineSettings::ownership_check_secs` controls staggered structure checks of
+active torrents (default 60 seconds; 0 disables periodic checks). A check compares
+filesystem structure with the ownership index rather than hashing payloads.
+Checks yield between bounded chunks and can take longer than the configured
+interval on a slow filesystem. An ownership mismatch stops the torrent and
+reports `Alert::TorrentError`; Resume or Recheck explicitly retries reconciliation
+after shutdown of that torrent's old storage handle.
+
+The ownership-only benchmark separates startup indexing from distinct incoming
+torrents:
+
+```sh
+python3 scripts/bench-output-admission.py --description "ownership scaling" --case scaling
+```
+
+For end-to-end admission, the RPC benchmark launches an isolated daemon, creates
+synthetic payloads, and keeps additions paused. This example measures additions
+while four torrents verify their existing data:
+
+```sh
+python3 scripts/bench-rpc-admission.py --binary /path/to/ntd \
+  --description "single additions during verification" \
+  --torrents 1223 --files 7342 --verifiers 4
+```
+
+Both scripts archive raw results and environment details under `.bench-results/`.
+RPC setup and restart are excluded from admission timings; verification counts
+are recorded before and after each measured add. `--fixture-directory` selects
+an existing parent for disposable synthetic payloads, including on a network share.
+
 `EngineSettings` provides startup values and derives `Serialize`/`Deserialize` with
 `#[serde(default)]`, so a saved JSON file can omit fields and use their defaults. For
 startup-only settings such as the listen port, shut down the engine and start it again with

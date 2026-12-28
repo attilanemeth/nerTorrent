@@ -839,24 +839,23 @@ async fn claim_output(
     })
     .await
     .map_err(|error| io_err(&error))??;
-    context
-        .session
-        .run_disk_maintenance(root.heap_bytes(), move || {
-            let result = (|| {
-                let output =
-                    OutputPaths::for_metainfo(&meta, root).map_err(|error| io_err(&error))?;
-                outputs.insert_with_access(id, output, seed_only)?;
-                // This guard must exist in the disk closure, not in its async
-                // waiter: dropping a receiver does not stop submitted disk work.
-                Ok(Claim {
-                    id,
-                    outputs: Some(outputs),
-                })
-            })();
-            Ok(result)
-        })
-        .await
-        .map_err(|error| io_err(&error))?
+    // Add preparation is already serialized and bounded by Additions. Ownership
+    // lookups must not wait behind long payload reads on the shared disk pool.
+    blocking(move || {
+        let result = (|| {
+            let output = OutputPaths::for_metainfo(&meta, root).map_err(|error| io_err(&error))?;
+            outputs.insert_with_access(id, output, seed_only)?;
+            // The worker owns the guard: dropping its async receiver does not
+            // stop the filesystem work or leave a late claim unowned.
+            Ok(Claim {
+                id,
+                outputs: Some(outputs),
+            })
+        })();
+        Ok(result)
+    })
+    .await
+    .map_err(|error| io_err(&error))?
 }
 
 struct MetainfoCopy {
@@ -893,7 +892,75 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn cancelled_disk_waiter_does_not_leave_a_late_output_claim() {
+    async fn ownership_admission_does_not_wait_for_busy_payload_workers() {
+        let work = tempfile::tempdir().unwrap();
+        let session = Arc::new(
+            Session::new(nt_session::SessionConfig {
+                listen_addr: None,
+                utp: nt_session::UtpPolicy::Disabled,
+                enable_dht: false,
+                enable_trackers: false,
+                enable_portmap: false,
+                disk_threads: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let meta = Arc::new(
+            Metainfo::from_bytes(
+                b"d4:infod6:lengthi1e4:name3:new12:piece lengthi16384e6:pieces20:00000000000000000000ee",
+            )
+            .unwrap(),
+        );
+        let (location, _) =
+            completion::add_location(work.path().join("payload"), None, None, Some(&meta))
+                .await
+                .unwrap();
+        let context = Context {
+            session: Arc::clone(&session),
+            outputs: Arc::default(),
+            state_dir: work.path().join("state"),
+            shared: Arc::default(),
+        };
+        let (entered, waiting) = oneshot::channel();
+        let (release, proceed) = oneshot::channel();
+        let occupied = Arc::clone(&session);
+        let payload_job = tokio::spawn(async move {
+            occupied
+                .run_disk_maintenance(0, move || {
+                    let _ = entered.send(());
+                    let _ = proceed.blocking_recv();
+                    Ok(())
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let admitted = tokio::time::timeout(
+            Duration::from_secs(2),
+            claim_output(
+                &context,
+                TorrentId(1),
+                Some(&meta),
+                &location.output_root,
+                false,
+            ),
+        )
+        .await;
+        // Release before asserting so a regression cannot leave a blocked worker.
+        let _ = release.send(());
+        payload_job.await.unwrap().unwrap();
+        let _claim = admitted
+            .expect("an unrelated payload read blocked ownership admission")
+            .unwrap();
+        session.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_worker_waiter_does_not_leave_a_late_output_claim() {
         let work = tempfile::tempdir().unwrap();
         let session = Arc::new(
             Session::new(nt_session::SessionConfig {
@@ -943,7 +1010,7 @@ mod tests {
         assert!(matches!(task.await, Err(error) if error.is_cancelled()));
         release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
-            // The disk closure owns an Arc until both its result and guard have
+            // The worker closure owns an Arc until both its result and guard have
             // been dropped. Waiting on that lifetime avoids a timing-based sleep.
             while Arc::strong_count(&outputs) != references {
                 tokio::task::yield_now().await;

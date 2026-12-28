@@ -539,7 +539,7 @@ async fn remote_paused_add_refuses_a_symlink_planted_before_resume_after_restart
     let error = actor.command(Command::Resume { id }).await.unwrap_err();
     assert_eq!(error.code, CommandErrorCode::Io);
     assert!(
-        error.message.contains("save directory component"),
+        error.message.contains("cannot reconcile output ownership"),
         "{error:?}"
     );
     assert!(!outside.join("nested").exists());
@@ -744,7 +744,7 @@ async fn paused_add_rejects_an_existing_hard_link_across_roots() {
             .code,
         CommandErrorCode::InvalidState
     );
-    assert_disk_worker(worker);
+    assert_claim_worker(worker);
     assert_eq!(actor.entries.len(), 1);
     assert!(actor.entries[0].handle.is_none());
     actor.stop().await;
@@ -787,7 +787,7 @@ async fn moving_a_restored_paused_torrent_rejects_a_shared_source_before_startin
             .code,
         CommandErrorCode::InvalidState
     );
-    assert_disk_worker(worker);
+    assert_claim_worker(worker);
     for (id, name) in [(owner, "first.bin"), (moving, "second.bin")] {
         let entry = &actor.entries[actor.find(id).unwrap()];
         assert!(entry.handle.is_none());

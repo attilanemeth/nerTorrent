@@ -8,7 +8,8 @@ use nt_api::command::{CommandError, CommandErrorCode};
 use nt_session::{PreparedPayloadRemoval, TorrentHandle};
 use nt_storage::Storage;
 use nt_storage::bound::{
-    BoundFileStorage, FileIdentity, OffLengthCopies, RemovalAttempt, RemovalKind, SaveDirectory,
+    BoundFileStorage, FileIdentity, OffLengthCopies, OutputMutationTracker, RemovalAttempt,
+    RemovalKind, SaveDirectory,
 };
 
 use super::{Entry, Magnet, Metainfo, OutputPaths, OutputRoot, Outputs, Path, PathBuf, Session};
@@ -493,9 +494,11 @@ pub(super) async fn run(
     deletion: Option<(StoredDelete, Arc<Metainfo>)>,
     active_keys: Vec<String>,
     held: Option<nt_session::CommittedPayloadRemoval>,
+    mutations: OutputMutationTracker,
 ) -> io::Result<()> {
     if let Some((record, meta)) = deletion {
-        let prepared = prepare_live_cleanup(session, held.is_some(), record, meta).await;
+        let prepared =
+            prepare_live_cleanup(session, held.is_some(), record, meta, mutations.clone()).await;
         entry.stop_with_removal(held).await;
         let (record, meta, primary) = prepared?;
         return delete_payload(
@@ -505,6 +508,7 @@ pub(super) async fn run(
             active_keys,
             primary,
             RemovalAttempt::Live,
+            mutations,
         )
         .await;
     }
@@ -548,6 +552,7 @@ pub(super) async fn recover(
     active_keys: Vec<String>,
     synced: Arc<OnceLock<()>>,
 ) -> io::Result<()> {
+    let mutations = outputs.mutation_tracker(record.id);
     let heap_bytes = record.heap_bytes() + dir.capacity();
     let (record, meta) = session
         .run_disk_maintenance(heap_bytes, move || {
@@ -568,6 +573,7 @@ pub(super) async fn recover(
         active_keys,
         None,
         RemovalAttempt::Replay,
+        mutations,
     )
     .await
 }
@@ -621,6 +627,7 @@ async fn prepare_live_cleanup(
     live: bool,
     record: StoredDelete,
     meta: Arc<Metainfo>,
+    mutations: OutputMutationTracker,
 ) -> io::Result<(StoredDelete, Arc<Metainfo>, Option<BoundCleanup>)> {
     if !live || !meta.files.iter().any(|file| file.is_symlink()) {
         return Ok((record, meta, None));
@@ -628,8 +635,13 @@ async fn prepare_live_cleanup(
     session
         .run_disk_maintenance(record.heap_bytes(), move || {
             let evidence = record.validate_evidence(&meta)?;
-            let primary =
-                bind_and_remove_links(&record.roots[0], &evidence[0], &meta, RemovalAttempt::Live);
+            let primary = bind_and_remove_links(
+                &record.roots[0],
+                &evidence[0],
+                &meta,
+                RemovalAttempt::Live,
+                mutations,
+            );
             Ok((record, meta, Some(primary)))
         })
         .await
@@ -642,6 +654,7 @@ async fn delete_payload(
     active_keys: Vec<String>,
     mut primary: Option<BoundCleanup>,
     attempt: RemovalAttempt,
+    mutations: OutputMutationTracker,
 ) -> io::Result<()> {
     let id = record
         .key
@@ -654,9 +667,9 @@ async fn delete_payload(
             let evidence = record.validate_evidence(&meta)?;
             let mut first = None;
             for (root, evidence) in record.roots.iter().zip(evidence) {
-                let bound = primary
-                    .take()
-                    .unwrap_or_else(|| bind_and_remove_links(root, evidence, &meta, attempt));
+                let bound = primary.take().unwrap_or_else(|| {
+                    bind_and_remove_links(root, evidence, &meta, attempt, mutations.clone())
+                });
                 let result = bound.and_then(|(save, links)| {
                     save.verify_removal_root(evidence.root, attempt)?;
                     let files =
@@ -695,8 +708,14 @@ fn bind_and_remove_links(
     evidence: &RootEvidence,
     meta: &Metainfo,
     attempt: RemovalAttempt,
+    mutations: OutputMutationTracker,
 ) -> BoundCleanup {
-    let save = open_root(root)?;
+    let save = SaveDirectory::open_within_tracked(
+        &root.path,
+        Some(&root.allowed_root),
+        false,
+        Some(mutations),
+    )?;
     save.verify_removal_root(evidence.root, attempt)?;
     let owned_links = removal_entries(meta)
         .zip(&evidence.entries)

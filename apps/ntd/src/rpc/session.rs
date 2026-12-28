@@ -433,11 +433,16 @@ impl SettingsWrites {
     }
 }
 
-async fn create_directory(checked: AuthorizedPath, key: &'static str) -> Result<PathBuf, String> {
-    tokio::task::spawn_blocking(move || checked.scope.create_directory().map(|()| checked.path))
+async fn create_directory(
+    ctx: &Context,
+    checked: AuthorizedPath,
+    key: &'static str,
+) -> Result<PathBuf, String> {
+    ctx.engine
+        .create_save_directory(checked.scope)
         .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("cannot create {key}: {e}"))
+        .map_err(|error| format!("cannot create {key}: {}", error.message))?;
+    Ok(checked.path)
 }
 
 async fn apply_update(
@@ -519,7 +524,7 @@ async fn apply_update_with_saver(
     }
     if let Some(dir) = update.download_dir {
         let checked = ctx.checked_save_path(dir, "download-dir").await?;
-        let dir = create_directory(checked, "download-dir").await?;
+        let dir = create_directory(ctx, checked, "download-dir").await?;
         if dir != ctx.download_dir() {
             next.download_dir = Some(dir);
         }
@@ -532,7 +537,7 @@ async fn apply_update_with_saver(
         } else {
             let checked = ctx.checked_save_path(dir, "incomplete-dir").await?;
             if checked.path != next.incomplete_dir() {
-                next.incomplete_dir = Some(create_directory(checked, "incomplete-dir").await?);
+                next.incomplete_dir = Some(create_directory(ctx, checked, "incomplete-dir").await?);
             }
         }
     }

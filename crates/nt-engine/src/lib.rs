@@ -190,6 +190,8 @@ pub struct SavePathScope {
 
 impl SavePathScope {
     /// Creates the authorized directory on a blocking worker using the storage checks.
+    /// Use [`Engine::create_save_directory`] while an engine is running so the
+    /// creation also updates its output ownership index.
     ///
     /// # Errors
     /// Returns an error if a component is unsafe or cannot be accessed or created.
@@ -261,6 +263,7 @@ pub(crate) enum Msg {
         PathBuf,
         oneshot::Sender<Result<(), CommandError>>,
     ),
+    CreateSaveDirectory(SavePathScope, oneshot::Sender<Result<(), CommandError>>),
     ResumeReader(
         readers::ResumeReader,
         oneshot::Sender<Result<nt_session::TorrentHandle, nt_api::read::ReadError>>,
@@ -901,6 +904,26 @@ impl Engine {
         scopes: SaveScopes,
     ) -> CommandResult {
         self.send_command(cmd, Some(scopes)).await
+    }
+
+    /// Creates a host-authorized save directory and accounts for its namespace
+    /// changes in the running engine's ownership index.
+    ///
+    /// # Errors
+    /// Returns an error if the engine has stopped, the mailbox budget is full,
+    /// or the authorized directory cannot be safely created.
+    pub async fn create_save_directory(&self, scope: SavePathScope) -> Result<(), CommandError> {
+        let bytes = scope
+            .allowed_root
+            .capacity()
+            .saturating_add(scope.resolved_path.capacity());
+        let budget = self.reserve_mailbox_bytes(bytes, "save directory scope exceeds 16 MiB")?;
+        Self::ask(&self.tx, |reply| QueuedMsg {
+            msg: Msg::CreateSaveDirectory(scope, reply),
+            _payload_budget: budget,
+        })
+        .await
+        .unwrap_or_else(|| Err(stopped()))
     }
 
     /// Adds a held magnet with a durable request for host-driven confirmation.

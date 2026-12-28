@@ -71,6 +71,7 @@ announce_to_all_tiers = true      # public torrents announce to every tracker ti
 announce_to_all_trackers = false  # one working tracker per selected tier for public torrents
 # Allow torrent URL downloads from private or local network addresses.
 metainfo_url_allow_local = false
+ownership_check_secs = 60          # active path/identity checks; 0 disables periodic checks
 "#;
 
 /// A configuration problem. The message says what to change.

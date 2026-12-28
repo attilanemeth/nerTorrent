@@ -108,7 +108,7 @@ async fn startup_fails_when_a_saved_magnet_is_invalid() {
 async fn delete_with_files_refuses_an_ambiguous_split_root() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
-    let dst = work.path().join("dst");
+    let dst = work.path().canonicalize().unwrap().join("dst");
 
     let id;
     {
@@ -165,7 +165,7 @@ async fn delete_with_files_refuses_an_ambiguous_split_root() {
 async fn delete_with_files_refuses_a_destination_only_sentinel() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
-    let dst = work.path().join("dst");
+    let dst = work.path().canonicalize().unwrap().join("dst");
 
     let id;
     let source_file_1;

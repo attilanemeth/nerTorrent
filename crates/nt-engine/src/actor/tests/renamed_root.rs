@@ -132,6 +132,7 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
             matches!(&stored.source, StoredSource::File { root_name: Some(name), .. } if name == LOCAL)
         );
         actor.restore(stored, false).await.unwrap();
+        actor.outputs.initialize_index().unwrap();
         actor.start_restored(0).await;
         assert!(actor.entries[0].paused);
         assert!(actor.entries[0].handle.is_none());
@@ -187,6 +188,7 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
             .restore(load_state(&state).unwrap().torrents.pop().unwrap(), false)
             .await
             .unwrap();
+        actor.outputs.initialize_index().unwrap();
         recheck(&mut actor, id).await;
         actor
             .command(Command::Remove {
@@ -382,6 +384,7 @@ async fn renamed_root_bep47_links_survive_restart_and_remove_from_local_paths() 
         .restore(load_state(&state).unwrap().torrents.pop().unwrap(), false)
         .await
         .unwrap();
+    actor.outputs.initialize_index().unwrap();
     actor
         .command(Command::Remove {
             id,

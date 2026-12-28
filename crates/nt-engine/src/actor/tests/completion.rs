@@ -646,6 +646,14 @@ async fn removal_after_failed_recovery_refuses_an_unproven_split_root() {
     assert_eq!(count_files(&layout.final_dir), 1);
     // The destination-only file was renamed out-of-band with no journaled identity, so the
     // recovery fails closed and delete-with-files is refused; both roots survive.
+    // Let the failed recovery's storage handle drain before testing deletion evidence.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(done) = restored.ownership.stops.join_next().await {
+            restored.on_ownership_stopped(done);
+        }
+    })
+    .await
+    .unwrap();
     let error = run_command(
         &mut restored,
         Command::Remove {

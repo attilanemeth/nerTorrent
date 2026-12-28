@@ -83,6 +83,7 @@ async fn restore(actor: &mut Actor, state: &Path) {
     for entry in load_state(state).unwrap().torrents {
         actor.restore(entry, false).await.unwrap();
     }
+    actor.outputs.initialize_index().unwrap();
     actor.start_restored(0).await;
 }
 

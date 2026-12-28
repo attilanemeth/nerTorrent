@@ -492,13 +492,18 @@ async fn failed_interrupted_move_removal_keeps_both_roots_for_retry_after_restar
             .code,
         CommandErrorCode::InvalidState
     );
+    // Restore the volume and create its alias while the engine is stopped.
+    // Startup establishes the new physical baseline before either admission.
+    actor.stop().await;
+    drop(actor);
     fs::rename(&offline, &destination).unwrap();
+    let alias = destination.join("alias");
+    fs::hard_link(destination.join("payload"), &alias).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
     let conflict = add_paused(&mut actor, &destination, torrent("payload", 2))
         .await
         .unwrap_err();
     assert_eq!(conflict.code, CommandErrorCode::InvalidState);
-    let alias = destination.join("alias");
-    fs::hard_link(destination.join("payload"), &alias).unwrap();
     let conflict = add_paused(&mut actor, &destination, torrent("alias", 3))
         .await
         .unwrap_err();

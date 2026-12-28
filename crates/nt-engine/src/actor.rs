@@ -50,6 +50,7 @@ mod outputs;
 use outputs::{OutputPaths, OutputRoot, Outputs, RestoredOutput};
 mod completion;
 mod content;
+mod ownership;
 use content::TorrentContent;
 mod move_recovery;
 use completion::{CompletionMove, IncompletePath};
@@ -750,32 +751,28 @@ impl Entry {
             .as_ref()
             .ok_or(AddTorrentError::Unsupported("no source"))?;
         let id = self.id;
+        let options = self.add_options(&outputs);
         let check = move |meta: &Arc<Metainfo>, root: &Path| outputs.adopt(id, meta, root);
         if let Some(start) = start {
-            session.add_magnet_gated(
-                magnet.clone(),
-                self.storage_path(),
-                self.add_options(),
-                check,
-                start,
-            )
+            session.add_magnet_gated(magnet.clone(), self.storage_path(), options, check, start)
         } else {
             session.add_magnet_with_shared_output_check(
                 magnet.clone(),
                 self.storage_path(),
-                self.add_options(),
+                options,
                 check,
             )
         }
     }
 
-    fn add_options(&self) -> AddTorrentOptions {
+    fn add_options(&self, outputs: &Arc<Outputs>) -> AddTorrentOptions {
         let preallocation = self.preallocation.map(|mode| match mode {
             Preallocation::Sparse => nt_session::Preallocation::Sparse,
             Preallocation::Full => nt_session::Preallocation::Full,
             Preallocation::None => nt_session::Preallocation::None,
         });
         AddTorrentOptions {
+            output_mutations: Some(outputs.mutation_tracker(self.id)),
             seed_only: self.seed_only(),
             added_at: self.totals.added_at,
             defer_check_for_move: self.interrupted_move.is_some() || self.completion_started(),
@@ -850,7 +847,7 @@ impl Entry {
                     .add_shared_torrent_gated(
                         Arc::clone(meta),
                         self.storage_path(),
-                        self.add_options(),
+                        self.add_options(&outputs),
                         start,
                     )
                     .await?
@@ -860,7 +857,7 @@ impl Entry {
                     .add_shared_torrent_async_with_options(
                         Arc::clone(meta),
                         self.storage_path(),
-                        self.add_options(),
+                        self.add_options(&outputs),
                     )
                     .await?
             }
@@ -1195,6 +1192,7 @@ pub(crate) struct Actor {
     moves_rx: mpsc::UnboundedReceiver<MoveEvent>,
     relocation_slots: Arc<tokio::sync::Semaphore>,
     additions: addition::Additions,
+    ownership: ownership::OwnershipChecks,
     removal_preparations: JoinSet<removal::Preparation>,
     auto_confirmation: auto_confirmation::AutoConfirmation,
     /// Published removals report here when cleanup finishes.
@@ -1256,6 +1254,7 @@ impl Actor {
         shared: Arc<Shared>,
         queries: mpsc::Receiver<QueuedMsg<Query>>,
     ) -> io::Result<Self> {
+        let ownership_check_secs = config.settings.ownership_check_secs;
         let session_config = config
             .settings
             .session_config(Some(config.state_dir.clone()));
@@ -1267,6 +1266,7 @@ impl Actor {
         )
         .await?;
         actor.queries = queries;
+        actor.ownership.set_interval(ownership_check_secs);
         Ok(actor)
     }
 
@@ -1311,6 +1311,7 @@ impl Actor {
             moves_rx,
             relocation_slots: Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_RELOCATIONS)),
             additions: addition::Additions::default(),
+            ownership: ownership::OwnershipChecks::default(),
             removal_preparations: JoinSet::new(),
             auto_confirmation: auto_confirmation::AutoConfirmation::default(),
             removals_tx,
@@ -1403,6 +1404,12 @@ impl Actor {
                     removal::restore_claim(&dir, &record, &outputs)?;
                 }
             }
+            let report = outputs.initialize_index()?;
+            tracing::info!(
+                observed = report.observed,
+                unresolved = report.unresolved.len(),
+                "initialized output ownership index"
+            );
             outputs
                 .validate_read_only()
                 .map_err(|error| io::Error::other(error.message))
@@ -1693,6 +1700,21 @@ impl Actor {
     }
 
     async fn start_restored(&mut self, i: usize) {
+        if self.outputs.is_frozen(self.entries[i].id) {
+            self.entries[i].error = Some(
+                "cannot establish output ownership; restore storage availability and explicitly resume or recheck"
+                    .to_owned(),
+            );
+            self.entries[i].cached_row = None;
+            push_alert(
+                &mut self.alerts,
+                Alert::TorrentError {
+                    id: self.entries[i].id,
+                    code: CommandErrorCode::InvalidState,
+                },
+            );
+            return;
+        }
         if self.entries[i].completion_started() {
             self.begin_completion_move(i).await;
             return;
@@ -1712,7 +1734,7 @@ impl Actor {
                 Some(meta) => self.session.add_shared_torrent_with_options(
                     Arc::clone(meta),
                     e.storage_path(),
-                    e.add_options(),
+                    e.add_options(&self.outputs),
                 ),
                 None => e.start_magnet(&self.session, Arc::clone(&self.outputs), None),
             };
@@ -1758,6 +1780,8 @@ impl Actor {
                     Some(queued) => self.handle_queued(queued, pending_add_limit).await,
                 },
                 Some(done) = self.additions.jobs.join_next() => self.on_add_prepared(done).await,
+                Some(done) = self.ownership.checks.join_next() => self.on_ownership_checked(done),
+                Some(done) = self.ownership.stops.join_next() => self.on_ownership_stopped(done),
                 Some(d) = self.moves_rx.recv() => self.on_move_done(d).await,
                 Some(d) = self.removal_preparations.join_next_with_id() => self.on_removal_prepared(d).await,
                 Some(done) = self.auto_confirmation.jobs.join_next() => self.finish_auto_confirmation(done).await,
@@ -1778,6 +1802,7 @@ impl Actor {
         }
         self.publish_tick(second);
         self.start_auto_confirmation();
+        self.start_ownership_check();
         if self.list_dirty && self.retry_removal_save {
             self.persist(ListSaveMode::RemovalJournal).await;
         }
@@ -1852,6 +1877,22 @@ impl Actor {
             }
             Msg::SaveTorrent(id, path, reply) => {
                 let _ = reply.send(self.save_torrent(id, path).await);
+            }
+            Msg::CreateSaveDirectory(scope, reply) => {
+                let tracker = self.outputs.host_mutation_tracker();
+                let result = self
+                    .wait_with_queries(blocking(move || {
+                        nt_storage::bound::SaveDirectory::open_within_tracked(
+                            &scope.resolved_path,
+                            Some(&scope.allowed_root),
+                            true,
+                            Some(tracker),
+                        )
+                        .map(drop)
+                    }))
+                    .await
+                    .map_err(|error| io_err(&error));
+                let _ = reply.send(result);
             }
             Msg::ResumeReader(request, reply) => {
                 if !reply.is_closed() {
@@ -2735,10 +2776,19 @@ impl Actor {
     /// Adds the entry's torrent to the session if it is not there (a torrent added paused, or
     /// one that failed to start).
     async fn ensure_started(&mut self, i: usize) -> Result<(), CommandError> {
+        let id = self.entries[i].id;
+        self.require_ownership_settled(id)?;
+        if self.outputs.is_frozen(id) {
+            return Err(cmd_err(
+                CommandErrorCode::InvalidState,
+                "output ownership changed; explicitly resume or recheck to reconcile the torrent",
+            ));
+        }
         self.entries[i].require_settled_storage()?;
         if self.entries[i].handle.is_some() {
             return Ok(());
         }
+        self.validate_ownership_activation(id).await?;
         // The session may still be tearing the stopped torrent down.
         let mut tries = 0;
         loop {
@@ -2772,9 +2822,12 @@ impl Actor {
     async fn resume(&mut self, i: usize) -> Result<(), CommandError> {
         self.entries[i].require_confirmed_selection()?;
         self.entries[i].require_settled_storage()?;
+        self.recover_ownership(self.entries[i].id).await?;
         if !self.entries[i].paused && self.entries[i].error.is_none() {
             return Ok(());
         }
+        self.validate_ownership_activation(self.entries[i].id)
+            .await?;
         self.commit_entry(i, |stored| {
             stored.paused = false;
             stored.seeding_goal_reached = Some(false);
@@ -2805,6 +2858,9 @@ impl Actor {
     async fn recheck(&mut self, i: usize) -> Result<(), CommandError> {
         self.entries[i].require_confirmed_selection()?;
         self.entries[i].require_settled_storage()?;
+        self.recover_ownership(self.entries[i].id).await?;
+        self.validate_ownership_activation(self.entries[i].id)
+            .await?;
         if self.entries[i].handle.is_none() {
             self.ensure_started(i).await?;
             if self.entries[i].paused
@@ -3021,6 +3077,10 @@ impl Actor {
         delete_files: bool,
         reply: oneshot::Sender<CommandResult>,
     ) {
+        if let Err(error) = self.require_ownership_settled(id) {
+            let _ = reply.send(Err(error));
+            return;
+        }
         let i = match self.require(id) {
             Ok(i) => i,
             Err(error) => {
@@ -3179,6 +3239,7 @@ impl Actor {
         });
         push_alert(&mut self.alerts, Alert::TorrentRemoved { id });
         let session = Arc::clone(&self.session);
+        let mutations = self.outputs.mutation_tracker(id);
         #[cfg(test)]
         let gate = self.removal_gate.clone();
         self.spawn_removal(id, false, async move {
@@ -3190,7 +3251,7 @@ impl Actor {
                 // A closed gate makes the task panic (the test of a failing task).
                 let _ = gate.acquire().await.expect("removal gate closed");
             }
-            removal::run(&session, entry, prepared, active_keys, held).await
+            removal::run(&session, entry, prepared, active_keys, held, mutations).await
         });
         Ok(CommandOutcome::Accepted)
     }
@@ -3385,6 +3446,7 @@ impl Actor {
     ) -> Result<(), (MoveOrigin, CommandError)> {
         let completion_move = matches!(origin, MoveOrigin::Completion);
         let started = async {
+            self.require_ownership_settled(id)?;
             let i = self.require(id)?;
             if self.entries[i].seed_only() {
                 return Err(cmd_err(
@@ -3454,19 +3516,19 @@ impl Actor {
             Err(error) => return Err((origin, error)),
         };
         if recovering && let Err(error) = self.start_move_recovery_handle(i).await {
-            self.outputs.finish_move(id, false, false);
+            let _ = self.finish_output_move(id, false, false).await;
             return Err((origin, error));
         }
         if self.entries[i].handle.is_none()
             && self.entries[i].meta.is_some()
             && let Err(error) = self.started_handle(i).await
         {
-            self.outputs.finish_move(id, false, false);
+            let _ = self.finish_output_move(id, false, false).await;
             return Err((origin, error));
         }
         let Some(h) = self.entries[i].handle.clone() else {
             if completion_move {
-                self.outputs.finish_move(id, false, false);
+                let _ = self.finish_output_move(id, false, false).await;
                 return Err((origin, move_err(&nt_session::MoveError::Stopped)));
             }
             // With no running magnet handle this only changes the path. Remember the
@@ -3476,7 +3538,7 @@ impl Actor {
                 match capture_save_location(&output_root, save_scope.is_some()).await {
                     Ok(binding) => Some(binding),
                     Err(error) => {
-                        self.outputs.finish_move(id, false, false);
+                        let _ = self.finish_output_move(id, false, false).await;
                         return Err((origin, io_err(&error)));
                     }
                 }
@@ -3500,7 +3562,9 @@ impl Actor {
                     stored.completion = None;
                 })
                 .await;
-            self.outputs.finish_move(id, save.keeps_proposal(), false);
+            let ownership = self
+                .finish_output_move(id, save.keeps_proposal(), false)
+                .await;
             if save.keeps_proposal() {
                 let entry = &mut self.entries[i];
                 if let Some((volume, create_missing)) = binding {
@@ -3520,7 +3584,11 @@ impl Actor {
                 entry.completion = None;
             }
             self.publish_command_effects();
-            origin.reply(save.into_result().map(|()| CommandOutcome::Accepted));
+            origin.reply(
+                save.into_result()
+                    .and(ownership)
+                    .map(|()| CommandOutcome::Accepted),
+            );
             return Ok(());
         };
         if completion_move && !recovering {
@@ -3534,7 +3602,7 @@ impl Actor {
                 .await
                 .into_result()
             {
-                self.outputs.finish_move(id, false, false);
+                let _ = self.finish_output_move(id, false, false).await;
                 return Err((origin, error));
             }
             if let Some(completion) = &mut self.entries[i].completion {
@@ -3566,7 +3634,7 @@ impl Actor {
                 }
                 ListCommit::Rejected(error) => {
                     // Nothing reached disk; the move must not touch payload.
-                    self.outputs.finish_move(id, false, false);
+                    let _ = self.finish_output_move(id, false, false).await;
                     return Err((origin, error));
                 }
                 ListCommit::Published(error) => {
@@ -3576,7 +3644,7 @@ impl Actor {
                     // report the sync failure to the caller.
                     self.entries[i].interrupted_move_root = Some(intent_root);
                     self.entries[i].interrupted_move = Some(interrupted);
-                    self.outputs.finish_move(id, false, true);
+                    let _ = self.finish_output_move(id, false, true).await;
                     return Err((origin, error));
                 }
             }
@@ -3715,8 +3783,9 @@ impl Actor {
         self.entries[i].cached_row = None;
         let uncertain = matches!(move_result, Err(M::Inconsistent { .. } | M::Stopped));
         let keep_destination = save.as_ref().is_some_and(ListCommit::keeps_proposal);
-        self.outputs
-            .finish_move(id, keep_destination && !uncertain, uncertain);
+        let ownership = self
+            .finish_output_move(id, keep_destination && !uncertain, uncertain)
+            .await;
         if uncertain {
             let entry = &mut self.entries[i];
             if self.outputs.layout(id).is_some() {
@@ -3814,6 +3883,7 @@ impl Actor {
                 }
             }
         };
+        let result = result.and(ownership.map(|()| CommandOutcome::Accepted));
         if completion_move && let Err(error) = &result {
             if uncertain && let Some(completion) = &mut self.entries[i].completion {
                 completion.recovering = true;
@@ -4389,6 +4459,7 @@ impl Actor {
         self.queries.close();
         while self.queries.try_recv().is_ok() {}
         self.query_replies.shutdown().await;
+        self.ownership.checks.shutdown().await;
         self.reader_bounds.shutdown.send_replace(true);
         // Release any workers waiting for a list save before shutting down the session.
         self.moves_rx.close();
@@ -4432,6 +4503,17 @@ impl Actor {
             self.unsynced_removals = None;
         }
         self.finish_removals(Duration::from_secs(30)).await;
+        if tokio::time::timeout(Duration::from_secs(20), async {
+            while let Some(done) = self.ownership.stops.join_next().await {
+                self.on_ownership_stopped(done);
+            }
+        })
+        .await
+        .is_err()
+        {
+            self.ownership.stops.abort_all();
+            tracing::warn!("ownership-mismatch shutdown exceeded the torrent shutdown deadline");
+        }
         self.persist(ListSaveMode::Ordered).await;
         self.session.shutdown().await;
     }
