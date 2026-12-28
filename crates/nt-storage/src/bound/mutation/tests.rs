@@ -258,7 +258,7 @@ fn freeze_is_rechecked_after_the_pre_walk() {
 }
 
 #[test]
-fn unobserved_ownership_commit_does_not_freeze_local_tracker() {
+fn in_memory_invalidation_does_not_freeze_local_tracker() {
     let temp = tempfile::tempdir().unwrap();
     let (tracker, events) = recorder();
     let guard = tracker.guard_uncertain(vec![OutputMutationScope::whole_root(
@@ -272,7 +272,7 @@ fn unobserved_ownership_commit_does_not_freeze_local_tracker() {
     assert_eq!(events.len(), 2);
     assert_eq!(
         events[1].phase,
-        OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain)
+        OutputMutationPhase::Finish(OutputMutationOutcome::Invalidated)
     );
     assert!(!events[1].observations_current);
     assert!(events[1].scopes[0].observation.is_none());
@@ -287,6 +287,28 @@ fn unobserved_ownership_commit_does_not_freeze_local_tracker() {
         .unwrap();
     guard.finish(OutputMutationOutcome::Applied).unwrap();
     assert!(!tracker.is_frozen());
+}
+
+#[test]
+fn empty_guard_outcome_comes_from_permit_not_observations() {
+    for (in_memory, expected, frozen, observations_current) in [
+        (true, OutputMutationOutcome::Invalidated, false, false),
+        (false, OutputMutationOutcome::Uncertain, true, true),
+    ] {
+        let (tracker, events) = recorder();
+        if in_memory {
+            drop(tracker.guard_uncertain(Vec::new()));
+        } else {
+            drop(tracker.guard(Vec::new()).unwrap());
+        }
+
+        assert_eq!(tracker.is_frozen(), frozen);
+        let events = events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.scopes.is_empty()));
+        assert_eq!(events[1].phase, OutputMutationPhase::Finish(expected));
+        assert_eq!(events[1].observations_current, observations_current);
+    }
 }
 
 #[test]

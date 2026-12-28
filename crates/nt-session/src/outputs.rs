@@ -533,11 +533,15 @@ impl OutputTable {
                 );
             }
             OutputMutationPhase::Finish(outcome) => {
+                let invalidated = outcome == OutputMutationOutcome::Invalidated;
                 let Some(active) = self.active_mutations.remove(&event.mutation_id) else {
                     if self.held.contains_key(&source) {
                         let markers = self.markers.entry(source).or_default();
                         markers.dirty = true;
-                        markers.frozen = true;
+                        markers.topology_dirty |= invalidated;
+                        if !invalidated {
+                            markers.frozen = true;
+                        }
                     }
                     return;
                 };
@@ -566,11 +570,15 @@ impl OutputTable {
                     }
                     let markers = self.markers.entry(owner).or_default();
                     markers.dirty = true;
-                    if topology_changed {
+                    if topology_changed || invalidated {
                         markers.topology_dirty = true;
                     }
                     if !current {
-                        markers.frozen = true;
+                        // In-memory invalidation is known topology churn, not
+                        // unknown filesystem state, so it must not freeze.
+                        if !invalidated {
+                            markers.frozen = true;
+                        }
                     } else if owner == source
                         && !topology_changed
                         && !markers.topology_dirty
@@ -709,6 +717,27 @@ mod tests {
             active_mutations: 1,
             observations_current,
             scopes,
+        }
+    }
+
+    fn invalidation(
+        mutation_id: u64,
+        phase: OutputMutationPhase,
+        scopes: Vec<nt_storage::OutputMutationScope>,
+    ) -> OutputMutationEvent {
+        OutputMutationEvent {
+            mutation_id,
+            generation: mutation_id * 2,
+            phase,
+            active_mutations: 1,
+            observations_current: false,
+            scopes: scopes
+                .into_iter()
+                .map(|scope| ObservedMutationScope {
+                    scope,
+                    observation: None,
+                })
+                .collect(),
         }
     }
 
@@ -1038,6 +1067,76 @@ mod tests {
             .replace(a, &keys(temp.path(), &["replacement"]))
             .unwrap();
         assert!(!table.is_uncertain(&a));
+    }
+
+    #[test]
+    fn invalidation_marks_source_and_aliases_dirty_without_freezing() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        std::fs::write(temp.path().join("b"), b"b").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let mut table = OutputTable::default();
+        table.reserve(a, &keys(temp.path(), &["a"])).unwrap();
+        table.reserve(b, &keys(temp.path(), &["b"])).unwrap();
+        let scopes = vec![root.mutation_scope(None)];
+
+        let begin = invalidation(6, OutputMutationPhase::Begin, scopes.clone());
+        table.apply_mutation(a, &begin);
+        assert_eq!(table.markers[&a].mutating, 1);
+        assert_eq!(table.markers[&b].mutating, 1);
+        let finish = invalidation(
+            6,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Invalidated),
+            scopes,
+        );
+        table.apply_mutation(a, &finish);
+
+        for owner in [a, b] {
+            let markers = &table.markers[&owner];
+            assert!(markers.dirty);
+            assert!(markers.topology_dirty);
+            assert!(!markers.frozen);
+            assert_eq!(markers.mutating, 0);
+        }
+        table.replace(a, &keys(temp.path(), &["a"])).unwrap();
+        table.replace(b, &keys(temp.path(), &["b"])).unwrap();
+        assert!(!table.is_uncertain(&a));
+        assert!(!table.is_uncertain(&b));
+    }
+
+    #[test]
+    fn unmatched_finish_distinguishes_invalidation_from_uncertainty() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("a"), b"a").unwrap();
+        std::fs::write(temp.path().join("b"), b"b").unwrap();
+        let root = SaveDirectory::open(temp.path()).unwrap();
+        let (a, b) = (Id20([1; 20]), Id20([2; 20]));
+        let mut table = OutputTable::default();
+        table.reserve(a, &keys(temp.path(), &["a"])).unwrap();
+        table.reserve(b, &keys(temp.path(), &["b"])).unwrap();
+
+        let invalidated = invalidation(
+            7,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Invalidated),
+            Vec::new(),
+        );
+        table.apply_mutation(a, &invalidated);
+        assert!(table.markers[&a].dirty);
+        assert!(table.markers[&a].topology_dirty);
+        assert!(!table.markers[&a].frozen);
+
+        let uncertain = mutation(
+            &root,
+            8,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain),
+            false,
+            &["b"],
+        );
+        table.apply_mutation(b, &uncertain);
+        assert!(table.markers[&b].dirty);
+        assert!(table.markers[&b].frozen);
+        assert!(table.active_mutations.is_empty());
     }
 
     #[test]

@@ -30,10 +30,11 @@
 //! Pre/post walks can overlap another guard on the same tracker. Every event
 //! carries `active_mutations` and `observations_current`. A false
 //! `observations_current` means the observations are hints only: recipients
-//! must retain the affected owner's dirty/frozen marker and must not install
-//! the observations as authoritative. Active mutation IDs and counts let the
-//! recipient keep that marker until a fresh, non-overlapped observation or
-//! recovery completes.
+//! must retain the affected owner's dirty marker and must not install the
+//! observations as authoritative. `Uncertain` also freezes real filesystem
+//! mutations; `Invalidated` marks in-memory topology changes dirty without a
+//! tracker freeze. Active mutation IDs and counts let the recipient keep that
+//! marker until a fresh, non-overlapped observation or recovery completes.
 
 #[cfg(test)]
 use std::ffi::OsStr;
@@ -181,7 +182,7 @@ pub enum OutputMutationPhase {
     Finish(OutputMutationOutcome),
 }
 
-/// What is known about the resulting namespace when Finish is emitted.
+/// What is known about the mutation or invalidation when Finish is emitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputMutationOutcome {
     /// The resulting namespace is known. This includes a successful mutation
@@ -192,6 +193,11 @@ pub enum OutputMutationOutcome {
     /// The mutation may have occurred, or the resulting namespace cannot be
     /// established. Recovery is required before further tracked mutations.
     Uncertain,
+    /// An in-memory ownership or reservation invalidation completed without a
+    /// filesystem mutation permit. Recipients must mark the affected topology
+    /// dirty, but this is not filesystem uncertainty and must not freeze the
+    /// tracker.
+    Invalidated,
 }
 
 /// Classifies a result only at a single atomic syscall boundary. `known_no_change`
@@ -402,17 +408,21 @@ impl OutputMutationTracker {
         self.ensure_mutable()?;
         let observation_generation = self.generation();
         let observed = observe(&scopes)?;
-        self.begin(scopes, observed, Some(observation_generation))
+        self.begin(
+            scopes,
+            observed,
+            Some(observation_generation),
+            GuardPermit::FilesystemMutation,
+        )
     }
 
     /// Emits a scoped Begin without filesystem I/O for an in-memory ownership
-    /// commit on an async actor. Every observation is unknown and every Finish
-    /// is uncertain, but this constructor does not set the tracker-local freeze.
-    /// Recipients must retain dirty state until a storage worker completes
-    /// recovery. The engine can distinguish these commits from mutation failures
-    /// by recording whether Begin contained any observations; mutation-originated
-    /// uncertainty must still freeze. This is not a substitute for fresh mutation
-    /// observations on the normal storage path.
+    /// invalidation on an async actor. This guard has no filesystem mutation
+    /// permit: unknown Finish and Drop emit `Invalidated`, never `Uncertain`,
+    /// and do not set the tracker-local freeze. Recipients must retain dirty
+    /// topology state until a storage worker completes fresh recovery. The
+    /// explicit outcome distinguishes this operation from mutation failures,
+    /// including when the scope list is empty.
     #[must_use]
     pub fn guard_uncertain(&self, scopes: Vec<OutputMutationScope>) -> OutputMutationGuard {
         let observed = scopes
@@ -423,9 +433,9 @@ impl OutputMutationTracker {
                 observation: None,
             })
             .collect();
-        match self.begin(scopes, observed, None) {
+        match self.begin(scopes, observed, None, GuardPermit::InMemoryInvalidation) {
             Ok(guard) => guard,
-            Err(_) => unreachable!("uncertain commits bypass the frozen-mutation gate"),
+            Err(_) => unreachable!("in-memory invalidations bypass the frozen-mutation gate"),
         }
     }
 
@@ -434,7 +444,12 @@ impl OutputMutationTracker {
         scopes: Vec<OutputMutationScope>,
         observed: Vec<ObservedMutationScope>,
         observation_generation: Option<u64>,
+        permit: GuardPermit,
     ) -> io::Result<OutputMutationGuard> {
+        debug_assert_eq!(
+            observation_generation.is_some(),
+            permit == GuardPermit::FilesystemMutation
+        );
         let mut emission = lock(&self.inner.emission);
         if observation_generation.is_some() && self.is_frozen() {
             return Err(frozen_mutation_error());
@@ -463,7 +478,7 @@ impl OutputMutationTracker {
             mutation_id,
             scopes,
             finished: false,
-            freeze_on_uncertain: observation_generation.is_some(),
+            permit,
         })
     }
 
@@ -473,18 +488,20 @@ impl OutputMutationTracker {
         outcome: OutputMutationOutcome,
         scopes: Vec<ObservedMutationScope>,
         observation_generation: u64,
-        freeze_on_uncertain: bool,
+        permit: GuardPermit,
     ) {
         let mut emission = lock(&self.inner.emission);
         let active_mutations = emission.active;
-        let observations_current = active_mutations == 1
+        let observations_current = permit == GuardPermit::FilesystemMutation
+            && active_mutations == 1
             && self.inner.generation.load(Ordering::Acquire) == observation_generation
             && scopes.iter().all(|scope| scope.observation.is_some());
         // Release the active count before invoking user code so a panicking
         // callback cannot leave the tracker permanently busy. Callback panic is
         // nevertheless outside the API contract.
         emission.active = emission.active.saturating_sub(1);
-        if outcome == OutputMutationOutcome::Uncertain && freeze_on_uncertain {
+        if outcome == OutputMutationOutcome::Uncertain && permit == GuardPermit::FilesystemMutation
+        {
             self.inner.frozen.store(true, Ordering::Release);
         }
         let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -523,20 +540,31 @@ fn emit(inner: &Inner, event: OutputMutationEvent) {
     }
 }
 
-/// A single active mutation guard. Dropping it emits an uncertain Finish with
-/// unknown post-observations; it may briefly wait for the bounded callback.
+/// The operations a guard is permitted to represent. This is explicit so an
+/// empty scope list cannot make an in-memory invalidation look like a real
+/// filesystem mutation, or vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GuardPermit {
+    FilesystemMutation,
+    InMemoryInvalidation,
+}
+
+/// A single active mutation or invalidation guard. Dropping it emits the
+/// unknown outcome for its permit; it may briefly wait for the bounded callback.
 #[derive(Debug)]
 pub struct OutputMutationGuard {
     tracker: OutputMutationTracker,
     mutation_id: u64,
     scopes: Vec<OutputMutationScope>,
     finished: bool,
-    freeze_on_uncertain: bool,
+    permit: GuardPermit,
 }
 
 impl OutputMutationGuard {
-    /// Takes fresh post-observations and emits Finish. Observation failure is
-    /// reported as `Uncertain` and returned after the notification is emitted.
+    /// Takes fresh post-observations for a filesystem mutation guard and emits
+    /// Finish. Observation failure is reported as `Uncertain` and returned after
+    /// the notification is emitted. In-memory invalidation guards must use
+    /// [`Self::finish_uncertain`] or Drop, which emit `Invalidated` without I/O.
     pub fn finish(mut self, outcome: OutputMutationOutcome) -> io::Result<()> {
         self.finished = true;
         let observation_generation = self.tracker.generation();
@@ -551,19 +579,21 @@ impl OutputMutationGuard {
             outcome,
             scopes,
             observation_generation,
-            self.freeze_on_uncertain,
+            self.permit,
         );
         error.map_or(Ok(()), Err)
     }
 
-    /// Emits an uncertain Finish without post-observation I/O. Used with
-    /// [`OutputMutationTracker::guard_uncertain`] for in-memory ownership commits.
+    /// Emits the unknown Finish for this guard's permit without post-observation
+    /// I/O. Filesystem mutation guards emit `Uncertain` and freeze; guards from
+    /// [`OutputMutationTracker::guard_uncertain`] emit `Invalidated` and do not
+    /// freeze.
     pub fn finish_uncertain(mut self) {
         self.finished = true;
-        self.finish_uncertain_inner();
+        self.finish_unknown_inner();
     }
 
-    fn finish_uncertain_inner(&self) {
+    fn finish_unknown_inner(&self) {
         let scopes = self
             .scopes
             .iter()
@@ -573,12 +603,16 @@ impl OutputMutationGuard {
                 observation: None,
             })
             .collect();
+        let outcome = match self.permit {
+            GuardPermit::FilesystemMutation => OutputMutationOutcome::Uncertain,
+            GuardPermit::InMemoryInvalidation => OutputMutationOutcome::Invalidated,
+        };
         self.tracker.finish(
             self.mutation_id,
-            OutputMutationOutcome::Uncertain,
+            outcome,
             scopes,
             self.tracker.generation(),
-            self.freeze_on_uncertain,
+            self.permit,
         );
     }
 }
@@ -592,7 +626,7 @@ impl Drop for OutputMutationGuard {
         // No post-walk is attempted during drop. In particular, unwinding never
         // performs filesystem I/O; only the bounded emission callback is waited
         // for, as documented on the tracker.
-        self.finish_uncertain_inner();
+        self.finish_unknown_inner();
     }
 }
 

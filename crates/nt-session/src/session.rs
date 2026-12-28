@@ -352,9 +352,10 @@ impl Shared {
 }
 
 /// Guards the old and new roots of an ownership-binding swap without doing I/O
-/// on the async actor. Scopes sharing a tracker are coalesced. Finish is always
-/// uncertain and freezes later tracked mutations until the engine completes
-/// fresh worker-side recovery and calls `OutputMutationTracker::mark_recovered`.
+/// on the async actor. Scopes sharing a tracker are coalesced. These guards have
+/// no filesystem mutation permit: Finish emits `Invalidated`, marks the affected
+/// topology dirty, and does not freeze the tracker while the engine completes
+/// fresh worker-side recovery.
 pub(crate) fn guard_storage_roots(roots: &[&SaveDirectory]) -> Vec<OutputMutationGuard> {
     let mut groups: Vec<(OutputMutationTracker, Vec<nt_storage::OutputMutationScope>)> = Vec::new();
     for root in roots {
@@ -378,9 +379,10 @@ pub(crate) fn guard_storage_roots(roots: &[&SaveDirectory]) -> Vec<OutputMutatio
     guards
 }
 
-/// Finishes every uncertain storage-swap guard without doing I/O on the actor.
-/// Call outside the reservation table lock; recovery is required before more
-/// payload mutations.
+/// Finishes every storage-swap invalidation guard without doing I/O on the actor.
+/// Call outside the reservation table lock; fresh worker-side recovery must
+/// clear the resulting dirty topology markers before the bindings become
+/// authoritative.
 pub(crate) fn finish_storage_guards(guards: Vec<OutputMutationGuard>) {
     for guard in guards {
         guard.finish_uncertain();
