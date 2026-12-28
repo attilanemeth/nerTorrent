@@ -230,14 +230,16 @@ fn lookup(name: &str) -> Option<Field> {
         "webseedsSendingToUs" => |row| json!(row.webseeds_sending),
         "activityDate" => |row| json!(row.activity_date.unwrap_or_default()),
         "recheckProgress" => |row| {
-            json!(if row.state == TorrentState::Checking {
-                fraction(
-                    u64::from(row.pieces_checked),
-                    u64::from(row.pieces_check_total),
-                )
-            } else {
-                0.0
-            })
+            json!(
+                if verifying(row) && row.verification != VerificationState::Queued {
+                    fraction(
+                        u64::from(row.pieces_checked),
+                        u64::from(row.pieces_check_total),
+                    )
+                } else {
+                    0.0
+                }
+            )
         },
         _ => return lookup_detail(name).map(Field::Detail),
     };
@@ -771,6 +773,64 @@ mod tests {
                 "torrents": [{"name": "episode", "id": 9}]
             })
         );
+    }
+
+    #[test]
+    fn recheck_progress_follows_phase_with_legacy_fallback() {
+        let values = Values::new(None, Default::default(), Default::default());
+        let field = lookup("recheckProgress").unwrap();
+        for state in [
+            TorrentState::Paused,
+            TorrentState::Queued,
+            TorrentState::Checking,
+        ] {
+            let mut row = TorrentRow::new(TorrentId(7), "example".into(), "/data".into(), state);
+            row.pieces_check_total = 8;
+            row.pieces_checked = 8;
+            row.verification = VerificationState::Queued;
+            assert_eq!(status(&row), 1);
+            assert_eq!(
+                field.render(&row, &values),
+                json!(0.0),
+                "stale counters while queued"
+            );
+
+            row.verification = VerificationState::Checking;
+            assert_eq!(status(&row), 2);
+            for (checked, total, expected) in [(0, 8, 0.0), (3, 8, 0.375), (9, 8, 1.0), (3, 0, 0.0)]
+            {
+                row.pieces_checked = checked;
+                row.pieces_check_total = total;
+                assert_eq!(field.render(&row, &values), json!(expected), "{state:?}");
+            }
+
+            row.pieces_checked = 3;
+            row.pieces_check_total = 8;
+            row.verification = VerificationState::Idle;
+            let expected = if state == TorrentState::Checking {
+                0.375
+            } else {
+                0.0
+            };
+            assert_eq!(
+                field.render(&row, &values),
+                json!(expected),
+                "legacy {state:?}"
+            );
+            row.state = TorrentState::Seeding;
+            row.pieces_checked = 8;
+            assert_eq!(field.render(&row, &values), json!(0.0), "completed check");
+
+            for state in [TorrentState::Error, TorrentState::Moving] {
+                row.state = state;
+                row.verification = VerificationState::Checking;
+                assert_eq!(field.render(&row, &values), json!(0.0), "{state:?}");
+                assert_eq!(
+                    status(&row),
+                    if state == TorrentState::Error { 0 } else { 1 }
+                );
+            }
+        }
     }
 
     #[test]

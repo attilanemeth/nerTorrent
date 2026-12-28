@@ -2188,6 +2188,7 @@ impl Actor {
                     stats.is_durable_complete()
                         && stats.error.is_none()
                         && stats.state != nt_session::TorrentState::Checking
+                        && stats.verification == nt_session::VerificationState::Idle
                 }) {
                     return Err(cmd_err(
                         CommandErrorCode::InvalidState,

@@ -29,12 +29,19 @@ async fn run(actor: &mut Actor, command: Command) -> CommandResult {
 
 async fn verify(actor: &mut Actor, id: TorrentId) {
     actor.command(Command::Recheck { id }).await.unwrap();
+    wait_verified(actor, id).await;
+}
+
+async fn wait_verified(actor: &Actor, id: TorrentId) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let entry = actor.entries.iter().find(|entry| entry.id == id).unwrap();
             let stats = entry.handle.as_ref().unwrap().stats();
             assert!(stats.error.is_none(), "{stats:?}");
-            if stats.is_durable_complete() && stats.state != nt_session::TorrentState::Checking {
+            if stats.is_durable_complete()
+                && stats.state != nt_session::TorrentState::Checking
+                && stats.verification == nt_session::VerificationState::Idle
+            {
                 assert_eq!(stats.downloaded, 0);
                 assert!(entry.paused);
                 return;
@@ -164,7 +171,7 @@ async fn seed_only_convert_share_restart_and_remove_without_payload_changes() {
     actor.stop().await;
     drop(actor);
     let saved = load_state(&state).unwrap();
-    assert_eq!(saved.version, 2);
+    assert_eq!(saved.version, 3);
     let mut actor = Actor::start(
         state.clone(),
         SessionConfig {
@@ -198,6 +205,111 @@ async fn seed_only_convert_share_restart_and_remove_without_payload_changes() {
         settle_removals(&mut actor).await;
         assert_eq!(fs::read(root.join("shared.bin")).unwrap(), b"data");
     }
+    actor.stop().await;
+}
+
+#[tokio::test]
+async fn mapped_seed_conversion_waits_for_paused_recheck_and_survives_restart() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("downloads");
+    let local = "nested/local.bin";
+    let mappings = vec![("shared.bin".to_owned(), local.to_owned())];
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join(local), b"data").unwrap();
+    let mut actor = offline_actor(state.clone()).await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddTorrent {
+            root_name: None,
+            path_mappings: mappings.clone(),
+            source: MetainfoSource::Bytes(torrent(b'm')),
+            save_path: root.clone(),
+            incomplete_path: None,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected add");
+    };
+    verify(&mut actor, id).await;
+    let handle = actor.entries[0].handle.as_ref().unwrap().clone();
+    let before = fs::read(state.join(crate::store::STATE_FILE)).unwrap();
+
+    // Recheck drains on maintenance ticks. Freeze those ticks while keeping a task
+    // runnable so Tokio cannot auto-advance its clock during command round trips.
+    tokio::time::pause();
+    let clock_hold = tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    actor.command(Command::Recheck { id }).await.unwrap();
+    let draining = handle.stats();
+    assert_eq!(draining.state, nt_session::TorrentState::Paused);
+    assert!(
+        draining.is_durable_complete(),
+        "the old verdict is still present"
+    );
+    assert_eq!(draining.verification, nt_session::VerificationState::Queued);
+    let conversion = actor.command(Command::SetSeedOnly { id }).await;
+    clock_hold.abort();
+    tokio::time::resume();
+    assert_eq!(conversion.unwrap_err().code, CommandErrorCode::InvalidState);
+    assert!(!actor.entries[0].seed_only());
+    assert!(
+        actor.entries[0].handle.is_some(),
+        "conversion must not stop the check"
+    );
+    assert_eq!(
+        fs::read(state.join(crate::store::STATE_FILE)).unwrap(),
+        before
+    );
+
+    wait_verified(&actor, id).await;
+    actor.command(Command::SetSeedOnly { id }).await.unwrap();
+    let stored = load_state(&state).unwrap();
+    assert!(matches!(
+        &stored.torrents[0].source,
+        StoredSource::Seed { path_mappings, .. } if path_mappings == &mappings
+    ));
+    actor.stop().await;
+    drop(actor);
+
+    let mut actor = Actor::start(
+        state,
+        SessionConfig {
+            listen_addr: None,
+            enable_trackers: false,
+            enable_dht: false,
+            enable_lsd: false,
+            enable_portmap: false,
+            ..Default::default()
+        },
+        100,
+        Arc::new(Shared::default()),
+    )
+    .await
+    .unwrap();
+    assert!(actor.entries[0].seed_only());
+    assert_eq!(
+        actor.entries[0]
+            .meta
+            .as_ref()
+            .unwrap()
+            .storage_file_path(0)
+            .join("/"),
+        local
+    );
+    verify(&mut actor, id).await;
+    let exported = work.path().join("original.torrent");
+    actor.save_torrent(id, exported.clone()).await.unwrap();
+    assert_eq!(fs::read(exported).unwrap(), torrent(b'm'));
+    assert_eq!(fs::read(root.join(local)).unwrap(), b"data");
+    assert!(!root.join("shared.bin").exists());
     actor.stop().await;
 }
 

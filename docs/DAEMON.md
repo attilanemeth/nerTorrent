@@ -744,7 +744,7 @@ Additional detail fields:
 |---|---|
 | `magnetLink` | Engine-generated magnet URI with the current trackers and full v1/v2 identities, including both for hybrid torrents. |
 | `comment`, `creator`, `dateCreated`, `isPrivate`, `pieceSize`, `pieceCount`, `webseeds` | Metainfo values, with empty strings/arrays, zero, or false before metadata arrives. |
-| `recheckProgress` | Fraction of settled check decisions while checking, otherwise zero. Failed/missing checks advance progress, trusted/skipped pieces count as settled, and in-flight checks remain outstanding. |
+| `recheckProgress` | Fraction of settled check decisions during active verification, including paused rechecks; queued verification reports zero. Failed/missing checks advance progress, trusted/skipped pieces count as settled, and in-flight checks remain outstanding. |
 | `webseedsSendingToUs` | Web seeds with running download tasks in the latest engine sample; zero while paused or outside downloading. |
 | `activityDate` | Unix seconds when the session last sampled an increase in either payload counter; unknown dates are zero. Polling, labels, rechecking, and counter resets alone do not update it. Unlike Transmission, ntd does not persist this date across restarts. |
 | `startDate` | Unix seconds when this daemon observed a transition into running, or zero until known; not persisted across restarts. |
