@@ -21,6 +21,12 @@
 //! `Drop` can briefly wait for these bounded in-memory critical sections, but
 //! does no I/O and performs no async wait.
 //!
+//! `recovery_token()` and `freeze()` are atomic and safe while the engine holds
+//! its ownership-table lock. `mark_recovered(token)` takes the emission mutex
+//! and must be called after dropping that table lock. `freeze()` advances the
+//! generation before setting the flag; recovery rechecks the generation after
+//! clearing it and restores the flag if a newer freeze raced the reset.
+//!
 //! Pre/post walks can overlap another guard on the same tracker. Every event
 //! carries `active_mutations` and `observations_current`. A false
 //! `observations_current` means the observations are hints only: recipients
@@ -50,6 +56,21 @@ thread_local! {
 #[cfg(test)]
 fn observation_hook() {
     OBSERVATION_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static RECOVERY_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn recovery_hook() {
+    RECOVERY_HOOK.with(|hook| {
         if let Some(hook) = hook.borrow().as_ref() {
             hook();
         }
@@ -149,6 +170,21 @@ pub struct OutputMutationEvent {
     pub scopes: Vec<ObservedMutationScope>,
 }
 
+/// A snapshot of one tracker's recovery generation. Capture it before starting
+/// a fresh structure walk; a newer mutation or `freeze()` invalidates it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputRecoveryToken {
+    generation: u64,
+}
+
+impl OutputRecoveryToken {
+    /// The tracker generation captured by this token.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 struct Emission {
     active: usize,
 }
@@ -225,13 +261,52 @@ impl OutputMutationTracker {
         self.inner.frozen.load(Ordering::Acquire)
     }
 
-    /// Releases the local stop gate after the owner has completed a fresh,
-    /// non-overlapped structure recovery on a storage worker. This is an
-    /// observation/recovery action, not a namespace mutation, so it does not
-    /// advance the mutation generation. Session markers still require their
-    /// own idle rebind or release.
-    pub fn mark_recovered(&self) {
-        self.inner.frozen.store(false, Ordering::Release);
+    /// Captures the generation used to condition a recovery reset. This is an
+    /// atomic read and is safe while the engine holds its ownership-table lock.
+    #[must_use]
+    pub fn recovery_token(&self) -> OutputRecoveryToken {
+        OutputRecoveryToken {
+            generation: self.inner.generation.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Freezes subsequent tracked mutations without acquiring the emission
+    /// mutex. The engine can call this while holding its ownership-table lock.
+    ///
+    /// The generation is advanced first so every in-flight recovery token is
+    /// invalidated. `mark_recovered` rechecks that generation after clearing
+    /// the flag and restores it if this freeze raced the reset. Guard Begin
+    /// rechecks the flag under the emission mutex before any payload work.
+    pub fn freeze(&self) {
+        self.inner.generation.fetch_add(1, Ordering::SeqCst);
+        self.inner.frozen.store(true, Ordering::SeqCst);
+    }
+
+    /// Releases the local stop gate only if `token` is still current and no
+    /// mutation is active. Returns false without clearing the gate when a newer
+    /// mutation or `freeze()` raced recovery.
+    ///
+    /// This method acquires the emission mutex. Call it after dropping the
+    /// engine ownership-table lock, never while holding that lock. Successful
+    /// recovery does not advance the generation. Session markers still require
+    /// their own idle rebind or release.
+    #[must_use]
+    pub fn mark_recovered(&self, token: OutputRecoveryToken) -> bool {
+        let emission = lock(&self.inner.emission);
+        if emission.active != 0 || self.inner.generation.load(Ordering::SeqCst) != token.generation
+        {
+            return false;
+        }
+        self.inner.frozen.store(false, Ordering::SeqCst);
+        #[cfg(test)]
+        recovery_hook();
+        if self.inner.generation.load(Ordering::SeqCst) != token.generation {
+            // `freeze()` does not take the emission mutex. If it raced the
+            // reset, restore its gate before allowing another guard Begin.
+            self.inner.frozen.store(true, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
     fn ensure_mutable(&self) -> io::Result<()> {

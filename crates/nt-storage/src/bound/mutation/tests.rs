@@ -116,13 +116,112 @@ fn uncertain_finish_blocks_mutation_until_recovery() {
     assert!(tracker.guard(scopes(&root, &["payload"])).is_err());
     assert_eq!(events.lock().unwrap().len(), 2);
 
-    tracker.mark_recovered();
+    let token = tracker.recovery_token();
+    assert!(tracker.mark_recovered(token));
     assert!(!tracker.is_frozen());
     assert_eq!(tracker.generation(), 2);
     let guard = tracker.guard(scopes(&root, &["payload"])).unwrap();
     guard.finish(OutputMutationOutcome::Applied).unwrap();
     assert_eq!(tracker.generation(), 4);
     assert_paired(&events.lock().unwrap());
+}
+
+#[test]
+fn atomic_freeze_stops_first_guard_and_invalidates_old_tokens() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let stale = tracker.recovery_token();
+    assert_eq!(stale.generation(), 0);
+
+    tracker.freeze();
+    assert!(tracker.is_frozen());
+    assert_eq!(tracker.generation(), 1);
+    assert!(tracker.guard(scopes(&root, &["payload"])).is_err());
+    assert!(events.lock().unwrap().is_empty());
+    assert!(!tracker.mark_recovered(stale));
+    assert!(tracker.is_frozen());
+
+    let current: crate::OutputRecoveryToken = tracker.recovery_token();
+    assert!(tracker.mark_recovered(current));
+    assert!(!tracker.is_frozen());
+    assert_eq!(tracker.generation(), 1);
+    let guard = tracker.guard(scopes(&root, &["payload"])).unwrap();
+    guard.finish(OutputMutationOutcome::Applied).unwrap();
+    assert_eq!(events.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn active_mutation_rejects_recovery_even_with_current_token() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tracker, _) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let guard = tracker.guard(scopes(&root, &["payload"])).unwrap();
+    let token = tracker.recovery_token();
+    assert!(!tracker.mark_recovered(token));
+
+    drop(guard);
+    assert!(tracker.is_frozen());
+    let token = tracker.recovery_token();
+    assert!(tracker.mark_recovered(token));
+    assert!(!tracker.is_frozen());
+}
+
+#[test]
+fn newer_uncertain_finish_invalidates_recovery_token() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tracker, _) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let stale = tracker.recovery_token();
+    let guard = tracker.guard(scopes(&root, &["payload"])).unwrap();
+    drop(guard);
+
+    assert!(!tracker.mark_recovered(stale));
+    assert!(tracker.is_frozen());
+    assert_eq!(tracker.generation(), 2);
+}
+
+#[test]
+fn freeze_racing_recovery_restores_the_new_freeze() {
+    let temp = tempfile::tempdir().unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let guard = tracker.guard(scopes(&root, &["payload"])).unwrap();
+    drop(guard);
+    let token = tracker.recovery_token();
+    assert_eq!(token.generation(), 2);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let worker_tracker = tracker.clone();
+    let worker = std::thread::spawn(move || {
+        RECOVERY_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            }));
+        });
+        let result = worker_tracker.mark_recovered(token);
+        RECOVERY_HOOK.with(|hook| *hook.borrow_mut() = None);
+        result
+    });
+
+    started_rx.recv().unwrap();
+    // This does not acquire the emission mutex held by mark_recovered.
+    tracker.freeze();
+    assert!(tracker.is_frozen());
+    assert_eq!(tracker.generation(), 3);
+    release_tx.send(()).unwrap();
+
+    assert!(!worker.join().unwrap());
+    assert!(tracker.is_frozen());
+    assert_eq!(tracker.generation(), 3);
+    assert!(tracker.guard(scopes(&root, &["payload"])).is_err());
+    assert_eq!(events.lock().unwrap().len(), 2);
 }
 
 #[test]

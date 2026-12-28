@@ -52,6 +52,7 @@ pub use claim::{ClaimPath, ClaimProbe};
 pub use mutation::{
     ObservedMutationScope, OutputMutationEvent, OutputMutationGuard, OutputMutationOutcome,
     OutputMutationPhase, OutputMutationRoot, OutputMutationScope, OutputMutationTracker,
+    OutputRecoveryToken,
 };
 pub use ordered::OrderedPathKey;
 pub use owned_links::{OwnedLinks, OwnedLinksError};

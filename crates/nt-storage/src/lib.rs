@@ -38,8 +38,8 @@ pub use bound::partial_file_path;
 pub use bound::{
     FileStat, ObservedMutationScope, OutputMutationEvent, OutputMutationGuard,
     OutputMutationOutcome, OutputMutationPhase, OutputMutationRoot, OutputMutationScope,
-    OutputMutationTracker, OwnedLinks, OwnedLinksError, Preallocation, SymlinkCreation,
-    SymlinkPolicy, SymlinkRemoval,
+    OutputMutationTracker, OutputRecoveryToken, OwnedLinks, OwnedLinksError, Preallocation,
+    SymlinkCreation, SymlinkPolicy, SymlinkRemoval,
 };
 pub use disk_pool::{
     DEFAULT_DISK_THREADS, DEFAULT_QUEUED_READ_BYTES, DiskJob, DiskPool, DiskQueueFull, FileCheck,
