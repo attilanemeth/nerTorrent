@@ -333,6 +333,7 @@ async fn paused_restart_retains_verified_partial_progress_and_offline_file_table
                 ..Default::default()
             },
         )
+        .unwrap()
         .await
         .unwrap();
     assert_eq!(table.rows[0].completed_bytes, 16_384);
