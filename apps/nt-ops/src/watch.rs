@@ -564,6 +564,7 @@ impl<'a> Watcher<'a> {
             .unwrap_or(&self.defaults.download_dir);
         let command = Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes),
             incomplete_path: crate::incomplete_path_for(
                 save_path,

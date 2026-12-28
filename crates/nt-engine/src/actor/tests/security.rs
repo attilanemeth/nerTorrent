@@ -64,6 +64,7 @@ async fn rejects_paused_and_running_adds_that_overlap_library_outputs() {
         let error = actor
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(second.clone()),
                 incomplete_path: None,
                 save_path: save.join("."),
@@ -146,6 +147,7 @@ async fn restore_overlapping_paused_torrents(
     legacy.source = StoredSource::File {
         path: legacy_file,
         root_name: None,
+        path_mappings: Vec::new(),
     };
     old_state.next_id = legacy_id.0 + 1;
     old_state.torrents.push(legacy);
@@ -454,6 +456,7 @@ async fn v2_add_checks_piece_layers_on_the_blocking_worker_for_both_sources() {
     fs::write(&bad_file, &bad).unwrap();
     let add = |source, save_path| Command::AddTorrent {
         root_name: None,
+        path_mappings: Vec::new(),
         source,
         incomplete_path: None,
         save_path,
@@ -508,6 +511,7 @@ async fn remote_paused_add_refuses_a_symlink_planted_before_resume_after_restart
         .handle(Msg::ScopedCommand(
             Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(torrent),
                 incomplete_path: None,
                 save_path: save.clone(),
@@ -570,6 +574,7 @@ async fn remote_payload_deletion_refuses_a_swapped_save_path_parent() {
         .handle(Msg::ScopedCommand(
             Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(torrent),
                 incomplete_path: None,
                 save_path: save.clone(),
@@ -641,6 +646,7 @@ async fn local_payload_deletion_uses_the_root_captured_at_add() {
         actor
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(build(
                     &original.join("payload.bin"),
                     "payload.bin",
@@ -843,6 +849,7 @@ async fn check_short_name_claims(
     legacy.source = StoredSource::File {
         path: metadata,
         root_name: None,
+        path_mappings: Vec::new(),
     };
     legacy.save_path = alias_root.to_path_buf();
     legacy.output_root = Some(capture_output_root(alias_root, None).await.unwrap());

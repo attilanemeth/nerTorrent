@@ -21,6 +21,7 @@ mod magnet;
 pub mod merkle;
 mod metainfo;
 pub mod path;
+mod storage_paths;
 mod symlink;
 mod v2;
 
@@ -41,6 +42,9 @@ pub use metainfo::{
     Metainfo, MetainfoLimits, replace_torrent_trackers, torrent_file_bytes,
 };
 pub use path::MAX_COMPONENT_LEN;
+pub use storage_paths::{
+    MAX_STORAGE_PATH_MAPPING_BYTES, MAX_STORAGE_PATH_MAPPINGS, StoragePathMappingError,
+};
 pub use symlink::{MAX_METAINFO_WARNINGS, MetainfoWarning, SymlinkNeutralizationReason};
 pub use v2::V2File;
 

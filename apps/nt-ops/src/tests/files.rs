@@ -31,6 +31,39 @@ fn start_engine(state_dir: std::path::PathBuf) -> Engine {
 }
 
 #[test]
+fn mapped_browser_folders_and_priorities_use_local_paths_with_original_indices() {
+    let bytes = fixture::files_with_directories("root", 3, "", false, |_| Some("original"));
+    let mut meta = Metainfo::from_bytes(&bytes).unwrap();
+    let first = meta.files[0].path.join("/");
+    meta.set_storage_path_mappings(vec![
+        ("original".into(), "local/deep".into()),
+        (first, "special.bin".into()),
+    ])
+    .unwrap();
+    let reply = page(&meta, None, 0).unwrap();
+    assert!(
+        matches!(&reply.entries[0], FileBrowserEntry::File { index: FileIndex(0), name, .. } if name == "special.bin")
+    );
+    assert!(
+        matches!(&reply.entries[1], FileBrowserEntry::Folder { name, folder_depth: 1, files: 2, .. } if name == "local")
+    );
+    let folder = PreviewFolder {
+        index: FileIndex(1),
+        folder_depth: 2,
+    };
+    let reply = page(&meta, Some(&folder), 0).unwrap();
+    assert_eq!(reply.path, ["local", "deep"]);
+    assert_eq!(
+        folder_priorities(&meta, &folder, FilePriority::Skip).unwrap(),
+        [
+            (FileIndex(1), FilePriority::Skip),
+            (FileIndex(2), FilePriority::Skip)
+        ]
+    );
+    assert_eq!(meta.files[1].path[0], "original");
+}
+
+#[test]
 fn pages_all_50000_files_within_budget() {
     let bytes = fixture::files_with_directories("root", 50_000, "", true, |_| None);
     let meta = Metainfo::from_bytes(&bytes).unwrap();
@@ -100,6 +133,7 @@ async fn add_nested(engine: &Engine, root: &std::path::Path) -> (TorrentId, Stri
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(nested_torrent()),
             save_path: root.join("downloads"),
             incomplete_path: None,
@@ -317,6 +351,7 @@ async fn playback_candidate_rechecks_index_hash_skip_and_warning() {
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes),
             save_path: dir.path().join("downloads"),
             incomplete_path: None,

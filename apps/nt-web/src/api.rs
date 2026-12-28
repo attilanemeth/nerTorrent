@@ -721,6 +721,7 @@ impl Api {
         let (
             bytes,
             root_name,
+            path_mappings,
             explicit,
             paused,
             preallocation,
@@ -733,6 +734,7 @@ impl Api {
             (
                 bytes,
                 args.root_name,
+                args.path_mappings,
                 args.save_path,
                 args.paused,
                 None,
@@ -767,6 +769,7 @@ impl Api {
             (
                 bytes,
                 args.root_name,
+                args.path_mappings,
                 args.save_path,
                 args.paused,
                 args.preallocation,
@@ -785,6 +788,7 @@ impl Api {
         let (incomplete_path, incomplete) = self.checked_incomplete_path(&host, &checked).await?;
         let args = AddTorrentFileArgs {
             root_name,
+            path_mappings,
             bytes,
             save_path: checked.path,
             incomplete_path,
@@ -851,6 +855,8 @@ impl Api {
 struct UploadJson {
     metainfo: String,
     root_name: Option<String>,
+    #[serde(default)]
+    path_mappings: Vec<(String, String)>,
     #[serde(default, deserialize_with = "deserialize_save_path")]
     save_path: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_paused")]
@@ -912,6 +918,7 @@ fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
 struct UploadQuery {
     save_path: Option<PathBuf>,
     root_name: Option<String>,
+    path_mappings: Vec<(String, String)>,
     paused: Option<bool>,
     labels: Vec<String>,
 }
@@ -920,11 +927,20 @@ impl UploadQuery {
     fn parse(query: &str) -> Result<Self, ApiError> {
         let mut save_path = None;
         let mut root_name = None;
+        let mut path_mappings = None;
         let mut paused = None;
         let mut labels = None;
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
                 "root_name" if root_name.is_none() => root_name = Some(value.into_owned()),
+                "path_mappings" if path_mappings.is_none() => {
+                    path_mappings = Some(serde_json::from_str(&value).map_err(|_| {
+                        ApiError::plain(
+                            StatusCode::BAD_REQUEST,
+                            "path_mappings must be a JSON array of [from, to] string pairs.".into(),
+                        )
+                    })?);
+                }
                 "save_path" if save_path.is_none() => {
                     save_path = Some(PathBuf::from(value.as_ref()))
                 }
@@ -954,6 +970,7 @@ impl UploadQuery {
         Ok(Self {
             save_path,
             root_name,
+            path_mappings: path_mappings.unwrap_or_default(),
             paused,
             labels: labels.unwrap_or_default(),
         })

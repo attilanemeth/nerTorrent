@@ -203,6 +203,7 @@ async fn run(
         },
         AddSource::Torrent(source) => Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source,
             save_path,
             incomplete_path,
@@ -517,8 +518,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn std::e
         }
     }
     let network_interface = binding.map_or(NetworkInterface::Any, |selection| {
-        selection.parse().map_or_else(
-            |_| NetworkInterface::Interface(selection),
+        selection.parse().map_or(
+            NetworkInterface::Interface(selection),
             NetworkInterface::Address,
         )
     });
@@ -760,6 +761,7 @@ let reply = engine
     .command(Command::AddTorrent {
         source: MetainfoSource::Path("bundle.torrent".into()), // or ::Bytes(vec)
         root_name: None, // or an existing multi-file directory name
+        path_mappings: vec![], // original/local file or folder paths below that root
         save_path: "/data/downloads".into(),
         incomplete_path: Some("/data/incomplete".into()),
         paused: false,
@@ -775,7 +777,8 @@ match reply {
 }
 ```
 
-`Command::AddMagnet` takes the same options except `root_name`, with a `uri` in place of `source`. Both commands
+`Command::AddMagnet` takes the same options except `root_name` and `path_mappings`,
+with a `uri` in place of `source`. Both commands
 return `Added` after durably saving the torrent library. A save failure returns `Io`.
 When the add is rolled back, it releases the output claim and preserves existing metainfo,
 payload and parts files. This includes adds whose initial priorities would push the
@@ -800,8 +803,32 @@ survives restart and applies to all payload operations, but the original metadat
 info hash, web-seed paths, and exported torrent remain unchanged. Import with
 `paused: true`, recheck, and inspect progress before resuming.
 Snapshot and detail names use the local root so Reveal and importers can resolve
-the payload under `save_path`. Libraries are written with state version 2; version
-1 libraries are upgraded on read, and older binaries reject version 2.
+the payload under `save_path`. Libraries are written with state version 3; version
+1 and 2 libraries are upgraded on read, and older binaries reject version 3.
+
+To reuse individual renamed files or nested folders, set `path_mappings` to
+`Vec<(String, String)>` pairs of original and local paths. Paths use `/`, and are
+relative to the multi-file root (or are the original filename for a single-file
+torrent). A folder rule applies to its descendants; a more specific original
+path overrides it. Rules are applied once, not chained. For example:
+
+```rust,ignore
+path_mappings: vec![
+    ("Published.Season.01".into(), "Season 01".into()),
+    ("Published.Season.01/Episode.01.mkv".into(), "Season 01/S01E01.mkv".into()),
+],
+```
+
+The engine validates the complete mapped layout before reserving storage.
+Invalid paths, unmatched sources, duplicate sources, and colliding output paths
+return `InvalidInput`. Mapping an import selects existing paths without moving
+the payload. Mappings persist in the library and deletion journal, and apply to
+verification, file display, playback, moves, and removal. Original metadata,
+file indices, and web-seed paths remain unchanged.
+Sources use parsed, sanitized metainfo paths. Mappings that touch padding,
+BEP 47 links, or link-target subtrees are rejected; unrelated files can still
+be mapped. Limits are 4,096 rules, 1 MiB of mapping text, and the metainfo
+budgets for the expanded layout.
 
 ### Fetch metainfo from an HTTP(S) URL
 

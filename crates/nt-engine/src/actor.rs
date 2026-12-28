@@ -242,6 +242,8 @@ fn keep_metainfo(
 
 async fn load_torrent(
     source: MetainfoSource,
+    root_name: Option<String>,
+    path_mappings: Vec<(String, String)>,
     mut content: TorrentContent,
 ) -> Result<(Vec<u8>, Metainfo, TorrentContent), CommandError> {
     #[cfg(test)]
@@ -255,12 +257,14 @@ async fn load_torrent(
         };
         #[cfg(test)]
         assert_ne!(std::thread::current().id(), caller, "parsing on the caller");
-        let meta = Metainfo::from_bytes(&bytes).map_err(|e| {
+        let mut meta = Metainfo::from_bytes(&bytes).map_err(|e| {
             cmd_err(
                 CommandErrorCode::InvalidInput,
                 format!("not a valid torrent: {e}"),
             )
         })?;
+        apply_root_name(&mut meta, root_name)?;
+        apply_path_mappings(&mut meta, path_mappings)?;
         content.check(&meta);
         Ok((bytes, meta, content))
     })
@@ -321,13 +325,18 @@ fn metainfo_limit() -> u64 {
 async fn load_kept_torrent(
     path: PathBuf,
     root_name: Option<String>,
+    path_mappings: Vec<(String, String)>,
 ) -> Result<(Metainfo, TorrentContent), CommandError> {
     let bytes = blocking(move || read_capped(&path, metainfo_limit()))
         .await
         .map_err(|error| io_err(&error))?;
-    let (_, mut meta, content) =
-        load_torrent(MetainfoSource::Bytes(bytes), TorrentContent::Restored).await?;
-    apply_root_name(&mut meta, root_name)?;
+    let (_, meta, content) = load_torrent(
+        MetainfoSource::Bytes(bytes),
+        root_name,
+        path_mappings,
+        TorrentContent::Restored,
+    )
+    .await?;
     Ok((meta, content))
 }
 
@@ -337,6 +346,14 @@ fn apply_root_name(meta: &mut Metainfo, root_name: Option<String>) -> Result<(),
             .map_err(|message| cmd_err(CommandErrorCode::InvalidInput, message))?;
     }
     Ok(())
+}
+
+fn apply_path_mappings(
+    meta: &mut Metainfo,
+    mappings: Vec<(String, String)>,
+) -> Result<(), CommandError> {
+    meta.set_storage_path_mappings(mappings)
+        .map_err(|error| cmd_err(CommandErrorCode::InvalidInput, error.to_string()))
 }
 
 fn storage_path<'a>(path: &'a Path, scope: Option<&'a SavePathScope>) -> &'a Path {
@@ -519,7 +536,11 @@ impl Entry {
     fn name(&self) -> String {
         if let Some(m) = &self.meta {
             // Remote importers and desktop Reveal resolve this name under save_path.
-            m.storage_root_name().to_owned()
+            if m.is_single_file() {
+                m.storage_relative_path(0).join("/")
+            } else {
+                m.storage_root_name().to_owned()
+            }
         } else if let Some(n) = self.magnet.as_ref().and_then(|m| m.display_name.clone()) {
             n
         } else {
@@ -963,16 +984,12 @@ impl Entry {
         let files = meta
             .filter(|_| include_files)
             .map(|m| {
-                let single = m.is_single_file();
                 m.files
                     .iter()
-                    .filter(|f| !f.pad)
-                    .map(|f| FileDetail {
-                        path: if single {
-                            m.name.clone()
-                        } else {
-                            format!("{}/{}", m.storage_root_name(), f.path.join("/"))
-                        },
+                    .enumerate()
+                    .filter(|(_, f)| !f.pad)
+                    .map(|(index, f)| FileDetail {
+                        path: m.storage_file_path(index).join("/"),
                         size: f.length,
                     })
                     .collect()
@@ -1307,7 +1324,10 @@ impl Actor {
         };
         let migrate_seed_time = !stored.seed_time_migrated;
         for t in stored.torrents {
-            actor.restore(t, migrate_seed_time).await;
+            if let Err(error) = actor.restore(t, migrate_seed_time).await {
+                actor.session.shutdown().await;
+                return Err(error);
+            }
         }
         // Write the marker only after the resume records have been migrated. Replaying a
         // partial migration is safe: the correction sets an absolute lower bound.
@@ -1330,13 +1350,24 @@ impl Actor {
         Ok(actor)
     }
 
-    async fn restore(&mut self, t: StoredTorrent, migrate_seed_time: bool) {
+    async fn restore(&mut self, t: StoredTorrent, migrate_seed_time: bool) -> io::Result<()> {
         let (meta, magnet, content) = match &t.source {
-            StoredSource::File { path, root_name } => {
-                let parsed = load_kept_torrent(path.clone(), root_name.clone()).await;
+            StoredSource::File {
+                path,
+                root_name,
+                path_mappings,
+            } => {
+                let parsed =
+                    load_kept_torrent(path.clone(), root_name.clone(), path_mappings.clone()).await;
                 match parsed {
                     Ok((m, content)) => (Some(Arc::new(m)), None, content),
                     Err(e) => {
+                        if !path_mappings.is_empty() || root_name.is_some() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("cannot restore mapped torrent {}: {}", t.id.0, e.message),
+                            ));
+                        }
                         tracing::warn!(
                             "dropping torrent {}: {}: {}",
                             t.id.0,
@@ -1350,7 +1381,7 @@ impl Actor {
                                 code: e.code,
                             },
                         );
-                        return;
+                        return Ok(());
                     }
                 }
             }
@@ -1370,14 +1401,14 @@ impl Actor {
                             code: CommandErrorCode::InvalidInput,
                         },
                     );
-                    return;
+                    return Ok(());
                 }
             },
         };
         let hash = match (&meta, &magnet) {
             (Some(m), _) => m.info_hash.wire_id(),
             (None, Some(g)) => g.info_hash.wire_id(),
-            (None, None) => return,
+            (None, None) => return Ok(()),
         };
         let output_root = match t.output_root {
             Some(root) => Some(root),
@@ -1442,6 +1473,7 @@ impl Actor {
         self.restore_output(&mut e, migrate_seed_time).await;
         self.next_id = self.next_id.max(t.id.0.saturating_add(1));
         self.entries.push(e);
+        Ok(())
     }
 
     async fn restore_output(&mut self, e: &mut Entry, migrate_seed_time: bool) {
@@ -1999,6 +2031,7 @@ impl Actor {
             Command::AddTorrent {
                 source,
                 root_name,
+                path_mappings,
                 save_path,
                 incomplete_path,
                 paused,
@@ -2010,6 +2043,7 @@ impl Actor {
                 self.add_torrent(
                     source,
                     root_name,
+                    path_mappings,
                     AddSettings {
                         save_path,
                         save_scope,
@@ -3598,6 +3632,7 @@ impl Actor {
         &mut self,
         source: MetainfoSource,
         root_name: Option<String>,
+        path_mappings: Vec<(String, String)>,
         settings: AddSettings,
     ) -> CommandResult {
         let AddSettings {
@@ -3610,8 +3645,13 @@ impl Actor {
             labels,
         } = settings;
         let labels = normalize_labels(labels)?;
-        let (bytes, mut meta, content) = load_torrent(source, TorrentContent::New).await?;
-        apply_root_name(&mut meta, root_name.clone())?;
+        let (bytes, meta, content) = load_torrent(
+            source,
+            root_name.clone(),
+            path_mappings.clone(),
+            TorrentContent::New,
+        )
+        .await?;
         validate_file_priorities(meta.files.len(), &file_priorities)?;
         let meta = Arc::new(meta);
         let key = meta.info_hash.wire_id().to_hex();
@@ -3663,6 +3703,7 @@ impl Actor {
             source: StoredSource::File {
                 path: file,
                 root_name,
+                path_mappings,
             },
             magnet: None,
             content_size: Some(meta.content_length()),
@@ -4545,7 +4586,6 @@ fn offline_detail(
     };
     let mut files_total = 0;
     if include.files {
-        let single = m.is_single_file();
         let max_files = if entry.awaiting_file_selection() {
             held_detail_file_limit(m, max_files)
         } else {
@@ -4558,11 +4598,7 @@ fn offline_detail(
             .filter_map(|(index, f)| {
                 Some(FileDetail {
                     index: u32::try_from(index).ok()?,
-                    path: if single {
-                        m.name.clone()
-                    } else {
-                        format!("{}/{}", m.storage_root_name(), f.path.join("/"))
-                    },
+                    path: m.storage_file_path(index).join("/"),
                     size: f.length,
                     downloaded: 0,
                     priority: offline
@@ -4593,18 +4629,19 @@ fn held_detail_file_limit(meta: &Metainfo, max_files: usize) -> usize {
     const ROW_OVERHEAD: usize = 160;
     const ARRAY_OVERHEAD: usize = 2;
     let mut remaining = MAX_BYTES - ARRAY_OVERHEAD;
-    let root_cost = ROW_OVERHEAD + meta.storage_root_name().len().saturating_mul(6);
     meta.files
         .iter()
-        .filter(|file| !file.pad)
+        .enumerate()
+        .filter(|(_, file)| !file.pad)
         .take(max_files.min(MAX_ROWS))
-        .take_while(|file| {
-            let mut cost = root_cost;
+        .take_while(|(index, _)| {
+            let mut cost = ROW_OVERHEAD;
             if !meta.is_single_file() {
-                for part in &file.path {
-                    // Bound JSON escaping and include the slash before each component.
-                    cost = cost.saturating_add(part.len().saturating_mul(6) + 1);
-                }
+                cost = cost.saturating_add(meta.storage_root_name().len().saturating_mul(6) + 1);
+            }
+            for part in meta.storage_relative_path(*index) {
+                // Bound JSON escaping and include separators.
+                cost = cost.saturating_add(part.len().saturating_mul(6) + 1);
             }
             let Some(left) = remaining.checked_sub(cost) else {
                 return false;

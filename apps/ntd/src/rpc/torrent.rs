@@ -150,6 +150,7 @@ pub(super) async fn add_paths(
 struct AddOptions {
     paused: bool,
     root_name: Option<String>,
+    path_mappings: Option<Vec<(String, String)>>,
     labels: Vec<String>,
     file_priorities: Vec<(FileIndex, FilePriority)>,
 }
@@ -192,6 +193,14 @@ impl AddOptions {
         Ok(Self {
             paused: opt_bool(args, "paused")?.unwrap_or(false),
             root_name: opt_str(args, "nt-root-name")?.map(str::to_owned),
+            path_mappings: args
+                .get("nt-path-mappings")
+                .map(|value| {
+                    serde_json::from_value(value.clone()).map_err(|_| {
+                        "nt-path-mappings must be an array of [from, to] string pairs".to_owned()
+                    })
+                })
+                .transpose()?,
             labels: labels(args)?.unwrap_or_default(),
             file_priorities: add_file_priorities(args)?,
         })
@@ -206,16 +215,21 @@ impl AddOptions {
         let Self {
             paused,
             root_name,
+            path_mappings,
             labels,
             file_priorities,
         } = self;
         if root_name.is_some() && matches!(metainfo, FetchedMetainfo::Magnet(_)) {
             return Err("nt-root-name requires torrent metainfo, not a magnet".into());
         }
+        if path_mappings.is_some() && matches!(metainfo, FetchedMetainfo::Magnet(_)) {
+            return Err("nt-path-mappings requires torrent metainfo, not a magnet".into());
+        }
         Ok(match metainfo {
             FetchedMetainfo::Torrent(bytes) => Command::AddTorrent {
                 source: MetainfoSource::Bytes(bytes),
                 root_name,
+                path_mappings: path_mappings.unwrap_or_default(),
                 incomplete_path,
                 save_path,
                 paused,
@@ -534,6 +548,7 @@ mod tests {
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(b"x".to_vec()),
                     root_name: None,
+                    path_mappings: Vec::new(),
                     incomplete_path: None,
                     save_path: directory.clone(),
                     paused: true,

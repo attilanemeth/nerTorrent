@@ -195,13 +195,14 @@ async fn renamed_root_native_uploads_preserve_the_mapping() {
                 ADD,
                 json!({
                     "metainfo": STANDARD.encode(&bytes), "savePath": root,
-                    "rootName": "Existing folder", "paused": true
+                    "rootName": "Existing folder", "pathMappings": [["sub", "renamed/sub"]], "paused": true
                 }),
             )
         } else {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("save_path", root.to_str().unwrap())
                 .append_pair("root_name", "Existing folder")
+                .append_pair("path_mappings", r#"[["sub","renamed/sub"]]"#)
                 .append_pair("paused", "true")
                 .finish();
             raw_add_query(&query, Full::new(Bytes::from(bytes)))
@@ -216,6 +217,15 @@ async fn renamed_root_native_uploads_preserve_the_mapping() {
         let meta = engine.metainfo(id).await.unwrap().unwrap();
         assert_eq!(meta.name, "original");
         assert_eq!(meta.storage_root_name(), "Existing folder");
+        assert!(
+            meta.storage_file_path(0)
+                .join("/")
+                .starts_with("Existing folder/renamed/sub/")
+        );
+        assert_eq!(
+            last_saved_torrent(root)["source"]["path_mappings"],
+            json!([["sub", "renamed/sub"]])
+        );
         assert_eq!(
             last_saved_torrent(root)["source"]["root_name"],
             "Existing folder"
@@ -1245,6 +1255,7 @@ async fn file_browser_commands_round_trip() {
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes),
             save_path: dir.path().join("downloads"),
             incomplete_path: None,

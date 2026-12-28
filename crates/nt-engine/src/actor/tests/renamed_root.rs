@@ -31,6 +31,7 @@ fn add(bytes: Vec<u8>, parent: &Path, root_name: Option<&str>) -> Command {
     Command::AddTorrent {
         source: MetainfoSource::Bytes(bytes),
         root_name: root_name.map(str::to_owned),
+        path_mappings: Vec::new(),
         save_path: parent.to_path_buf(),
         incomplete_path: None,
         paused: true,
@@ -91,7 +92,7 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
         assert_eq!(meta.storage_root_name(), LOCAL);
         assert_eq!(actor.entries[0].name(), LOCAL);
         let saved = load_state(&state).unwrap();
-        assert_eq!(saved.version, 2, "old binaries must reject mapped layouts");
+        assert_eq!(saved.version, 3, "old binaries must reject mapped layouts");
         let (detail, _) = actor
             .torrent_detail(
                 id,
@@ -127,7 +128,7 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
         assert!(
             matches!(&stored.source, StoredSource::File { root_name: Some(name), .. } if name == LOCAL)
         );
-        actor.restore(stored, false).await;
+        actor.restore(stored, false).await.unwrap();
         actor.start_restored(0).await;
         assert!(actor.entries[0].paused);
         assert!(actor.entries[0].handle.is_none());
@@ -181,7 +182,8 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
         let mut actor = offline_actor(state.clone()).await;
         actor
             .restore(load_state(&state).unwrap().torrents.pop().unwrap(), false)
-            .await;
+            .await
+            .unwrap();
         recheck(&mut actor, id).await;
         actor
             .command(Command::Remove {
@@ -375,7 +377,8 @@ async fn renamed_root_bep47_links_survive_restart_and_remove_from_local_paths() 
     .await;
     actor
         .restore(load_state(&state).unwrap().torrents.pop().unwrap(), false)
-        .await;
+        .await
+        .unwrap();
     actor
         .command(Command::Remove {
             id,

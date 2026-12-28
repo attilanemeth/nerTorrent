@@ -15,6 +15,7 @@ mod initial_selection;
 mod move_recovery;
 mod removal;
 mod removal_identity;
+mod renamed_paths;
 mod renamed_root;
 mod sampling;
 mod security;
@@ -183,6 +184,7 @@ async fn indexed_file_status_matches_detail_online_and_offline() {
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: work.path().join("download"),
@@ -263,6 +265,7 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Path(source),
             incomplete_path: None,
             save_path: work.path().join("download"),
@@ -285,7 +288,7 @@ async fn file_add_and_restore_share_the_engine_metainfo() {
 
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored, false).await;
+    restored.restore(stored, false).await.unwrap();
     restored.start_restored(0).await;
     assert!(Arc::ptr_eq(
         restored.entries[0].meta.as_ref().unwrap(),
@@ -359,6 +362,7 @@ async fn tracker_exports_use_replaced_and_cleared_lists() {
     let CommandOutcome::Added { id: file } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent_file_bytes(&meta, &[vec![old.clone()]], &[])),
             incomplete_path: None,
             save_path,
@@ -473,6 +477,7 @@ async fn add_torrent_reports_save_directory_errors() {
     let err = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path,
@@ -515,6 +520,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path,
@@ -538,7 +544,7 @@ async fn full_preallocation_override_is_kept_on_resume_and_restart() {
     }
     let mut restored = offline_actor(state_dir.clone()).await;
     let [stored]: [StoredTorrent; 1] = load_state(&state_dir).unwrap().torrents.try_into().unwrap();
-    restored.restore(stored, false).await;
+    restored.restore(stored, false).await.unwrap();
     restored.start_restored(0).await;
     assert_preallocated(
         restored.running_handle(0).unwrap().clone(),
@@ -668,6 +674,7 @@ async fn removing_with_files_deletes_only_links_the_torrent_created() {
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(link_torrent()),
                 incomplete_path: None,
                 save_path: save_path.clone(),
@@ -754,6 +761,7 @@ async fn detail_reports_failed_link_creation_after_completion() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(link_torrent()),
             incomplete_path: None,
             save_path,
@@ -813,6 +821,7 @@ async fn a_plain_remove_deletes_the_torrents_state_and_keeps_the_payload_and_lin
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(link_torrent()),
                 incomplete_path: None,
                 save_path: save_path.clone(),
@@ -908,6 +917,7 @@ async fn removing_a_torrent_without_a_handle_with_files_removes_its_recorded_lin
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(link_torrent()),
                 incomplete_path: None,
                 save_path: save_path.clone(),
@@ -1245,6 +1255,7 @@ async fn add(actor: &mut Actor, save_path: &Path, paths: &[&[&str]]) -> TorrentI
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(created.torrent.bytes().to_vec()),
             incomplete_path: None,
             save_path: save_path.to_path_buf(),
@@ -1281,6 +1292,7 @@ async fn add_empty(actor: &mut Actor, work: &Path, seed: u64) -> TorrentId {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: save,
@@ -1744,6 +1756,7 @@ async fn add_seeding(actor: &mut Actor, work: &Path, seed: u64) -> (TorrentId, P
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: src.clone(),
@@ -1913,6 +1926,7 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: work.path().into(),
@@ -1956,7 +1970,7 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
     let mut legacy_list = complete_list.clone();
     legacy_list.selection = None;
     let mut restored = session_actor().await;
-    restored.restore(legacy_list, false).await;
+    restored.restore(legacy_list, false).await.unwrap();
     restored.start_restored(0).await;
     assert_paused_progress(&mut restored, u64::from(PIECE));
 
@@ -1975,7 +1989,7 @@ async fn paused_restore_uses_the_durable_selection_with_or_without_list_counters
 
     // Load the list from before the selection change with its newer resume record.
     let mut restored = session_actor().await;
-    restored.restore(complete_list, false).await;
+    restored.restore(complete_list, false).await.unwrap();
     restored.start_restored(0).await;
     assert_paused_progress(&mut restored, u64::from(PIECE) + 7);
     restored.stop().await;
@@ -2211,6 +2225,7 @@ async fn add_two_seeded(
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(built.torrent.clone()),
                 incomplete_path: None,
                 save_path: src.clone(),
@@ -2240,6 +2255,7 @@ async fn add_paused(actor: &mut Actor, torrent: &[u8], save_path: &Path) -> Comm
     actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent.to_vec()),
             incomplete_path: None,
             save_path: save_path.to_path_buf(),
@@ -2895,6 +2911,7 @@ async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() 
     let CommandOutcome::Added { id: file } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent_file_bytes(&meta, &original, &[])),
             incomplete_path: None,
             save_path: file_dir,
@@ -2980,7 +2997,7 @@ async fn tracker_overrides_are_live_and_survive_restart_for_files_and_magnets() 
     assert_eq!(saved.torrents[0].tracker_override.as_ref(), Some(&tiers));
     assert_eq!(saved.torrents[1].tracker_override, Some(Vec::new()));
     for torrent in saved.torrents {
-        restored.restore(torrent, false).await;
+        restored.restore(torrent, false).await.unwrap();
     }
     restored.start_restored(0).await;
     assert_eq!(
@@ -3019,6 +3036,7 @@ async fn playback_open_never_resumes_a_paused_moving_or_failed_entry() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             save_path: work.path().to_owned(),
             incomplete_path: None,

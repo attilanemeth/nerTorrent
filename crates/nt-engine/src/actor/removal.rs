@@ -60,6 +60,10 @@ pub(super) fn prepare(
                 StoredSource::File { root_name, .. } => root_name.clone(),
                 StoredSource::Magnet { .. } => None,
             },
+            path_mappings: match &entry.source {
+                StoredSource::File { path_mappings, .. } => path_mappings.clone(),
+                StoredSource::Magnet { .. } => Vec::new(),
+            },
             other_key: None,
             roots,
             evidence: None,
@@ -171,8 +175,14 @@ async fn capture(
     let heap_bytes = record.heap_bytes()
         + dir.capacity()
         + match &source {
-            StoredSource::File { path, root_name } => {
-                path.capacity() + root_name.as_ref().map_or(0, String::capacity)
+            StoredSource::File {
+                path,
+                root_name,
+                path_mappings,
+            } => {
+                path.capacity()
+                    + root_name.as_ref().map_or(0, String::capacity)
+                    + crate::store::path_mappings_heap_bytes(path_mappings)
             }
             StoredSource::Magnet { uri } => uri.capacity(),
         }
@@ -282,8 +292,8 @@ pub(super) fn capture_root(
         .map(BoundFileStorage::removal_reservations)
         .unwrap_or_default();
     let mut entries = Vec::with_capacity(removal_entries(meta).count());
-    for (index, file) in removal_entries(meta) {
-        let path = removal_path(meta, file)?;
+    for (index, _) in removal_entries(meta) {
+        let path = removal_path(meta, index)?;
         let evidence = save.removal_entry_evidence(&path)?;
         let reservation = live.get(path.as_path()).copied();
         let saved_link = saved_links.get(&path).copied();
@@ -324,11 +334,11 @@ fn remember_seed_directories(
         .iter()
         .map(|(path, _, _)| path.clone())
         .collect();
-    for ((_, file), entry) in removal_entries(meta).zip(&evidence.entries) {
+    for ((index, file), entry) in removal_entries(meta).zip(&evidence.entries) {
         if file.is_symlink() || entry.evidence.is_none() {
             continue;
         }
-        let Ok(path) = removal_path(meta, file) else {
+        let Ok(path) = removal_path(meta, index) else {
             continue;
         };
         if path.parent().is_some_and(|parent| seen.contains(parent)) {
@@ -458,6 +468,8 @@ pub(super) async fn recover(
                 meta.set_storage_root_name(name.clone())
                     .map_err(io::Error::other)?;
             }
+            meta.set_storage_path_mappings(record.path_mappings.clone())
+                .map_err(io::Error::other)?;
             if !meta
                 .info_hash
                 .swarm_ids()
@@ -579,8 +591,8 @@ fn bind_and_remove_links(
     save.verify_removal_root(evidence.root, attempt)?;
     let owned_links = removal_entries(meta)
         .zip(&evidence.entries)
-        .filter_map(|((_, file), entry)| entry.owned_link.then_some((file, entry.evidence)))
-        .map(|(file, evidence)| Ok((removal_path(meta, file)?, evidence)))
+        .filter_map(|((index, _), entry)| entry.owned_link.then_some((index, entry.evidence)))
+        .map(|(index, evidence)| Ok((removal_path(meta, index)?, evidence)))
         .collect::<io::Result<BTreeMap<_, _>>>()?;
     let links = if owned_links.is_empty() {
         Ok(())

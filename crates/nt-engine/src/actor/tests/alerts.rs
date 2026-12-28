@@ -90,6 +90,7 @@ async fn observed_torrent_error_is_reported_once() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: src,
