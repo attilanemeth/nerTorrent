@@ -1,0 +1,546 @@
+//! Synchronous, scoped notifications for payload namespace mutations.
+//!
+//! A tracker belongs to one library owner. The engine normally captures its
+//! `TorrentId` in the callback; storage and session never interpret that ID.
+//! Generations are local to a tracker. Mutation IDs are globally unique only
+//! so independently constructed trackers for the same owner cannot collide in
+//! an active-mutation map; they are not a global generation or invalidation
+//! epoch.
+//!
+//! Filesystem observations are made on the calling storage worker, outside the
+//! emission lock. Emission is serialized per tracker and callbacks are invoked
+//! while that lock is held. Callbacks therefore must be bounded, in-memory
+//! operations: no filesystem I/O, async waiting, actor replies, new session
+//! reserve/release/unregister operations, shutdown, or calls back into
+//! `guard`/`subscribe`. Synchronous mutation bookkeeping may take the session
+//! table lock.
+//! Callbacks must not drop the last session output guard or move shadow. In
+//! particular, an engine must never acquire the emission lock while holding
+//! its ownership lock, and session code must never acquire a tracker while
+//! holding the reservation-table lock (callbacks take the opposite order).
+//! `Drop` can briefly wait for these bounded in-memory critical sections, but
+//! does no I/O and performs no async wait.
+//!
+//! Pre/post walks can overlap another guard on the same tracker. Every event
+//! carries `active_mutations` and `observations_current`. A false
+//! `observations_current` means the observations are hints only: recipients
+//! must retain the affected owner's dirty/frozen marker and must not install
+//! the observations as authoritative. Active mutation IDs and counts let the
+//! recipient keep that marker until a fresh, non-overlapped observation or
+//! recovery completes.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use super::{ClaimPath, ClaimProbe, FileIdentity, SaveDirectory};
+
+/// Globally unique mutation identifier. This is not a generation counter.
+static NEXT_MUTATION_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TRACKER_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+thread_local! {
+    static OBSERVATION_HOOK: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn observation_hook() {
+    OBSERVATION_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+}
+
+type Callback = Arc<dyn Fn(OutputMutationEvent) + Send + Sync + 'static>;
+
+/// A filesystem root used to construct fresh, confined claim observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputMutationRoot {
+    /// The bound root identity, or `None` before creation/while unavailable.
+    pub identity: Option<FileIdentity>,
+    /// Recorded absolute save-root spelling.
+    pub path: PathBuf,
+    /// Recorded absolute confinement root. For local storage this equals `path`.
+    pub allowed: PathBuf,
+}
+
+impl OutputMutationRoot {
+    /// Constructs a root description for an engine-owned storage operation.
+    #[must_use]
+    pub fn new(identity: Option<FileIdentity>, path: PathBuf, allowed: PathBuf) -> Self {
+        Self {
+            identity,
+            path,
+            allowed,
+        }
+    }
+}
+
+/// One root-relative path whose structure may change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputMutationScope {
+    pub root: OutputMutationRoot,
+    /// `None` reserves/observes the whole root; `Some` is a relative entry.
+    pub relative: Option<PathBuf>,
+}
+
+impl OutputMutationScope {
+    /// Constructs a scope for an engine-owned storage operation.
+    #[must_use]
+    pub fn new(root: OutputMutationRoot, relative: Option<PathBuf>) -> Self {
+        Self { root, relative }
+    }
+
+    /// Constructs a whole-root scope before a root has been bound.
+    #[must_use]
+    pub fn whole_root(path: &Path, allowed: &Path) -> Self {
+        Self {
+            root: OutputMutationRoot::new(None, path.to_path_buf(), allowed.to_path_buf()),
+            relative: None,
+        }
+    }
+}
+
+/// A scope paired with its fresh read-only observation.
+#[derive(Debug, Clone)]
+pub struct ObservedMutationScope {
+    pub scope: OutputMutationScope,
+    /// `None` means that the resulting structure could not be established.
+    pub observation: Option<ClaimPath>,
+}
+
+/// The phase of one scoped mutation notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMutationPhase {
+    Begin,
+    Finish(OutputMutationOutcome),
+}
+
+/// What is known about the namespace change when Finish is emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMutationOutcome {
+    /// The storage operation reached its known mutation point.
+    Applied,
+    /// The operation failed or its exact mutation state is unknown.
+    Uncertain,
+}
+
+/// A synchronous notification delivered on the storage worker.
+#[derive(Debug, Clone)]
+pub struct OutputMutationEvent {
+    /// Globally unique across trackers, including trackers for the same owner.
+    pub mutation_id: u64,
+    /// Generation local to the emitting tracker.
+    pub generation: u64,
+    pub phase: OutputMutationPhase,
+    /// Number of active guards on this tracker, including this event's guard.
+    pub active_mutations: usize,
+    /// Whether every supplied observation is complete and no overlapping guard
+    /// makes it stale. False requires conservative dirty/frozen handling. True
+    /// describes freshness only, not claim completeness: whole-root and parent
+    /// scopes still require affected descendants to be reobserved before a
+    /// claim is made authoritative again.
+    pub observations_current: bool,
+    pub scopes: Vec<ObservedMutationScope>,
+}
+
+struct Emission {
+    active: usize,
+}
+
+struct Inner {
+    id: u64,
+    generation: AtomicU64,
+    frozen: AtomicBool,
+    emission: Mutex<Emission>,
+    listeners: Mutex<Vec<Callback>>,
+}
+
+/// Cloneable owner-scoped mutation notifier.
+#[derive(Clone)]
+pub struct OutputMutationTracker {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for OutputMutationTracker {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OutputMutationTracker")
+            .field("id", &self.inner.id)
+            .field("generation", &self.generation())
+            .finish_non_exhaustive()
+    }
+}
+
+impl OutputMutationTracker {
+    /// Creates a tracker with its first bounded in-memory callback.
+    #[must_use]
+    pub fn new(callback: impl Fn(OutputMutationEvent) + Send + Sync + 'static) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                id: NEXT_TRACKER_ID.fetch_add(1, Ordering::Relaxed),
+                generation: AtomicU64::new(0),
+                frozen: AtomicBool::new(false),
+                emission: Mutex::new(Emission { active: 0 }),
+                listeners: Mutex::new(vec![Arc::new(callback)]),
+            }),
+        }
+    }
+
+    /// Adds another callback sharing this tracker's generation and emission
+    /// order. Subscribe before exposing the binding to storage workers.
+    #[must_use]
+    pub fn subscribe(
+        &self,
+        callback: impl Fn(OutputMutationEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::new(callback));
+        self.clone()
+    }
+
+    /// Unique tracker identity, used only to make subscriptions idempotent.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.inner.id
+    }
+
+    /// Returns the current generation without acquiring the emission lock.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
+    }
+
+    /// Whether an uncertain Finish has stopped subsequent tracked mutations.
+    #[must_use]
+    pub fn is_frozen(&self) -> bool {
+        self.inner.frozen.load(Ordering::Acquire)
+    }
+
+    /// Releases the local stop gate after the owner has completed a fresh,
+    /// non-overlapped structure recovery on a storage worker. This is an
+    /// observation/recovery action, not a namespace mutation, so it does not
+    /// advance the mutation generation. Session markers still require their
+    /// own idle rebind or release.
+    pub fn mark_recovered(&self) {
+        self.inner.frozen.store(false, Ordering::Release);
+    }
+
+    fn ensure_mutable(&self) -> io::Result<()> {
+        if self.is_frozen() {
+            return Err(frozen_mutation_error());
+        }
+        Ok(())
+    }
+
+    /// Whether two handles share the same generation and emission sequence.
+    #[must_use]
+    pub fn shares_tracker(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Takes fresh pre-observations and emits Begin before any guarded mutation.
+    ///
+    /// # Errors
+    /// Returns an observation error without emitting Begin or permitting the
+    /// guarded mutation. This fails closed when the affected structure cannot
+    /// be established.
+    pub fn guard(&self, scopes: Vec<OutputMutationScope>) -> io::Result<OutputMutationGuard> {
+        self.ensure_mutable()?;
+        let observation_generation = self.generation();
+        let observed = observe(&scopes)?;
+        self.begin(scopes, observed, Some(observation_generation))
+    }
+
+    /// Emits a scoped Begin without filesystem I/O for an in-memory ownership
+    /// commit on an async actor. Every observation is unknown and every Finish
+    /// is uncertain; recipients must retain dirty/frozen state until a storage
+    /// worker completes recovery. This is not a substitute for fresh mutation
+    /// observations on the normal storage path.
+    #[must_use]
+    pub fn guard_uncertain(&self, scopes: Vec<OutputMutationScope>) -> OutputMutationGuard {
+        let observed = scopes
+            .iter()
+            .cloned()
+            .map(|scope| ObservedMutationScope {
+                scope,
+                observation: None,
+            })
+            .collect();
+        match self.begin(scopes, observed, None) {
+            Ok(guard) => guard,
+            Err(_) => unreachable!("uncertain commits bypass the frozen-mutation gate"),
+        }
+    }
+
+    fn begin(
+        &self,
+        scopes: Vec<OutputMutationScope>,
+        observed: Vec<ObservedMutationScope>,
+        observation_generation: Option<u64>,
+    ) -> io::Result<OutputMutationGuard> {
+        let mut emission = lock(&self.inner.emission);
+        if observation_generation.is_some() && self.is_frozen() {
+            return Err(frozen_mutation_error());
+        }
+        let observations_current = observation_generation.is_some_and(|generation| {
+            emission.active == 0 && self.inner.generation.load(Ordering::Acquire) == generation
+        }) && observed.iter().all(|scope| scope.observation.is_some());
+        let mutation_id = NEXT_MUTATION_ID.fetch_add(1, Ordering::Relaxed);
+        let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        emission.active += 1;
+        let active_mutations = emission.active;
+        emit(
+            &self.inner,
+            OutputMutationEvent {
+                mutation_id,
+                generation,
+                phase: OutputMutationPhase::Begin,
+                active_mutations,
+                observations_current,
+                scopes: observed,
+            },
+        );
+        drop(emission);
+        Ok(OutputMutationGuard {
+            tracker: self.clone(),
+            mutation_id,
+            scopes,
+            finished: false,
+        })
+    }
+
+    fn finish(
+        &self,
+        mutation_id: u64,
+        outcome: OutputMutationOutcome,
+        scopes: Vec<ObservedMutationScope>,
+        observation_generation: u64,
+    ) {
+        let mut emission = lock(&self.inner.emission);
+        let active_mutations = emission.active;
+        let observations_current = active_mutations == 1
+            && self.inner.generation.load(Ordering::Acquire) == observation_generation
+            && scopes.iter().all(|scope| scope.observation.is_some());
+        // Release the active count before invoking user code so a panicking
+        // callback cannot leave the tracker permanently busy. Callback panic is
+        // nevertheless outside the API contract.
+        emission.active = emission.active.saturating_sub(1);
+        if outcome == OutputMutationOutcome::Uncertain {
+            self.inner.frozen.store(true, Ordering::Release);
+        }
+        let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        emit(
+            &self.inner,
+            OutputMutationEvent {
+                mutation_id,
+                generation,
+                phase: OutputMutationPhase::Finish(outcome),
+                active_mutations,
+                observations_current,
+                scopes,
+            },
+        );
+    }
+}
+
+fn frozen_mutation_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "payload mutations are frozen until ownership structure recovery completes",
+    )
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Emit while the caller holds the per-tracker emission lock. The listener
+/// lock is only used to clone the callback list and is never held during a
+/// callback, preventing listener-list lock recursion.
+fn emit(inner: &Inner, event: OutputMutationEvent) {
+    let listeners = lock(&inner.listeners).clone();
+    for listener in listeners {
+        listener(event.clone());
+    }
+}
+
+/// A single active mutation guard. Dropping it emits an uncertain Finish with
+/// unknown post-observations; it may briefly wait for the bounded callback.
+#[derive(Debug)]
+pub struct OutputMutationGuard {
+    tracker: OutputMutationTracker,
+    mutation_id: u64,
+    scopes: Vec<OutputMutationScope>,
+    finished: bool,
+}
+
+impl OutputMutationGuard {
+    /// Takes fresh post-observations and emits Finish. Observation failure is
+    /// reported as `Uncertain` and returned after the notification is emitted.
+    pub fn finish(mut self, outcome: OutputMutationOutcome) -> io::Result<()> {
+        self.finished = true;
+        let observation_generation = self.tracker.generation();
+        let (scopes, error) = observe_partial(&self.scopes);
+        let outcome = if error.is_some() {
+            OutputMutationOutcome::Uncertain
+        } else {
+            outcome
+        };
+        self.tracker
+            .finish(self.mutation_id, outcome, scopes, observation_generation);
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Emits an uncertain Finish without post-observation I/O. Used with
+    /// [`OutputMutationTracker::guard_uncertain`] for in-memory ownership commits.
+    pub fn finish_uncertain(mut self) {
+        self.finished = true;
+        self.finish_uncertain_inner();
+    }
+
+    fn finish_uncertain_inner(&self) {
+        let scopes = self
+            .scopes
+            .iter()
+            .cloned()
+            .map(|scope| ObservedMutationScope {
+                scope,
+                observation: None,
+            })
+            .collect();
+        self.tracker.finish(
+            self.mutation_id,
+            OutputMutationOutcome::Uncertain,
+            scopes,
+            self.tracker.generation(),
+        );
+    }
+}
+
+impl Drop for OutputMutationGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        // No post-walk is attempted during drop. In particular, unwinding never
+        // performs filesystem I/O; only the bounded emission callback is waited
+        // for, as documented on the tracker.
+        self.finish_uncertain_inner();
+    }
+}
+
+fn observe(scopes: &[OutputMutationScope]) -> io::Result<Vec<ObservedMutationScope>> {
+    let (observed, error) = observe_partial(scopes);
+    match error {
+        Some(error) => Err(error),
+        None => Ok(observed),
+    }
+}
+
+fn observe_partial(
+    scopes: &[OutputMutationScope],
+) -> (Vec<ObservedMutationScope>, Option<io::Error>) {
+    let mut probe = ClaimProbe::default();
+    let mut first_error = None;
+    let observed = scopes
+        .iter()
+        .map(|scope| {
+            #[cfg(test)]
+            observation_hook();
+            let observation = match probe.observe(
+                &scope.root.path,
+                &scope.root.allowed,
+                scope.relative.as_deref(),
+            ) {
+                Ok(observation) => Some(observation),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    None
+                }
+            };
+            ObservedMutationScope {
+                scope: scope.clone(),
+                observation,
+            }
+        })
+        .collect();
+    (observed, first_error)
+}
+
+/// A group used when one operation touches roots with different trackers.
+/// Each tracker receives its own scoped Begin/Finish pair.
+#[derive(Debug, Default)]
+pub(crate) struct OutputMutationGuards(Vec<OutputMutationGuard>);
+
+impl OutputMutationGuards {
+    pub(crate) fn finish(mut self, outcome: OutputMutationOutcome) -> io::Result<()> {
+        let mut first_error = None;
+        for guard in std::mem::take(&mut self.0) {
+            if let Err(error) = guard.finish(outcome)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Finishes the guards without changing the filesystem operation's result.
+    /// Post-observation failure is already emitted as `Uncertain` and freezes
+    /// subsequent tracked mutations until `mark_recovered`. Logging it here
+    /// must not skip ownership bookkeeping or trigger an inappropriate
+    /// rollback after the namespace mutation has happened; any later mutation
+    /// attempt fails at its guard instead of continuing while frozen.
+    pub(crate) fn finish_result<T>(
+        self,
+        outcome: OutputMutationOutcome,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        if let Err(error) = self.finish(outcome) {
+            tracing::warn!(%error, "could not observe a completed payload mutation");
+        }
+        result
+    }
+}
+
+/// Builds guards for all supplied roots, coalescing scopes that share a tracker.
+pub(crate) fn mutation_guards(
+    roots: &[(&SaveDirectory, Option<&Path>)],
+) -> io::Result<OutputMutationGuards> {
+    let mut groups: Vec<(OutputMutationTracker, Vec<OutputMutationScope>)> = Vec::new();
+    for (root, relative) in roots {
+        let Some(tracker) = root.output_mutations() else {
+            continue;
+        };
+        let scope = root.mutation_scope(*relative);
+        if let Some((_, scopes)) = groups
+            .iter_mut()
+            .find(|(candidate, _)| candidate.shares_tracker(tracker))
+        {
+            scopes.push(scope);
+        } else {
+            groups.push((tracker.clone(), vec![scope]));
+        }
+    }
+
+    let mut guards = Vec::with_capacity(groups.len());
+    for (tracker, scopes) in groups {
+        guards.push(tracker.guard(scopes)?);
+    }
+    Ok(OutputMutationGuards(guards))
+}
+
+#[cfg(test)]
+mod tests;

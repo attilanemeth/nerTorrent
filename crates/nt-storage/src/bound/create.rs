@@ -4,35 +4,70 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::directory::Directory;
+use super::mutation::mutation_guards;
 use super::{
-    Access, CreatedDirectories, CreatedDirectory, FileInfo, SaveDirectory, platform,
-    reservation_changed,
+    Access, CreatedDirectories, CreatedDirectory, FileInfo, OutputMutationOutcome, SaveDirectory,
+    platform, reservation_changed,
 };
 
 impl SaveDirectory {
+    #[cfg(test)]
     pub(super) fn create_file(
         &self,
         path: &Path,
         directories: &mut CreatedDirectories,
     ) -> io::Result<(File, FileInfo)> {
-        self.create_file_synced(
+        self.create_file_with_publication(path, directories, |_| {}, || {})
+    }
+
+    pub(super) fn create_file_with_publication(
+        &self,
+        path: &Path,
+        directories: &mut CreatedDirectories,
+        on_publication: impl FnOnce(&FileInfo),
+        on_rollback: impl Fn(),
+    ) -> io::Result<(File, FileInfo)> {
+        self.create_file_synced_with_publication(
             path,
             directories,
             Self::sync_new_root_parents,
             |directory| directory.sync(),
+            on_publication,
+            on_rollback,
         )
     }
 
+    #[cfg(test)]
     fn create_file_synced(
         &self,
         path: &Path,
         directories: &mut CreatedDirectories,
         sync_root_parents: impl FnOnce(&Self) -> io::Result<()>,
+        sync_directory: impl FnMut(Directory<'_>) -> io::Result<()>,
+    ) -> io::Result<(File, FileInfo)> {
+        self.create_file_synced_with_publication(
+            path,
+            directories,
+            sync_root_parents,
+            sync_directory,
+            |_| {},
+            || {},
+        )
+    }
+
+    pub(super) fn create_file_synced_with_publication(
+        &self,
+        path: &Path,
+        directories: &mut CreatedDirectories,
+        sync_root_parents: impl FnOnce(&Self) -> io::Result<()>,
         mut sync_directory: impl FnMut(Directory<'_>) -> io::Result<()>,
+        on_publication: impl FnOnce(&FileInfo),
+        on_rollback: impl Fn(),
     ) -> io::Result<(File, FileInfo)> {
         sync_root_parents(self)?;
         self.with_created_parent(path, directories, |chain, name| {
-            let (file, info) = create_payload(chain.last(), name)?;
+            let (file, info) =
+                create_payload(self, chain.last(), name, path, on_publication, &on_rollback)?;
             let persist = (|| {
                 file.sync_all()?;
                 let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -43,9 +78,16 @@ impl SaveDirectory {
             })();
             if let Err(error) = persist {
                 // No payload write has been admitted yet. Leave no unreserved empty leaf
-                // behind when its creation could not be made durable.
+                // behind when its creation could not be made durable. Clear the early
+                // identity publication before the tracked compensating unlink.
+                on_rollback();
                 drop(file);
-                remove_created(platform::remove_file(chain.last(), name));
+                let directory = Directory::new(
+                    chain.last(),
+                    self,
+                    path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+                );
+                remove_created(directory.entry(name).remove());
                 return Err(error);
             }
             Ok((file, info))
@@ -78,7 +120,7 @@ impl SaveDirectory {
                             relative.parent().ok_or(io::ErrorKind::InvalidInput)?,
                             parent,
                         )?;
-                        match platform::create_dir(parent, name) {
+                        match create_dir_tracked(self, parent, name, &relative) {
                             Ok(()) => {
                                 made = true;
                                 created.push((chain.children.len(), name, relative.clone()));
@@ -103,7 +145,7 @@ impl SaveDirectory {
         if result.is_err() {
             for (depth, name, relative) in created.into_iter().rev() {
                 chain.children.truncate(depth);
-                let removed = platform::remove_dir(chain.last(), name);
+                let removed = remove_dir_tracked(self, chain.last(), name, &relative);
                 if removed.is_ok() {
                     directories.remove(&relative);
                 }
@@ -136,26 +178,68 @@ impl ParentChain<'_> {
     }
 }
 
-fn create_payload(parent: &File, name: &OsStr) -> io::Result<(File, FileInfo)> {
-    let file = platform::open_file(parent, name, Access::Create).map_err(|error| {
-        if error.kind() == io::ErrorKind::AlreadyExists {
-            reservation_changed()
-        } else {
-            error
-        }
-    })?;
-    let info = platform::file_info(&file).and_then(|info| {
-        info.check_write()?;
-        Ok(info)
-    });
-    match info {
-        Ok(info) => Ok((file, info)),
-        Err(error) => {
-            drop(file);
-            remove_created(platform::remove_file(parent, name));
-            Err(error)
-        }
+fn create_payload(
+    root: &SaveDirectory,
+    parent: &File,
+    name: &OsStr,
+    path: &Path,
+    on_publication: impl FnOnce(&FileInfo),
+    on_rollback: &dyn Fn(),
+) -> io::Result<(File, FileInfo)> {
+    let directory = Directory::new(
+        parent,
+        root,
+        path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+    );
+    let (file, info) = directory
+        .entry(name)
+        .open_with_publication(Access::Create, on_publication)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                reservation_changed()
+            } else {
+                error
+            }
+        })?;
+    if let Err(error) = info.check_write() {
+        on_rollback();
+        drop(file);
+        remove_created(directory.entry(name).remove());
+        return Err(error);
     }
+    Ok((file, info))
+}
+
+fn create_dir_tracked(
+    root: &SaveDirectory,
+    parent: &File,
+    name: &OsStr,
+    relative: &Path,
+) -> io::Result<()> {
+    let guards = mutation_guards(&[(root, Some(relative))])?;
+    let result = platform::create_dir(parent, name);
+    let outcome = if result.is_ok() {
+        OutputMutationOutcome::Applied
+    } else {
+        OutputMutationOutcome::Uncertain
+    };
+    guards.finish_result(outcome, result)
+}
+
+fn remove_dir_tracked(
+    root: &SaveDirectory,
+    parent: &File,
+    name: &OsStr,
+    relative: &Path,
+) -> io::Result<()> {
+    let guards = mutation_guards(&[(root, Some(relative))])?;
+    let result = platform::remove_dir(parent, name);
+    let outcome = if result.is_ok() {
+        OutputMutationOutcome::Applied
+    } else {
+        OutputMutationOutcome::Uncertain
+    };
+    guards.finish_result(outcome, result)
 }
 
 fn remove_created(result: io::Result<()>) {

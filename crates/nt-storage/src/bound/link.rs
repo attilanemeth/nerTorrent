@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, Stat, readlinkat, statat, symlinkat};
 
-use super::{FileIdentity, SaveDirectory, directory::Directory, platform};
+use super::mutation::mutation_guards;
+use super::{FileIdentity, OutputMutationOutcome, SaveDirectory, directory::Directory, platform};
 use crate::layout::SymlinkTarget;
 
 #[derive(Clone, Copy)]
 pub(super) struct Link<'a> {
     pub(super) directory: Directory<'a>,
     name: &'a OsStr,
+    root: &'a SaveDirectory,
+    path: &'a Path,
     #[cfg(windows)]
     is_directory: bool,
 }
@@ -31,6 +34,8 @@ impl<'a> Link<'a> {
                 path.parent().ok_or(io::ErrorKind::InvalidInput)?,
             ),
             name: path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+            root,
+            path,
             #[cfg(windows)]
             is_directory: _target.is_directory,
         })
@@ -43,17 +48,33 @@ impl Link<'_> {
         if let Some(identity) = self.matching(target)? {
             return Ok((identity, false));
         }
-        let created = match self.publish(target) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(error) => return Err(error),
+        let guards = mutation_guards(&[(self.root, Some(self.path))])?;
+        let result = (|| {
+            let created = match self.publish(target) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(error) => return Err(error),
+            };
+            let identity = self.matching(target)?.ok_or(io::ErrorKind::NotFound)?;
+            Ok((identity, created))
+        })();
+        let outcome = if result.is_ok() {
+            OutputMutationOutcome::Applied
+        } else {
+            OutputMutationOutcome::Uncertain
         };
-        let identity = self.matching(target)?.ok_or(io::ErrorKind::NotFound)?;
-        Ok((identity, created))
+        guards.finish_result(outcome, result)
     }
 
     pub(super) fn remove(self) -> io::Result<()> {
-        platform::remove_file(self.directory.handle, self.name)
+        let guards = mutation_guards(&[(self.root, Some(self.path))])?;
+        let result = platform::remove_file(self.directory.handle, self.name);
+        let outcome = if result.is_ok() {
+            OutputMutationOutcome::Applied
+        } else {
+            OutputMutationOutcome::Uncertain
+        };
+        guards.finish_result(outcome, result)
     }
 }
 

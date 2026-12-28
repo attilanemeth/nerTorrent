@@ -20,6 +20,7 @@ mod claim;
 mod create;
 mod directory;
 mod link;
+mod mutation;
 mod ordered;
 mod owned_links;
 mod partial;
@@ -48,6 +49,10 @@ use crate::StorageLayout;
 
 pub use crate::layout::SymlinkPolicy;
 pub use claim::{ClaimPath, ClaimProbe};
+pub use mutation::{
+    ObservedMutationScope, OutputMutationEvent, OutputMutationGuard, OutputMutationOutcome,
+    OutputMutationPhase, OutputMutationRoot, OutputMutationScope, OutputMutationTracker,
+};
 pub use ordered::OrderedPathKey;
 pub use owned_links::{OwnedLinks, OwnedLinksError};
 pub use partial::partial_file_path;
@@ -113,8 +118,9 @@ pub struct SaveDirectory {
     handle: Arc<File>,
     identity: FileIdentity,
     confined_path: Option<PathBuf>,
-    #[cfg(windows)]
     path: PathBuf,
+    allowed_root: Option<PathBuf>,
+    output_mutations: Option<OutputMutationTracker>,
     #[cfg(windows)]
     sparse_fs: bool,
     #[cfg(windows)]
@@ -229,7 +235,69 @@ impl SaveDirectory {
     /// Returns an error for an escaped path, a symlink or reparse point in the
     /// confined chain, or a filesystem failure.
     pub fn open_within(path: &Path, allowed_root: Option<&Path>, create: bool) -> io::Result<Self> {
-        Self::open_within_inner(path, allowed_root, create, None)
+        Self::open_within_tracked(path, allowed_root, create, None)
+    }
+
+    /// Binds a path and optionally reports root creation and subsequent payload
+    /// namespace mutations to `output_mutations`. Call on a disk worker.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::open_within`], or an error when the
+    /// pre-mutation structure cannot be observed.
+    pub fn open_within_tracked(
+        path: &Path,
+        allowed_root: Option<&Path>,
+        create: bool,
+        output_mutations: Option<OutputMutationTracker>,
+    ) -> io::Result<Self> {
+        Self::open_within_inner(path, allowed_root, create, None, output_mutations)
+    }
+
+    /// Attaches a mutation tracker to an already bound root, including a
+    /// read-only root used for offline removal or link maintenance.
+    #[must_use]
+    pub fn with_output_mutations(mut self, tracker: OutputMutationTracker) -> Self {
+        self.output_mutations = Some(tracker);
+        self
+    }
+
+    /// The bound root's filesystem identity.
+    #[must_use]
+    pub fn identity(&self) -> FileIdentity {
+        self.identity
+    }
+
+    /// The recorded absolute save-root spelling.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The recorded confinement root, if this is a confined binding.
+    #[must_use]
+    pub fn allowed_root(&self) -> Option<&Path> {
+        self.allowed_root.as_deref()
+    }
+
+    /// The tracker attached to this root, if any.
+    #[must_use]
+    pub fn output_mutations(&self) -> Option<&OutputMutationTracker> {
+        self.output_mutations.as_ref()
+    }
+
+    /// Describes one root-relative path for a mutation notification.
+    #[must_use]
+    pub fn mutation_scope(&self, relative: Option<&Path>) -> OutputMutationScope {
+        OutputMutationScope::new(
+            OutputMutationRoot::new(
+                Some(self.identity),
+                self.path.clone(),
+                self.allowed_root
+                    .clone()
+                    .unwrap_or_else(|| self.path.clone()),
+            ),
+            relative.map(Path::to_path_buf),
+        )
     }
 
     /// Like [Self::open_within], with a check on the bound parent before mkdir.
@@ -242,7 +310,28 @@ impl SaveDirectory {
         create: bool,
         check_parent: impl Fn(&Self, &Path) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::open_within_inner(path, allowed_root, create, Some(&check_parent))
+        Self::open_within_checking_parent_tracked(path, allowed_root, create, check_parent, None)
+    }
+
+    /// Like [`Self::open_within_tracked`], with a check on the bound parent
+    /// before mkdir.
+    ///
+    /// # Errors
+    /// Returns any open, validation, or mutation-observation error.
+    pub fn open_within_checking_parent_tracked(
+        path: &Path,
+        allowed_root: Option<&Path>,
+        create: bool,
+        check_parent: impl Fn(&Self, &Path) -> io::Result<()>,
+        output_mutations: Option<OutputMutationTracker>,
+    ) -> io::Result<Self> {
+        Self::open_within_inner(
+            path,
+            allowed_root,
+            create,
+            Some(&check_parent),
+            output_mutations,
+        )
     }
 
     fn open_within_inner(
@@ -250,22 +339,53 @@ impl SaveDirectory {
         allowed_root: Option<&Path>,
         create: bool,
         check_parent: Option<&ParentCheck<'_>>,
+        output_mutations: Option<OutputMutationTracker>,
     ) -> io::Result<Self> {
         let path = absolute_root_path(path)?;
         let check = |path: &Path, handle: &File| {
             if let Some(check_parent) = check_parent {
                 check_parent(
-                    &Self::from_handle(handle.try_clone()?, path, None, 0)?,
+                    &Self::from_handle(handle.try_clone()?, path, None, 0, None)?,
                     path,
                 )?;
             }
             Ok(())
         };
-        let (handle, new_root_depth) = match allowed_root {
-            Some(allowed) => root::open_confined(&path, allowed, create, &check)?,
-            None => root::open_local_checking_parent(&path, create, &check)?,
+        let mutation = if create {
+            output_mutations
+                .as_ref()
+                .map(|tracker| {
+                    tracker.guard(vec![OutputMutationScope::whole_root(
+                        &path,
+                        allowed_root.unwrap_or(&path),
+                    )])
+                })
+                .transpose()?
+        } else {
+            None
         };
-        Self::from_handle(handle, &path, allowed_root, new_root_depth)
+        let result = match allowed_root {
+            Some(allowed) => root::open_confined(&path, allowed, create, &check),
+            None => root::open_local_checking_parent(&path, create, &check),
+        };
+        if let Some(guard) = mutation {
+            let outcome = if result.is_ok() {
+                OutputMutationOutcome::Applied
+            } else {
+                OutputMutationOutcome::Uncertain
+            };
+            if let Err(error) = guard.finish(outcome) {
+                tracing::warn!(%error, "could not observe a save-root mutation");
+            }
+        }
+        let (handle, new_root_depth) = result?;
+        Self::from_handle(
+            handle,
+            &path,
+            allowed_root,
+            new_root_depth,
+            output_mutations,
+        )
     }
 
     fn from_handle(
@@ -273,6 +393,7 @@ impl SaveDirectory {
         path: &Path,
         allowed_root: Option<&Path>,
         new_root_depth: usize,
+        output_mutations: Option<OutputMutationTracker>,
     ) -> io::Result<Self> {
         let identity = platform::directory_identity(&handle)?;
         // Windows has no per-process descriptor limit to save, so handles stay per bind.
@@ -286,8 +407,9 @@ impl SaveDirectory {
             handle,
             identity,
             confined_path: allowed_root.map(|_| path.to_path_buf()),
-            #[cfg(windows)]
             path: path.to_path_buf(),
+            allowed_root: allowed_root.map(Path::to_path_buf),
+            output_mutations,
             #[cfg(windows)]
             sparse_fs: filesystem
                 .as_deref()
@@ -416,33 +538,74 @@ pub struct OutputPathKey {
     identity: Arc<IdentityCell>,
 }
 
+/// Identity and durability of a reserved payload. An exclusive create publishes
+/// its identity before Finish for admission, but remains non-durable until the
+/// file and directory barriers complete. Other opens wait on the creation mutex
+/// while it is non-durable, preserving the original creation serialization.
+#[derive(Debug, Default)]
+struct IdentityState {
+    identity: Option<FileIdentity>,
+    durable: bool,
+}
+
 /// The identity of a reserved payload: unknown until the file exists, then set once, except
 /// that [`Self::refresh`] may replace it where the filesystem changes a file's inode number
 /// (see `platform::stable_file_index`).
 #[derive(Debug, Default)]
-pub(crate) struct IdentityCell(Mutex<Option<FileIdentity>>);
+pub(crate) struct IdentityCell(Mutex<IdentityState>);
 
 impl IdentityCell {
     pub(crate) fn new(identity: Option<FileIdentity>) -> Self {
-        Self(Mutex::new(identity))
+        Self(Mutex::new(IdentityState {
+            identity,
+            durable: identity.is_some(),
+        }))
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<FileIdentity>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, IdentityState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn get(&self) -> Option<FileIdentity> {
-        *self.lock()
+        self.lock().identity
     }
 
-    /// The identity, set to `init()` first if it is still unknown.
+    /// The identity, set to `init()` first if it is still unknown. Callers use
+    /// this for existing or fully published files, not the early create path.
     pub(crate) fn get_or_init(&self, init: impl FnOnce() -> FileIdentity) -> FileIdentity {
-        *self.lock().get_or_insert_with(init)
+        let mut state = self.lock();
+        let identity = *state.identity.get_or_insert_with(init);
+        state.durable = true;
+        identity
+    }
+
+    /// Publishes an exclusive-create identity while its durability barriers are
+    /// still running. Other opens continue to wait on the creation mutex.
+    fn publish_creating(&self, identity: FileIdentity) {
+        let mut state = self.lock();
+        debug_assert!(state.identity.is_none());
+        state.identity = Some(identity);
+        state.durable = false;
+    }
+
+    fn mark_durable(&self) {
+        let mut state = self.lock();
+        state.durable = state.identity.is_some();
+    }
+
+    fn is_durable(&self) -> bool {
+        self.lock().durable
     }
 
     /// Replaces the identity of a file whose inode number changed under the filesystem.
     fn refresh(&self, identity: FileIdentity) {
-        *self.lock() = Some(identity);
+        self.lock().identity = Some(identity);
+    }
+
+    /// Clears an identity published for a create whose durability subsequently
+    /// failed and whose compensating cleanup is about to run.
+    fn clear(&self) {
+        *self.lock() = IdentityState::default();
     }
 }
 
@@ -594,16 +757,24 @@ impl PreparedLayout {
             }
             Ok((file, info))
         };
-        let result = if key.file_identity().is_some() {
+        let result = if key.file_identity().is_some() && key.identity.is_durable() {
             open()
         } else {
-            // Publish lazy identities before another worker can open the new file.
+            // Publish lazy identities for admission before Finish, but keep other
+            // opens behind the creation mutex until the durability barriers finish.
             let mut creation = self.creation.lock().unwrap_or_else(PoisonError::into_inner);
             if key.file_identity().is_none() && access == Access::Write {
                 self.root
-                    .create_file(path, &mut creation.directories)
+                    .create_file_with_publication(
+                        path,
+                        &mut creation.directories,
+                        |info| {
+                            key.identity.publish_creating(info.identity);
+                        },
+                        || key.identity.clear(),
+                    )
                     .map(|(file, info)| {
-                        key.identity.get_or_init(|| info.identity);
+                        key.identity.mark_durable();
                         (file, info)
                     })
             } else {

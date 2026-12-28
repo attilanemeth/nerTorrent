@@ -70,7 +70,7 @@ pub(super) enum EntryIdentity {
 
 /// Existing identities and the folded names still needed to reach an output.
 /// An absent entry still has a destination relative to every verified ancestor.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClaimPath {
     directories: Vec<FileIdentity>,
     components: Vec<String>,
