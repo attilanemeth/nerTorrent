@@ -1,7 +1,7 @@
 use super::claim::EntryIdentity;
 use super::{
-    Access, FileIdentity, FileInfo, RemovalAttempt, RemovalEvidence, RemovalKind,
-    reservation_changed,
+    Access, FileIdentity, FileInfo, OutputMutationOutcome, RemovalAttempt, RemovalEvidence,
+    RemovalKind, reservation_changed,
 };
 
 #[cfg(unix)]
@@ -17,18 +17,61 @@ pub(super) use windows::{
     open_link_entry, open_root, remove_dir, remove_file, stable_file_index,
 };
 
+#[derive(Debug)]
+pub(super) struct RemovalError {
+    pub(super) error: std::io::Error,
+    pub(super) outcome: OutputMutationOutcome,
+}
+
+impl RemovalError {
+    /// Evidence could not be read, so the resulting namespace is unknown.
+    fn inspection(error: std::io::Error) -> Self {
+        Self {
+            error,
+            outcome: OutputMutationOutcome::Uncertain,
+        }
+    }
+
+    /// Current evidence was read and validation refused the unlink before any
+    /// mutation. The resulting namespace is known and remains unchanged.
+    fn refused(error: std::io::Error) -> Self {
+        Self {
+            error,
+            outcome: OutputMutationOutcome::Applied,
+        }
+    }
+
+    /// The atomic remove syscall itself failed. Only its documented no-change
+    /// errors are Applied; everything else remains uncertain.
+    fn mutation(error: std::io::Error) -> Self {
+        let outcome = super::mutation::outcome_for_error(
+            &error,
+            &[
+                std::io::ErrorKind::NotFound,
+                std::io::ErrorKind::DirectoryNotEmpty,
+            ],
+        );
+        Self { error, outcome }
+    }
+}
+
 pub(super) fn remove_payload(
     parent: &std::fs::File,
     name: &std::ffi::OsStr,
     expected: Option<RemovalEvidence>,
     attempt: RemovalAttempt,
-) -> std::io::Result<bool> {
-    let Some(current) = entry_evidence(parent, name)? else {
+) -> Result<bool, RemovalError> {
+    #[cfg(test)]
+    super::mutation::remove_payload_hook().map_err(RemovalError::inspection)?;
+    let Some(current) = entry_evidence(parent, name).map_err(RemovalError::inspection)? else {
         return Ok(false);
     };
-    expected
-        .ok_or_else(reservation_changed)?
-        .verify(current, attempt)?;
+    let Some(expected) = expected else {
+        return Err(RemovalError::refused(reservation_changed()));
+    };
+    if let Err(error) = expected.verify(current, attempt) {
+        return Err(RemovalError::refused(error));
+    }
     let result = if current.kind == RemovalKind::DirectorySymlink {
         remove_dir(parent, name)
     } else {
@@ -37,7 +80,7 @@ pub(super) fn remove_payload(
     match result {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        Err(error) => Err(RemovalError::mutation(error)),
     }
 }
 

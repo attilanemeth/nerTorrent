@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use super::*;
 use crate::bound::link::Link;
-use crate::bound::{Access, BoundFilePool, BoundFileStorage, PayloadRemoval, RemovalAttempt};
+use crate::bound::{
+    Access, BoundFilePool, BoundFileStorage, PayloadRemoval, RemovalAttempt, RemovalEvidence,
+};
 use crate::layout::SymlinkTarget;
 use crate::{LayoutFile, Storage, StorageLayout};
 
@@ -623,6 +625,126 @@ fn tracked_payload_removal_emits_fresh_absence() {
             .unwrap()
             .entry()
             .is_none()
+    );
+}
+
+#[test]
+fn changed_payload_evidence_is_applied_and_preserves_sibling_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("changed"), b"payload").unwrap();
+    std::fs::write(temp.path().join("matching"), b"payload").unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let changed = Path::new("changed");
+    let expected = root.removal_entry_evidence(changed).unwrap().unwrap();
+    std::fs::write(temp.path().join(changed), b"replacement").unwrap();
+
+    let mut removal = PayloadRemoval::new(&root, &[], RemovalAttempt::Live);
+    assert!(removal.remove(changed, Some(expected), true).is_err());
+    assert!(!tracker.is_frozen());
+    assert_eq!(
+        std::fs::read(temp.path().join(changed)).unwrap(),
+        b"replacement"
+    );
+
+    let matching = Path::new("matching");
+    let expected = root.removal_entry_evidence(matching).unwrap().unwrap();
+    removal.remove(matching, Some(expected), true).unwrap();
+    removal.sync().unwrap();
+    assert!(!temp.path().join(matching).exists());
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_paired(&events);
+    assert!(events.iter().all(|event| {
+        !matches!(
+            event.phase,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain)
+        )
+    }));
+}
+
+#[test]
+fn replay_without_incarnation_evidence_is_applied_and_preserves_sibling_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("ambiguous"), b"x").unwrap();
+    std::fs::write(temp.path().join("verified"), b"x").unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let ambiguous = root
+        .removal_entry_evidence(Path::new("ambiguous"))
+        .unwrap()
+        .unwrap();
+    let verified = root
+        .removal_entry_evidence(Path::new("verified"))
+        .unwrap()
+        .unwrap();
+    if verified.verify(verified, RemovalAttempt::Replay).is_err() {
+        // This filesystem cannot provide evidence for any safe replay deletion.
+        return;
+    }
+    let ambiguous = RemovalEvidence::new(
+        ambiguous.identity,
+        ambiguous.kind,
+        ambiguous.len,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let mut removal = PayloadRemoval::new(&root, &[], RemovalAttempt::Replay);
+    assert!(
+        removal
+            .remove(Path::new("ambiguous"), Some(ambiguous), true)
+            .is_err()
+    );
+    assert!(!tracker.is_frozen());
+    assert!(temp.path().join("ambiguous").exists());
+    removal
+        .remove(Path::new("verified"), Some(verified), true)
+        .unwrap();
+    removal.sync().unwrap();
+    assert!(!temp.path().join("verified").exists());
+
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_paired(&events);
+    assert!(events.iter().all(|event| {
+        !matches!(
+            event.phase,
+            OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain)
+        )
+    }));
+}
+
+#[test]
+fn payload_evidence_inspection_failure_remains_uncertain() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("payload"), b"payload").unwrap();
+    let (tracker, events) = recorder();
+    let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+        .unwrap();
+    let expected = root
+        .removal_entry_evidence(Path::new("payload"))
+        .unwrap()
+        .unwrap();
+    REMOVE_PAYLOAD_HOOK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|| Err(io::Error::other("injected stat failure"))));
+    });
+    let mut removal = PayloadRemoval::new(&root, &[], RemovalAttempt::Live);
+    let result = removal.remove(Path::new("payload"), Some(expected), true);
+    REMOVE_PAYLOAD_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+    assert!(result.is_err());
+    assert!(tracker.is_frozen());
+    assert!(temp.path().join("payload").exists());
+    let events = events.lock().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(
+        events[1].phase,
+        OutputMutationPhase::Finish(OutputMutationOutcome::Uncertain)
     );
 }
 

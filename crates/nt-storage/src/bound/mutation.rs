@@ -88,6 +88,8 @@ thread_local! {
     static STAGING_HOOK: std::cell::RefCell<
         Option<Box<dyn Fn(&Path, &OsStr) -> io::Result<()>>>,
     > = const { std::cell::RefCell::new(None) };
+    static REMOVE_PAYLOAD_HOOK: std::cell::RefCell<Option<Box<dyn Fn() -> io::Result<()>>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -107,6 +109,11 @@ pub(crate) fn staging_hook(root: &Path, name: &OsStr) -> io::Result<()> {
             .as_ref()
             .map_or(Ok(()), |hook| hook(root, name))
     })
+}
+
+#[cfg(test)]
+pub(crate) fn remove_payload_hook() -> io::Result<()> {
+    REMOVE_PAYLOAD_HOOK.with(|hook| hook.borrow().as_ref().map_or(Ok(()), |hook| hook()))
 }
 
 type Callback = Arc<dyn Fn(OutputMutationEvent) + Send + Sync + 'static>;

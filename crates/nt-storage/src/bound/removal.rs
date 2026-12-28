@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::directory::Directory;
 use super::mutation::{mutation_guards, outcome_for_result};
 use super::{
-    BoundFileStorage, CreatedDirectory, FileIdentity, SaveDirectory, platform, reservation_changed,
+    BoundFileStorage, CreatedDirectory, FileIdentity, OutputMutationOutcome, SaveDirectory,
+    platform, reservation_changed,
 };
 use nt_metainfo::path::is_sanitized_component;
 
@@ -320,8 +321,11 @@ impl<'a> PayloadRemoval<'a> {
         if Some(relative.as_path()) == path.parent() {
             if unlink {
                 let guards = mutation_guards(&[(self.root, Some(path))])?;
-                let result = platform::remove_payload(parent, name, expected, self.attempt);
-                let outcome = outcome_for_result(&result, &[io::ErrorKind::NotFound]);
+                let (result, outcome) =
+                    match platform::remove_payload(parent, name, expected, self.attempt) {
+                        Ok(removed) => (Ok(removed), OutputMutationOutcome::Applied),
+                        Err(error) => (Err(error.error), error.outcome),
+                    };
                 guards.finish_result(outcome, result)?;
             } else if let Some(current) = platform::entry_evidence(parent, name)? {
                 expected

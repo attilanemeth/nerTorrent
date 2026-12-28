@@ -3,10 +3,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
-use super::mutation::{mutation_guards, outcome_for_result};
+use super::mutation::mutation_guards;
 use super::{
-    BoundFileStorage, CreationState, FileIdentity, OwnedLinks, OwnedLinksError, PreparedLayout,
-    RemovalAttempt, RemovalEvidence, SaveDirectory, SymlinkPolicy,
+    BoundFileStorage, CreationState, FileIdentity, OutputMutationOutcome, OwnedLinks,
+    OwnedLinksError, PreparedLayout, RemovalAttempt, RemovalEvidence, SaveDirectory, SymlinkPolicy,
     directory::Directory,
     link::{Link, relative_target, verify_target},
     output_error,
@@ -367,8 +367,11 @@ fn remove_symlink(
             if let Some((evidence, attempt)) = evidence {
                 let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
                 let guards = mutation_guards(&[(root, Some(path))])?;
-                let result = platform::remove_payload(parent, name, Some(evidence), attempt);
-                let outcome = outcome_for_result(&result, &[io::ErrorKind::NotFound]);
+                let (result, outcome) =
+                    match platform::remove_payload(parent, name, Some(evidence), attempt) {
+                        Ok(removed) => (Ok(removed), OutputMutationOutcome::Applied),
+                        Err(error) => (Err(error.error), error.outcome),
+                    };
                 guards.finish_result(outcome, result)?
             } else {
                 link.remove()?;
