@@ -28,6 +28,10 @@ pub enum Command {
         /// Existing local multi-file root, independent of wire metadata.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_name: Option<String>,
+        /// Sanitized original torrent-relative paths mapped to existing local paths,
+        /// using the same longest-prefix rules as [`Command::AddTorrent`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path_mappings: Vec<(String, String)>,
         /// Raw metainfo bytes or a local metainfo path.
         source: MetainfoSource,
         /// Directory containing the existing payload.
@@ -62,6 +66,12 @@ pub enum Command {
         /// portable path component. Single-file torrents are rejected.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         root_name: Option<String>,
+        /// Parsed, sanitized original torrent-relative paths mapped to existing local
+        /// paths, using `/`.
+        /// Multi-file paths exclude the root. The longest original prefix wins;
+        /// mappings do not chain and never move or rename payload on import.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path_mappings: Vec<(String, String)>,
         /// Final payload directory.
         save_path: PathBuf,
         /// Initial payload directory, with a move to `save_path` once the selected

@@ -37,6 +37,7 @@ fn priorities() -> Vec<(FileIndex, FilePriority)> {
 fn add_torrent(torrent: Vec<u8>, root: &Path, paused: bool) -> Command {
     Command::AddTorrent {
         root_name: None,
+        path_mappings: Vec::new(),
         source: MetainfoSource::Bytes(torrent),
         incomplete_path: None,
         save_path: root.to_path_buf(),
@@ -680,6 +681,7 @@ async fn initial_selection_skips_enabled_symlinks() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent),
             incomplete_path: None,
             save_path: root,

@@ -7,7 +7,8 @@
 //! that ships a helper program).
 //!
 //! File indices are original [`Metainfo::files`] indices. BEP 47 padding files and symlinks are
-//! skipped, but still count for numbering.
+//! skipped, but still count for numbering. Parsed torrents use their effective local names,
+//! including storage path mappings and root overrides, without changing wire metadata.
 //!
 //! The pass is O(files) and does not allocate per file. At most [`MAX_SAMPLES`] findings are kept.
 
@@ -189,11 +190,18 @@ pub fn check_content(meta: &Metainfo) -> ContentCheck {
 /// Visits every flagged file in metainfo order while producing the same summary as
 /// [`check_content`]. The callback can retain just the findings it needs.
 pub fn for_each_finding(meta: &Metainfo, visit: impl FnMut(Finding)) -> ContentCheck {
+    let name = if meta.is_single_file() && meta.storage_paths.is_some() {
+        meta.storage_relative_path(0)
+            .last()
+            .map_or(meta.name.as_str(), String::as_str)
+    } else {
+        meta.storage_root_name()
+    };
     summarize(
-        &meta.name,
+        name,
         meta.files.iter().enumerate().map(|(index, f)| ContentFile {
             index,
-            path: &f.path,
+            path: meta.storage_relative_path(index),
             length: f.length,
             pad: f.pad,
             symlink: f.symlink,

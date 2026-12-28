@@ -100,6 +100,8 @@ pub struct FileEntry {
     /// Sanitised path components relative to the download root. For a single-file torrent this
     /// is `[name]`; for a multi-file torrent the files live under a directory called
     /// [`Metainfo::name`], which is *not* part of this path.
+    /// These original paths remain unchanged by local mappings; use
+    /// [`Metainfo::storage_file_path`] when addressing payload on disk.
     pub path: Vec<String>,
     /// Length in bytes. Symlinks always have length zero.
     pub length: u64,
@@ -170,6 +172,8 @@ pub struct Metainfo {
     pub name: String,
     /// Local multi-file root override. Never encoded into the wire metadata.
     storage_root_name: Option<String>,
+    /// Validated local paths, indexed like `files`; wire paths remain in `FileEntry`.
+    pub(crate) storage_paths: Option<Vec<Vec<String>>>,
     /// Piece length in bytes.
     pub piece_length: u32,
     /// Length of the piece space in bytes. v1/hybrid: all files including pad files. v2-only:
@@ -686,6 +690,7 @@ impl Metainfo {
             info_hash,
             name,
             storage_root_name: None,
+            storage_paths: None,
             piece_length,
             total_length,
             private: info.get_int(b"private") == Some(1),

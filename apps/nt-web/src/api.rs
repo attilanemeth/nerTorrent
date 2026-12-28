@@ -722,6 +722,7 @@ impl Api {
         let (
             bytes,
             root_name,
+            path_mappings,
             seed_only,
             explicit,
             paused,
@@ -735,6 +736,7 @@ impl Api {
             (
                 bytes,
                 args.root_name,
+                args.path_mappings,
                 args.seed_only,
                 args.save_path,
                 args.paused,
@@ -770,6 +772,7 @@ impl Api {
             (
                 bytes,
                 args.root_name,
+                args.path_mappings,
                 args.seed_only,
                 args.save_path,
                 args.paused,
@@ -789,6 +792,7 @@ impl Api {
         let (incomplete_path, incomplete) = self.checked_incomplete_path(&host, &checked).await?;
         let args = AddTorrentFileArgs {
             root_name,
+            path_mappings,
             seed_only,
             bytes,
             save_path: checked.path,
@@ -858,6 +862,8 @@ struct UploadJson {
     seed_only: bool,
     metainfo: String,
     root_name: Option<String>,
+    #[serde(default)]
+    path_mappings: Vec<(String, String)>,
     #[serde(default, deserialize_with = "deserialize_save_path")]
     save_path: Option<PathBuf>,
     #[serde(default, deserialize_with = "deserialize_paused")]
@@ -920,6 +926,7 @@ struct UploadQuery {
     seed_only: bool,
     save_path: Option<PathBuf>,
     root_name: Option<String>,
+    path_mappings: Vec<(String, String)>,
     paused: Option<bool>,
     labels: Vec<String>,
 }
@@ -929,6 +936,7 @@ impl UploadQuery {
         let mut seed_only = None;
         let mut save_path = None;
         let mut root_name = None;
+        let mut path_mappings = None;
         let mut paused = None;
         let mut labels = None;
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
@@ -938,6 +946,14 @@ impl UploadQuery {
                     seed_only = Some(value.parse().map_err(|_| {
                         ApiError::plain(StatusCode::BAD_REQUEST, "Invalid seed_only value.".into())
                     })?)
+                }
+                "path_mappings" if path_mappings.is_none() => {
+                    path_mappings = Some(serde_json::from_str(&value).map_err(|_| {
+                        ApiError::plain(
+                            StatusCode::BAD_REQUEST,
+                            "path_mappings must be a JSON array of [from, to] string pairs.".into(),
+                        )
+                    })?);
                 }
                 "save_path" if save_path.is_none() => {
                     save_path = Some(PathBuf::from(value.as_ref()))
@@ -969,6 +985,7 @@ impl UploadQuery {
             seed_only: seed_only.unwrap_or(false),
             save_path,
             root_name,
+            path_mappings: path_mappings.unwrap_or_default(),
             paused,
             labels: labels.unwrap_or_default(),
         })

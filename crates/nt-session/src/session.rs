@@ -2059,18 +2059,12 @@ fn plain_layout(meta: &Metainfo) -> Result<StorageLayout, nt_storage::LayoutErro
     if crate::v2::is_v2_only(meta) {
         return crate::v2::layout_v2(meta);
     }
-    let single = meta.is_single_file();
     let files = meta
         .files
         .iter()
-        .map(|f| {
-            let mut path = PathBuf::new();
-            if !single {
-                path.push(meta.storage_root_name());
-            }
-            for c in &f.path {
-                path.push(c);
-            }
+        .enumerate()
+        .map(|(index, f)| {
+            let path = meta.storage_file_path(index).iter().collect::<PathBuf>();
             LayoutFile::from_metainfo(path, f, f.pad)
         })
         .collect();

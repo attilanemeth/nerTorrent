@@ -83,6 +83,7 @@ impl Fixture {
         let CommandOutcome::Added { id } = engine
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(bytes),
                 save_path: dir.path().to_owned(),
                 incomplete_path: None,

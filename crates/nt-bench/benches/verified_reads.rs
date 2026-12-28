@@ -75,6 +75,7 @@ async fn add(engine: &Engine, root: &Path, built: &Built) -> TorrentId {
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent.clone()),
             save_path: root.to_owned(),
             incomplete_path: None,

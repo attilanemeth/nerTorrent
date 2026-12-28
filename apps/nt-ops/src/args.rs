@@ -211,6 +211,9 @@ pub struct AddTorrentFileArgs {
     /// Existing multi-file root name; leaves the original metainfo unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_name: Option<String>,
+    /// Original torrent-relative paths mapped to local paths, excluding the multi-file root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_mappings: Vec<(String, String)>,
     /// Destination directory for the payload.
     pub save_path: PathBuf,
     /// Host-selected initial directory while the download is incomplete.

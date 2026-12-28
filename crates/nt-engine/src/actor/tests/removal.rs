@@ -95,6 +95,7 @@ pub(super) async fn add_paused(actor: &mut Actor, root: &Path, bytes: Vec<u8>) -
     actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes),
             incomplete_path: None,
             save_path: root.to_path_buf(),
@@ -129,6 +130,7 @@ pub(super) fn stored_removal(state: &Path, id: u64, root: &Path, bytes: &[u8]) -
     let meta = Metainfo::from_bytes(bytes).unwrap();
     let mut record = StoredDelete {
         root_name: None,
+        path_mappings: Vec::new(),
         id: TorrentId(id),
         key: meta.info_hash.wire_id().to_hex(),
         other_key: None,
@@ -914,6 +916,7 @@ async fn recovering_a_v2_hybrid_magnet_cleans_only_its_registered_session_files(
     let v2_save = v2_root.canonicalize().unwrap();
     let mut record = StoredDelete {
         root_name: None,
+        path_mappings: Vec::new(),
         id: TorrentId(v1_id.0 + 1),
         key: v2_wire.to_hex(),
         other_key: Some(v1.to_hex()),
@@ -995,6 +998,7 @@ async fn recovery_reads_a_kept_byte_add_at_the_parser_limit() {
     let key = kept.file_stem().unwrap().to_str().unwrap().to_owned();
     let mut record = StoredDelete {
         root_name: None,
+        path_mappings: Vec::new(),
         id,
         key,
         other_key: None,
@@ -1126,6 +1130,7 @@ fn pending_delete_records_storage_created_directories_for_restart() {
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(bytes),
                 incomplete_path: None,
                 save_path: root.clone(),
