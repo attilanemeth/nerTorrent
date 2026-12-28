@@ -21,6 +21,14 @@ const MAX_LARGE_ADDS: usize = 1;
 /// flight outside the pending-byte budget, an overshoot of at most
 /// `MAX_LOADING_ADDS * MAX_TORRENT_FILE` bytes.
 const MAX_LOADING_ADDS: usize = 4;
+/// At most this many expensive loads (a filesystem metainfo read or a large
+/// in-memory buffer) run at once. One of the [`MAX_LOADING_ADDS`] load slots is
+/// reserved for a cheap in-memory import, so a small `Bytes`/magnet RPC is never
+/// queued behind a full set of stalled filesystem reads.
+const MAX_EXPENSIVE_LOADING: usize = MAX_LOADING_ADDS - 1;
+/// A cheap load is an in-memory `Bytes`/magnet import with no save scopes and at
+/// most this many retained bytes; it cannot stall on the filesystem.
+const CHEAP_LOAD_BYTES: usize = 64 * 1024;
 /// Files (excluding pads) at or above this count classify a torrent as "large".
 const LARGE_FILE_THRESHOLD: usize = 1024;
 /// At most this many large (many-file) candidates may wait parked behind the
@@ -55,6 +63,8 @@ struct Active {
     key: String,
     /// Whether the candidate is "large" (see [`LARGE_FILE_THRESHOLD`]).
     large: bool,
+    /// Whether the load is cheap (small in-memory `Bytes`/magnet, no scopes).
+    cheap: bool,
     /// Retained-metainfo estimate, carried across the load/prepare split.
     bytes: usize,
     reply: oneshot::Sender<CommandResult>,
@@ -78,6 +88,37 @@ pub(super) fn is_add(command: &Command) -> bool {
         command,
         Command::AddTorrent { .. } | Command::AddSeed { .. } | Command::AddMagnet { .. }
     )
+}
+
+/// A cheap load is a small in-memory import that cannot stall on the
+/// filesystem: a `Bytes` metainfo or a magnet URI, with no save scopes to
+/// recheck, whose retained request bytes fit [`CHEAP_LOAD_BYTES`].
+fn is_cheap_load(command: &Command, scopes: Option<&SaveScopes>, bytes: usize) -> bool {
+    if bytes > CHEAP_LOAD_BYTES || scopes.is_some() {
+        return false;
+    }
+    match command {
+        Command::AddTorrent { source, .. } | Command::AddSeed { source, .. } => {
+            matches!(source, MetainfoSource::Bytes(_))
+        }
+        Command::AddMagnet { .. } => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn metainfo_source_path(command: &Command) -> Option<&Path> {
+    match command {
+        Command::AddTorrent {
+            source: MetainfoSource::Path(path),
+            ..
+        }
+        | Command::AddSeed {
+            source: MetainfoSource::Path(path),
+            ..
+        } => Some(path),
+        _ => None,
+    }
 }
 
 fn is_add_message(message: &Msg) -> bool {
@@ -109,6 +150,7 @@ impl Request {
             _ => unreachable!("only add messages enter the preparation queue"),
         };
         let bytes = request_bytes(&command, scopes.as_ref());
+        let cheap = is_cheap_load(&command, scopes.as_ref(), bytes);
         Self {
             command,
             scopes,
@@ -116,6 +158,7 @@ impl Request {
             active: Active {
                 key: String::new(),
                 large: false,
+                cheap,
                 bytes,
                 reply,
                 _payload_budget,
@@ -204,6 +247,13 @@ impl Additions {
         self.active.values().filter(|a| a.key.is_empty()).count()
     }
 
+    fn expensive_loading(&self) -> usize {
+        self.active
+            .values()
+            .filter(|a| a.key.is_empty() && !a.cheap)
+            .count()
+    }
+
     fn preparing(&self) -> usize {
         self.active.values().filter(|a| !a.key.is_empty()).count()
     }
@@ -228,13 +278,26 @@ impl Actor {
         }
         let request = Request::new(queued);
         // Bound the not-yet-prepared backlog by count and retained metainfo. A
-        // lone import always fits (its metainfo may exceed the byte budget);
-        // once adds begin to queue, the budget bounds the whole backlog.
+        // cheap in-memory import is always admitted: its count slot and byte
+        // reserve are carved out of the shared budget, so it is never rejected
+        // behind a full queue of expensive (filesystem) imports. A lone import
+        // still always fits regardless of its own size.
+        let cheap = request.active.cheap;
+        let count_limit = if cheap {
+            pending_limit
+        } else {
+            pending_limit.saturating_sub(1)
+        };
+        let byte_budget = if cheap {
+            crate::MAILBOX_PAYLOAD_BYTES
+        } else {
+            crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(CHEAP_LOAD_BYTES)
+        };
         let backlog = !self.additions.pending.is_empty() || !self.additions.ready.is_empty();
-        if self.additions.pending.len() + self.additions.ready.len() >= pending_limit
+        if self.additions.pending.len() + self.additions.ready.len() >= count_limit
             || (backlog
                 && request.active.bytes
-                    > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes))
+                    > byte_budget.saturating_sub(self.additions.pending_bytes))
         {
             let _ = request.active.reply.send(Err(cmd_err(
                 CommandErrorCode::Busy,
@@ -248,10 +311,7 @@ impl Actor {
     }
 
     fn start_loads(&mut self) {
-        while self.additions.loading() < MAX_LOADING_ADDS {
-            let Some(request) = self.additions.pending.pop_front() else {
-                break;
-            };
+        while let Some(request) = self.next_loadable() {
             self.additions.pending_bytes -= request.active.bytes;
             let Request {
                 command,
@@ -263,6 +323,28 @@ impl Actor {
         }
     }
 
+    /// Pops the next pending request that may start loading. Expensive loads
+    /// share at most [`MAX_EXPENSIVE_LOADING`] slots; the remaining slot is
+    /// reserved for a cheap load, which is also preferred over an expensive one
+    /// so it bypasses blocked filesystem reads.
+    fn next_loadable(&mut self) -> Option<Request> {
+        let cheap_index = self
+            .additions
+            .pending
+            .iter()
+            .position(|request| request.active.cheap);
+        if self.additions.loading() >= MAX_LOADING_ADDS {
+            return None;
+        }
+        if self.additions.expensive_loading() >= MAX_EXPENSIVE_LOADING {
+            return cheap_index.and_then(|i| self.additions.pending.remove(i));
+        }
+        if let Some(i) = cheap_index {
+            return self.additions.pending.remove(i);
+        }
+        self.additions.pending.pop_front()
+    }
+
     fn spawn_loading(
         &mut self,
         active: Active,
@@ -270,8 +352,20 @@ impl Actor {
         scopes: Option<SaveScopes>,
         auto_confirm: bool,
     ) {
+        #[cfg(test)]
+        let shared = Arc::clone(&self.shared);
         let task = self.additions.jobs.spawn(async move {
-            AddJob::Loaded(Loaded::load(command, scopes, auto_confirm).await.map(Box::new))
+            #[cfg(test)]
+            if metainfo_source_path(&command).is_some()
+                && let Err(error) = blocking(move || shared.wait_before_path_load()).await
+            {
+                return AddJob::Loaded(Err(io_err(&error)));
+            }
+            AddJob::Loaded(
+                Loaded::load(command, scopes, auto_confirm)
+                    .await
+                    .map(Box::new),
+            )
         });
         self.additions.active.insert(task.id(), active);
     }
@@ -311,9 +405,13 @@ impl Actor {
             }
         }
         let backlog = !self.additions.pending.is_empty() || !self.additions.ready.is_empty();
-        if backlog
-            && retained
-                > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes)
+        // An oversized import may bypass the shared byte budget only when it is
+        // a true lone import (nothing in flight) or it can start immediately
+        // (never parking). Otherwise it is parked, so it must fit the budget.
+        let can_start = self.additions.active.is_empty() && !backlog
+            || self.can_prepare(large);
+        if !can_start
+            && retained > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes)
         {
             return Some(cmd_err(
                 CommandErrorCode::Busy,
@@ -341,10 +439,9 @@ impl Actor {
 
     fn spawn_preparing(&mut self, active: Active, id: TorrentId, loaded: Box<Loaded>) {
         let context = Context::new(self);
-        let task = self
-            .additions
-            .jobs
-            .spawn(async move { AddJob::Prepared(loaded.prepare(id, context).await.map(Box::new)) });
+        let task = self.additions.jobs.spawn(async move {
+            AddJob::Prepared(loaded.prepare(id, context).await.map(Box::new))
+        });
         self.additions.active.insert(task.id(), active);
     }
 
@@ -716,24 +813,27 @@ impl Loaded {
         }
     }
 
-    /// A conservative upper bound on the metainfo retained by this candidate
+    /// An estimate of the metainfo retained by this candidate
     /// once parsed. A path source only charged its path at admission; loading
     /// reads the raw `.torrent` bytes and the parser keeps a decoded copy of the
     /// info dictionary (`raw_info`), so the real retention is much larger.
     ///
     /// The estimate accounts for the raw buffer, the decoded info copy, the
     /// decoded file table (each file's path and symlink-target components) and
-    /// the decoded strings (name, trackers, web seeds, comment, created-by). It
-    /// over-approximates the fixed per-file entry overhead and omits the private
-    /// BEP 52 piece-layer map, so an import with an unusually large decoded
-    /// layer set can still exceed the budget by a bounded amount rather than
-    /// being miscounted downward.
+    /// the decoded strings (name, trackers, web seeds, comment, created-by).
+    /// Parser-private geometry and path indexes remain bounded by the metainfo
+    /// limits; this queue estimate is not a process-wide heap limit.
     fn retained_bytes(&self) -> usize {
         match &self.kind {
             Kind::Torrent { bytes, meta, .. } => {
                 let mut retained = bytes.capacity();
                 // The parser keeps a copy of the info dictionary (`raw_info`).
                 retained = retained.saturating_add(meta.raw_info().len());
+                // Decoded BEP 52 piece layers live outside raw_info. Reserve a
+                // second input-sized buffer for their payload and map overhead.
+                if meta.info_hash.v2().is_some() {
+                    retained = retained.saturating_add(bytes.capacity().saturating_mul(2));
+                }
                 retained = retained.saturating_add(meta.name.capacity());
                 for tier in &meta.trackers {
                     retained = retained
@@ -754,13 +854,17 @@ impl Loaded {
                         retained = retained.saturating_add(seed.capacity());
                     }
                 }
-                retained = retained
-                    .saturating_add(meta.comment.as_ref().map_or(0, String::capacity));
-                retained = retained
-                    .saturating_add(meta.created_by.as_ref().map_or(0, String::capacity));
+                retained =
+                    retained.saturating_add(meta.comment.as_ref().map_or(0, String::capacity));
+                retained =
+                    retained.saturating_add(meta.created_by.as_ref().map_or(0, String::capacity));
                 // Decoded file table: entry overhead plus each path and
                 // symlink-target component's string allocation.
-                retained = retained.saturating_add(meta.files.len().saturating_mul(128));
+                retained = retained.saturating_add(
+                    meta.files
+                        .capacity()
+                        .saturating_mul(size_of::<nt_metainfo::FileEntry>()),
+                );
                 for file in &meta.files {
                     retained = retained
                         .saturating_add(file.path.capacity().saturating_mul(size_of::<String>()));

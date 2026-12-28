@@ -340,6 +340,8 @@ pub(crate) struct Shared {
     panic_add_preparation: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     panic_add_preparation_after_start: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    path_load_hold: Mutex<Option<Arc<AddPreparationHold>>>,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -443,6 +445,35 @@ impl Shared {
         self.panic_add_preparation_after_start.store(panic, SeqCst);
     }
 
+    /// Blocks every filesystem (path) metainfo load until the handle's latch is
+    /// unlocked, so expensive loads can be held without real filesystem stalls.
+    #[cfg(test)]
+    fn hold_path_loads(&self) -> Arc<AddPreparationHold> {
+        let hold = Arc::new(AddPreparationHold {
+            latch: std::sync::Mutex::new(()),
+            blocked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        *self.path_load_hold.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Arc::clone(&hold));
+        hold
+    }
+
+    #[cfg(test)]
+    fn wait_before_path_load(&self) -> io::Result<()> {
+        let hold = self
+            .path_load_hold
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            use std::sync::atomic::Ordering::SeqCst;
+            hold.blocked.fetch_add(1, SeqCst);
+            let _guard = hold.latch.lock().unwrap_or_else(PoisonError::into_inner);
+            hold.blocked.fetch_sub(1, SeqCst);
+        }
+        Ok(())
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     fn wait_before_add_preparation(&self, key: &str) -> io::Result<()> {
         let gate = {
@@ -450,13 +481,10 @@ impl Shared {
                 .add_preparation_gate
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if slot
-                .as_ref()
-                .is_some_and(|gate| match gate.key.as_deref() {
-                    Some(gate_key) => gate_key == key,
-                    None => true,
-                })
-            {
+            if slot.as_ref().is_some_and(|gate| match gate.key.as_deref() {
+                Some(gate_key) => gate_key == key,
+                None => true,
+            }) {
                 slot.take()
             } else {
                 None
@@ -474,10 +502,7 @@ impl Shared {
         if let Some(hold) = hold {
             use std::sync::atomic::Ordering::SeqCst;
             hold.blocked.fetch_add(1, SeqCst);
-            let _guard = hold
-                .latch
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let _guard = hold.latch.lock().unwrap_or_else(PoisonError::into_inner);
             hold.blocked.fetch_sub(1, SeqCst);
         }
         Ok(())

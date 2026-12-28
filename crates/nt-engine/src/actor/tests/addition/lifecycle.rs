@@ -237,7 +237,9 @@ async fn a_large_candidate_does_not_block_an_unrelated_small_add() {
         .info_hash
         .wire_id()
         .to_hex();
-    let (waiting, release) = actor.shared.gate_add_preparation_for(Some(large_key.clone()));
+    let (waiting, release) = actor
+        .shared
+        .gate_add_preparation_for(Some(large_key.clone()));
     let (engine, task) = run_actor(actor);
     let mut large = enqueue(&engine, add_command_bytes(&root, large_bytes)).await;
     tokio::time::timeout(WATCHDOG, waiting)
@@ -258,7 +260,10 @@ async fn a_large_candidate_does_not_block_an_unrelated_small_add() {
     ));
     release.send(Ok(())).unwrap();
     assert!(matches!(
-        tokio::time::timeout(WATCHDOG, large).await.unwrap().unwrap(),
+        tokio::time::timeout(WATCHDOG, large)
+            .await
+            .unwrap()
+            .unwrap(),
         Ok(CommandOutcome::Added { .. })
     ));
     assert_eq!(load_state(&state).unwrap().torrents.len(), 2);
@@ -343,7 +348,9 @@ async fn parked_large_candidates_do_not_block_an_unrelated_small_add() {
         .info_hash
         .wire_id()
         .to_hex();
-    let (waiting, release) = actor.shared.gate_add_preparation_for(Some(first_key.clone()));
+    let (waiting, release) = actor
+        .shared
+        .gate_add_preparation_for(Some(first_key.clone()));
     let (engine, task) = run_actor(actor);
     // Block the first large candidate; it occupies the large lane.
     let mut first = enqueue(&engine, add_command_bytes(&root, first_bytes)).await;
@@ -378,7 +385,10 @@ async fn parked_large_candidates_do_not_block_an_unrelated_small_add() {
     release.send(Ok(())).unwrap();
     for large in [first, second, third] {
         assert!(matches!(
-            tokio::time::timeout(WATCHDOG, large).await.unwrap().unwrap(),
+            tokio::time::timeout(WATCHDOG, large)
+                .await
+                .unwrap()
+                .unwrap(),
             Ok(CommandOutcome::Added { .. })
         ));
     }
@@ -399,7 +409,9 @@ async fn parked_large_backlog_is_capped_and_reserves_capacity_for_small() {
         .info_hash
         .wire_id()
         .to_hex();
-    let (waiting, release) = actor.shared.gate_add_preparation_for(Some(first_key.clone()));
+    let (waiting, release) = actor
+        .shared
+        .gate_add_preparation_for(Some(first_key.clone()));
     let (engine, task) = run_actor(actor);
     // Block the first large candidate; it occupies the large lane.
     let first = enqueue(&engine, add_command_bytes(&root, first_bytes)).await;
@@ -413,7 +425,10 @@ async fn parked_large_backlog_is_capped_and_reserves_capacity_for_small() {
         parked.push(
             enqueue(
                 &engine,
-                add_command_bytes(&root, multi_file_torrent(&format!("large{}", i + 2), 1101 + i)),
+                add_command_bytes(
+                    &root,
+                    multi_file_torrent(&format!("large{}", i + 2), 1101 + i),
+                ),
             )
             .await,
         );
@@ -441,7 +456,10 @@ async fn parked_large_backlog_is_capped_and_reserves_capacity_for_small() {
     release.send(Ok(())).unwrap();
     for large in std::iter::once(first).chain(parked) {
         assert!(matches!(
-            tokio::time::timeout(WATCHDOG, large).await.unwrap().unwrap(),
+            tokio::time::timeout(WATCHDOG, large)
+                .await
+                .unwrap()
+                .unwrap(),
             Ok(CommandOutcome::Added { .. })
         ));
     }
@@ -473,12 +491,12 @@ async fn path_source_is_charged_its_actual_retained_bytes() {
     }
     wait_for_blocked(&hold, 4).await;
     // A path source is charged its actual read bytes (plus the parsed info
-    // copy), not its short path string. ~18 MiB of retention fills the budget.
+    // copy), not its short path string. ~18 MiB of retention exceeds the budget
+    // and, because every preparation slot is occupied, it cannot start
+    // immediately, so it is rejected Busy before it can park.
     let path = write_path_torrent(work.path(), "big", 450_000);
-    let queued = enqueue(&engine, add_command_path(&root, path)).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let small = enqueue(&engine, add_command(&root, "small", 2)).await;
-    let error = tokio::time::timeout(CONTROL_DEADLINE, small)
+    let oversized = enqueue(&engine, add_command_path(&root, path)).await;
+    let error = tokio::time::timeout(CONTROL_DEADLINE, oversized)
         .await
         .unwrap()
         .unwrap()
@@ -492,7 +510,46 @@ async fn path_source_is_charged_its_actual_retained_bytes() {
             .unwrap()
             .unwrap();
     }
-    tokio::time::timeout(WATCHDOG, queued)
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 4);
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // The latch blocks path loads on their own threads.
+async fn small_bytes_add_completes_behind_held_path_loads() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let hold = actor.shared.hold_path_loads();
+    let guard = hold.latch.lock().unwrap();
+    let (engine, task) = run_actor(actor);
+    // Three filesystem loads occupy the expensive loading slots.
+    let mut paths = Vec::new();
+    for i in 0..3 {
+        let path = write_path_torrent(work.path(), &format!("p{i}"), 4);
+        paths.push(enqueue(&engine, add_command_path(&root, path)).await);
+    }
+    wait_for_blocked(&hold, 3).await;
+    // A non-cheap (large) in-memory import parks behind the blocked loads.
+    let parked = enqueue(&engine, reserved(&root, "big", 1, 128 * 1024)).await;
+    // A small in-memory import uses the reserved loading slot and completes.
+    let small = enqueue(&engine, add_command(&root, "small", 2)).await;
+    let small_result = tokio::time::timeout(CONTROL_DEADLINE, small)
+        .await
+        .expect("the small in-memory add was starved behind held path loads")
+        .unwrap();
+    assert!(matches!(small_result, Ok(CommandOutcome::Added { .. })));
+    drop(guard);
+    for path in paths {
+        tokio::time::timeout(WATCHDOG, path)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    tokio::time::timeout(WATCHDOG, parked)
         .await
         .unwrap()
         .unwrap()
