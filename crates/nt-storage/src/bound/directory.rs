@@ -294,7 +294,7 @@ impl Entry<'_> {
         let (destination, _destination_dirs) = target.directory.pin_path()?;
         let (_, info) = self
             .open(Access::Inspect)
-            .map_err(|error| RenameFailure::from(error.error))?;
+            .map_err(RenameFailure::from)?;
         if info.identity.volume != target.directory.identity()?.volume {
             return Err(RenameFailure::from_syscall(
                 io::ErrorKind::CrossesDevices.into(),
