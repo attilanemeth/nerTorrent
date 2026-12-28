@@ -585,7 +585,7 @@ mod tests {
                 .command(metainfo, directory.clone(), None)
                 .expect("command");
             assert_eq!(
-                command.expect("command"),
+                command,
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(b"x".to_vec()),
                     root_name: None,
