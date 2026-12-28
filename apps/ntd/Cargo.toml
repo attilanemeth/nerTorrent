@@ -59,6 +59,8 @@ nt-api.workspace = true
 nt-engine.workspace = true
 nt-ops.workspace = true
 nt-web.workspace = true
+# Portable directory durability for the daemon's settings file.
+nt-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Second small runtime for HTTP, plus SIGINT/SIGTERM.

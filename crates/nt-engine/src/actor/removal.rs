@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use nt_api::command::{CommandError, CommandErrorCode};
 use nt_session::{PreparedPayloadRemoval, TorrentHandle};
 use nt_storage::bound::{
-    BoundFileStorage, FileIdentity, RemovalAttempt, RemovalKind, SaveDirectory,
+    BoundFileStorage, FileIdentity, OffLengthCopies, RemovalAttempt, RemovalKind, SaveDirectory,
 };
 
 use super::{Entry, Magnet, Metainfo, OutputPaths, OutputRoot, Outputs, Path, PathBuf, Session};
@@ -30,6 +30,7 @@ struct EvidenceInput {
     meta: Option<Arc<Metainfo>>,
     magnet: Option<Magnet>,
     completion_volume: Option<nt_session::SaveVolume>,
+    off_length_copies: OffLengthCopies,
 }
 
 /// Take only the inputs needed by the worker. The library entry stays on the engine actor.
@@ -75,6 +76,11 @@ pub(super) fn prepare(
             .as_ref()
             .filter(|completion| completion.target.started)
             .map(|completion| completion.target.volume.clone()),
+        off_length_copies: entry
+            .interrupted_move
+            .as_ref()
+            .map(|record| record.off_length_copies.clone())
+            .unwrap_or_default(),
     };
     async move {
         let id = input.record.id;
@@ -159,6 +165,7 @@ async fn capture(
         meta,
         magnet,
         completion_volume,
+        off_length_copies,
     } = input;
     let meta = match (meta, magnet) {
         (None, Some(magnet)) => {
@@ -252,7 +259,9 @@ async fn capture(
                         "the saved completion volume is unavailable",
                     ));
                 }
-                evidence.push(capture_root(&save, &meta, None, &BTreeMap::new())?);
+                let other = capture_root(&save, &meta, None, &BTreeMap::new())?;
+                verify_split_roots(&evidence[0], &other, &off_length_copies)?;
+                evidence.push(other);
             }
             record.evidence = Some(evidence);
             record.validate_evidence(&meta)?;
@@ -310,6 +319,48 @@ pub(super) fn capture_root(
     }
     save.verify_removal_root(root, RemovalAttempt::Live)?;
     Ok(RootEvidence { root, entries })
+}
+
+/// Rejects a delete-with-files when an interrupted move left a file at the secondary
+/// root that cannot be proven ours. A file present only at the secondary root, or at
+/// both roots with different identities, is deletable only with durable proof: either
+/// it is demonstrably the same file as the primary, or its identity is a journaled
+/// payload with matching length. A collision leaves a destination-only file (the move refuses to
+/// touch a conflicting destination); deleting it would erase data this torrent never
+/// owned. Files absent at the secondary root never need proof. Genuine split roots
+/// whose files lack proof conservatively refuse delete-with-files until recovery
+/// re-establishes ownership; remove-without-data stays available.
+fn verify_split_roots(
+    primary: &RootEvidence,
+    also: &RootEvidence,
+    copies: &OffLengthCopies,
+) -> io::Result<()> {
+    for (primary_entry, also_entry) in primary.entries.iter().zip(&also.entries) {
+        debug_assert_eq!(primary_entry.index, also_entry.index);
+        let Some(also) = also_entry.evidence else {
+            continue;
+        };
+        let index = also_entry.index as usize;
+        // The same file observed at both roots: a hard link or an adopted payload.
+        let same_primary = primary_entry
+            .evidence
+            .is_some_and(|primary| primary == also);
+        // A journaled payload copy establishes both the identity and length created by the move.
+        let recorded = copies
+            .get(&index)
+            .is_some_and(|(identity, len)| also.matches_identity(*identity) && also.len == *len);
+        if same_primary || recorded {
+            continue;
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "payload index {index} exists at the secondary storage root without move \
+                 evidence; refusing delete-with-files"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Complete multi-file seeds can come from an existing directory tree. Keep the
@@ -617,5 +668,57 @@ pub(super) fn discard_metadata(dir: &Path, record: &StoredDelete) {
         && error.kind() != io::ErrorKind::NotFound
     {
         tracing::warn!("cannot delete the metadata of a removed torrent: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nt_storage::{LayoutFile, StorageLayout};
+
+    fn root_evidence(save: &SaveDirectory) -> RootEvidence {
+        RootEvidence {
+            root: save.removal_evidence().unwrap(),
+            entries: vec![DeleteEntry {
+                index: 0,
+                evidence: save
+                    .removal_entry_evidence(std::path::Path::new("payload"))
+                    .unwrap(),
+                owned_link: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn secondary_delete_proof_requires_matching_identity_and_length() {
+        let primary_dir = tempfile::tempdir().unwrap();
+        let secondary_dir = tempfile::tempdir().unwrap();
+        let primary = SaveDirectory::open(primary_dir.path()).unwrap();
+        let secondary = SaveDirectory::open(secondary_dir.path()).unwrap();
+        let payload = secondary_dir.path().join("payload");
+        std::fs::write(&payload, b"data").unwrap();
+        let layout = StorageLayout::new(
+            vec![LayoutFile {
+                path: "payload".into(),
+                length: 4,
+                pad: false,
+            }],
+            4,
+        )
+        .unwrap();
+        let prepared = layout.output_path_keys_in(&secondary).unwrap();
+        let identity = prepared.keys().next().unwrap().file_identity().unwrap();
+        let primary = root_evidence(&primary);
+        let secondary = root_evidence(&secondary);
+        let mut copies = OffLengthCopies::new();
+
+        copies.insert(0, (identity, 4));
+        assert!(verify_split_roots(&primary, &secondary, &copies).is_ok());
+
+        // The identity still matches, but the journaled length does not describe the live file.
+        copies.insert(0, (identity, 3));
+        let error = verify_split_roots(&primary, &secondary, &copies).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(payload).unwrap(), b"data");
     }
 }

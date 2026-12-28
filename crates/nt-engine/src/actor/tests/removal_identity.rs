@@ -503,13 +503,30 @@ async fn failed_interrupted_move_removal_keeps_both_roots_for_retry_after_restar
         .unwrap_err();
     assert_eq!(conflict.code, CommandErrorCode::InvalidState);
     fs::remove_file(alias).unwrap();
-    let gate = journal_removal(&mut actor, id).await;
-    assert_evidence(&state, 2, &[Some(1)]);
-    gate.add_permits(1);
-    settle_removals(&mut actor).await;
-    actor.on_tick().await;
-    assert!(!primary.join("payload").exists() && !destination.join("payload").exists());
-    assert!(load_state(&state).unwrap().pending_deletes.is_empty());
+    // The destination holds a same-content but distinct-inode file that the simulated
+    // move never provably adopted. Delete-with-files is conservatively refused (A1):
+    // without journal proof or an inode match the split is ambiguous, and deleting it
+    // could erase data this torrent never owned. Remove-without-data stays available.
+    let error = actor
+        .command(Command::Remove {
+            id,
+            delete_files: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(
+        error.message.contains("refusing delete-with-files"),
+        "{error:?}"
+    );
+    assert!(primary.join("payload").exists() && destination.join("payload").exists());
+    actor
+        .command(Command::Remove {
+            id,
+            delete_files: false,
+        })
+        .await
+        .unwrap();
     actor.stop().await;
 }
 
@@ -558,8 +575,11 @@ fn replay_verifies_both_interrupted_move_roots_independently() {
     let original = work.path().join("original-destination");
     for path in [&root, &destination] {
         fs::create_dir(path).unwrap();
-        fs::write(path.join("payload"), b"x").unwrap();
     }
+    fs::write(root.join("payload"), b"x").unwrap();
+    // The destination holds a hard link to the primary, so live capture can prove the
+    // split is ours (A1); replay later replaces the destination and must verify it anew.
+    fs::hard_link(root.join("payload"), destination.join("payload")).unwrap();
     let id = runtime().block_on(async {
         let mut actor = start_goals_actor(&state, None).await;
         let CommandOutcome::Added { id } = add_paused(&mut actor, &root, torrent("payload", 1))
