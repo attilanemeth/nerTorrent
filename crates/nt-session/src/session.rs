@@ -222,10 +222,19 @@ impl Shared {
         ih: Id20,
         keys: &[OutputPathKey],
     ) -> Result<(), AddTorrentError> {
+        self.reserve_outputs_with_access(ih, keys, false)
+    }
+
+    fn reserve_outputs_with_access(
+        &self,
+        ih: Id20,
+        keys: &[OutputPathKey],
+        read_only: bool,
+    ) -> Result<(), AddTorrentError> {
         let Ok(mut t) = self.outputs.lock() else {
             return Err(AddTorrentError::Unsupported("output table poisoned"));
         };
-        t.reserve(ih, keys)
+        t.reserve_with_access(ih, keys, read_only)
             .map_err(|other| AddTorrentError::PathConflict { other })
     }
 
@@ -920,6 +929,16 @@ impl Session {
             })
     }
 
+    /// Whether storage jobs still hold a torrent's output reservation, including after
+    /// a bounded shutdown. A poisoned table conservatively reports a reservation.
+    #[must_use]
+    pub fn has_output_reservation(&self, info_hash: Id20) -> bool {
+        self.shared
+            .outputs
+            .lock()
+            .map_or(true, |table| table.contains(&info_hash))
+    }
+
     /// Whether the persisted queue record stopped a torrent for a reached seeding goal.
     /// Use for offline torrents restored from a list that did not record the stop cause.
     /// A torrent with a running handle reports its stop cause in its live stats instead.
@@ -1233,7 +1252,10 @@ impl Session {
         let (selection, selective) = self.shared.selective(ih, Arc::clone(&storage));
         let (tx, rx) = mpsc::channel(1024);
         self.shared.register(meta.info_hash, tx.clone())?;
-        if let Err(e) = self.shared.reserve_outputs(ih, &keys) {
+        if let Err(e) = self
+            .shared
+            .reserve_outputs_with_access(ih, &keys, storage.is_read_only())
+        {
             self.shared.unregister(&ih);
             return Err(e);
         }
@@ -1502,6 +1524,11 @@ impl Session {
         output_check: Option<torrent::MagnetOutputCheck>,
         start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
     ) -> Result<TorrentHandle, AddTorrentError> {
+        if options.seed_only {
+            return Err(AddTorrentError::Unsupported(
+                "seed-only mode requires torrent metainfo",
+            ));
+        }
         let ih = magnet.info_hash.wire_id();
         // Storage over no files stands in until the metadata is known.
         let placeholder = Arc::new(FileStorage::new(
@@ -1609,9 +1636,19 @@ impl Shared {
         prepared: PreparedLayout,
         preallocation: Preallocation,
     ) -> Arc<BoundFileStorage> {
+        self.bound_storage_with_access(prepared, preallocation, false)
+    }
+
+    pub(crate) fn bound_storage_with_access(
+        &self,
+        prepared: PreparedLayout,
+        preallocation: Preallocation,
+        read_only: bool,
+    ) -> Arc<BoundFileStorage> {
         let storage = BoundFileStorage::new(prepared, Arc::clone(&self.bound))
             .with_sync_threshold(self.cfg.sync_threshold_bytes)
-            .with_preallocation(preallocation);
+            .with_preallocation(preallocation)
+            .with_read_only(read_only);
         #[cfg(test)]
         let storage = match self.cfg.test_full_allocator {
             Some(allocate) => storage.with_test_full_allocator(allocate),
@@ -1684,8 +1721,16 @@ pub(crate) fn bind_add(
     if let Some(why) = crate::v2::unsupported(meta) {
         return Err(AddTorrentError::Unsupported(why));
     }
-    let preallocation = options.preallocation.unwrap_or(shared.cfg.preallocation);
-    let symlinks = options.symlinks.unwrap_or(shared.cfg.symlinks);
+    let preallocation = if options.seed_only {
+        Preallocation::None
+    } else {
+        options.preallocation.unwrap_or(shared.cfg.preallocation)
+    };
+    let symlinks = if options.seed_only {
+        SymlinkPolicy::Skip
+    } else {
+        options.symlinks.unwrap_or(shared.cfg.symlinks)
+    };
     let layout = layout_for(meta, symlinks)?;
     let path = resume::absolute(save_dir);
     let (record, damaged) = match shared.cfg.state_dir.as_deref() {
@@ -1707,7 +1752,7 @@ pub(crate) fn bind_add(
             create_missing,
         } => (
             volume.as_ref().filter(|volume| volume.is_durable()),
-            *create_missing && at_path.is_none() && !damaged,
+            *create_missing && at_path.is_none() && !damaged && !options.seed_only,
         ),
         SaveLocation::Unspecified => (None, false),
     };
@@ -1719,7 +1764,7 @@ pub(crate) fn bind_add(
     let opened = if reopening {
         resume::open_save_location(&path, allowed, expected, create_missing)
     } else {
-        SaveDirectory::open_within(&path, allowed, true)
+        SaveDirectory::open_within(&path, allowed, !options.seed_only)
     };
     let opened = opened.and_then(|root| {
         let volume = resume::save_volume(&root, &path)?;
@@ -1766,7 +1811,8 @@ pub(crate) fn bind_add(
                 }
             };
             let keys = prepared.keys().cloned().collect();
-            let storage = shared.bound_storage(prepared, preallocation);
+            let storage =
+                shared.bound_storage_with_access(prepared, preallocation, options.seed_only);
             if let Some(legacy) = at_path.filter(|_| expected.is_none()) {
                 #[cfg(test)]
                 torrent::write_gate::pass(torrent::write_gate::Point::LegacyPayload, wire_id);
@@ -1827,7 +1873,7 @@ pub(crate) fn bind_add(
             let placeholder = prepare_placeholder(shared, meta, wire_id, symlinks)?;
             let keys = placeholder.keys().cloned().collect();
             (
-                shared.bound_storage(placeholder, preallocation),
+                shared.bound_storage_with_access(placeholder, preallocation, options.seed_only),
                 SaveBinding::Waiting {
                     expected: expected.cloned(),
                     create_missing,
@@ -1838,7 +1884,9 @@ pub(crate) fn bind_add(
             )
         }
     };
-    let initial_priorities = if resume_priorities {
+    let initial_priorities = if options.seed_only {
+        Some(vec![FilePriority::Normal; storage.layout().files().len()])
+    } else if resume_priorities {
         torrent::initial_priorities(
             meta,
             storage.layout(),
@@ -3865,6 +3913,7 @@ mod tests {
                 .is_ok()
         );
         drop(storage); // the owner stops while the write is queued or running
+        assert!(session.has_output_reservation(ih));
         assert!(matches!(
             shared.reserve_outputs(other, &keys),
             Err(AddTorrentError::PathConflict { .. })
@@ -3878,6 +3927,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(wrote.load(Ordering::SeqCst), "released before the write");
+        assert!(!session.has_output_reservation(ih));
         done_rx.await.unwrap();
         shared.reserve_outputs(other, &keys).unwrap();
         shared

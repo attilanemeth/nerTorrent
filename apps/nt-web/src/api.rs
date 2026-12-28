@@ -585,6 +585,7 @@ impl Api {
                 ntops::pause_with(engine, args!(), |id| self.host.pause_torrent(engine, id)).await,
             )?,
             "resume" => run!(resume),
+            "set_seed_only" => run!(set_seed_only),
             "remove" => op_reply(
                 ntops::remove_with(engine, args!(), |id, delete_files| {
                     self.host.remove_torrent(engine, id, delete_files)
@@ -721,6 +722,7 @@ impl Api {
         let (
             bytes,
             root_name,
+            seed_only,
             explicit,
             paused,
             preallocation,
@@ -733,6 +735,7 @@ impl Api {
             (
                 bytes,
                 args.root_name,
+                args.seed_only,
                 args.save_path,
                 args.paused,
                 None,
@@ -767,6 +770,7 @@ impl Api {
             (
                 bytes,
                 args.root_name,
+                args.seed_only,
                 args.save_path,
                 args.paused,
                 args.preallocation,
@@ -785,6 +789,7 @@ impl Api {
         let (incomplete_path, incomplete) = self.checked_incomplete_path(&host, &checked).await?;
         let args = AddTorrentFileArgs {
             root_name,
+            seed_only,
             bytes,
             save_path: checked.path,
             incomplete_path,
@@ -849,6 +854,8 @@ impl Api {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UploadJson {
+    #[serde(default)]
+    seed_only: bool,
     metainfo: String,
     root_name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_save_path")]
@@ -910,6 +917,7 @@ fn decode_metainfo(encoded: &str) -> Result<Vec<u8>, ApiError> {
 }
 
 struct UploadQuery {
+    seed_only: bool,
     save_path: Option<PathBuf>,
     root_name: Option<String>,
     paused: Option<bool>,
@@ -918,6 +926,7 @@ struct UploadQuery {
 
 impl UploadQuery {
     fn parse(query: &str) -> Result<Self, ApiError> {
+        let mut seed_only = None;
         let mut save_path = None;
         let mut root_name = None;
         let mut paused = None;
@@ -925,6 +934,11 @@ impl UploadQuery {
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             match key.as_ref() {
                 "root_name" if root_name.is_none() => root_name = Some(value.into_owned()),
+                "seed_only" if seed_only.is_none() => {
+                    seed_only = Some(value.parse().map_err(|_| {
+                        ApiError::plain(StatusCode::BAD_REQUEST, "Invalid seed_only value.".into())
+                    })?)
+                }
                 "save_path" if save_path.is_none() => {
                     save_path = Some(PathBuf::from(value.as_ref()))
                 }
@@ -952,6 +966,7 @@ impl UploadQuery {
             }
         }
         Ok(Self {
+            seed_only: seed_only.unwrap_or(false),
             save_path,
             root_name,
             paused,

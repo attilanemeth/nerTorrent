@@ -300,6 +300,12 @@ impl Actor {
         approval: Option<MoveApproval>,
         reply: Reply,
     ) {
+        if self.seed_only() {
+            let _ = reply.send(Err(MoveError::BadState(
+                "seed-only torrents cannot move shared payload",
+            )));
+            return;
+        }
         let (ready, recovery, pinned) = approval.map_or((None, None, None), |approval| {
             (Some(approval.ready), approval.recovery, approval.pinned)
         });

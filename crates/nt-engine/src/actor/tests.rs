@@ -18,6 +18,7 @@ mod removal_identity;
 mod renamed_root;
 mod sampling;
 mod security;
+mod seed_only;
 
 impl Actor {
     async fn command(&mut self, cmd: Command) -> CommandResult {

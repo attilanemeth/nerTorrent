@@ -124,7 +124,7 @@ fn remember_test_evidence(record: &mut StoredDelete, meta: &Metainfo) {
     );
 }
 
-fn stored_removal(state: &Path, id: u64, root: &Path, bytes: &[u8]) -> StoredDelete {
+pub(super) fn stored_removal(state: &Path, id: u64, root: &Path, bytes: &[u8]) -> StoredDelete {
     let path = root.canonicalize().unwrap();
     let meta = Metainfo::from_bytes(bytes).unwrap();
     let mut record = StoredDelete {

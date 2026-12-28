@@ -508,8 +508,8 @@ impl Engine {
     /// Resolves the state directory to an absolute path and locks it before reading any saved
     /// state. Cross-host exclusion requires the filesystem mount and server to propagate OS locks.
     /// Safe to call from any thread, including one that is inside another runtime.
-    /// An invalid list or a list over 64 MiB or 100,000 entries is reported and moved
-    /// aside as `torrents.json.corrupt` before starting with an empty library.
+    /// An invalid, unsupported, or oversized list (over 64 MiB or 100,000 entries)
+    /// fails startup without modifying the list or discarding its output claims.
     ///
     /// # Errors
     /// Returns [`StartError::StateDirInUse`] if another engine holds the lock.

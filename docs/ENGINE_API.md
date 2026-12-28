@@ -213,6 +213,8 @@ async fn run(
         },
     };
     // Added confirms the library entry is saved. Progress arrives through snapshots.
+    // For existing complete data shared with other seeds, use Command::AddSeed.
+    // Its fields are source, save_path, paused, and labels; it never downloads payload.
     // Conflicting outputs, including filesystem aliases, can fail an add or later magnet adoption.
     let id = match engine.command(add).await {
         Ok(CommandOutcome::Added { id }) => id,

@@ -106,6 +106,8 @@ async fn run(
     } else {
         AddSource::Torrent(MetainfoSource::Path(source.into()))
     };
+    // For read-only cross-seeding, use Command::AddSeed with source, save_path,
+    // paused, and labels. All overlapping owners must also be seed-only.
     let add = match source {
         AddSource::Magnet(uri) => Command::AddMagnet {
             uri,

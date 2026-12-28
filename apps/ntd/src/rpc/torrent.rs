@@ -148,6 +148,7 @@ pub(super) async fn add_paths(
 }
 
 struct AddOptions {
+    seed_only: bool,
     paused: bool,
     root_name: Option<String>,
     labels: Vec<String>,
@@ -190,6 +191,7 @@ fn inline_metainfo(args: &Map<String, Value>) -> Result<FetchedMetainfo, String>
 impl AddOptions {
     fn parse(args: &Map<String, Value>) -> Result<Self, String> {
         Ok(Self {
+            seed_only: opt_bool(args, "nt-seed-only")?.unwrap_or(false),
             paused: opt_bool(args, "paused")?.unwrap_or(false),
             root_name: opt_str(args, "nt-root-name")?.map(str::to_owned),
             labels: labels(args)?.unwrap_or_default(),
@@ -204,6 +206,7 @@ impl AddOptions {
         incomplete_path: Option<PathBuf>,
     ) -> Result<Command, String> {
         let Self {
+            seed_only,
             paused,
             root_name,
             labels,
@@ -211,6 +214,29 @@ impl AddOptions {
         } = self;
         if root_name.is_some() && matches!(metainfo, FetchedMetainfo::Magnet(_)) {
             return Err("nt-root-name requires torrent metainfo, not a magnet".into());
+        }
+        if seed_only {
+            if incomplete_path.is_some() {
+                return Err("disable the incomplete directory before adding seed-only data".into());
+            }
+            if file_priorities
+                .iter()
+                .any(|(_, priority)| *priority == FilePriority::Skip)
+            {
+                return Err("seed-only mode requires all payload files".into());
+            }
+            return match metainfo {
+                FetchedMetainfo::Torrent(bytes) => Ok(Command::AddSeed {
+                    root_name,
+                    source: MetainfoSource::Bytes(bytes),
+                    save_path,
+                    paused,
+                    labels,
+                }),
+                FetchedMetainfo::Magnet(_) => {
+                    Err("nt-seed-only requires torrent metainfo, not a magnet".into())
+                }
+            };
         }
         Ok(match metainfo {
             FetchedMetainfo::Torrent(bytes) => Command::AddTorrent {
@@ -243,6 +269,7 @@ fn identity_reply(identity: &Identity) -> Value {
 
 #[derive(Debug, Clone)]
 struct Set {
+    seed_only: Option<bool>,
     labels: Option<Vec<String>>,
     files: files::Edits,
     seeding: Option<seeding::Update>,
@@ -254,7 +281,17 @@ struct Set {
 
 impl Set {
     fn parse(args: &Map<String, Value>) -> Result<Self, String> {
+        let seed_only = opt_bool(args, "nt-seed-only")?;
+        if seed_only == Some(true) && args.keys().any(|key| key != "ids" && key != "nt-seed-only") {
+            return Err("send nt-seed-only conversion separately from other torrent edits".into());
+        }
+        if seed_only == Some(false) {
+            return Err(
+                "seed-only mode cannot be disabled; remove without deleting data and re-add".into(),
+            );
+        }
         Ok(Self {
+            seed_only,
             labels: labels(args)?,
             files: files::Edits::parse(args)?,
             seeding: seeding::Update::parse(args)?,
@@ -295,6 +332,9 @@ impl Set {
         live: &LiveSettings,
         previous_limits: Option<Arc<OnceLock<Limits>>>,
     ) -> Result<Option<Entry>, String> {
+        if self.seed_only == Some(true) {
+            command(engine, Command::SetSeedOnly { id }).await?;
+        }
         if let Some(labels) = &self.labels {
             command(
                 engine,
@@ -530,7 +570,7 @@ mod tests {
                 .command(metainfo, directory.clone(), None)
                 .expect("command");
             assert_eq!(
-                command,
+                command.expect("command"),
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(b"x".to_vec()),
                     root_name: None,

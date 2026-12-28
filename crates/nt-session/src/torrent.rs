@@ -3941,6 +3941,10 @@ impl Actor {
     }
 
     fn set_state(&mut self, state: TorrentState) {
+        if state == TorrentState::Downloading && self.seed_only() {
+            self.fail("seed-only data is incomplete or failed verification; payload downloads are disabled".into());
+            return;
+        }
         self.state = state;
         if !self.is_finished() {
             self.flush_retry = false;
@@ -4305,7 +4309,9 @@ impl Actor {
         if self.state != TorrentState::Checking || self.recheck_drain {
             return;
         }
-        self.restore_priorities(&file_priorities);
+        if !self.seed_only() {
+            self.restore_priorities(&file_priorities);
+        }
         self.restore_sequential(sequential);
         if paused && !self.user_paused && !self.pause_decided {
             info!("resume record says the torrent was paused; staying paused");
@@ -4314,10 +4320,16 @@ impl Actor {
             self.apply_pause();
         }
         if let Some(r) = restored {
-            for piece in r.trusted.iter_ones() {
-                self.mark_checked_piece(piece);
+            if !self.seed_only() {
+                for piece in r.trusted.iter_ones() {
+                    self.mark_checked_piece(piece);
+                }
             }
-            self.pieces_resumed = r.trusted.count_ones();
+            self.pieces_resumed = if self.seed_only() {
+                0
+            } else {
+                r.trusted.count_ones()
+            };
             self.banned.restore(r.bans);
             self.ckpt.checkpointed_secs = (r.stats.active_secs, r.stats.seeding_secs);
             self.ckpt.base = nt_resume::Stats {
@@ -4339,7 +4351,9 @@ impl Actor {
             } else {
                 self.check_mask = Some(r.recheck);
             }
-            self.restored_partial = r.partial;
+            if !self.seed_only() {
+                self.restored_partial = r.partial;
+            }
         }
         self.pump_check();
     }
@@ -4353,7 +4367,7 @@ impl Actor {
 
     /// True if this check has to read `piece`.
     fn check_wanted(&self, piece: u32) -> bool {
-        if self.full_recheck {
+        if self.full_recheck || self.seed_only() {
             return true;
         }
         if let Some(known) = &self.rebind_known {
@@ -4455,6 +4469,10 @@ impl Actor {
     }
 
     fn finish_check(&mut self) {
+        if self.seed_only() && !self.picker.is_complete() {
+            self.fail("seed-only data is incomplete or failed verification; payload downloads are disabled".into());
+            return;
+        }
         let now = maintenance::now();
         if self.picker.is_complete() && !self.lengths_ok {
             // Everything verified: only seed if the files also have their exact lengths.
@@ -4574,6 +4592,12 @@ impl Actor {
         let file = file.as_deref().unwrap_or("a payload file");
         self.fail(format!("file missing or truncated: {file}"));
         self.file_error = true;
+    }
+
+    fn seed_only(&self) -> bool {
+        self.bound
+            .as_ref()
+            .is_some_and(|bound| bound.storage.is_read_only())
     }
 
     // ---- periodic work ------------------------------------------------------------------

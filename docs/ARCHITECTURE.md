@@ -679,6 +679,21 @@ discard partial evidence and buffered ranges and drain outstanding callbacks.
 
 `nt-api` defines the serde data contract (`API_VERSION = 1`) for the engine thread and its clients.
 `nt-engine` maps this runtime-independent contract to `nt-session` on its own runtime.
+
+`Command::AddSeed` adds existing complete payload in seed-only mode;
+`Command::SetSeedOnly` converts a paused file entry without releasing its library
+claim or losing history. `StoredSource::Seed` persists the mode in library schema 2,
+which upgrades schema 1 and gates older binaries. Both the engine's library claims
+and the session's live reservations allow reader/reader overlap and reject overlap
+with a writer, including physical aliases. The concrete bound storage rejects
+writes and relocation, verifies existing lengths instead of allocating files, and
+preserves read-only access across rechecks and rebinds. Session checks ignore
+checkpoint trust for seed-only pieces and fail on incomplete data before transfers.
+Seed-only entries cannot move, change file selection, or delete payload; their
+`TorrentRow::seed_only` flag is included in snapshot diffs. The wire metadata and
+the identity of each swarm remain independent. Native uploads expose `seedOnly`;
+Transmission RPC exposes `nt-seed-only` and capability `nt-seed-only-supported`.
+
 `nt_api::read` supplies serde `ReadMode` and sanitized `ReadError` without a runtime or binary
 buffer dependency. The fixed-size `OpenReader` query resolves the entry and takes admission.
 `VerifiedReader` lives in `nt-engine` and awaits the torrent actor outside the engine inbox.

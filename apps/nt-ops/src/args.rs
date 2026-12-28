@@ -203,6 +203,9 @@ struct DetailPartsWire {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AddTorrentFileArgs {
+    /// Verify and seed existing files without modifying or downloading payload.
+    #[serde(default)]
+    pub seed_only: bool,
     /// Bencoded contents of a `.torrent` file.
     pub bytes: Vec<u8>,
     /// Existing multi-file root name; leaves the original metainfo unchanged.
