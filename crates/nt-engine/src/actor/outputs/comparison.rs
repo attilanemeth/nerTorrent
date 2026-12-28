@@ -25,6 +25,7 @@ impl Check {
 }
 
 pub(super) struct Competitor {
+    pub(super) read_only: bool,
     pub(super) id: TorrentId,
     pub(super) paths: ResolvedOutput,
     pub(super) removing: bool,
@@ -45,6 +46,7 @@ impl Competitor {
 }
 
 pub(super) struct Comparison {
+    pub(super) read_only: bool,
     pub(super) candidates: Vec<ResolvedOutput>,
     pub(super) competitors: Vec<Competitor>,
     pub(super) pending: Vec<Competitor>,
@@ -71,6 +73,10 @@ impl Comparison {
     }
 
     pub(super) fn check(&mut self) -> Result<bool, CommandError> {
+        if self.read_only && matches!(self.check, Check::Admission { .. }) {
+            self.competitors
+                .retain(|other| !other.read_only || other.removing);
+        }
         let deleting = self.check.deleting();
         if deleting && (self.candidates.is_empty() || self.unresolved) {
             return Ok(false);
@@ -103,11 +109,12 @@ impl Comparison {
         for group in [&mut self.competitors, &mut self.pending] {
             group.sort_unstable_by(|a, b| a.paths.root.path.cmp(&b.paths.root.path));
         }
-        let mut probe = if deleting {
-            ClaimProbe::default()
-        } else {
-            ClaimProbe::ignoring_inaccessible()
-        };
+        let mut probe =
+            if deleting || self.read_only || self.competitors.iter().any(|other| other.read_only) {
+                ClaimProbe::default()
+            } else {
+                ClaimProbe::ignoring_inaccessible()
+            };
         let mut observed = Vec::new();
         for paths in &self.candidates {
             for path in paths.observe(&mut probe) {

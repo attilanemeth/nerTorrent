@@ -73,6 +73,7 @@ struct WritebackFailure {
 /// A writeback error remains visible to flush for the life of the storage.
 #[derive(Debug)]
 pub struct BoundFileStorage {
+    read_only: bool,
     pub(super) prepared: Arc<PreparedLayout>,
     pool: Arc<BoundFilePool>,
     id: u64,
@@ -116,6 +117,7 @@ impl BoundFileStorage {
         #[cfg(windows)]
         let sparse_fs = prepared.root.sparse_fs;
         Self {
+            read_only: false,
             prepared,
             pool,
             id,
@@ -147,6 +149,29 @@ impl BoundFileStorage {
     #[must_use]
     pub fn has_writeback_error(&self) -> bool {
         self.writeback_error.get().is_some()
+    }
+
+    /// Restrict this binding to existing payload reads. Call before sharing it.
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
+
+    /// Whether this binding prohibits payload mutation.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub(super) fn require_writable(&self) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "seed-only storage cannot modify payload files",
+            ));
+        }
+        Ok(())
     }
 
     /// Prepare fresh payload reservations on the same verified root for a full recheck.
@@ -213,7 +238,8 @@ impl BoundFileStorage {
         let storage = Self::from_prepared(Arc::clone(&self.prepared), Arc::clone(&self.pool))
             .with_sync_threshold(self.sync_threshold)
             .with_sparse_support(self.sparse_fs)
-            .with_preallocation(self.preallocation);
+            .with_preallocation(self.preallocation)
+            .with_read_only(self.read_only);
         #[cfg(any(test, feature = "test-preallocation"))]
         let storage = {
             let mut storage = storage;
@@ -315,6 +341,9 @@ impl BoundFileStorage {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        if self.read_only {
+            return self.verify_length(index, false);
+        }
         match self.verify_length(index, false) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let (descriptor, info) = self.prepared.open_file(index, Access::Write)?;
@@ -347,6 +376,9 @@ impl BoundFileStorage {
     /// A wanted file cannot be opened, created, allocated or synced. In full
     /// mode the error contains a [`PrepareFileError`] with the path and original cause.
     pub fn prepare_files_except(&self, skipped: &[bool]) -> io::Result<()> {
+        if self.read_only {
+            return self.verify_file_lengths_except(skipped);
+        }
         if self.preallocation != Preallocation::Full {
             return self.create_empty_files_except(skipped);
         }
@@ -373,6 +405,7 @@ impl BoundFileStorage {
     }
 
     fn preallocate_file(&self, index: usize, len: u64) -> io::Result<()> {
+        self.require_writable()?;
         if self.file_stat(index)?.is_some_and(|stat| stat.len >= len) {
             return Ok(());
         }
@@ -479,6 +512,7 @@ impl BoundFileStorage {
             new_root,
             destination,
             || {
+                self.require_writable()?;
                 self.flush()?;
                 self.close_handles();
                 Ok(())
@@ -527,6 +561,9 @@ impl BoundFileStorage {
     }
 
     fn handle(&self, index: usize, access: Access) -> io::Result<BorrowedHandle<'_>> {
+        if access == Access::Write {
+            self.require_writable()?;
+        }
         let key = (self.id, index);
         let writable = access == Access::Write;
         if let Some(handle) = self.pool.get(key, writable) {

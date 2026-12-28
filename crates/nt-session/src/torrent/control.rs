@@ -260,10 +260,10 @@ impl Actor {
             return;
         }
         // Nothing to read without metadata; a recheck already waiting is that recheck.
-        // Of the error states only a lost local file is recoverable: a recheck reads what is
-        // there and downloads the rest (decided 2026-11-25, libtorrent-compatible).
+        // A recheck can retry a local file error or read-only seed verification after
+        // the user repairs the payload. Seed-only checks never download missing data.
         if self.meta.is_none()
-            || (self.state == TorrentState::Error && !self.file_error)
+            || (self.state == TorrentState::Error && !self.file_error && !self.seed_only())
             || self.recheck_drain
             || self.mv.is_some()
             || self.removal.is_some()
@@ -407,7 +407,13 @@ impl Actor {
             };
             let result = verify().and_then(|()| {
                 let fresh = storage.prepare_for_recheck().and_then(|prepared| {
-                    let probed = Probed::new(&shared, prepared, preallocation, volume);
+                    let probed = Probed::new(
+                        &shared,
+                        prepared,
+                        preallocation,
+                        volume,
+                        storage.is_read_only(),
+                    );
                     probed.check_readable()?;
                     Ok(Box::new(probed))
                 });
