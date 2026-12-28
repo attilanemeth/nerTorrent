@@ -70,13 +70,17 @@ fn restored_library_admission() {
             outputs.set_read_only(id);
         }
     }
-    let candidate = output(&base, torrents, candidate_files, present);
-    let id = TorrentId(torrents as u64 + 1);
-    for sample in 0..warmup + samples {
+    // Prepare distinct incoming torrents outside the timed section. Repeatedly
+    // replacing one ID could accidentally benchmark a replacement-cache shortcut.
+    let candidates: Vec<_> = (0..warmup + samples)
+        .map(|sample| output(&base, torrents + sample, candidate_files, present))
+        .collect();
+    for (sample, candidate) in candidates.iter().enumerate() {
+        let id = TorrentId((torrents + sample) as u64 + 1);
         tests::OBSERVATIONS.with(|count| count.set(0));
         let start = Instant::now();
         outputs
-            .insert_with_access(id, Arc::clone(&candidate), seed)
+            .insert_with_access(id, Arc::clone(candidate), seed)
             .unwrap();
         let elapsed_ns = start.elapsed().as_nanos();
         let observations = tests::OBSERVATIONS.with(|count| count.get());

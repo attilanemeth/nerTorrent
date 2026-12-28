@@ -26,12 +26,16 @@ def main():
     parser.add_argument("--description", required=True)
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--candidate-files", type=int, default=1,
+                        help="Files in each distinct incoming torrent (default: 1)")
     parser.add_argument("--case", choices=["scaling", "production", "current", "seed-control"], default="scaling")
     parser.add_argument("--binary", type=Path, help="Reuse an already built release test binary")
     parser.add_argument("--strace", action="store_true", help="Archive syscall counts; timings include tracing")
     parser.add_argument("--metadata-delay-us", type=int, default=0,
                         help="strace-injected newfstatat delay; synthetic latency, not CIFS")
     args = parser.parse_args()
+    if args.samples < 1 or args.warmup < 0 or args.candidate_files < 1:
+        parser.error("samples and candidate-files must be positive; warmup must be nonnegative")
     sha = capture("git", "rev-parse", "HEAD").strip()
     stamp = datetime.datetime.now().strftime("%Y-%d-%m-%H-%M-%S")
     archive = ROOT / ".bench-results" / "output-admission" / f"{stamp}-{sha[:5]}"
@@ -56,10 +60,10 @@ def main():
         "1225 torrents / 33712 files in the historical stress case; "
         "1223 torrents / 7342 disjoint files in the current-count approximation "
         "(actual current claims include shared paths). Files distributed evenly among "
-        "per-torrent directories beneath one save root; 28 candidate files. "
+        f"per-torrent directories beneath one save root; {args.candidate_files} candidate files. "
         f"Local synthetic text payload only. Setup excluded; {args.warmup} warm-up admissions. "
-        "Repeated admission replaces the same candidate ID; observations are fresh "
-        "per call in the baseline. This isolates ownership checking, not full RPC. "
+        "Each admission has a distinct prepared candidate and ID; the library grows "
+        "during the run. This isolates ownership checking, not full RPC. "
         "No CPU pinning, frequency controls, or cache eviction. "
         "Quantiles summarize these samples, not a population-confidence claim.\n"
         + f"\nCommand: {' '.join(sys.argv)}\n"
@@ -112,6 +116,7 @@ def main():
                 "NT_BENCH_FILES": str(files),
                 "NT_BENCH_SAMPLES": str(args.samples),
                 "NT_BENCH_WARMUP": str(args.warmup),
+                "NT_BENCH_CANDIDATE_FILES": str(args.candidate_files),
                 "NT_BENCH_SEED": str(int(args.case == "seed-control")),
                 "NT_BENCH_EXISTING_SEED": str(int(args.case == "seed-control")),
             }
