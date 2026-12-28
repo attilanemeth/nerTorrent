@@ -60,13 +60,13 @@ fn add_command_bytes(root: &Path, bytes: Vec<u8>) -> Command {
 }
 
 /// A torrent with `files` single-byte files, enough to classify as "large".
-fn multi_file_torrent(files: usize) -> Vec<u8> {
+fn multi_file_torrent(name: &str, files: usize) -> Vec<u8> {
     use nt_metainfo::builder::{BuildOptions, BuildPlan, InputFile, PieceSize};
     let inputs: Vec<_> = (0..files)
         .map(|i| InputFile::new(vec![format!("{i:05}.bin")], 1))
         .collect();
     let plan = BuildPlan::multi(
-        "payload".into(),
+        name.into(),
         inputs,
         BuildOptions {
             format: TorrentFormat::V1,
@@ -194,7 +194,7 @@ async fn a_large_candidate_does_not_block_an_unrelated_small_add() {
     let state = work.path().join("state");
     let root = work.path().join("payload");
     let actor = offline_actor(state.clone()).await;
-    let large_bytes = multi_file_torrent(1100);
+    let large_bytes = multi_file_torrent("payload", 1100);
     let large_key = Metainfo::from_bytes(&large_bytes)
         .unwrap()
         .info_hash
@@ -260,6 +260,166 @@ async fn parallel_duplicate_candidates_make_exactly_one_claim() {
     assert_eq!(saved.torrents.len(), 1);
     // Exactly one kept metainfo: the duplicate never writes a second file.
     assert_eq!(fs::read_dir(state.join(TORRENT_DIR)).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn cross_hash_candidates_on_the_same_output_claim_exactly_one() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let (engine, task) = run_actor(actor);
+    // Same storage root name, different hashes: both resolve to `root/same`.
+    let first = enqueue(&engine, add_command(&root, "same", 1)).await;
+    let second = enqueue(&engine, add_command(&root, "same", 2)).await;
+    let results = tokio::time::timeout(WATCHDOG, async {
+        (first.await.unwrap(), second.await.unwrap())
+    })
+    .await
+    .unwrap();
+    let added = [&results.0, &results.1]
+        .iter()
+        .filter(|result| matches!(result, Ok(CommandOutcome::Added { .. })))
+        .count();
+    let rejected = [&results.0, &results.1]
+        .iter()
+        .filter(|result| result.is_err())
+        .count();
+    assert_eq!((added, rejected), (1, 1));
+    assert_eq!(engine.snapshot().torrents.len(), 1);
+    engine.shutdown().await;
+    task.await.unwrap();
+    let saved = load_state(&state).unwrap();
+    assert_eq!(saved.torrents.len(), 1);
+    assert_eq!(fs::read_dir(state.join(TORRENT_DIR)).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn parked_large_candidates_do_not_block_an_unrelated_small_add() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let first_bytes = multi_file_torrent("large1", 1100);
+    let first_key = Metainfo::from_bytes(&first_bytes)
+        .unwrap()
+        .info_hash
+        .wire_id()
+        .to_hex();
+    let (waiting, release) = actor.shared.gate_add_preparation_for(Some(first_key.clone()));
+    let (engine, task) = run_actor(actor);
+    // Block the first large candidate; it occupies the large lane.
+    let mut first = enqueue(&engine, add_command_bytes(&root, first_bytes)).await;
+    tokio::time::timeout(WATCHDOG, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    // Park two more large candidates behind the occupied lane.
+    let mut second = enqueue(
+        &engine,
+        add_command_bytes(&root, multi_file_torrent("large2", 1101)),
+    )
+    .await;
+    let mut third = enqueue(
+        &engine,
+        add_command_bytes(&root, multi_file_torrent("large3", 1102)),
+    )
+    .await;
+    // A small candidate with the same save root must still complete promptly.
+    let small = enqueue(&engine, add_command(&root, "small", 2)).await;
+    let small_result = tokio::time::timeout(CONTROL_DEADLINE, small)
+        .await
+        .expect("the small add was starved behind parked large candidates")
+        .unwrap();
+    assert!(matches!(small_result, Ok(CommandOutcome::Added { .. })));
+    for large in [&mut first, &mut second, &mut third] {
+        assert!(matches!(
+            large.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    release.send(Ok(())).unwrap();
+    for large in [first, second, third] {
+        assert!(matches!(
+            tokio::time::timeout(WATCHDOG, large).await.unwrap().unwrap(),
+            Ok(CommandOutcome::Added { .. })
+        ));
+    }
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 4);
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn panicked_preparation_releases_the_hash_and_allows_retry() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    actor.shared.set_panic_add_preparation(true);
+    let (engine, task) = run_actor(actor);
+    let command = add_command(&root, "panic", 1);
+    let first = enqueue(&engine, command.clone()).await;
+    let error = tokio::time::timeout(WATCHDOG, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    // The panicked candidate must not poison its hash: the retry succeeds.
+    engine.shared.set_panic_add_preparation(false);
+    let retried = tokio::time::timeout(WATCHDOG, engine.command(command))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(retried, CommandOutcome::Added { .. }));
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 1);
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn post_start_panic_releases_registration_and_allows_retry() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let session = Arc::clone(&actor.session);
+    actor.shared.set_panic_add_preparation_after_start(true);
+    let (engine, task) = run_actor(actor);
+    let mut command = add_command(&root, "panic", 1);
+    if let Command::AddTorrent { paused, .. } = &mut command {
+        *paused = false;
+    }
+    let hash = Metainfo::from_bytes(&torrent("panic", 1))
+        .unwrap()
+        .info_hash
+        .wire_id();
+    let first = enqueue(&engine, command.clone()).await;
+    let error = tokio::time::timeout(WATCHDOG, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    engine.shared.set_panic_add_preparation_after_start(false);
+    // The gated registration cancels on the dropped start sender and releases
+    // its reservation; wait for that drain, then the same hash retries cleanly.
+    tokio::time::timeout(WATCHDOG, async {
+        while session.has_output_reservation(hash) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let retried = tokio::time::timeout(WATCHDOG, engine.command(command))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(retried, CommandOutcome::Added { .. }));
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 1);
+    engine.shutdown().await;
+    task.await.unwrap();
 }
 
 #[tokio::test]

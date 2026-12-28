@@ -336,6 +336,10 @@ pub(crate) struct Shared {
     add_preparation_gate: Mutex<Option<AddPreparationGate>>,
     #[cfg(any(test, feature = "test-util"))]
     add_preparation_hold: Mutex<Option<Arc<AddPreparationHold>>>,
+    #[cfg(test)]
+    panic_add_preparation: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    panic_add_preparation_after_start: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(test, feature = "test-util"))]
@@ -422,6 +426,21 @@ impl Shared {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&hold));
         hold
+    }
+
+    /// Makes the next add preparation panic, to exercise the panic cleanup path.
+    #[cfg(test)]
+    fn set_panic_add_preparation(&self, panic: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.panic_add_preparation.store(panic, SeqCst);
+    }
+
+    /// Makes the next add preparation panic after session registration, so the
+    /// gated-start cancellation must release the reservation before the hash.
+    #[cfg(test)]
+    fn set_panic_add_preparation_after_start(&self, panic: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.panic_add_preparation_after_start.store(panic, SeqCst);
     }
 
     #[cfg(any(test, feature = "test-util"))]

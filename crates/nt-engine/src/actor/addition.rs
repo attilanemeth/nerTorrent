@@ -17,7 +17,9 @@ const MAX_ACTIVE_ADDS: usize = 4;
 const MAX_LARGE_ADDS: usize = 1;
 /// Concurrent metainfo loads (parse plus root-name/path-mapping application).
 /// Loads are cheap compared to the ownership probe, but still bound the retained
-/// metainfo while they run.
+/// metainfo while they run. Up to this many raw `.torrent` buffers can be in
+/// flight outside the pending-byte budget, an overshoot of at most
+/// `MAX_LOADING_ADDS * MAX_TORRENT_FILE` bytes.
 const MAX_LOADING_ADDS: usize = 4;
 /// Files (excluding pads) at or above this count classify a torrent as "large".
 const LARGE_FILE_THRESHOLD: usize = 1024;
@@ -303,6 +305,11 @@ impl Actor {
             Err(error) => {
                 // The task panicked: its `Active` is still keyed by the task id.
                 if let Some(active) = self.additions.active.remove(&error.id()) {
+                    // A preparing task reserves its hash; release it so a later
+                    // import of the same torrent is not rejected as a duplicate.
+                    if !active.key.is_empty() {
+                        self.additions.inflight.remove(&active.key);
+                    }
                     let _ = active.reply.send(Err(cmd_err(
                         CommandErrorCode::Io,
                         format!("add preparation failed: {error}"),
@@ -339,6 +346,24 @@ impl Actor {
 
     async fn on_add_loaded(&mut self, mut active: Active, loaded: Loaded) {
         let key = loaded.key();
+        // The real retained metainfo is known only after parsing: a path source
+        // was charged just its path at admission. Recheck the byte budget before
+        // reserving a hash or an id so an oversized candidate is rejected rather
+        // than parked behind the large lane.
+        let retained = loaded.retained_bytes().max(active.bytes);
+        let backlog = !self.additions.pending.is_empty() || !self.additions.ready.is_empty();
+        if backlog
+            && retained
+                > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes)
+        {
+            self.publish_command_effects();
+            let _ = active.reply.send(Err(cmd_err(
+                CommandErrorCode::Busy,
+                "the engine's add preparation queue is full",
+            )));
+            self.start_loads();
+            return;
+        }
         let admission = self
             .check_new(&key, loaded.admission_path(), loaded.is_magnet())
             .and_then(|()| {
@@ -356,7 +381,8 @@ impl Actor {
                 self.additions.inflight.insert(key.clone());
                 active.key = key;
                 active.large = loaded.is_large();
-                self.additions.pending_bytes += active.bytes;
+                active.bytes = retained;
+                self.additions.pending_bytes += retained;
                 self.additions.ready.push_back(Ready {
                     loaded: Box::new(loaded),
                     id,
@@ -647,6 +673,22 @@ impl Loaded {
         }
     }
 
+    /// The metainfo retained by this candidate once parsed. A path source only
+    /// charged its path at admission; loading reads the raw bytes and parses a
+    /// second copy of the info dictionary, so the real retention is much larger.
+    fn retained_bytes(&self) -> usize {
+        match &self.kind {
+            Kind::Torrent { bytes, meta, .. } => bytes
+                .capacity()
+                // The parser keeps a copy of the info dictionary (`raw_info`).
+                .saturating_add(meta.raw_info().len())
+                // Conservative decoded path table: a path string per file.
+                .saturating_add(meta.files.len().saturating_mul(256))
+                .saturating_add(meta.name.capacity()),
+            Kind::Magnet { uri, .. } => uri.capacity(),
+        }
+    }
+
     fn admission_path(&self) -> &Path {
         if self.is_magnet() {
             self.settings
@@ -667,6 +709,14 @@ impl Loaded {
             blocking(move || shared.wait_before_add_preparation(&gate_key))
                 .await
                 .map_err(|error| io_err(&error))?;
+        }
+        #[cfg(test)]
+        if context
+            .shared
+            .panic_add_preparation
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            panic!("test-induced add preparation panic");
         }
         let AddSettings {
             save_path,
@@ -915,6 +965,14 @@ impl Loaded {
                 prepared.discard().await;
                 return Err(add_err(&error));
             }
+        }
+        #[cfg(test)]
+        if context
+            .shared
+            .panic_add_preparation_after_start
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            panic!("test-induced post-start add preparation panic");
         }
         Ok(prepared)
     }
