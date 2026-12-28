@@ -23,6 +23,13 @@ const MAX_LARGE_ADDS: usize = 1;
 const MAX_LOADING_ADDS: usize = 4;
 /// Files (excluding pads) at or above this count classify a torrent as "large".
 const LARGE_FILE_THRESHOLD: usize = 1024;
+/// At most this many large (many-file) candidates may wait parked behind the
+/// occupied large lane. Capping the parked backlog reserves queue slots for
+/// small candidates, which would otherwise be rejected behind a full queue.
+const MAX_PARKED_LARGE: usize = 3;
+/// Half of the pending-byte budget is the parked-large reserve; the other half
+/// stays available to small candidates even while the large backlog is full.
+const LARGE_BACKLOG_BYTES: usize = crate::MAILBOX_PAYLOAD_BYTES / 2;
 
 #[derive(Default)]
 pub(super) struct Additions {
@@ -274,6 +281,48 @@ impl Actor {
             && (!large || self.additions.large_preparing() < MAX_LARGE_ADDS)
     }
 
+    /// Whether a loaded candidate may join the `ready` backlog. A large import
+    /// that can start immediately never parks, so it bypasses the backlog
+    /// budget; a large import that must park is capped by count and by its byte
+    /// reserve, so a stream of huge imports cannot fill the shared backlog and
+    /// starve small adds. Small imports share the remaining byte budget.
+    fn check_ready_admission(&self, large: bool, retained: usize) -> Option<CommandError> {
+        if large && !self.can_prepare(large) {
+            let parked = self
+                .additions
+                .ready
+                .iter()
+                .filter(|ready| ready.active.large)
+                .count();
+            let parked_bytes: usize = self
+                .additions
+                .ready
+                .iter()
+                .filter(|ready| ready.active.large)
+                .map(|ready| ready.active.bytes)
+                .sum();
+            if parked >= MAX_PARKED_LARGE
+                || parked_bytes.saturating_add(retained) > LARGE_BACKLOG_BYTES
+            {
+                return Some(cmd_err(
+                    CommandErrorCode::Busy,
+                    "the engine's add preparation queue is full",
+                ));
+            }
+        }
+        let backlog = !self.additions.pending.is_empty() || !self.additions.ready.is_empty();
+        if backlog
+            && retained
+                > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes)
+        {
+            return Some(cmd_err(
+                CommandErrorCode::Busy,
+                "the engine's add preparation queue is full",
+            ));
+        }
+        None
+    }
+
     fn start_prepares(&mut self) {
         while let Some(index) = self
             .additions
@@ -347,20 +396,14 @@ impl Actor {
     async fn on_add_loaded(&mut self, mut active: Active, loaded: Loaded) {
         let key = loaded.key();
         // The real retained metainfo is known only after parsing: a path source
-        // was charged just its path at admission. Recheck the byte budget before
-        // reserving a hash or an id so an oversized candidate is rejected rather
-        // than parked behind the large lane.
+        // was charged just its path at admission. Recheck the byte budget and the
+        // parked-large reserve before reserving a hash or an id, so an oversized
+        // candidate is rejected rather than parked behind the large lane.
         let retained = loaded.retained_bytes().max(active.bytes);
-        let backlog = !self.additions.pending.is_empty() || !self.additions.ready.is_empty();
-        if backlog
-            && retained
-                > crate::MAILBOX_PAYLOAD_BYTES.saturating_sub(self.additions.pending_bytes)
-        {
+        let large = loaded.is_large();
+        if let Some(error) = self.check_ready_admission(large, retained) {
             self.publish_command_effects();
-            let _ = active.reply.send(Err(cmd_err(
-                CommandErrorCode::Busy,
-                "the engine's add preparation queue is full",
-            )));
+            let _ = active.reply.send(Err(error));
             self.start_loads();
             return;
         }
@@ -380,7 +423,7 @@ impl Actor {
             Ok(id) => {
                 self.additions.inflight.insert(key.clone());
                 active.key = key;
-                active.large = loaded.is_large();
+                active.large = large;
                 active.bytes = retained;
                 self.additions.pending_bytes += retained;
                 self.additions.ready.push_back(Ready {
@@ -673,18 +716,67 @@ impl Loaded {
         }
     }
 
-    /// The metainfo retained by this candidate once parsed. A path source only
-    /// charged its path at admission; loading reads the raw bytes and parses a
-    /// second copy of the info dictionary, so the real retention is much larger.
+    /// A conservative upper bound on the metainfo retained by this candidate
+    /// once parsed. A path source only charged its path at admission; loading
+    /// reads the raw `.torrent` bytes and the parser keeps a decoded copy of the
+    /// info dictionary (`raw_info`), so the real retention is much larger.
+    ///
+    /// The estimate accounts for the raw buffer, the decoded info copy, the
+    /// decoded file table (each file's path and symlink-target components) and
+    /// the decoded strings (name, trackers, web seeds, comment, created-by). It
+    /// over-approximates the fixed per-file entry overhead and omits the private
+    /// BEP 52 piece-layer map, so an import with an unusually large decoded
+    /// layer set can still exceed the budget by a bounded amount rather than
+    /// being miscounted downward.
     fn retained_bytes(&self) -> usize {
         match &self.kind {
-            Kind::Torrent { bytes, meta, .. } => bytes
-                .capacity()
+            Kind::Torrent { bytes, meta, .. } => {
+                let mut retained = bytes.capacity();
                 // The parser keeps a copy of the info dictionary (`raw_info`).
-                .saturating_add(meta.raw_info().len())
-                // Conservative decoded path table: a path string per file.
-                .saturating_add(meta.files.len().saturating_mul(256))
-                .saturating_add(meta.name.capacity()),
+                retained = retained.saturating_add(meta.raw_info().len());
+                retained = retained.saturating_add(meta.name.capacity());
+                for tier in &meta.trackers {
+                    retained = retained
+                        .saturating_add(tier.capacity().saturating_mul(size_of::<String>()));
+                    for url in tier {
+                        retained = retained.saturating_add(url.capacity());
+                    }
+                }
+                retained = retained
+                    .saturating_add(meta.url_list.capacity().saturating_mul(size_of::<String>()));
+                for url in &meta.url_list {
+                    retained = retained.saturating_add(url.capacity());
+                }
+                if let Some(seeds) = &meta.http_seeds {
+                    retained = retained
+                        .saturating_add(seeds.capacity().saturating_mul(size_of::<String>()));
+                    for seed in seeds {
+                        retained = retained.saturating_add(seed.capacity());
+                    }
+                }
+                retained = retained
+                    .saturating_add(meta.comment.as_ref().map_or(0, String::capacity));
+                retained = retained
+                    .saturating_add(meta.created_by.as_ref().map_or(0, String::capacity));
+                // Decoded file table: entry overhead plus each path and
+                // symlink-target component's string allocation.
+                retained = retained.saturating_add(meta.files.len().saturating_mul(128));
+                for file in &meta.files {
+                    retained = retained
+                        .saturating_add(file.path.capacity().saturating_mul(size_of::<String>()));
+                    for component in &file.path {
+                        retained = retained.saturating_add(component.capacity());
+                    }
+                    if let Some(target) = &file.symlink_target {
+                        retained = retained
+                            .saturating_add(target.capacity().saturating_mul(size_of::<String>()));
+                        for component in target {
+                            retained = retained.saturating_add(component.capacity());
+                        }
+                    }
+                }
+                retained
+            }
             Kind::Magnet { uri, .. } => uri.capacity(),
         }
     }

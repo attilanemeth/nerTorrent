@@ -82,6 +82,43 @@ fn multi_file_torrent(name: &str, files: usize) -> Vec<u8> {
     assembler.finish().unwrap().into_bytes()
 }
 
+/// A single-file torrent whose `pieces` string dominates the metainfo size, so
+/// a path source of it retains roughly `2 * pieces * 20` bytes (raw bytes plus
+/// the parsed info-dictionary copy).
+fn write_path_torrent(dir: &Path, name: &str, pieces: usize) -> PathBuf {
+    let total = pieces as u64 * 16 * 1024;
+    let pieces_len = pieces * 20;
+    let mut torrent = Vec::with_capacity(pieces_len + 256);
+    torrent.extend_from_slice(b"d4:infod6:lengthi");
+    torrent.extend_from_slice(total.to_string().as_bytes());
+    torrent.extend_from_slice(b"e4:name");
+    torrent.extend_from_slice(name.len().to_string().as_bytes());
+    torrent.push(b':');
+    torrent.extend_from_slice(name.as_bytes());
+    torrent.extend_from_slice(b"12:piece lengthi16384e6:pieces");
+    torrent.extend_from_slice(pieces_len.to_string().as_bytes());
+    torrent.push(b':');
+    torrent.resize(torrent.len() + pieces_len, 0);
+    torrent.extend_from_slice(b"ee");
+    let path = dir.join(format!("{name}.torrent"));
+    fs::write(&path, &torrent).unwrap();
+    path
+}
+
+fn add_command_path(root: &Path, path: PathBuf) -> Command {
+    Command::AddTorrent {
+        source: MetainfoSource::Path(path),
+        root_name: None,
+        path_mappings: Vec::new(),
+        incomplete_path: None,
+        save_path: root.to_owned(),
+        paused: true,
+        preallocation: None,
+        file_priorities: Vec::new(),
+        labels: Vec::new(),
+    }
+}
+
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // The latch blocks preparations on their own threads.
 async fn add_queue_is_bounded_and_keeps_budgets_after_reply_cancellation() {
@@ -351,6 +388,120 @@ async fn parked_large_candidates_do_not_block_an_unrelated_small_add() {
 }
 
 #[tokio::test]
+async fn parked_large_backlog_is_capped_and_reserves_capacity_for_small() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let first_bytes = multi_file_torrent("large1", 1100);
+    let first_key = Metainfo::from_bytes(&first_bytes)
+        .unwrap()
+        .info_hash
+        .wire_id()
+        .to_hex();
+    let (waiting, release) = actor.shared.gate_add_preparation_for(Some(first_key.clone()));
+    let (engine, task) = run_actor(actor);
+    // Block the first large candidate; it occupies the large lane.
+    let first = enqueue(&engine, add_command_bytes(&root, first_bytes)).await;
+    tokio::time::timeout(WATCHDOG, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    // Park the three large candidates the cap allows.
+    let mut parked = Vec::new();
+    for i in 0..3 {
+        parked.push(
+            enqueue(
+                &engine,
+                add_command_bytes(&root, multi_file_torrent(&format!("large{}", i + 2), 1101 + i)),
+            )
+            .await,
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A fourth large import is rejected Busy: the parked backlog is capped.
+    let overflow = enqueue(
+        &engine,
+        add_command_bytes(&root, multi_file_torrent("large5", 1105)),
+    )
+    .await;
+    let error = tokio::time::timeout(CONTROL_DEADLINE, overflow)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Busy);
+    // A small candidate with the same save root still completes.
+    let small = enqueue(&engine, add_command(&root, "small", 2)).await;
+    let small_result = tokio::time::timeout(CONTROL_DEADLINE, small)
+        .await
+        .expect("the small add was starved behind a full large backlog")
+        .unwrap();
+    assert!(matches!(small_result, Ok(CommandOutcome::Added { .. })));
+    release.send(Ok(())).unwrap();
+    for large in std::iter::once(first).chain(parked) {
+        assert!(matches!(
+            tokio::time::timeout(WATCHDOG, large).await.unwrap().unwrap(),
+            Ok(CommandOutcome::Added { .. })
+        ));
+    }
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 5);
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // The latch blocks preparations on their own threads.
+async fn path_source_is_charged_its_actual_retained_bytes() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    let hold = actor.shared.hold_add_preparations();
+    let guard = hold.latch.lock().unwrap();
+    let (engine, task) = run_actor(actor);
+    // Fill the four preparation slots.
+    let mut fillers = Vec::new();
+    for i in 0..4 {
+        fillers.push(
+            enqueue(
+                &engine,
+                add_command(&root, &format!("f{i}"), (i as u8).wrapping_add(1)),
+            )
+            .await,
+        );
+    }
+    wait_for_blocked(&hold, 4).await;
+    // A path source is charged its actual read bytes (plus the parsed info
+    // copy), not its short path string. ~18 MiB of retention fills the budget.
+    let path = write_path_torrent(work.path(), "big", 450_000);
+    let queued = enqueue(&engine, add_command_path(&root, path)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let small = enqueue(&engine, add_command(&root, "small", 2)).await;
+    let error = tokio::time::timeout(CONTROL_DEADLINE, small)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Busy);
+    drop(guard);
+    for filler in fillers {
+        tokio::time::timeout(WATCHDOG, filler)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+    tokio::time::timeout(WATCHDOG, queued)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
 async fn panicked_preparation_releases_the_hash_and_allows_retry() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
@@ -417,6 +568,44 @@ async fn post_start_panic_releases_registration_and_allows_retry() {
         .unwrap()
         .unwrap();
     assert!(matches!(retried, CommandOutcome::Added { .. }));
+    assert_eq!(load_state(&state).unwrap().torrents.len(), 1);
+    engine.shutdown().await;
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn post_start_panic_immediate_retry_never_overwrites() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("payload");
+    let actor = offline_actor(state.clone()).await;
+    actor.shared.set_panic_add_preparation_after_start(true);
+    let (engine, task) = run_actor(actor);
+    let mut command = add_command(&root, "panic", 1);
+    if let Command::AddTorrent { paused, .. } = &mut command {
+        *paused = false;
+    }
+    let first = enqueue(&engine, command.clone()).await;
+    let error = tokio::time::timeout(WATCHDOG, first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    engine.shared.set_panic_add_preparation_after_start(false);
+    // Retry immediately, without waiting for the cancelled registration to
+    // drain: each attempt either succeeds or is cleanly rejected (a transient
+    // duplicate/conflict), never overwriting the panicked candidate's state.
+    tokio::time::timeout(WATCHDOG, async {
+        loop {
+            match engine.command(command.clone()).await {
+                Ok(CommandOutcome::Added { .. }) => break,
+                Ok(_) | Err(_) => tokio::task::yield_now().await,
+            }
+        }
+    })
+    .await
+    .expect("the hash never became addable after the panic");
     assert_eq!(load_state(&state).unwrap().torrents.len(), 1);
     engine.shutdown().await;
     task.await.unwrap();
