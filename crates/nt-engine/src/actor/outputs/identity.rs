@@ -108,6 +108,7 @@ pub(super) struct ObservedPath<I> {
 }
 
 impl<I> ObservedPath<I> {
+    #[cfg(test)]
     pub(super) fn new(
         entry: Option<I>,
         locations: Vec<(I, Vec<String>)>,

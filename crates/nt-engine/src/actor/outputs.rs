@@ -100,15 +100,6 @@ enum ObservedEntry {
     Whole,
 }
 
-impl ObservedEntry {
-    fn variants(&self) -> Vec<Option<PathBuf>> {
-        match self {
-            Self::File(path) => vec![Some(path.clone()), Some(partial_file_path(path))],
-            Self::Whole => vec![None],
-        }
-    }
-}
-
 impl OutputPaths {
     pub(super) fn for_metainfo(meta: &Metainfo, root: OutputRoot) -> io::Result<ResolvedOutput> {
         Ok(Self::resolve(output_layout(meta)?, root))
