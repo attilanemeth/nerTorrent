@@ -1,5 +1,96 @@
 use super::*;
 
+thread_local! {
+    pub(super) static OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn restored_claim(outputs: &Outputs, id: u64, base: &Path, name: &str, seed: bool) {
+    outputs.restore(
+        TorrentId(id),
+        Some(root(base)),
+        Ok(RestoredOutput::Known(paths(base, name))),
+        None,
+    );
+    if seed {
+        outputs.set_read_only(TorrentId(id));
+    }
+}
+
+#[test]
+fn restored_seeds_observe_each_writer_once_and_refresh_on_the_next_validation() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    for id in 1..=32 {
+        let name = format!("seed-{id}");
+        std::fs::write(base.join(&name), b"s").unwrap();
+        restored_claim(&outputs, id, &base, &name, true);
+    }
+    for id in 33..=48 {
+        let name = format!("writer-{id}");
+        std::fs::write(base.join(&name), b"w").unwrap();
+        restored_claim(&outputs, id, &base, &name, false);
+    }
+    OBSERVATIONS.with(|count| count.set(0));
+    outputs.validate_read_only().unwrap();
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 48);
+
+    // The next validation must observe changed leaf identities, not reuse an index.
+    std::fs::remove_file(base.join("writer-48")).unwrap();
+    std::fs::hard_link(base.join("seed-32"), base.join("writer-48")).unwrap();
+    assert!(outputs.validate_read_only().is_err());
+}
+
+#[test]
+fn restored_seed_union_allows_sharing_but_rejects_writers_and_unknown_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    std::fs::write(base.join("shared"), b"s").unwrap();
+    restored_claim(&outputs, 1, &base, "shared", true);
+    restored_claim(&outputs, 2, &base, "shared", true);
+    outputs.validate_read_only().unwrap();
+
+    outputs.register_unresolved(TorrentId(3), Some(root(&base)));
+    assert!(outputs.validate_read_only().is_err());
+    restored_claim(&outputs, 3, &base, "other", false);
+    outputs.validate_read_only().unwrap();
+    restored_claim(&outputs, 3, &base, "shared", false);
+    assert!(outputs.validate_read_only().is_err());
+}
+
+#[test]
+fn restored_seed_validation_keeps_removal_reservations_and_id_exclusions() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    restored_claim(&outputs, 1, &base, "shared", true);
+    outputs.update(|claims| {
+        claims
+            .get_mut(&TorrentId(1))
+            .unwrap()
+            .pending_roots
+            .push(paths(&base, "shared"));
+    });
+    // Its own reservation is excluded, even in an exceptional restored graph.
+    outputs.validate_read_only().unwrap();
+    restored_claim(&outputs, 2, &base, "shared", true);
+    assert_eq!(
+        outputs.validate_read_only().unwrap_err().code,
+        CommandErrorCode::InvalidState
+    );
+
+    outputs.update(|claims| {
+        let first = claims.get_mut(&TorrentId(1)).unwrap();
+        first.pending_roots.clear();
+        first.removal = RemovalState::Published;
+    });
+    assert_eq!(
+        outputs.validate_read_only().unwrap_err().code,
+        CommandErrorCode::Busy
+    );
+}
+
 fn root(path: &Path) -> OutputRoot {
     OutputRoot {
         path: path.to_path_buf(),

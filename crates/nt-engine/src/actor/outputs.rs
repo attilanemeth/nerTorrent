@@ -144,9 +144,11 @@ impl OutputPaths {
             .flat_map(|layout| layout.files())
             .map(|file| Some(file.path.as_path()));
         let whole = self.layout.is_none().then_some(None);
-        paths
-            .chain(whole)
-            .map(|path| probe.observe(&self.root.path, &self.root.allowed, path))
+        paths.chain(whole).map(|path| {
+            #[cfg(test)]
+            tests::OBSERVATIONS.with(|count| count.set(count.get() + 1));
+            probe.observe(&self.root.path, &self.root.allowed, path)
+        })
     }
 
     fn conflicts_with(&self, other: &Self) -> bool {
@@ -405,18 +407,50 @@ impl Outputs {
         let mut comparisons = Vec::new();
         {
             let table = self.lock();
-            for (&id, claim) in &table.claims {
-                if !claim.read_only {
-                    continue;
-                }
+            let seeds: Vec<_> = table
+                .claims
+                .iter()
+                .filter(|(_, claim)| claim.read_only)
+                .collect();
+            for (_, claim) in &seeds {
                 if claim.unresolved || claim.paths.is_empty() || claim.moving_to.is_some() {
                     return Err(cmd_err(
                         CommandErrorCode::InvalidState,
                         "cannot resolve restored seed-only output claims",
                     ));
                 }
+            }
+            // Active seeds may overlap each other and have the same set of writer
+            // competitors. Compare their union once, rather than observing every
+            // writer again for each seed. Observations live only for this check.
+            // Exceptional removal states keep their per-ID exclusions.
+            let batch = seeds.iter().all(|(_, claim)| {
+                claim.removal == RemovalState::Active && claim.pending_roots.is_empty()
+            });
+            let groups: Vec<_> = if batch {
+                seeds.first().map_or_else(Vec::new, |(id, _)| {
+                    vec![(
+                        **id,
+                        seeds
+                            .iter()
+                            .flat_map(|(_, claim)| claim.paths.clone())
+                            .collect(),
+                    )]
+                })
+            } else {
+                seeds
+                    .iter()
+                    .map(|(id, claim)| (**id, claim.paths.clone()))
+                    .collect()
+            };
+            tracing::info!(
+                seed_only_torrents = seeds.len(),
+                ownership_passes = groups.len(),
+                "validating restored seed-only ownership"
+            );
+            for (id, candidates) in groups {
                 let mut comparison =
-                    table.compare(id, claim.paths.clone(), Check::Admission { pending: true });
+                    table.compare(id, candidates, Check::Admission { pending: true });
                 comparison.read_only = true;
                 // Unknown writer layouts reserve their whole root during restoration.
                 for (&other, writer) in &table.claims {
@@ -445,6 +479,7 @@ impl Outputs {
         for mut comparison in comparisons {
             comparison.check()?;
         }
+        tracing::info!("restored seed-only ownership validated");
         Ok(())
     }
 
