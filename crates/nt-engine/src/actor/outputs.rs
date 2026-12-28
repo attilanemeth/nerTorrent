@@ -1609,6 +1609,9 @@ impl Outputs {
                         "pending deletion overlaps another torrent",
                     ));
                 }
+                // The queued reservation (whole roots) is narrowed to the resolved
+                // paths; drop the old claim's lexical and physical entries first.
+                table.release(id);
                 table.insert_claim(
                     id,
                     Claim {
@@ -1718,6 +1721,11 @@ impl Outputs {
             }
             (claim.generation, claim.cursor, claim.kinded_outputs())
         };
+        // A magnet registered before metadata adoption reserves no paths yet:
+        // nothing to observe, so it is a completed pass, not a missing baseline.
+        if outputs.is_empty() {
+            return CheckOutcome::ReachedEnd;
+        }
 
         let mut probe = ClaimProbe::ignoring_inaccessible();
         let mut observed: Vec<(usize, ObservedEntry, Vec<ObservedPath<FileIdentity>>)> = Vec::new();
