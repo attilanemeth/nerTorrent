@@ -532,3 +532,58 @@ fn staging_scope_does_not_veto_the_final_identity() {
         .insert(TorrentId(2), paths(&base.join("other"), "alias"))
         .is_err());
 }
+
+#[test]
+fn unrelated_mutation_between_probe_and_commit_does_not_retry() {
+    use std::sync::mpsc;
+    use std::thread;
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    for id in 0..128 {
+        let name = format!("owned-{id}");
+        std::fs::write(base.join(&name), b"x").unwrap();
+        outputs.restore(
+            TorrentId(id as u64 + 1),
+            Some(root(&base)),
+            Ok(RestoredOutput::Known(paths(&base, &name))),
+            None,
+        );
+    }
+    outputs.initialize_index().unwrap();
+    std::fs::write(base.join("candidate"), b"y").unwrap();
+
+    // Pause the admission after its snapshot so an unrelated mutation completes
+    // before the candidate probe and commit.
+    let (snapshot, taken) = mpsc::sync_channel(0);
+    let (resume, released) = mpsc::sync_channel(0);
+    outputs.after_next_snapshot(move || {
+        snapshot.send(()).unwrap();
+        let _ = released.recv();
+    });
+
+    let outputs_clone = Arc::clone(&outputs);
+    let mutator_base = base.clone();
+    let mutator = thread::spawn(move || {
+        taken.recv().unwrap();
+        // A supported, unrelated mutation (Begin+Finish) of an ownerless host scope.
+        let host = outputs_clone.host_mutation_tracker();
+        let guard = host
+            .guard(vec![OutputMutationScope::new(
+                OutputMutationRoot::new(None, mutator_base.clone(), mutator_base.clone()),
+                Some(PathBuf::from("unrelated-dir")),
+            )])
+            .unwrap();
+        guard.finish(OutputMutationOutcome::Applied).unwrap();
+        resume.send(()).unwrap();
+    });
+
+    OBSERVATIONS.with(|count| count.set(0));
+    let result = outputs.insert(TorrentId(129), paths(&base, "candidate"));
+    mutator.join().unwrap();
+    assert!(result.is_ok());
+    // Only the candidate's two variants were observed: no retry, no library walk.
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
+}

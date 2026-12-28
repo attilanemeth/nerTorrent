@@ -300,6 +300,9 @@ struct Claim {
     dirty: bool,
     /// Number of in-flight storage mutations currently affecting this claim.
     in_flight: u64,
+    /// Cached (root path, relative path) → flat variant index for O(1) mutation
+    /// scope resolution; rebuilt with the observation.
+    variant_index: HashMap<(PathBuf, PathBuf), (usize, PathKind)>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -365,6 +368,28 @@ impl Claim {
         }
         outputs
     }
+
+    /// Maps each (root path, file path) and its `.part` form to the flat variant
+    /// index in the observation, for O(1) mutation-scope resolution.
+    fn compute_variant_index(&self) -> HashMap<(PathBuf, PathBuf), (usize, PathKind)> {
+        let mut index = HashMap::new();
+        let mut flat = 0usize;
+        for (kind, output) in self.kinded_outputs() {
+            for entry in output.observed_entries() {
+                if let ObservedEntry::File(path) = entry {
+                    index.insert((output.root.path.clone(), path.clone()), (flat, kind));
+                    index.insert(
+                        (output.root.path.clone(), partial_file_path(&path)),
+                        (flat + 1, kind),
+                    );
+                    flat += 2;
+                } else {
+                    flat += 1;
+                }
+            }
+        }
+        index
+    }
 }
 
 /// The `paths` vector a finish-move would produce, without mutating the claim.
@@ -416,6 +441,8 @@ struct ClaimTable {
     physical: OwnershipIndex<FileIdentity>,
     trackers: HashMap<TorrentId, OutputMutationTracker>,
     in_flight: HashMap<u64, InFlightMutation>,
+    /// Number of claims whose output path could not be resolved (O(1) deleting gate).
+    unresolved_count: usize,
 }
 
 enum Role {
@@ -621,7 +648,7 @@ impl ClaimTable {
     }
 
     fn has_unresolved(&self) -> bool {
-        self.claims.values().any(|claim| claim.unresolved)
+        self.unresolved_count > 0
     }
 
     fn candidate_hits_in_flight(&self, admission: &Admission) -> bool {
@@ -635,10 +662,15 @@ impl ClaimTable {
         })
     }
 
-    fn insert_claim(&mut self, id: TorrentId, claim: Claim) {
+    fn insert_claim(&mut self, id: TorrentId, mut claim: Claim) {
+        let variant_index = claim.compute_variant_index();
+        claim.variant_index = variant_index;
         let kinded = claim.kinded_outputs();
         for (kind, output) in &kinded {
             self.lexical.insert(id, *kind, &output.full_paths());
+        }
+        if claim.unresolved {
+            self.unresolved_count += 1;
         }
         let observation = claim.observation.clone();
         self.claims.insert(id, claim);
@@ -655,6 +687,9 @@ impl ClaimTable {
             }
         }
         if let Some(claim) = self.claims.remove(&id) {
+            if claim.unresolved {
+                self.unresolved_count -= 1;
+            }
             if let Some(observation) = &claim.observation {
                 self.physical.remove(id, observation);
             }
@@ -710,7 +745,9 @@ impl ClaimTable {
         }
         self.physical.insert(id, &observation);
         if let Some(claim) = self.claims.get_mut(&id) {
+            let variant_index = claim.compute_variant_index();
             claim.observation = Some(observation);
+            claim.variant_index = variant_index;
         }
     }
 
@@ -836,18 +873,14 @@ impl ClaimTable {
             if claim.observation.is_none() {
                 UpdatePlan::Dirty
             } else {
-                let kinded = claim.kinded_outputs();
                 let mut updates = Vec::new();
                 let mut unrepresentable = false;
                 for scope in scopes {
                     let Some(observation) = &scope.observation else {
                         continue;
                     };
-                    match scope_variant_index(
-                        &kinded,
-                        &scope.scope.root.path,
-                        scope.scope.relative.as_deref(),
-                    ) {
+                    match scope_variant_index(claim, &scope.scope.root.path, scope.scope.relative.as_deref())
+                    {
                         Some((index, kind)) => {
                             updates.push((index, kind, ObservedPath::from_claim(observation)))
                         }
@@ -901,40 +934,17 @@ impl ClaimTable {
 
 /// The flat variant index in an observation for a mutation scope's file, or
 /// `None` when the scope is a directory/whole-root that cannot be represented as
-/// a single variant.
+/// a single variant. O(1) via the claim's cached variant index.
 fn scope_variant_index(
-    kinded: &[(PathKind, ResolvedOutput)],
+    claim: &Claim,
     root_path: &Path,
     relative: Option<&Path>,
 ) -> Option<(usize, PathKind)> {
     let relative = relative?;
-    let mut flat = 0usize;
-    for (kind, output) in kinded {
-        if output.root.path != root_path {
-            flat += output
-                .observed_entries()
-                .iter()
-                .map(|entry| entry.variants().len())
-                .sum::<usize>();
-            continue;
-        }
-        for entry in output.observed_entries() {
-            match &entry {
-                ObservedEntry::File(path) => {
-                    if path == relative {
-                        return Some((flat, *kind));
-                    }
-                    if partial_file_path(path) == relative {
-                        return Some((flat + 1, *kind));
-                    }
-                    flat += 2;
-                }
-                ObservedEntry::Whole => flat += 1,
-            }
-        }
-        return None;
-    }
-    None
+    claim
+        .variant_index
+        .get(&(root_path.to_path_buf(), relative.to_path_buf()))
+        .copied()
 }
 
 /// Shared by the engine, magnet adoption workers and deletion recovery. All
@@ -1304,7 +1314,10 @@ impl Outputs {
                 {
                     let claim = table.claims.get_mut(&id).expect("magnet claim was checked");
                     claim.magnet_meta = Some(Arc::clone(meta));
-                    claim.unresolved = false;
+                    if claim.unresolved {
+                        claim.unresolved = false;
+                        table.unresolved_count -= 1;
+                    }
                     claim.possible_magnet_root = None;
                     if !claim
                         .paths
