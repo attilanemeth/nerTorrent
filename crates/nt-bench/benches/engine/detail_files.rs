@@ -50,6 +50,7 @@ async fn add(engine: &Engine, root: &std::path::Path, bytes: Vec<u8>) -> Torrent
     let CommandOutcome::Added { id } = engine
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes),
             save_path: root.to_owned(),
             incomplete_path: None,

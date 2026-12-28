@@ -271,6 +271,7 @@ fn save_torrent_rejects_the_active_lock_and_its_aliases() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: src,
@@ -401,6 +402,7 @@ fn lifecycle() {
     let engine = Engine::start(config(&state)).unwrap();
     let add = Command::AddTorrent {
         root_name: None,
+        path_mappings: Vec::new(),
         source: MetainfoSource::Bytes(built.torrent.clone()),
         incomplete_path: None,
         save_path: src.clone(),
@@ -527,6 +529,7 @@ fn row_carries_the_info_hash_and_times_that_survive_a_restart_while_paused() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent.clone()),
             incomplete_path: None,
             save_path: src.clone(),
@@ -676,6 +679,7 @@ fn pause_keeps_the_torrent_in_the_session_and_recheck_and_reannounce_are_mapped(
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent.clone()),
             incomplete_path: None,
             save_path: src.clone(),
@@ -746,6 +750,7 @@ fn file_priorities_single_and_batch_are_mapped() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent.clone()),
             incomplete_path: None,
             save_path: src.clone(),
@@ -810,6 +815,7 @@ fn sequential_and_streaming_commands_are_mapped() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent.clone()),
             incomplete_path: None,
             save_path: src.clone(),
@@ -891,6 +897,7 @@ fn move_storage_moves_the_files_and_the_new_path_survives_a_restart() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent.clone()),
             incomplete_path: None,
             save_path: src.clone(),
@@ -962,6 +969,7 @@ fn a_move_runs_detached_and_the_row_says_moving() {
     let CommandOutcome::Added { id } = rt
         .block_on(engine.command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent.clone()),
             incomplete_path: None,
             save_path: src.clone(),
@@ -1031,6 +1039,7 @@ fn removing_a_torrent_deletes_the_selection_sidecars() {
         let CommandOutcome::Added { id } = rt
             .block_on(engine.command(Command::AddTorrent {
                 root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(built.torrent.clone()),
                 incomplete_path: None,
                 save_path: src.clone(),

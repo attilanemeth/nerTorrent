@@ -687,9 +687,28 @@ impl Engine {
     ) -> Result<Option<OwnedSemaphorePermit>, CommandError> {
         let priorities = match cmd {
             Command::AddTorrent {
-                file_priorities, ..
+                file_priorities,
+                path_mappings,
+                root_name,
+                ..
+            } => {
+                let bytes = file_priorities
+                    .capacity()
+                    .saturating_mul(size_of::<(FileIndex, FilePriority)>())
+                    .saturating_add(store::path_mappings_heap_bytes(path_mappings))
+                    .saturating_add(root_name.as_ref().map_or(0, String::capacity));
+                return self.reserve_mailbox_bytes(bytes, "torrent import options exceed 16 MiB");
             }
-            | Command::AddMagnet {
+            Command::AddSeed {
+                path_mappings,
+                root_name,
+                ..
+            } => {
+                let bytes = store::path_mappings_heap_bytes(path_mappings)
+                    .saturating_add(root_name.as_ref().map_or(0, String::capacity));
+                return self.reserve_mailbox_bytes(bytes, "torrent import options exceed 16 MiB");
+            }
+            Command::AddMagnet {
                 file_priorities, ..
             } => file_priorities,
             Command::ConfirmFileSelection { files, .. }
@@ -1488,6 +1507,7 @@ mod tests {
                 Command::AddTorrent {
                     source: nt_api::command::MetainfoSource::Bytes(Vec::new()),
                     root_name: None,
+                    path_mappings: Vec::new(),
                     incomplete_path: None,
                     save_path: PathBuf::new(),
                     paused: true,
@@ -1520,6 +1540,30 @@ mod tests {
             );
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn import_mapping_capacities_count_towards_mailbox_budget() {
+        let (engine, _rx, _queries) = engine_with_unread_mailbox();
+        let command = Command::AddTorrent {
+            source: nt_api::command::MetainfoSource::Bytes(Vec::new()),
+            root_name: None,
+            path_mappings: vec![("a".into(), String::with_capacity(MAILBOX_PAYLOAD_BYTES))],
+            save_path: PathBuf::new(),
+            incomplete_path: None,
+            paused: true,
+            preallocation: None,
+            file_priorities: Vec::new(),
+            labels: Vec::new(),
+        };
+        assert_eq!(
+            engine.reserve_command_bytes(&command).unwrap_err().code,
+            CommandErrorCode::InvalidInput
+        );
+        assert_eq!(
+            engine.mailbox_payload.available_permits(),
+            MAILBOX_PAYLOAD_BYTES
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

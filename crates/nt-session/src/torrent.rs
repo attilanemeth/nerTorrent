@@ -4635,9 +4635,8 @@ impl Actor {
         }
         let file = self.meta.as_ref().and_then(|m| {
             m.file_slices(PieceIndex(piece))
-                .filter_map(|s| m.files.get(s.file_index))
-                .find(|f| !f.pad)
-                .map(|f| f.path.join("/"))
+                .find(|slice| !m.files[slice.file_index].pad)
+                .map(|slice| m.storage_file_path(slice.file_index).join("/"))
         });
         let file = file.as_deref().unwrap_or("a payload file");
         self.fail(format!("file missing or truncated: {file}"));

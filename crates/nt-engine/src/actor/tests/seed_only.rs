@@ -13,6 +13,7 @@ fn torrent(source: u8) -> Vec<u8> {
 fn add(source: u8, root: &Path) -> Command {
     Command::AddSeed {
         root_name: None,
+        path_mappings: Vec::new(),
         source: MetainfoSource::Bytes(torrent(source)),
         save_path: root.to_path_buf(),
         paused: true,
@@ -56,6 +57,7 @@ async fn seed_only_convert_share_restart_and_remove_without_payload_changes() {
     let CommandOutcome::Added { id: first } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent(b'a')),
             save_path: root.clone(),
             incomplete_path: None,
@@ -210,6 +212,7 @@ async fn seed_only_conversion_save_failure_keeps_exclusive_claim() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent(b'a')),
             save_path: root.clone(),
             incomplete_path: None,
@@ -246,6 +249,7 @@ async fn seed_only_published_conversion_stays_read_only_when_rollback_fails() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(torrent(b'a')),
             save_path: root.clone(),
             incomplete_path: None,
@@ -306,11 +310,19 @@ async fn seed_only_startup_rejects_conflicting_library_before_payload_io() {
             let mut stored = load_state(&state).unwrap();
             let writer = usize::from(seed_first);
             let seed = 1 - writer;
-            let StoredSource::Seed { path, root_name } = stored.torrents[writer].source.clone()
+            let StoredSource::Seed {
+                path,
+                root_name,
+                path_mappings,
+            } = stored.torrents[writer].source.clone()
             else {
                 panic!("expected seed");
             };
-            stored.torrents[writer].source = StoredSource::File { path, root_name };
+            stored.torrents[writer].source = StoredSource::File {
+                path,
+                root_name,
+                path_mappings,
+            };
             stored.torrents[writer].paused = false;
             stored.torrents[writer].preallocation = Some(Preallocation::Full);
             if missing_metadata {

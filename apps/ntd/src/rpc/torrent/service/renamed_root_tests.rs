@@ -16,6 +16,73 @@ pub(super) fn torrent() -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn path_mappings_rpc_checks_shape_magnets_and_local_file_projection() {
+    let daemon = TestDaemon::start();
+    let rpc = daemon.rpc();
+    let capabilities = rpc
+        .handle(json!({
+            "method": "session-get", "arguments": {"fields": ["nt-path-mappings-supported"]}
+        }))
+        .await;
+    assert_eq!(
+        capabilities["arguments"]["nt-path-mappings-supported"],
+        true
+    );
+    for value in [
+        json!(null),
+        json!(false),
+        json!("x.bin=y.bin"),
+        json!([["x.bin"]]),
+        json!([["x.bin", 1]]),
+    ] {
+        let reply = rpc
+            .handle(json!({"method": "torrent-add", "arguments": {
+                "metainfo": STANDARD.encode(torrent()), "paused": true, "nt-path-mappings": value
+            }}))
+            .await;
+        assert_eq!(
+            reply["result"],
+            "nt-path-mappings must be an array of [from, to] string pairs"
+        );
+    }
+    for value in [json!([]), json!([["x.bin", "local/y.bin"]])] {
+        let reply = rpc
+            .handle(json!({"method": "torrent-add", "arguments": {
+                "filename": "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+                "paused": true, "nt-path-mappings": value
+            }}))
+            .await;
+        assert_eq!(
+            reply["result"],
+            "nt-path-mappings requires torrent metainfo, not a magnet"
+        );
+    }
+    assert!(daemon.context().engine.snapshot().torrents.is_empty());
+    let parent = daemon.download_dir();
+    std::fs::create_dir_all(parent.join("original/local")).unwrap();
+    std::fs::write(parent.join("original/local/y.bin"), b"x").unwrap();
+    let reply = rpc
+        .handle(json!({"method": "torrent-add", "arguments": {
+            "metainfo": STANDARD.encode(torrent()), "paused": true,
+            "nt-path-mappings": [["x.bin", "local/y.bin"]]
+        }}))
+        .await;
+    assert_eq!(reply["result"], "success", "{reply}");
+    let id = reply["arguments"]["torrent-added"]["id"].as_u64().unwrap();
+    let files = rpc
+        .handle(json!({"method": "torrent-get", "arguments": {
+            "ids": [id], "fields": ["files"]
+        }}))
+        .await;
+    assert_eq!(
+        files["arguments"]["torrents"][0]["files"][0]["name"],
+        "original/local/y.bin"
+    );
+    assert!(!parent.join("original/x.bin").exists());
+    daemon.stop().await;
+}
+
+#[tokio::test]
 async fn renamed_root_rpc_import_preserves_paths_identity_and_paused_state() {
     let daemon = TestDaemon::start();
     let rpc = daemon.rpc();

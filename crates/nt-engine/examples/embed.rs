@@ -124,6 +124,7 @@ async fn run(
         },
         AddSource::Torrent(source) => Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source,
             save_path,
             incomplete_path,

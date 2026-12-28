@@ -619,6 +619,7 @@ async fn hybrid_content_size_matches_general_after_add_and_restore() {
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes.to_vec()),
             incomplete_path: None,
             save_path: work.path().join("downloads"),

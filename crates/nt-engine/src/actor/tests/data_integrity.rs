@@ -370,6 +370,7 @@ async fn create_full_torrent(work: &Path) -> TorrentId {
         .command(Command::AddTorrent {
             source: MetainfoSource::Bytes(built.torrent),
             root_name: None,
+            path_mappings: Vec::new(),
             incomplete_path: None,
             save_path: source.clone(),
             paused: true,

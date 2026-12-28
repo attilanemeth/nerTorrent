@@ -209,6 +209,28 @@ fn binary_operations_use_metainfo_bytes_and_ids() {
     );
     assert_eq!(args.bytes, b"de");
     assert!(args.labels.is_empty());
+    assert!(args.path_mappings.is_empty());
+    let args = accepts::<AddTorrentFileArgs>(
+        "add_torrent_file",
+        json!({
+            "bytes": [100, 101], "savePath": "/downloads", "paused": true,
+            "pathMappings": [["original", "local"]]
+        }),
+    );
+    assert_eq!(args.path_mappings, [("original".into(), "local".into())]);
+    for value in [
+        json!(null),
+        json!("original=local"),
+        json!([["original", 1]]),
+    ] {
+        assert!(
+            serde_json::from_value::<AddTorrentFileArgs>(json!({
+                "bytes": [100, 101], "savePath": "/downloads", "paused": true,
+                "pathMappings": value
+            }))
+            .is_err()
+        );
+    }
     accepts::<TorrentArgs>("save_torrent_bytes", json!({"id": "42"}));
 }
 

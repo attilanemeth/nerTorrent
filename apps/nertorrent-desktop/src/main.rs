@@ -381,6 +381,7 @@ async fn add_torrent_file(
     state: State<'_, AppState>,
     path: String,
     root_name: Option<String>,
+    path_mappings: Option<Vec<(String, String)>>,
     seed_only: Option<bool>,
     save_path: Option<PathBuf>,
     labels: Option<Vec<String>>,
@@ -412,6 +413,7 @@ async fn add_torrent_file(
         }
         Command::AddSeed {
             root_name,
+            path_mappings: path_mappings.unwrap_or_default(),
             source,
             save_path: defaults.save_path,
             paused,
@@ -420,6 +422,7 @@ async fn add_torrent_file(
     } else {
         Command::AddTorrent {
             root_name,
+            path_mappings: path_mappings.unwrap_or_default(),
             source,
             incomplete_path: defaults.incomplete_path,
             save_path: defaults.save_path,
@@ -467,6 +470,7 @@ async fn add_torrent_bytes(
     state: State<'_, AppState>,
     metainfo: String,
     root_name: Option<String>,
+    path_mappings: Option<Vec<(String, String)>>,
     seed_only: Option<bool>,
     save_path: Option<PathBuf>,
     labels: Option<Vec<String>>,
@@ -495,6 +499,7 @@ async fn add_torrent_bytes(
         &engine,
         ntops::AddTorrentFileArgs {
             root_name,
+            path_mappings: path_mappings.unwrap_or_default(),
             seed_only: seed_only.unwrap_or(false),
             bytes,
             save_path: defaults.save_path,
@@ -1769,6 +1774,7 @@ mod tests {
             let CommandOutcome::Added { id } = engine
                 .command(Command::AddTorrent {
                     root_name: None,
+                    path_mappings: Vec::new(),
                     source: MetainfoSource::Bytes(files_fixture::many_files(
                         root, 2_010, suffix, false,
                     )),

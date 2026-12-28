@@ -8,6 +8,7 @@ fn add_command(root: &Path, name: &str, digest: u8) -> Command {
     Command::AddTorrent {
         source: MetainfoSource::Bytes(torrent(name, digest)),
         root_name: None,
+        path_mappings: Vec::new(),
         incomplete_path: None,
         save_path: root.to_owned(),
         paused: true,

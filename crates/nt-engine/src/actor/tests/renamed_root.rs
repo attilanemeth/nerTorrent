@@ -31,6 +31,7 @@ fn add(bytes: Vec<u8>, parent: &Path, root_name: Option<&str>) -> Command {
     Command::AddTorrent {
         source: MetainfoSource::Bytes(bytes),
         root_name: root_name.map(str::to_owned),
+        path_mappings: Vec::new(),
         save_path: parent.to_path_buf(),
         incomplete_path: None,
         paused: true,
@@ -91,7 +92,7 @@ async fn renamed_root_checks_restores_exports_and_moves_all_formats() {
         assert_eq!(meta.storage_root_name(), LOCAL);
         assert_eq!(actor.entries[0].name(), LOCAL);
         let saved = load_state(&state).unwrap();
-        assert_eq!(saved.version, 2, "old binaries must reject mapped layouts");
+        assert_eq!(saved.version, 3, "old binaries must reject mapped layouts");
         let (detail, _) = actor
             .torrent_detail(
                 id,

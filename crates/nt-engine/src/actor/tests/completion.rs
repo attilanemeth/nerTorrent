@@ -78,11 +78,12 @@ impl LayoutOnDisk {
         file_priorities: Vec<(FileIndex, FilePriority)>,
     ) -> Command {
         let meta = Metainfo::from_bytes(&content).unwrap();
-        for (file, path) in meta.files.iter().zip(&self.files) {
-            assert_eq!(removal_path(&meta, file).unwrap(), *path);
+        for (index, path) in self.files.iter().enumerate() {
+            assert_eq!(removal_path(&meta, index).unwrap(), *path);
         }
         Command::AddTorrent {
             root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(content),
             save_path: self.final_dir.clone(),
             incomplete_path: Some(self.incomplete.clone()),
@@ -494,9 +495,7 @@ async fn completion_move_recovers_a_split_layout_before_checking() {
         )
         .unwrap();
         let meta = Metainfo::from_bytes(&built.torrent).unwrap();
-        let skipped = layout
-            .incomplete
-            .join(removal_path(&meta, &meta.files[2]).unwrap());
+        let skipped = layout.incomplete.join(removal_path(&meta, 2).unwrap());
         // Only the first eight bytes of the skipped file are needed, at the end of piece 1.
         // Recreate the parts-store slot that a completed selective download leaves behind.
         let mut slot = vec![0; PIECE_LEN as usize - 8];
