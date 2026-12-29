@@ -89,6 +89,8 @@ async fn observed_torrent_error_is_reported_once() {
     let mut actor = offline_actor(work.path().join("state")).await;
     let CommandOutcome::Added { id } = actor
         .command(Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(built.torrent),
             incomplete_path: None,
             save_path: src,
@@ -155,25 +157,28 @@ async fn storage_moves_report_state_changes_and_typed_failures() {
             ))
             .await;
         let result = await_command_reply(&mut actor, rx).await;
-        let mut expected = vec![Alert::TorrentStateChanged {
-            id,
-            state: TorrentState::Moving,
-        }];
         if fails {
             assert_eq!(result.unwrap_err().code, CommandErrorCode::Io);
-            expected.push(Alert::TorrentError {
-                id,
-                code: CommandErrorCode::Io,
-            });
-        } else {
-            assert_eq!(result.unwrap(), CommandOutcome::Accepted);
-            assert_eq!(actor.shared.snapshot().torrents[&id].row.save_path, path);
+            // The ownership walk rejects an invalid destination before storage
+            // enters Moving. The command carries the error; no lifecycle began.
+            assert!(take_alerts(&mut actor).is_empty());
+            continue;
         }
-        expected.push(Alert::TorrentStateChanged {
-            id,
-            state: TorrentState::Paused,
-        });
-        assert_eq!(take_alerts(&mut actor), expected);
+        assert_eq!(result.unwrap(), CommandOutcome::Accepted);
+        assert_eq!(actor.shared.snapshot().torrents[&id].row.save_path, path);
+        assert_eq!(
+            take_alerts(&mut actor),
+            [
+                Alert::TorrentStateChanged {
+                    id,
+                    state: TorrentState::Moving,
+                },
+                Alert::TorrentStateChanged {
+                    id,
+                    state: TorrentState::Paused,
+                },
+            ]
+        );
     }
     actor.stop().await;
 }

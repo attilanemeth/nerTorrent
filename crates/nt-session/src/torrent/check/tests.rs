@@ -190,6 +190,13 @@ async fn next(io: &mut mpsc::UnboundedReceiver<IoEvent>) -> IoEvent {
         .expect("actor channel closed")
 }
 
+async fn finish_initial_probe(actor: &mut Actor, io: &mut mpsc::UnboundedReceiver<IoEvent>) {
+    assert!(actor.resume_pending);
+    let event = next(io).await;
+    assert!(matches!(event, IoEvent::ResumeLoaded(_)));
+    observe(actor, event);
+}
+
 fn observe(actor: &mut Actor, mut event: IoEvent) {
     if let IoEvent::CheckRead {
         read,
@@ -552,6 +559,216 @@ async fn hold_hash_worker(actor: &mut Actor) -> std::sync::mpsc::Sender<()> {
     release
 }
 
+#[tokio::test]
+async fn verification_admission_is_visible_at_zero_progress_while_paused() {
+    let session = session(BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("payload"), b"good").unwrap();
+    let (mut actor, _, mut io, stats) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
+    let held = session.shared.store.try_reserve(BLOCK).unwrap();
+    actor.check_deferred = true;
+    actor.publish();
+    assert_eq!(stats.borrow().verification, VerificationState::Queued);
+    assert_eq!(actor.pieces_rechecked, 0);
+
+    // Pause starts this check without granting any transfer or network permission.
+    actor.pause();
+    finish_initial_probe(&mut actor, &mut io).await;
+    assert_eq!(stats.borrow().state, TorrentState::Paused);
+    assert_eq!(stats.borrow().verification, VerificationState::Queued);
+    assert_eq!(actor.pieces_rechecked, 1, "submission is not admission");
+    assert!(actor.reads.waiter.is_some());
+    drop(held);
+    let granted = next_grant(&mut actor, &mut io).await;
+    assert_eq!(actor.verification_state(), VerificationState::Queued);
+    observe(&mut actor, granted);
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    assert_eq!(stats.borrow().pieces_have, 0);
+    assert_eq!(stats.borrow().state, TorrentState::Paused);
+
+    // Hold each completion in this test's mailbox: no timer or large payload is needed.
+    let read = next(&mut io).await;
+    assert!(matches!(read, IoEvent::CheckRead { .. }));
+    observe(&mut actor, read);
+    assert_eq!(actor.verification_state(), VerificationState::Checking);
+    let hashed = next(&mut io).await;
+    assert!(matches!(hashed, IoEvent::CheckHashed { .. }));
+    observe(&mut actor, hashed);
+    assert!(actor.lengths_pending);
+    assert_eq!(actor.verification_state(), VerificationState::Checking);
+    let lengths = next(&mut io).await;
+    assert!(matches!(lengths, IoEvent::LengthsVerified { .. }));
+    observe(&mut actor, lengths);
+    assert_eq!(stats.borrow().verification, VerificationState::Idle);
+    assert_eq!(stats.borrow().state, TorrentState::Paused);
+    assert!(actor.user_paused && actor.paused);
+    assert_eq!(stats.borrow().downloaded, 0);
+    assert_eq!(stats.borrow().peers, 0);
+    assert_drained(&actor);
+}
+
+#[tokio::test]
+async fn pause_publishes_immediate_admission_before_any_completion() {
+    let session = session(BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("payload"), b"good").unwrap();
+    let (mut actor, _, mut io, stats) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
+    actor.check_deferred = true;
+    actor.pause();
+    assert_eq!(stats.borrow().state, TorrentState::Paused);
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    assert_eq!(stats.borrow().pieces_have, 0);
+    actor.fail("test cleanup".into());
+    observe(&mut actor, next(&mut io).await);
+    assert_drained(&actor);
+}
+
+#[tokio::test]
+async fn selection_holds_unstarted_checks_but_does_not_hide_admitted_work() {
+    let session = session(BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("payload"), b"good").unwrap();
+    let (mut actor, _, mut io, stats) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
+    // Hold selection completion as the actor would while its worker owns the job.
+    actor.select.busy = true;
+    actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
+    assert_eq!(stats.borrow().verification, VerificationState::Queued);
+    assert_eq!(actor.check_in_flight, 0);
+    actor.select.busy = false;
+    actor.pump_check();
+    actor.publish_verification_change();
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    assert_eq!(stats.borrow().pieces_have, 0);
+
+    actor.select.busy = true;
+    actor.publish();
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    observe(&mut actor, next(&mut io).await);
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    observe(&mut actor, next(&mut io).await);
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    actor.select.busy = false;
+    actor.pump_check();
+    assert!(actor.lengths_pending);
+    observe(&mut actor, next(&mut io).await);
+    assert_eq!(stats.borrow().verification, VerificationState::Idle);
+    assert_drained(&actor);
+}
+
+#[tokio::test]
+async fn granted_range_waits_for_disk_admission_before_reporting_checking() {
+    let session = session(BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("payload"), b"good").unwrap();
+    let (mut actor, _, mut io, stats) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
+    let (entered, waiting) = oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let shared = Arc::clone(&session.shared);
+    assert!(
+        tokio::task::spawn_blocking(move || shared.disk.submit_maintenance(0, move || {
+            let _ = entered.send(());
+            blocked.recv_timeout(TIMEOUT).unwrap();
+        }))
+        .await
+        .unwrap()
+    );
+    tokio::time::timeout(TIMEOUT, waiting)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Charge a queued no-op with the full disk byte budget. The worker gate keeps
+    // the charge reserved without allocating a large payload or racing a timer.
+    let (done, drained) = oneshot::channel();
+    let work = move || {
+        let _ = done.send(());
+    };
+    let shared = Arc::clone(&session.shared);
+    let charge = shared.disk.maintenance_budget() - size_of_val(&work);
+    assert!(
+        tokio::task::spawn_blocking(move || shared.disk.submit_maintenance(charge, work))
+            .await
+            .unwrap()
+    );
+    actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
+    assert!(
+        actor.reads.waiter.is_none(),
+        "the range has its buffer permit"
+    );
+    assert_eq!(actor.pending_disk.len(), 1);
+    assert!(!actor.reads.initial_started);
+    assert_eq!(stats.borrow().verification, VerificationState::Queued);
+
+    release.send(()).unwrap();
+    tokio::time::timeout(TIMEOUT, drained)
+        .await
+        .unwrap()
+        .unwrap();
+    actor.retry_disk_jobs();
+    assert!(actor.pending_disk.is_empty());
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    assert_eq!(stats.borrow().pieces_have, 0);
+    actor.fail("test cleanup".into());
+    observe(&mut actor, next(&mut io).await);
+    assert_drained(&actor);
+}
+
+#[tokio::test]
+async fn first_grant_during_descriptor_backoff_stays_queued_and_failure_clears_phase() {
+    let session = session(BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("payload"), b"good").unwrap();
+    let (mut actor, _, mut io, stats) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
+    let held = session.shared.store.try_reserve(BLOCK).unwrap();
+    actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
+    drop(held);
+    let granted = next_grant(&mut actor, &mut io).await;
+    let retry_at = maintenance::now() + Duration::from_secs(30);
+    actor.fd_backoff_until = Some(retry_at);
+    observe(&mut actor, granted);
+    assert_eq!(actor.verification_state(), VerificationState::Queued);
+    assert!(!actor.reads.initial_started);
+    assert_eq!(actor.reads.retry.len(), 1);
+    actor.retry_check_reads(retry_at);
+    actor.publish_verification_change();
+    assert_eq!(stats.borrow().verification, VerificationState::Checking);
+    let stale = next(&mut io).await;
+    assert!(matches!(stale, IoEvent::CheckRead { .. }));
+    actor.fail("test verification failure".into());
+    assert_eq!(stats.borrow().state, TorrentState::Error);
+    assert_eq!(stats.borrow().verification, VerificationState::Idle);
+    observe(&mut actor, stale);
+    assert_eq!(stats.borrow().verification, VerificationState::Idle);
+    assert_drained(&actor);
+}
+
+#[tokio::test]
+async fn recheck_drain_reports_queued_even_with_old_complete_progress() {
+    let session = session(BLOCK).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut actor, _, _, stats) =
+        actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
+    actor.picker.set_have(PIECE);
+    actor.pieces_rechecked = 1;
+    actor.set_state(TorrentState::Seeding);
+    actor.pause();
+    actor.recheck();
+    assert!(actor.recheck_drain);
+    assert_eq!(stats.borrow().state, TorrentState::Paused);
+    assert_eq!(stats.borrow().pieces_have, 1);
+    assert_eq!(stats.borrow().verification, VerificationState::Queued);
+    actor.fail("test stopped during drain".into());
+    assert_eq!(stats.borrow().verification, VerificationState::Idle);
+}
+
 async fn prefetch_grant(
     actor: &mut Actor,
     io: &mut mpsc::UnboundedReceiver<IoEvent>,
@@ -817,6 +1034,7 @@ async fn cancelled_initial_read_drains_and_a_prior_generation_cannot_finish_the_
         actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
     actor.check_deferred = false;
     actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
     let read = next(&mut io).await;
     let IoEvent::CheckRead { read: old, .. } = &read else {
         panic!("initial disk read");
@@ -824,6 +1042,7 @@ async fn cancelled_initial_read_drains_and_a_prior_generation_cannot_finish_the_
     let stale = old.key;
     actor.recheck();
     actor.restart_check();
+    assert_eq!(actor.verification_state(), VerificationState::Queued);
     assert!(
         actor.recheck_drain,
         "the initial disk callback still has a drain slot"
@@ -865,7 +1084,9 @@ async fn zero_store_spill_and_initial_check_share_one_fully_charged_short_tail_s
     observe(&mut spill, first);
     let first_read = next(&mut spill_io).await;
     assert_eq!(session.shared.verify.0.reserved_bytes(), BLOCK);
+    assert_eq!(spill.verification_state(), VerificationState::Idle);
     initial.start_check();
+    finish_initial_probe(&mut initial, &mut initial_io).await;
     assert!(initial.reads.waiter.is_some());
     tokio::task::yield_now().await;
     assert!(initial_io.try_recv().is_err());
@@ -974,6 +1195,7 @@ async fn contention_spills_share_four_mib_while_positive_store_initial_check_rea
     let (mut initial, _, mut io, _) =
         actor_with_metainfo(&session, &dir, metainfo(data.len() as u32, &data));
     initial.start_check();
+    finish_initial_probe(&mut initial, &mut io).await;
     let whole = next(&mut io).await;
     assert!(
         matches!(whole, IoEvent::CheckRead { result: Ok(ref data), ref permit, .. }

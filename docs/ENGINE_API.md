@@ -98,6 +98,9 @@ Pass `--incomplete-dir <path>` to store the download in a separate directory unt
 //! `Engine::start_with_magnet_selection` and submit a held magnet through
 //! `Engine::add_auto_confirm_magnet`. Its policy can return `None` to keep the torrent
 //! held for manual selection.
+//! Snapshot rows expose `webseeds_sending`, sampled `activity_date`, and check progress
+//! (`pieces_checked` / `pieces_check_total`). Check progress includes failed or missing
+//! pieces, unlike valid download progress; see `docs/ENGINE_API.md` for their semantics.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -190,6 +193,8 @@ async fn run(
     } else {
         AddSource::Torrent(MetainfoSource::Path(source.into()))
     };
+    // For read-only cross-seeding, use Command::AddSeed with source, save_path,
+    // paused, and labels. All overlapping owners must also be seed-only.
     let add = match source {
         AddSource::Magnet(uri) => Command::AddMagnet {
             uri,
@@ -202,6 +207,8 @@ async fn run(
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
         },
         AddSource::Torrent(source) => Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source,
             save_path,
             incomplete_path,
@@ -412,10 +419,11 @@ async fn run(
             .get(&id)
             .map_or(r.seeding_secs, |&(_, seeding)| seeding);
         println!(
-            "{} ({}) | {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
+            "{} ({}) | {:?} | verification {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
             r.name,
             r.info_hash,
             r.state,
+            r.verification,
             f64::from(r.progress.as_ppm()) / 10_000.0,
             r.wanted_verified_bytes,
             r.wanted_bytes,
@@ -516,8 +524,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn std::e
         }
     }
     let network_interface = binding.map_or(NetworkInterface::Any, |selection| {
-        selection.parse().map_or_else(
-            |_| NetworkInterface::Interface(selection),
+        selection.parse().map_or(
+            NetworkInterface::Interface(selection),
             NetworkInterface::Address,
         )
     });
@@ -624,6 +632,45 @@ engine.shutdown().await;                // stop torrents cleanly, write resume d
   without a final resume checkpoint and releases the lock once outstanding work has stopped.
 
 ## Settings
+
+External changes to managed payload files or directories while the engine runs
+are unsupported. Stop the engine before modifying those paths from another
+program, including replacing files or adding hardlinks. This ownership contract
+applies to local disks, removable volumes, and network filesystems alike.
+Hosts that create save directories while the engine runs use
+`Engine::create_save_directory(scope)` so those changes update the ownership index.
+The standalone `SavePathScope::create_directory()` helper is for setup before
+starting the engine.
+
+`EngineSettings::ownership_check_secs` controls staggered structure checks of
+active torrents (default 60 seconds; 0 disables periodic checks). A check compares
+filesystem structure with the ownership index rather than hashing payloads.
+Checks yield between bounded chunks and can take longer than the configured
+interval on a slow filesystem. An ownership mismatch stops the torrent and
+reports `Alert::TorrentError`; Resume or Recheck explicitly retries reconciliation
+after shutdown of that torrent's old storage handle.
+
+The ownership-only benchmark separates startup indexing from distinct incoming
+torrents:
+
+```sh
+python3 scripts/bench-output-admission.py --description "ownership scaling" --case scaling
+```
+
+For end-to-end admission, the RPC benchmark launches an isolated daemon, creates
+synthetic payloads, and keeps additions paused. This example measures additions
+while four torrents verify their existing data:
+
+```sh
+python3 scripts/bench-rpc-admission.py --binary /path/to/ntd \
+  --description "single additions during verification" \
+  --torrents 1223 --files 7342 --verifiers 4
+```
+
+Both scripts archive raw results and environment details under `.bench-results/`.
+RPC setup and restart are excluded from admission timings; verification counts
+are recorded before and after each measured add. `--fixture-directory` selects
+an existing parent for disposable synthetic payloads, including on a network share.
 
 `EngineSettings` provides startup values and derives `Serialize`/`Deserialize` with
 `#[serde(default)]`, so a saved JSON file can omit fields and use their defaults. For
@@ -758,6 +805,8 @@ use nt_engine::nt_api::command::{Command, CommandOutcome, FilePriority, Metainfo
 let reply = engine
     .command(Command::AddTorrent {
         source: MetainfoSource::Path("bundle.torrent".into()), // or ::Bytes(vec)
+        root_name: None, // or an existing multi-file directory name
+        path_mappings: vec![], // original/local file or folder paths below that root
         save_path: "/data/downloads".into(),
         incomplete_path: Some("/data/incomplete".into()),
         paused: false,
@@ -773,7 +822,8 @@ match reply {
 }
 ```
 
-`Command::AddMagnet` takes the same options with a `uri` in place of `source`. Both commands
+`Command::AddMagnet` takes the same options except `root_name` and `path_mappings`,
+with a `uri` in place of `source`. Both commands
 return `Added` after durably saving the torrent library. A save failure returns `Io`.
 When the add is rolled back, it releases the output claim and preserves existing metainfo,
 payload and parts files. This includes adds whose initial priorities would push the
@@ -790,6 +840,50 @@ Adding a different torrent whose output paths overlap a library entry returns
 `InvalidState`, including when either entry is paused or the overlap is through a filesystem
 alias such as a Windows short name. A magnet with an output conflict discovered after fetching
 its metadata enters `Error` before opening payload files.
+
+To reuse a renamed multi-file folder, set `root_name: Some("Existing folder".into())`
+and keep `save_path` at its parent. The root name must be a portable path component;
+single-file torrents and invalid names return `InvalidInput`. The local mapping
+survives restart and applies to all payload operations, but the original metadata,
+info hash, web-seed paths, and exported torrent remain unchanged. Import with
+`paused: true`, recheck, and inspect progress before resuming.
+Snapshot and detail names use the local root so Reveal and importers can resolve
+the payload under `save_path`. Libraries are written with state version 4; versions
+1–3 are accepted and upgraded on save, and older binaries reject version 4.
+
+New incomplete payload files use an appended `.part` suffix. Existing `.part`
+files are read and verified in place when the normal name is absent. A writable
+file receives its normal name only after its covering pieces verify and its data
+is durable; seed-only files keep their physical names. Both variants remain
+reserved for ownership checks, and publication never overwrites an existing file.
+Metadata and file-table paths continue to describe the logical local layout.
+
+To reuse individual renamed files or nested folders, set `path_mappings` to
+`Vec<(String, String)>` pairs of original and local paths. Paths use `/`, and are
+relative to the multi-file root (or are the original filename for a single-file
+torrent). A folder rule applies to its descendants; a more specific original
+path overrides it. Rules are applied once, not chained. For example:
+
+```rust,ignore
+path_mappings: vec![
+    ("Published.Season.01".into(), "Season 01".into()),
+    ("Published.Season.01/Episode.01.mkv".into(), "Season 01/S01E01.mkv".into()),
+],
+```
+
+The engine validates the complete mapped layout before reserving storage.
+Invalid paths, unmatched sources, duplicate sources, and colliding output paths
+return `InvalidInput`. Mapping an import selects existing paths without moving
+the payload. Mappings persist in the library and deletion journal, and apply to
+verification, file display, playback, moves, and removal. Original metadata,
+file indices, and web-seed paths remain unchanged.
+`Command::AddSeed` accepts the same `root_name` and `path_mappings` options.
+Converting a paused torrent to seed-only preserves its mappings. Shared owners
+claim the mapped payload paths and retain those claims across restart.
+Sources use parsed, sanitized metainfo paths. Mappings that touch padding,
+BEP 47 links, or link-target subtrees are rejected; unrelated files can still
+be mapped. Limits are 4,096 rules, 1 MiB of mapping text, and the metainfo
+budgets for the expanded layout.
 
 ### Fetch metainfo from an HTTP(S) URL
 
@@ -1035,6 +1129,29 @@ The actor applies the save result before processing queued mutations or shutdown
 transfer-time selection cannot fit in the mailbox byte budget, the query requests a library-wide
 sample and the caller filters the result by ID. Both paths sample the clocks at one instant.
 
+Add preparation runs concurrently with other commands, with four bounded preparation slots.
+At most one many-file candidate prepares at a time; a bounded large-candidate backlog leaves
+capacity for small additions. Output claims are checked and published atomically against the
+current ownership index. Unrelated new claims do not restart an existing candidate's filesystem
+probe; retiring or rebinding claims can require a fresh probe. Library publication stays
+serialized, and a pending add becomes visible only after its commit.
+Metainfo loading also reserves a slot and backlog capacity for small in-memory requests,
+including scoped RPC requests, so stalled metainfo-file reads cannot consume their loading
+capacity. Scope validation still runs before loading.
+
+Verification startup also runs outside the command loop. Admission publishes
+`verification = queued`; a paused torrent starts paused before any automatic check, allocation,
+or transfer, then receives the explicit verification request. Up to 16 startups can be pending;
+this is not a limit on running verifications. Mutating commands for the same torrent return
+`Busy` during startup, while read queries and commands for other torrents continue. A startup
+failure publishes an error rather than a clean idle row. Shutdown cancels ordinary ownership
+probes and drains recovery or session binding that has already started.
+
+Detail and file queries that
+wait on a torrent actor use at most 16 concurrent reply tasks; additional forwarded queries
+return `Busy` and can be retried. Cached reads continue even when those tasks are full.
+Forwarded replies retain the engine-side context captured when the query was admitted.
+
 For a payload deletion, the engine keeps the output claim and prepares the removal in the
 background. Commands for other torrents continue during preparation. Detailed reads can return
 `Busy` during removal. File tables that need the actor can return `Busy` while it prepares or
@@ -1174,6 +1291,21 @@ including when a resume arrives before the disconnects.
 is a `TorrentState` (`FetchingMetadata`, `Checking`, `Queued`, `Paused`, `Downloading`,
 `Seeding`, `Error`, `Moving`); with `Error`, `TorrentRow::error` holds the message.
 
+`TorrentRow::verification` reports verification independently of the operational
+state: `Idle`, `Queued`, or `Checking` (serialized as `idle`, `queued`, or
+`checking`). Idle is omitted from JSON and is the default when reading older
+snapshots. A paused torrent can be checking its existing payload while its
+operational state remains `Paused`. Clients should display the verification
+phase without treating it as permission to resume transfers. When verification
+finishes, the phase returns to idle and the original pause setting still applies.
+An active check can have zero progress; use the phase rather than progress
+counters to distinguish it from a queued check.
+Snapshot patches explicitly carry `verification: "idle"` when a check ends;
+clients must apply that reset even though idle is omitted from full rows.
+Session active/paused totals retain operational meaning. A paused torrent doing
+verification can therefore count as paused in session totals and appear under
+Checking in the native client's filter.
+
 `TorrentRow::info_hash` is the torrent's 20-byte wire id as 40 lowercase hex digits.
 `uploaded` and `downloaded` count this run only; `total_uploaded` and `total_downloaded` are
 all-time (they include earlier runs when the engine has a state directory). `active_secs` and
@@ -1187,6 +1319,16 @@ time between runs. Seeding time goals and the reported lifetime seeding time sha
 clock that credits at most five seconds per observation gap. `added_at` and
 `completed_at` are Unix seconds, absent until known.
 Paused torrents show the saved values after a restart.
+
+`TorrentRow::activity_date` is the Unix time when a session sample last observed an
+increase in either run-scoped payload counter. Polling, checking, and counter resets
+alone do not update it. It is absent until a transfer is observed and is not persisted.
+`webseeds_sending` counts running web-seed download tasks and is zero outside downloading.
+During checking, `pieces_checked / pieces_check_total` reports settled check decisions:
+failed or missing data counts as examined, trusted or policy-skipped pieces count as
+settled, and in-flight reads/hashes remain outstanding. This differs from
+`pieces_have / pieces_total`, which measures valid data. Older snapshots default the
+three counters to zero and the activity date to absent.
 
 `EngineStatus` includes the listen port, router mapping and search state, uTP connections
 and DHT nodes. `engine.status()` reads the latest status on its own. Use

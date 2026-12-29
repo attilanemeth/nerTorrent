@@ -3,9 +3,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::PoisonError;
 
+use super::mutation::mutation_guards;
 use super::{
-    BoundFileStorage, CreationState, FileIdentity, OwnedLinks, OwnedLinksError, PreparedLayout,
-    RemovalAttempt, RemovalEvidence, SaveDirectory, SymlinkPolicy,
+    BoundFileStorage, CreationState, FileIdentity, OutputMutationOutcome, OwnedLinks,
+    OwnedLinksError, PreparedLayout, RemovalAttempt, RemovalEvidence, SaveDirectory, SymlinkPolicy,
     directory::Directory,
     link::{Link, relative_target, verify_target},
     output_error,
@@ -73,6 +74,9 @@ impl BoundFileStorage {
         &self,
         skipped: &[bool],
     ) -> (SymlinkCreation, Option<io::Error>) {
+        if self.is_read_only() {
+            return (SymlinkCreation::default(), None);
+        }
         let symlinks = &self.layout().symlinks;
         let mut result = SymlinkCreation::default();
         let mut first_error = None;
@@ -130,6 +134,9 @@ impl BoundFileStorage {
     /// Like [`Self::remove_symlinks`], but a failing link does not stop the pass: the
     /// counts come back with the first error, if any.
     pub fn remove_symlinks_counted(&self) -> (SymlinkRemoval, Option<io::Error>) {
+        if let Err(error) = self.require_writable() {
+            return (SymlinkRemoval::default(), Some(error));
+        }
         self.prepared.remove_symlinks()
     }
 
@@ -359,7 +366,13 @@ fn remove_symlink(
         Some(found) if found == identity => {
             if let Some((evidence, attempt)) = evidence {
                 let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-                platform::remove_payload(parent, name, Some(evidence), attempt)?
+                let guards = mutation_guards(&[(root, Some(path))])?;
+                let (result, outcome) =
+                    match platform::remove_payload(parent, name, Some(evidence), attempt) {
+                        Ok(removed) => (Ok(removed), OutputMutationOutcome::Applied),
+                        Err(error) => (Err(error.error), error.outcome),
+                    };
+                guards.finish_result(outcome, result)?
             } else {
                 link.remove()?;
                 true

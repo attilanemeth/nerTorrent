@@ -3,6 +3,8 @@
 
 #[path = "sonarr/file_selection.rs"]
 mod file_selection;
+#[path = "sonarr/remote_clients.rs"]
+mod remote_clients;
 mod support;
 
 use std::time::Duration;

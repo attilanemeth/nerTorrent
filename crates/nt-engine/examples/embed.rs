@@ -14,6 +14,9 @@
 //! `Engine::start_with_magnet_selection` and submit a held magnet through
 //! `Engine::add_auto_confirm_magnet`. Its policy can return `None` to keep the torrent
 //! held for manual selection.
+//! Snapshot rows expose `webseeds_sending`, sampled `activity_date`, and check progress
+//! (`pieces_checked` / `pieces_check_total`). Check progress includes failed or missing
+//! pieces, unlike valid download progress; see `docs/ENGINE_API.md` for their semantics.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -106,6 +109,8 @@ async fn run(
     } else {
         AddSource::Torrent(MetainfoSource::Path(source.into()))
     };
+    // For read-only cross-seeding, use Command::AddSeed with source, save_path,
+    // paused, and labels. All overlapping owners must also be seed-only.
     let add = match source {
         AddSource::Magnet(uri) => Command::AddMagnet {
             uri,
@@ -118,6 +123,8 @@ async fn run(
             labels: vec!["embed-example".into()], // optional tags; Command::SetLabels changes them later
         },
         AddSource::Torrent(source) => Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source,
             save_path,
             incomplete_path,
@@ -328,10 +335,11 @@ async fn run(
             .get(&id)
             .map_or(r.seeding_secs, |&(_, seeding)| seeding);
         println!(
-            "{} ({}) | {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
+            "{} ({}) | {:?} | verification {:?} | {:.1}% of total | {} / {} wanted B verified | down {} KiB/s | up {} KiB/s | {} peers | all-time up {} B / down {} B | seeded {} s | labels {:?}",
             r.name,
             r.info_hash,
             r.state,
+            r.verification,
             f64::from(r.progress.as_ppm()) / 10_000.0,
             r.wanted_verified_bytes,
             r.wanted_bytes,
@@ -432,8 +440,8 @@ fn options(args: impl Iterator<Item = String>) -> Result<Options, Box<dyn std::e
         }
     }
     let network_interface = binding.map_or(NetworkInterface::Any, |selection| {
-        selection.parse().map_or_else(
-            |_| NetworkInterface::Interface(selection),
+        selection.parse().map_or(
+            NetworkInterface::Interface(selection),
             NetworkInterface::Address,
         )
     });

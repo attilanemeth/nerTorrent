@@ -28,3 +28,4 @@ session_idle_days = 7
 [engine]
 listen_port = 6881
 enable_portmap = true             # router port forwarding (UPnP, NAT-PMP, PCP)
+ownership_check_secs = 60          # active path/identity checks; 0 disables periodic checks

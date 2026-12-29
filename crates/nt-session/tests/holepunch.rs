@@ -173,7 +173,8 @@ async fn two_natted_peers_connect_through_a_relay_and_transfer() {
     let st = leech.handle.stats();
     assert_eq!(st.hash_failures, 0);
     let last = (file.len() - 1) / PIECE * PIECE;
-    let got = std::fs::read(leech.dir.path().join("punch.bin")).unwrap();
+    assert!(!leech.dir.path().join("punch.bin").exists());
+    let got = std::fs::read(leech.dir.path().join("punch.bin.part")).unwrap();
     assert_eq!(got[..last], file[..last]);
 
     // The leech's view: a uTP peer that was hole punched, reached at the seed's address.

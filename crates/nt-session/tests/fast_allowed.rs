@@ -219,7 +219,8 @@ async fn choked_leecher_downloads_exactly_the_allowed_pieces() {
     assert_eq!(h.stats().pieces_have, allowed.len() as u32);
 
     // The verified pieces are exactly the allowed ones.
-    let got = std::fs::read(dir.path().join("fa.bin")).unwrap();
+    assert!(!dir.path().join("fa.bin").exists());
+    let got = std::fs::read(dir.path().join("fa.bin.part")).unwrap();
     for p in 0..PIECES {
         let r = p * PIECE..(p + 1) * PIECE;
         if allowed.contains(&(p as u32)) {

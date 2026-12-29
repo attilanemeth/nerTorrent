@@ -42,7 +42,7 @@ use nt_core::{Bitfield, Id20, Id32, InfoHash, PieceIndex};
 use nt_metainfo::Metainfo;
 use nt_picker::Priority;
 use nt_resume::{BanMetadata, FileState, ResumeData, ResumeRecord, SaveVolume, Stats, Timestamp};
-use nt_storage::{FileStat, StorageLayout, bound::SaveDirectory};
+use nt_storage::{FileStat, OutputMutationTracker, StorageLayout, bound::SaveDirectory};
 use tracing::{info, warn};
 
 use crate::fdlimit::{DiskErr, StorageCheck};
@@ -302,6 +302,8 @@ pub(crate) struct Snapshot {
 /// What [`load`] found besides the trusted pieces: facts that outlive a distrusted record.
 #[derive(Debug, Default)]
 pub(crate) struct Loaded {
+    /// No payload files exist and there is no data checkpoint to recover.
+    pub(crate) payload_absent: bool,
     /// `None`: do a full check.
     pub(crate) restored: Option<Restored>,
     /// The record's `paused` bit.
@@ -382,15 +384,31 @@ pub fn capture_save_location(
 }
 
 /// Opens a saved root, creating a previously absent suffix only on the pinned volume.
+#[cfg(test)]
 pub(crate) fn open_save_location(
     path: &Path,
     allowed: Option<&Path>,
     expected: Option<&SaveVolume>,
     create_missing: bool,
 ) -> io::Result<SaveDirectory> {
+    open_save_location_tracked(path, allowed, expected, create_missing, None)
+}
+
+/// Opens a saved root and attaches the owner's mutation tracker before any
+/// previously absent suffix is created.
+pub(crate) fn open_save_location_tracked(
+    path: &Path,
+    allowed: Option<&Path>,
+    expected: Option<&SaveVolume>,
+    create_missing: bool,
+    output_mutations: Option<OutputMutationTracker>,
+) -> io::Result<SaveDirectory> {
     if let Some(expected) = expected.filter(|_| create_missing) {
-        let root =
-            SaveDirectory::open_within_checking_parent(path, allowed, true, |parent, path| {
+        let root = SaveDirectory::open_within_checking_parent_tracked(
+            path,
+            allowed,
+            true,
+            |parent, path| {
                 if save_volume(parent, path)? != *expected {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
@@ -398,11 +416,13 @@ pub(crate) fn open_save_location(
                     ));
                 }
                 Ok(())
-            })?;
+            },
+            output_mutations,
+        )?;
         root.sync_new_root_parents()?;
         return Ok(root);
     }
-    SaveDirectory::open_within(path, allowed, false)
+    SaveDirectory::open_within_tracked(path, allowed, false, output_mutations)
 }
 
 /// A damaged checkpoint supplies no file evidence, but an I/O failure can be retried.
@@ -622,6 +642,7 @@ pub(crate) fn load(
         Vec::new()
     };
     let unusable = |restored| Loaded {
+        payload_absent: false,
         restored,
         paused,
         file_priorities: file_priorities.clone(),

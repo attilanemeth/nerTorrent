@@ -19,8 +19,8 @@ use nt_storage::bound::{
     RelocateRecovery, RemovalEvidence, SaveDirectory,
 };
 use nt_storage::{
-    DiskPool, FilePool, FileStorage, LayoutFile, Preallocation, Storage, StorageLayout,
-    StoreBuffer, SymlinkPolicy,
+    DiskPool, FilePool, FileStorage, LayoutFile, OutputMutationEvent, OutputMutationGuard,
+    OutputMutationTracker, Preallocation, Storage, StorageLayout, StoreBuffer, SymlinkPolicy,
 };
 use nt_tracker::udp_client::{UdpTrackerClient, UdpTrackerConfig};
 use nt_tracker::{ClientConfig, TrackerClient, TrackerPolicy};
@@ -102,6 +102,8 @@ pub(crate) struct Shared {
     pub(crate) queue: QueueHandle,
     /// Output paths reserved by the registered torrents (audit M5); same locking rule.
     pub(crate) outputs: Arc<Mutex<OutputTable>>,
+    /// Idempotent session subscriptions by owner and tracker identity.
+    output_mutation_subscriptions: Mutex<HashSet<(Id20, u64)>>,
     /// Set (under the registry lock) when the session shuts down or is dropped: nothing is
     /// added after that.
     closed: AtomicBool,
@@ -122,7 +124,78 @@ impl fmt::Debug for Shared {
     }
 }
 
+/// Delivers one event synchronously. Begin therefore finishes before the
+/// storage worker can start its syscall, and Finish finishes before that worker
+/// can start another mutation. The wait is bounded by an in-memory table edit.
+pub(crate) fn notify_output_mutation(
+    outputs: &Mutex<OutputTable>,
+    owner: Id20,
+    event: OutputMutationEvent,
+) {
+    outputs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .apply_mutation(owner, &event);
+}
+
+/// Runs one bounded, in-memory table operation. The operation must not acquire
+/// a mutation tracker, call storage, or call engine code: tracker emission
+/// acquires this table in the opposite order.
+pub(crate) fn with_output_table<T>(
+    outputs: &Mutex<OutputTable>,
+    operation: impl FnOnce(&mut OutputTable) -> T,
+) -> T {
+    let mut table = outputs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    operation(&mut table)
+}
+
+/// Poison-checking variant for callers that already report table poisoning.
+/// The same no-tracker/no-storage rule as [`with_output_table`] applies.
+pub(crate) fn try_with_output_table<T>(
+    outputs: &Mutex<OutputTable>,
+    operation: impl FnOnce(&mut OutputTable) -> T,
+) -> Result<T, ()> {
+    let mut table = outputs.lock().map_err(|_| ())?;
+    Ok(operation(&mut table))
+}
+
 impl Shared {
+    pub(crate) fn with_outputs<T>(&self, operation: impl FnOnce(&mut OutputTable) -> T) -> T {
+        with_output_table(&self.outputs, operation)
+    }
+
+    pub(crate) fn try_with_outputs<T>(
+        &self,
+        operation: impl FnOnce(&mut OutputTable) -> T,
+    ) -> Result<T, ()> {
+        try_with_output_table(&self.outputs, operation)
+    }
+
+    /// Attaches the session's synchronous listener once per owner/tracker.
+    pub(crate) fn subscribe_output_mutations(
+        &self,
+        owner: Id20,
+        tracker: &Option<OutputMutationTracker>,
+    ) -> Option<OutputMutationTracker> {
+        let tracker = tracker.as_ref()?;
+        self.with_outputs(|table| table.track_owner(owner));
+        let subscription = (owner, tracker.id());
+        if !self
+            .output_mutation_subscriptions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(subscription)
+        {
+            return Some(tracker.clone());
+        }
+        let outputs = Arc::clone(&self.outputs);
+        Some(tracker.subscribe(move |event| {
+            notify_output_mutation(&outputs, owner, event);
+        }))
+    }
+
     /// Registered torrents that are downloading (for the fair share of the connection
     /// budget): finished, seeding and paused torrents do not need a share to get going.
     pub(crate) fn downloading_count(&self) -> usize {
@@ -222,10 +295,17 @@ impl Shared {
         ih: Id20,
         keys: &[OutputPathKey],
     ) -> Result<(), AddTorrentError> {
-        let Ok(mut t) = self.outputs.lock() else {
-            return Err(AddTorrentError::Unsupported("output table poisoned"));
-        };
-        t.reserve(ih, keys)
+        self.reserve_outputs_with_access(ih, keys, false)
+    }
+
+    fn reserve_outputs_with_access(
+        &self,
+        ih: Id20,
+        keys: &[OutputPathKey],
+        read_only: bool,
+    ) -> Result<(), AddTorrentError> {
+        self.try_with_outputs(|table| table.reserve_with_access(ih, keys, read_only))
+            .map_err(|_| AddTorrentError::Unsupported("output table poisoned"))?
             .map_err(|other| AddTorrentError::PathConflict { other })
     }
 
@@ -254,9 +334,7 @@ impl Shared {
                 m.remove(&ih);
             }
             bandwidth.forget_torrent(&ih);
-            if let Ok(mut t) = outputs.lock() {
-                t.release(&ih);
-            }
+            let _ = try_with_output_table(&outputs, |table| table.release(&ih));
         })
     }
 
@@ -269,9 +347,68 @@ impl Shared {
     }
 
     pub(crate) fn release_outputs(&self, ih: &Id20) {
-        if let Ok(mut t) = self.outputs.lock() {
-            t.release(ih);
+        let _ = self.try_with_outputs(|table| table.release(ih));
+    }
+}
+
+/// Guards the old and new storage bindings of an ownership swap without doing I/O
+/// on the async actor. Unique candidates use exact reserved paths, so disjoint
+/// owners sharing a save root do not block one another. Existing conflicts retain
+/// a conservative whole-root scope for alias safety. Scopes sharing a tracker are
+/// coalesced. These guards have no filesystem mutation permit: Finish emits
+/// `Invalidated`, marks the affected topology dirty, and does not freeze the tracker
+/// while the engine completes fresh worker-side recovery.
+pub(crate) fn guard_storage_roots(
+    outputs: &Mutex<OutputTable>,
+    excluded: &[Id20],
+    storages: &[&BoundFileStorage],
+) -> Vec<OutputMutationGuard> {
+    let mut groups: Vec<(OutputMutationTracker, Vec<nt_storage::OutputMutationScope>)> = Vec::new();
+    for storage in storages {
+        let root = storage.save_directory();
+        let Some(tracker) = root.output_mutations() else {
+            continue;
+        };
+        let candidate_scopes = storage.logical_invalidation_scopes(|key| {
+            with_output_table(outputs, |table| table.has_held_conflict(excluded, key))
+        });
+        if candidate_scopes.is_empty() {
+            continue;
         }
+        if let Some((_, scopes)) = groups
+            .iter_mut()
+            .find(|(candidate, _)| candidate.shares_tracker(tracker))
+        {
+            scopes.extend(candidate_scopes);
+        } else {
+            groups.push((tracker.clone(), candidate_scopes));
+        }
+    }
+    for (_, scopes) in &mut groups {
+        let mut seen = HashSet::new();
+        scopes.retain(|scope| {
+            seen.insert((
+                scope.root.identity,
+                scope.root.path.clone(),
+                scope.root.allowed.clone(),
+                scope.relative.clone(),
+            ))
+        });
+    }
+    let mut guards = Vec::with_capacity(groups.len());
+    for (tracker, scopes) in groups {
+        guards.push(tracker.guard_uncertain(scopes));
+    }
+    guards
+}
+
+/// Finishes every storage-swap invalidation guard without doing I/O on the actor.
+/// Call outside the reservation table lock; fresh worker-side recovery must
+/// clear the resulting dirty topology markers before the bindings become
+/// authoritative.
+pub(crate) fn finish_storage_guards(guards: Vec<OutputMutationGuard>) {
+    for guard in guards {
+        guard.finish_uncertain();
     }
 }
 
@@ -529,6 +666,7 @@ impl Session {
             torrents: Arc::new(Mutex::new(Registry::default())),
             queue,
             outputs: Arc::new(Mutex::new(OutputTable::default())),
+            output_mutation_subscriptions: Mutex::new(HashSet::new()),
             closed: AtomicBool::new(false),
             proxy,
             cfg,
@@ -920,6 +1058,15 @@ impl Session {
             })
     }
 
+    /// Whether storage jobs still hold a torrent's output reservation, including after
+    /// a bounded shutdown. A poisoned table conservatively reports a reservation.
+    #[must_use]
+    pub fn has_output_reservation(&self, info_hash: Id20) -> bool {
+        self.shared
+            .try_with_outputs(|table| table.contains(&info_hash))
+            .unwrap_or(true)
+    }
+
     /// Whether the persisted queue record stopped a torrent for a reached seeding goal.
     /// Use for offline torrents restored from a list that did not record the stop cause.
     /// A torrent with a running handle reports its stop cause in its live stats instead.
@@ -965,22 +1112,42 @@ impl Session {
         save_dir: PathBuf,
         allowed_root: Option<PathBuf>,
     ) -> io::Result<usize> {
+        self.remove_saved_symlinks_tracked(meta, wire_id, save_dir, allowed_root, None)
+            .await
+    }
+
+    /// Removes recorded links with an optional owner mutation tracker.
+    ///
+    /// # Errors
+    /// Returns the first filesystem error after attempting to remove all owned links.
+    pub async fn remove_saved_symlinks_tracked(
+        &self,
+        meta: Arc<Metainfo>,
+        wire_id: Id20,
+        save_dir: PathBuf,
+        allowed_root: Option<PathBuf>,
+        output_mutations: Option<OutputMutationTracker>,
+    ) -> io::Result<usize> {
         if !wants_links(&meta, SymlinkPolicy::Create) {
             return Ok(0);
         }
         let Some(state_dir) = self.shared.cfg.state_dir.clone() else {
             return Ok(0);
         };
+        let output_mutations = self
+            .shared
+            .subscribe_output_mutations(wire_id, &output_mutations);
         let heap_bytes = state_dir.capacity()
             + save_dir.capacity()
             + allowed_root.as_ref().map_or(0, PathBuf::capacity);
         self.run_disk_maintenance(heap_bytes, move || {
-            crate::torrent::links::remove_recorded_for_wire_id(
+            crate::torrent::links::remove_recorded_for_wire_id_tracked(
                 &state_dir,
                 meta,
                 wire_id,
                 &save_dir,
                 allowed_root.as_deref(),
+                output_mutations,
             )
         })
         .await
@@ -1225,15 +1392,20 @@ impl Session {
             initial_priorities,
             tracker_override,
             defer_check_for_move,
+            start_paused,
             allowed_save_root,
             binding,
             added_at,
+            output_mutations,
         } = bound;
         let stat = stat_fn(&storage);
         let (selection, selective) = self.shared.selective(ih, Arc::clone(&storage));
         let (tx, rx) = mpsc::channel(1024);
         self.shared.register(meta.info_hash, tx.clone())?;
-        if let Err(e) = self.shared.reserve_outputs(ih, &keys) {
+        if let Err(e) = self
+            .shared
+            .reserve_outputs_with_access(ih, &keys, storage.is_read_only())
+        {
             self.shared.unregister(&ih);
             return Err(e);
         }
@@ -1243,10 +1415,14 @@ impl Session {
             guard: Arc::clone(&guard),
         };
         let storage: Arc<dyn nt_storage::Storage> = Arc::new(GuardedStorage::new(selective, guard));
-        let mut stats =
-            TorrentStats::new(TorrentState::Checking, meta.num_pieces(), meta.total_length);
-        // The actor starts held back; the queue task compares this with what it wants.
-        stats.queued = true;
+        let initial_state = if start_paused {
+            TorrentState::Paused
+        } else {
+            TorrentState::Checking
+        };
+        let mut stats = TorrentStats::new(initial_state, meta.num_pieces(), meta.total_length);
+        // File torrents start queue-held unless the caller explicitly paused them.
+        stats.queued = !start_paused;
         stats.added_at = added_at;
         let (stats_tx, stats_rx) = watch::channel(stats);
         let (meta_tx, meta_rx) = watch::channel(Some(Arc::clone(&meta)));
@@ -1264,8 +1440,10 @@ impl Session {
                 initial_priorities,
                 tracker_override,
                 defer_check_for_move,
+                start_paused,
                 allowed_save_root,
                 binding,
+                output_mutations,
             },
             save_dir,
             (tx.clone(), rx),
@@ -1502,6 +1680,11 @@ impl Session {
         output_check: Option<torrent::MagnetOutputCheck>,
         start: Option<oneshot::Receiver<oneshot::Sender<()>>>,
     ) -> Result<TorrentHandle, AddTorrentError> {
+        if options.seed_only {
+            return Err(AddTorrentError::Unsupported(
+                "seed-only mode requires torrent metainfo",
+            ));
+        }
         let ih = magnet.info_hash.wire_id();
         // Storage over no files stands in until the metadata is known.
         let placeholder = Arc::new(FileStorage::new(
@@ -1544,6 +1727,7 @@ impl Session {
                 defer_check_for_move: options.defer_check_for_move,
                 tracker_override: options.tracker_override,
                 pending_added_at,
+                output_mutations: options.output_mutations,
             },
             save_dir.to_path_buf(),
             (tx.clone(), rx),
@@ -1609,9 +1793,19 @@ impl Shared {
         prepared: PreparedLayout,
         preallocation: Preallocation,
     ) -> Arc<BoundFileStorage> {
+        self.bound_storage_with_access(prepared, preallocation, false)
+    }
+
+    pub(crate) fn bound_storage_with_access(
+        &self,
+        prepared: PreparedLayout,
+        preallocation: Preallocation,
+        read_only: bool,
+    ) -> Arc<BoundFileStorage> {
         let storage = BoundFileStorage::new(prepared, Arc::clone(&self.bound))
             .with_sync_threshold(self.cfg.sync_threshold_bytes)
-            .with_preallocation(preallocation);
+            .with_preallocation(preallocation)
+            .with_read_only(read_only);
         #[cfg(test)]
         let storage = match self.cfg.test_full_allocator {
             Some(allocate) => storage.with_test_full_allocator(allocate),
@@ -1632,10 +1826,12 @@ pub(crate) struct BoundAdd {
     pub(crate) initial_priorities: Option<Vec<FilePriority>>,
     tracker_override: Option<Vec<Vec<String>>>,
     defer_check_for_move: bool,
+    start_paused: bool,
     /// The confinement the save path was bound under (re-binding the location later keeps it).
     allowed_save_root: Option<PathBuf>,
     pub(crate) binding: SaveBinding,
     pub(crate) added_at: Option<i64>,
+    pub(crate) output_mutations: Option<nt_storage::OutputMutationTracker>,
 }
 
 #[derive(Debug)]
@@ -1684,8 +1880,16 @@ pub(crate) fn bind_add(
     if let Some(why) = crate::v2::unsupported(meta) {
         return Err(AddTorrentError::Unsupported(why));
     }
-    let preallocation = options.preallocation.unwrap_or(shared.cfg.preallocation);
-    let symlinks = options.symlinks.unwrap_or(shared.cfg.symlinks);
+    let preallocation = if options.seed_only {
+        Preallocation::None
+    } else {
+        options.preallocation.unwrap_or(shared.cfg.preallocation)
+    };
+    let symlinks = if options.seed_only {
+        SymlinkPolicy::Skip
+    } else {
+        options.symlinks.unwrap_or(shared.cfg.symlinks)
+    };
     let layout = layout_for(meta, symlinks)?;
     let path = resume::absolute(save_dir);
     let (record, damaged) = match shared.cfg.state_dir.as_deref() {
@@ -1707,7 +1911,7 @@ pub(crate) fn bind_add(
             create_missing,
         } => (
             volume.as_ref().filter(|volume| volume.is_durable()),
-            *create_missing && at_path.is_none() && !damaged,
+            *create_missing && at_path.is_none() && !damaged && !options.seed_only,
         ),
         SaveLocation::Unspecified => (None, false),
     };
@@ -1716,10 +1920,22 @@ pub(crate) fn bind_add(
         || damaged
         || matches!(options.save_location, SaveLocation::Library { .. });
     let allowed = options.allowed_save_root.as_deref();
+    let output_mutations = shared.subscribe_output_mutations(wire_id, &options.output_mutations);
     let opened = if reopening {
-        resume::open_save_location(&path, allowed, expected, create_missing)
+        resume::open_save_location_tracked(
+            &path,
+            allowed,
+            expected,
+            create_missing,
+            output_mutations.clone(),
+        )
     } else {
-        SaveDirectory::open_within(&path, allowed, true)
+        SaveDirectory::open_within_tracked(
+            &path,
+            allowed,
+            !options.seed_only,
+            output_mutations.clone(),
+        )
     };
     let opened = opened.and_then(|root| {
         let volume = resume::save_volume(&root, &path)?;
@@ -1747,7 +1963,7 @@ pub(crate) fn bind_add(
             torrent::write_gate::pass(torrent::write_gate::Point::BoundRoot, wire_id);
 
             // Inspect and reserve files through exactly the handle whose volume was checked.
-            let prepared = match layout.output_path_keys_in(&root) {
+            let prepared = match layout.output_path_keys_in_partial(&root) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let check = fdlimit::StorageCheck::new(&root, &path, allowed, &volume);
@@ -1766,7 +1982,8 @@ pub(crate) fn bind_add(
                 }
             };
             let keys = prepared.keys().cloned().collect();
-            let storage = shared.bound_storage(prepared, preallocation);
+            let storage =
+                shared.bound_storage_with_access(prepared, preallocation, options.seed_only);
             if let Some(legacy) = at_path.filter(|_| expected.is_none()) {
                 #[cfg(test)]
                 torrent::write_gate::pass(torrent::write_gate::Point::LegacyPayload, wire_id);
@@ -1827,7 +2044,7 @@ pub(crate) fn bind_add(
             let placeholder = prepare_placeholder(shared, meta, wire_id, symlinks)?;
             let keys = placeholder.keys().cloned().collect();
             (
-                shared.bound_storage(placeholder, preallocation),
+                shared.bound_storage_with_access(placeholder, preallocation, options.seed_only),
                 SaveBinding::Waiting {
                     expected: expected.cloned(),
                     create_missing,
@@ -1838,7 +2055,9 @@ pub(crate) fn bind_add(
             )
         }
     };
-    let initial_priorities = if resume_priorities {
+    let initial_priorities = if options.seed_only {
+        Some(vec![FilePriority::Normal; storage.layout().files().len()])
+    } else if resume_priorities {
         torrent::initial_priorities(
             meta,
             storage.layout(),
@@ -1860,6 +2079,7 @@ pub(crate) fn bind_add(
     Ok(BoundAdd {
         tracker_override: options.tracker_override,
         defer_check_for_move: options.defer_check_for_move,
+        start_paused: options.start_paused,
         initial_priorities,
         keys,
         storage,
@@ -1868,6 +2088,7 @@ pub(crate) fn bind_add(
         allowed_save_root: options.allowed_save_root,
         binding,
         added_at,
+        output_mutations: options.output_mutations,
     })
 }
 
@@ -1914,14 +2135,15 @@ fn prepare_placeholder(
         .map(|d| d.join("unavailable-root").join(wire_id.to_string()))
         .ok_or_else(|| AddTorrentError::Output(io::Error::other("no state directory")))?;
     let prepared = SaveDirectory::open_within(&scratch, None, true)
-        .and_then(|root| layout.output_path_keys_in(&root))
+        .and_then(|root| layout.output_path_keys_in_partial(&root))
         .map_err(AddTorrentError::Output);
     let _ = std::fs::remove_dir(&scratch);
     prepared
 }
 
 /// Maps metainfo files to the storage layout: multi-file torrents live in a directory
-/// named after the torrent. v2-only torrents get virtual padding up to each piece boundary.
+/// named after the torrent or its local root override. v2-only torrents get virtual
+/// padding up to each piece boundary.
 /// BEP 47 links stay virtual unless `symlinks` is [`SymlinkPolicy::Create`].
 pub(crate) fn layout_for(
     meta: &Metainfo,
@@ -1929,7 +2151,7 @@ pub(crate) fn layout_for(
 ) -> Result<StorageLayout, nt_storage::LayoutError> {
     let layout = plain_layout(meta)?;
     if wants_links(meta, symlinks) {
-        return layout.with_symlinks(symlinks, meta, Path::new(&meta.name));
+        return layout.with_symlinks(symlinks, meta, Path::new(meta.storage_root_name()));
     }
     Ok(layout)
 }
@@ -1982,13 +2204,38 @@ pub async fn remove_recorded_symlinks_shared_within(
     save_dir: &Path,
     allowed_save_root: Option<PathBuf>,
 ) -> io::Result<usize> {
+    remove_recorded_symlinks_shared_within_tracked(
+        state_dir,
+        meta,
+        save_dir,
+        allowed_save_root,
+        None,
+    )
+    .await
+}
+
+/// Like [`remove_recorded_symlinks_shared_within`], with an optional owner
+/// mutation tracker for the offline root.
+///
+/// # Errors
+/// See [`remove_recorded_symlinks_within`].
+pub async fn remove_recorded_symlinks_shared_within_tracked(
+    state_dir: &Path,
+    meta: Arc<Metainfo>,
+    save_dir: &Path,
+    allowed_save_root: Option<PathBuf>,
+    output_mutations: Option<OutputMutationTracker>,
+) -> io::Result<usize> {
     let (state_dir, save_dir) = (state_dir.to_owned(), save_dir.to_owned());
+    let wire_id = meta.info_hash.wire_id();
     tokio::task::spawn_blocking(move || {
-        crate::torrent::links::remove_recorded(
+        crate::torrent::links::remove_recorded_for_wire_id_tracked(
             &state_dir,
             meta,
+            wire_id,
             &save_dir,
             allowed_save_root.as_deref(),
+            output_mutations,
         )
     })
     .await
@@ -2010,18 +2257,12 @@ fn plain_layout(meta: &Metainfo) -> Result<StorageLayout, nt_storage::LayoutErro
     if crate::v2::is_v2_only(meta) {
         return crate::v2::layout_v2(meta);
     }
-    let single = meta.is_single_file();
     let files = meta
         .files
         .iter()
-        .map(|f| {
-            let mut path = PathBuf::new();
-            if !single {
-                path.push(&meta.name);
-            }
-            for c in &f.path {
-                path.push(c);
-            }
+        .enumerate()
+        .map(|(index, f)| {
+            let path = meta.storage_file_path(index).iter().collect::<PathBuf>();
             LayoutFile::from_metainfo(path, f, f.pad)
         })
         .collect();
@@ -3042,10 +3283,11 @@ impl TorrentHandle {
     /// removed, and only while the path still holds that very link; anything else at those
     /// paths is left alone. Returns how many links were removed. Call it before deleting
     /// the payload: the torrent creates no more links afterwards. Torrents that never
-    /// created a link return 0 (and drop a stale record).
+    /// created a link return 0 (and drop a stale record), unless they are seed-only.
     ///
     /// # Errors
-    /// An I/O error while unlinking (the remaining links stay owned and recorded), or
+    /// `PermissionDenied` for seed-only torrents, an I/O error while unlinking
+    /// (the remaining links stay owned and recorded), or
     /// `BrokenPipe` if the torrent was shut down before the removal ran.
     pub async fn remove_symlinks(&self) -> std::io::Result<usize> {
         let (tx, rx) = oneshot::channel();
@@ -3864,6 +4106,7 @@ mod tests {
                 .is_ok()
         );
         drop(storage); // the owner stops while the write is queued or running
+        assert!(session.has_output_reservation(ih));
         assert!(matches!(
             shared.reserve_outputs(other, &keys),
             Err(AddTorrentError::PathConflict { .. })
@@ -3877,6 +4120,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(wrote.load(Ordering::SeqCst), "released before the write");
+        assert!(!session.has_output_reservation(ih));
         done_rx.await.unwrap();
         shared.reserve_outputs(other, &keys).unwrap();
         shared

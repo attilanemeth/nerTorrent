@@ -174,6 +174,13 @@ pub struct EngineSettings {
     pub sync_threshold_mib: u64,
     /// How often a torrent whose progress changed writes its resume record, in seconds.
     pub checkpoint_secs: u64,
+    /// Minimum interval between background ownership-structure checks of an active
+    /// torrent, in seconds. Defaults to 60; 0 disables periodic checks.
+    ///
+    /// Checks inspect paths and file identities, not payload contents. Work is
+    /// staggered and bounded, so a busy or slow filesystem can delay a check.
+    /// External changes to managed payload paths while the engine runs are unsupported.
+    pub ownership_check_secs: u64,
     /// Disk threads; `None` (Auto) is `clamp(cores/4, 4, 8)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_threads: Option<usize>,
@@ -235,6 +242,7 @@ impl Default for EngineSettings {
             store_buffer_mib: None,
             sync_threshold_mib: d.sync_threshold_bytes / (1024 * 1024),
             checkpoint_secs: d.checkpoint_interval.as_secs(),
+            ownership_check_secs: 60,
             disk_threads: None,
             hasher_threads: None,
             worker_threads: None,

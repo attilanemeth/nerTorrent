@@ -3,8 +3,10 @@
 use std::path::Path;
 
 use nt_api::TorrentId;
-use nt_api::snapshot::{Progress, TorrentRow, TorrentState};
-use nt_session::{TorrentState as EngineState, TorrentStats};
+use nt_api::snapshot::{Progress, TorrentRow, TorrentState, VerificationState};
+use nt_session::{
+    TorrentState as EngineState, TorrentStats, VerificationState as SessionVerification,
+};
 
 use crate::store::{StoredSelection, StoredTotals};
 
@@ -12,6 +14,7 @@ use crate::store::{StoredSelection, StoredTotals};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Sample<'a> {
     pub state: TorrentState,
+    pub verification: VerificationState,
     pub pieces_have: u32,
     pub pieces_total: u32,
     pub verified_bytes: u64,
@@ -27,6 +30,10 @@ pub(crate) struct Sample<'a> {
     pub seeds: u64,
     pub peers_sending: u64,
     pub peers_receiving: u64,
+    pub webseeds_sending: u64,
+    pub pieces_checked: u32,
+    pub pieces_check_total: u32,
+    pub last_activity: Option<i64>,
     /// The session's queue holds the torrent back (no free slot).
     pub queued: bool,
     pub error: Option<&'a str>,
@@ -49,6 +56,11 @@ impl<'a> Sample<'a> {
                 EngineState::Seeding | EngineState::Finished => TorrentState::Seeding,
                 EngineState::Error => TorrentState::Error,
             },
+            verification: match s.verification {
+                SessionVerification::Idle => VerificationState::Idle,
+                SessionVerification::Queued => VerificationState::Queued,
+                SessionVerification::Checking => VerificationState::Checking,
+            },
             pieces_have: s.pieces_have,
             pieces_total: s.pieces_total,
             verified_bytes: s.verified_bytes,
@@ -64,6 +76,10 @@ impl<'a> Sample<'a> {
             seeds: s.seeds as u64,
             peers_sending: s.peers_sending_to_us as u64,
             peers_receiving: s.peers_getting_from_us as u64,
+            webseeds_sending: s.webseeds_active as u64,
+            pieces_checked: s.pieces_checked,
+            pieces_check_total: s.pieces_check_total,
+            last_activity: s.last_activity,
             queued: s.queued,
             error: s.error.as_deref(),
             moving: s.moving,
@@ -99,6 +115,7 @@ impl<'a> Sample<'a> {
             } else {
                 TorrentState::Checking
             },
+            verification: VerificationState::Idle,
             pieces_have,
             pieces_total,
             verified_bytes,
@@ -114,6 +131,10 @@ impl<'a> Sample<'a> {
             seeds: 0,
             peers_sending: 0,
             peers_receiving: 0,
+            webseeds_sending: 0,
+            pieces_checked: 0,
+            pieces_check_total: 0,
+            last_activity: None,
             queued: false,
             error: None,
             moving: false,
@@ -135,7 +156,7 @@ fn progress(s: &Sample<'_>) -> Progress {
     Progress::try_from(ppm).unwrap_or(Progress::ZERO)
 }
 
-/// Builds a list row. `paused` and `local_error` override the engine's state.
+/// Builds a list row. Errors take precedence over moves, pause and transfer queue holds.
 pub(crate) fn torrent_row(
     id: TorrentId,
     name: String,
@@ -144,7 +165,7 @@ pub(crate) fn torrent_row(
     local_error: Option<&str>,
     s: &Sample<'_>,
 ) -> TorrentRow {
-    let state = if let Some(_e) = local_error {
+    let state = if local_error.is_some() || s.state == TorrentState::Error {
         TorrentState::Error
     } else if s.moving {
         TorrentState::Moving
@@ -162,6 +183,11 @@ pub(crate) fn torrent_row(
     };
     let live = !paused && local_error.is_none() && state != TorrentState::Queued;
     let mut row = TorrentRow::new(id, name, save_path.to_path_buf(), state);
+    row.verification = if state == TorrentState::Error {
+        VerificationState::Idle
+    } else {
+        s.verification
+    };
     row.progress = progress(s);
     row.download_rate = if live { s.download_rate } else { 0 };
     row.upload_rate = if live { s.upload_rate } else { 0 };
@@ -171,6 +197,13 @@ pub(crate) fn torrent_row(
     row.seeds = if live { s.seeds } else { 0 };
     row.peers_sending = if live { s.peers_sending } else { 0 };
     row.peers_receiving = if live { s.peers_receiving } else { 0 };
+    row.webseeds_sending = if state == TorrentState::Downloading {
+        s.webseeds_sending
+    } else {
+        0
+    };
+    row.pieces_checked = s.pieces_checked;
+    row.pieces_check_total = s.pieces_check_total;
     row.pieces_have = s.pieces_have;
     row.pieces_total = s.pieces_total;
     row.verified_bytes = s.verified_bytes;
@@ -190,6 +223,7 @@ pub(crate) fn torrent_row(
     row.seeding_secs = s.totals.seeding_secs;
     row.added_at = s.totals.added_at;
     row.completed_at = s.totals.completed_at;
+    row.activity_date = s.last_activity;
     row.error = local_error.or(s.error).map(str::to_owned);
     row
 }
@@ -201,6 +235,7 @@ mod tests {
     fn sample() -> Sample<'static> {
         Sample {
             state: TorrentState::Downloading,
+            verification: VerificationState::Idle,
             pieces_have: 5,
             pieces_total: 10,
             verified_bytes: 500,
@@ -216,6 +251,10 @@ mod tests {
             seeds: 2,
             peers_sending: 3,
             peers_receiving: 1,
+            webseeds_sending: 2,
+            pieces_checked: 4,
+            pieces_check_total: 10,
+            last_activity: Some(1_700_000_500),
             queued: false,
             error: None,
             moving: false,
@@ -316,6 +355,9 @@ mod tests {
         assert_eq!(r.peers, 4);
         assert_eq!(r.seeds, 2);
         assert_eq!((r.peers_sending, r.peers_receiving), (3, 1));
+        assert_eq!(r.webseeds_sending, 2);
+        assert_eq!((r.pieces_checked, r.pieces_check_total), (4, 10));
+        assert_eq!(r.activity_date, Some(1_700_000_500));
     }
 
     #[test]
@@ -333,7 +375,79 @@ mod tests {
         assert_eq!((r.download_rate, r.upload_rate, r.peers), (0, 0, 0));
         assert_eq!(r.seeds, 0);
         assert_eq!((r.peers_sending, r.peers_receiving), (0, 0));
+        assert_eq!(r.webseeds_sending, 0);
+        assert_eq!((r.pieces_checked, r.pieces_check_total), (4, 10));
+        assert_eq!(r.activity_date, Some(1_700_000_500));
         assert_eq!(r.eta_secs, None);
+    }
+
+    #[test]
+    fn verification_is_independent_of_pause_and_transfer_queue_state() {
+        for phase in [VerificationState::Queued, VerificationState::Checking] {
+            let sample = Sample {
+                state: TorrentState::Checking,
+                verification: phase,
+                pieces_have: 0,
+                verified_bytes: 0,
+                queued: true,
+                ..sample()
+            };
+            let paused = torrent_row(
+                TorrentId(1),
+                "n".into(),
+                Path::new("/d"),
+                true,
+                None,
+                &sample,
+            );
+            assert_eq!(paused.state, TorrentState::Paused);
+            assert_eq!(paused.verification, phase);
+            assert_eq!((paused.download_rate, paused.upload_rate), (0, 0));
+            let queued = torrent_row(
+                TorrentId(1),
+                "n".into(),
+                Path::new("/d"),
+                false,
+                None,
+                &sample,
+            );
+            assert_eq!(queued.state, TorrentState::Queued);
+            assert_eq!(queued.verification, phase);
+            let failed = torrent_row(
+                TorrentId(1),
+                "n".into(),
+                Path::new("/d"),
+                true,
+                Some("failed"),
+                &sample,
+            );
+            assert_eq!(failed.state, TorrentState::Error);
+            assert_eq!(failed.verification, VerificationState::Idle);
+        }
+        let idle = Sample::idle(10, 1000, 0, None, StoredTotals::default());
+        assert_eq!(idle.verification, VerificationState::Idle);
+    }
+
+    #[test]
+    fn session_failure_overrides_pause_and_clears_verification() {
+        let failed = Sample {
+            state: TorrentState::Error,
+            error: Some("cannot read payload"),
+            verification: VerificationState::Checking,
+            ..sample()
+        };
+        let row = torrent_row(
+            TorrentId(1),
+            "n".into(),
+            Path::new("/d"),
+            true,
+            None,
+            &failed,
+        );
+        assert_eq!(row.state, TorrentState::Error);
+        assert_eq!(row.error.as_deref(), Some("cannot read payload"));
+        assert_eq!(row.verification, VerificationState::Idle);
+        assert_eq!((row.download_rate, row.upload_rate), (0, 0));
     }
 
     #[test]
@@ -352,6 +466,7 @@ mod tests {
             &queued,
         );
         assert_eq!(r.state, TorrentState::Queued);
+        assert_eq!(r.webseeds_sending, 0);
         assert_eq!((r.download_rate, r.upload_rate, r.peers), (0, 0, 0));
         // The user's pause wins over the queue.
         let r = torrent_row(
@@ -388,17 +503,18 @@ mod tests {
             verified_bytes: 1000,
             ..sample()
         };
+        let r = torrent_row(
+            TorrentId(3),
+            "n".into(),
+            Path::new("/d"),
+            false,
+            None,
+            &done,
+        );
+        assert_eq!(r.progress, Progress::COMPLETE);
         assert_eq!(
-            torrent_row(
-                TorrentId(3),
-                "n".into(),
-                Path::new("/d"),
-                false,
-                None,
-                &done
-            )
-            .progress,
-            Progress::COMPLETE
+            r.webseeds_sending, 0,
+            "a completed torrent cannot retain stale web-seed activity"
         );
     }
 

@@ -142,6 +142,7 @@ tcp_recv_lowat = true              # reduce TCP Piece read wakeups on Linux and 
 announce_to_all_tiers = true       # public torrents announce to every tracker tier
 announce_to_all_trackers = false   # one working tracker per selected tier for public torrents
 metainfo_url_allow_local = false   # allow torrent URL downloads from private or local addresses
+ownership_check_secs = 60          # staggered active path/identity checks; 0 disables periodic checks
 ```
 
 Disable `announce_to_all_tiers` to use lower tracker tiers as fallbacks. Enable
@@ -210,6 +211,13 @@ sizes, default seeding goals, label definitions, and the web proxy override. The
 every start and writes it atomically on change. Because it can hold the proxy password, the file is
 created with mode `0600` on Unix. It loads the file after the engine locks the state directory.
 A single writer applies live updates and saves them in the order they enter its bounded queue.
+If the new file is published but syncing its directory fails, the daemon keeps those
+published settings active and reports unconfirmed durability. Resending the settings
+retries the save, even when their values have not changed.
+
+A saved torrent whose metainfo is missing or invalid, or whose saved magnet is invalid,
+stops library startup. Repair the saved source before restarting; the daemon does not
+silently omit the torrent and later overwrite the list without it.
 
 ### Label folders
 
@@ -219,7 +227,7 @@ label without a folder. An older settings file defaults to an empty list. The na
 settings API edits the list, including on an unauthenticated daemon. It checks each
 configured directory against `web.allowed_dirs` before saving, and every new add rechecks
 the chosen path. Missing subfolders can be created when storage uses them. Changes apply
-to the next add after a successful save and take effect without restarting the daemon.
+to the next add after publication and take effect without restarting the daemon.
 
 ### Incomplete folder
 
@@ -235,6 +243,32 @@ Once the selected files are verified and safely on disk, the engine moves them t
 RPC reports the final `downloadDir` throughout and delays reporting seeding until the
 move finishes, so Sonarr and Radarr import from the final folder. If a move rolls back,
 the torrent can keep seeding from the incomplete folder while the engine retries.
+
+Manual and completion moves journal payload ownership before removing source names.
+After an interruption, a destination-only file needs matching journal evidence;
+its name and length alone do not prove ownership. Legacy interrupted moves without
+enough evidence remain unresolved. Delete-with-data refuses an unproven secondary
+root; removing only the torrent record preserves the payload.
+
+### Partial files
+
+New incomplete payload files use an appended `.part` suffix, for example
+`episode.mkv.part`. When importing existing data, the engine uses that file if
+`episode.mkv` is absent. Existing files at their normal names keep those names.
+Torrent metadata and RPC file names retain the logical name without the added suffix.
+
+A writable file receives its normal name only after every piece covering it has
+verified and its data has been synced. File length alone is not proof of completion.
+This keeps incomplete videos out of media-library scans that ignore `.part` files.
+Verification can recover existing partial data while the torrent remains paused;
+missing or invalid pieces remain available for a later download.
+
+Publication never overwrites an existing destination. If both names already exist,
+the engine reports a conflict and preserves both files. Seed-only torrents can read
+and verify `.part` files but never rename or modify them.
+
+Transmission RPC reports `rename-partial-files: true`. This policy is always enabled;
+clients may echo `true` when saving preferences, but setting it to `false` is unsupported.
 
 ### Watch folders
 
@@ -432,13 +466,15 @@ Writable settings take effect immediately. The daemon saves policy changes to `n
 | `dht-enabled`, `lpd-enabled`, `utp-enabled`, `port-forwarding-enabled` | Network services active in the running engine. |
 | `pex-enabled`, `encryption` | Startup peer-exchange and encryption policies. |
 | `blocklist-enabled`, `blocklist-size` | Whether a local IP filter file is configured and the number of merged ranges it blocks. A configured file can have zero ranges. |
-| `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). Payload files use their final names. |
+| `start-added-torrents`, `rename-partial-files` | New torrents start by default (an individual add can request `paused`). New incomplete payloads use `.part` until verified, durable completion. |
 | `queue-stalled-enabled`, `queue-stalled-minutes` | No stalled-torrent exemption or timer (false, 0). |
 
-Other fields are omitted, including `blocklist-url`, `default-trackers`, the `script-torrent-*`
-fields and `trash-original-torrent-files`. Transmission Web applies the preference keys it
-receives. Transmission Remote GUI reads several values with typed lookups, so the daemon
-includes the connection and cache ceilings and the disabled feature values above.
+`blocklist-url`, `default-trackers`, and the `script-torrent-*-filename` fields are empty
+strings. The corresponding script enable flags and `trash-original-torrent-files` are
+false. These are read-only descriptions of disabled features; echoing them is accepted,
+but enabling them returns an unsupported-argument error. Transmission remote clients use
+typed lookups for these preferences. `units` contains four labels per category, starting
+at kB, kB/s, or KiB, as required by the Transmission protocol.
 [Transmission Web preferences](https://github.com/transmission/transmission/blob/4.0.6/web/src/prefs-dialog.js#L102-L155) ·
 [Transmission Remote GUI preferences](https://github.com/transmission-remote-gui/transgui/blob/master/main.pas#L3496-L3616)
 
@@ -486,6 +522,230 @@ cumulative = current until totals are persisted).
 
 ### torrent-add
 
+Slow add preparation runs outside the engine's command loop. Other torrents'
+controls and detail queries remain available while metainfo or payload-path
+inspection is pending. Adds keep a bounded FIFO, and the engine revalidates the
+current library before publishing each completed addition. An add reply follows
+library and snapshot publication.
+
+Filesystem-capacity queries have a one-second deadline and share two worker
+slots. A timed-out filesystem call retains its slot until it returns, so repeated
+GUI refreshes cannot accumulate unlimited blocked workers. Unavailable capacity
+is reported as `-1`. Durable writes still depend on the filesystem completing
+its operations.
+
+#### Importing an existing renamed folder
+
+The ntd extension `nt-root-name` supplies the existing top-level directory name
+for a multi-file torrent. First call `session-get` and require
+`"nt-root-name-supported": true`; older daemons may silently ignore unknown
+`torrent-add` arguments. For example, if the torrent declares
+`Published folder/episode.mkv` but the file is stored at
+`/srv/downloads/Season 1/episode.mkv`, use `nt-root-name: "Season 1"`.
+
+#### Read-only cross-seeding
+
+Different torrent hashes can seed the same existing files in **seed-only** mode.
+Each torrent retains its metadata, trackers, statistics, and independent verification.
+Every owner of an overlapping path must be seed-only; ordinary writable torrents
+still require exclusive payload paths, including hardlink aliases.
+
+First request `session-get` with `fields: ["nt-seed-only-supported"]` and require
+`true`. Older daemons may ignore unknown add arguments.
+
+```json
+{
+  "method": "torrent-add",
+  "arguments": {
+    "metainfo": "<base64 .torrent bytes>",
+    "download-dir": "/srv/downloads",
+    "nt-root-name": "Season 1",
+    "nt-seed-only": true,
+    "paused": true
+  }
+}
+```
+
+Use the parent directory as `download-dir`. Disable the separate incomplete
+directory when importing existing data. The parent must be an allowed save
+directory, and the daemon account must have filesystem access.
+
+The mapping survives restart and applies to checking, file lists, playback,
+moves, output-path conflict checks, and payload deletion. List/RPC `name` reports
+the local root, so clients resolving `downloadDir + name` find the existing
+directory. The `torrent-added` and `torrent-duplicate` replies also report the
+local name. The wire metadata name, info hashes, exported `.torrent` bytes, and
+web-seed paths stay unchanged.
+After adding, call `torrent-verify` while paused and inspect the completed bytes
+before starting the torrent.
+
+The name must be one portable directory component, up to 255 UTF-8 bytes.
+Names needing sanitization are rejected. This option supports v1, v2, and
+hybrid multi-file metainfo, including metainfo fetched from an HTTP(S) URL.
+It rejects single-file torrents and magnets, including redirects to magnets.
+Individual files and nested folders use `nt-path-mappings`, described below.
+Changing the mapping of an already-added torrent is not supported. An existing
+info hash still returns `torrent-duplicate`.
+
+Native HTTP uploads use `rootName` in the JSON body or `root_name` in the raw
+torrent upload query. Desktop commands `add_torrent_file` and `add_torrent_bytes`
+accept `rootName`; embedded engine clients use `Command::AddTorrent::root_name`.
+Omit the option for the original layout.
+This is an ntd extension, not Transmission's `torrent-rename-path` operation.
+
+The torrent library now uses state version 4 and reads versions 1–3.
+Older binaries reject version 4 rather than use the wrong payload layout.
+Keep a backup before upgrading; an older binary may move the unsupported list
+to `torrents.json.corrupt`. Downgrading requires restoring the matching backup
+with the daemon stopped.
+For an existing imported owner, pause it, run `torrent-verify`, and wait until all
+files verify successfully. Conversion requires a complete, flushed live check
+in the current daemon run. Then send:
+
+```json
+{"method":"torrent-set","arguments":{"ids":[42],"nt-seed-only":true}}
+```
+
+Conversion keeps its ID, labels, counters, settings, and output claim. The daemon
+stops its session handle, saves the new mode, then permits other seed-only
+entries to claim the data. In-flight work retains the session's writer reservation
+until drained. Finish or cancel pending storage moves and select all files before
+converting. Query `torrent-get` field `nt-seed-only` to inspect the mode.
+
+Add the other torrent paused, then run `torrent-verify` for each and inspect its
+verified bytes and errors before starting. Verification remains paused. Starting
+a seed-only session, including an active restore, checks its pieces again, even if a checkpoint
+claims they are complete. Missing, short, oversized, or corrupt payload produces
+an error; the daemon does not repair or redownload it.
+
+Seed-only mode supports single-file and multi-file v1/v2/hybrid metainfo and
+HTTP(S) metainfo sources. Magnets (including redirects), skipped-file selections,
+and separate incomplete directories are unsupported. Preallocation and BEP 47
+link creation are disabled. Files must remain available at their original paths.
+
+The mode is permanent for that library entry. Moves, file-priority changes, and
+delete-with-data requests are rejected even when only one seed remains. Remove
+without deleting files to drop an entry. To regain write access, remove every
+overlapping seed-only entry while keeping data, then add a normal torrent.
+External changes to payload files and directories while `ntd` is running are
+unsupported. This applies to normal torrents as well as read-only seeds, on local
+disks, removable volumes, and network filesystems. Stop `ntd` before renaming,
+replacing, linking, deleting, or otherwise modifying its payloads from another
+program; the next startup reconciles ownership against the filesystem.
+
+The engine maintains ownership in memory, including normal and `.part` paths.
+`[engine] ownership_check_secs = 60` controls background structure checks of
+active torrents; `0` disables them. These checks compare paths and file identities,
+not file contents. They run in bounded, staggered chunks, so the interval is a
+scheduling interval rather than a completion deadline. Paused torrents are not
+scanned periodically unless they are actively verifying data.
+
+A detected mismatch stops the affected torrent and reports an error. Resume or
+Recheck explicitly retries ownership reconciliation after the old storage work
+has stopped. Stop the daemon before repairing payloads externally. Periodic
+checks aid detection and recovery; they do not make concurrent external changes
+supported.
+
+Native uploads accept JSON `seedOnly` or raw-query `seed_only`. The native
+`set_seed_only` command takes `{"id":"42"}`; desktop add commands also accept
+`seedOnly`. Embedded clients use `Command::AddSeed` and `Command::SetSeedOnly`.
+
+The library writes state version 4 and reads versions 1–3. This daemon refuses
+invalid or unsupported library state without modifying it. Before upgrading,
+stop the daemon and back up the **entire state directory**, including resume
+checkpoints. Downgrading an upgraded state directory is unsupported: previous
+binaries quarantine the entire library as `torrents.json.corrupt` and start
+empty, losing every ownership claim, not just the shared seeds. They can then
+accept writable adds. Resume checkpoints alone do not encode read-only access.
+To roll back, stop the daemon and restore the complete pre-upgrade state backup
+before running the previous binary.
+
+A paused seed-only restore displays progress from a matching resume checkpoint.
+Resume validates the checkpoint against the bound files and reuses unchanged
+verified pieces, including read-only `.part` payloads. Missing or invalid
+checkpoints and changed files require verification; an explicit Recheck always
+reads the full payload. As with writable fast resume, external edits that preserve
+file sizes and timestamps require an explicit Recheck. Send conversion in a
+separate `torrent-set` request; combining it with other edits is rejected.
+After repairing missing or corrupt seed-only data, Recheck retries verification
+without downloading. The library rejects removal of payload symlinks in this mode.
+The `nt verify` command also uses read-only verification and disables peer discovery
+and web seeds; missing files remain missing, including zero-length files.
+
+Startup checks the entire ownership graph before running torrents or pending
+deletions. Inaccessible seed metadata or unresolvable ownership/alias checks
+stop startup rather than allowing a writer to run against an unknown shared
+path. Make the relevant mounts and directories accessible before starting.
+
+#### Importing renamed files and nested folders
+
+The `nt-path-mappings` extension maps original torrent-relative paths to existing
+local paths. Require `"nt-path-mappings-supported": true` from `session-get`
+before sending it. Each mapping is a two-element array, `[original, local]`.
+Use `/` between components on every platform. Source names use the parsed,
+sanitized torrent paths shown by the file preview.
+
+For multi-file torrents, both paths are relative to the torrent's root folder;
+use `nt-root-name` separately to change that root. For example:
+
+```json
+{
+  "method": "torrent-add",
+  "arguments": {
+    "metainfo": "<base64 .torrent bytes>",
+    "download-dir": "/srv/series",
+    "nt-root-name": "My Series",
+    "nt-path-mappings": [
+      ["Published.Season.01", "Season 01"],
+      ["Published.Season.01/Episode.01.mkv", "Season 01/S01E01.mkv"]
+    ],
+    "paused": true
+  }
+}
+```
+
+The first rule maps every file under `Published.Season.01` to `Season 01`.
+The more specific second rule maps the first episode to
+`/srv/series/My Series/Season 01/S01E01.mkv`. Rules match original paths;
+their output is never fed into another rule. Unmatched files retain their
+original relative paths.
+
+For a single-file torrent, map its original filename to the desired local
+relative path and omit `nt-root-name`.
+
+Mappings select storage paths; importing does not rename, copy, or hardlink
+existing files. Add paused, run `torrent-verify`, and check the result before
+starting. File lists report local paths. Metadata exports, info hashes, file
+indices, and web-seed requests retain the original torrent layout.
+
+Mappings must use portable, relative path components and name an original file
+or folder. Duplicate sources, colliding destinations, and file/directory
+conflicts are rejected. Mappings require `.torrent` metadata; magnets, including
+HTTP redirects to magnets, are rejected.
+Mappings that include padding or BEP 47 symlink entries, move a symlink target,
+or change files under a symlink target directory are rejected. Other files in
+such a torrent can still be mapped. Limits are 4,096 rules and 1 MiB of combined
+source/destination text; the expanded layout must also fit the metainfo path
+budgets.
+
+Native JSON uploads and desktop add commands accept `pathMappings`; raw uploads
+accept a JSON-encoded `path_mappings` query parameter. Embedded clients use
+`Command::AddTorrent::path_mappings`. The CLI accepts repeatable
+`--path-map FROM=TO` options for download and verification. For example:
+
+```sh
+nt verify series.torrent -o /srv/series --root-name "My Series" \
+  --path-map "Published.Season.01=Season 01" \
+  --path-map "Published.Season.01/Episode.01.mkv=Season 01/S01E01.mkv"
+```
+
+Mappings are saved with the library and pending deletion records. Verification,
+playback, moves, and deletion use the same local paths after restart. To change
+an existing entry's mapping, remove the entry while keeping its files, then
+re-add it paused with the new mappings and verify again.
+
+#### Standard arguments
+
 - `metainfo` (base64, standard alphabet, padding optional) → `AddTorrent { Bytes }`.
 - `filename` starting with `magnet:` → `AddMagnet`. An HTTP(S) `filename` downloads the
   `.torrent` before the add enters the edit queue. A redirect to a magnet URI adds the magnet.
@@ -522,6 +782,35 @@ With `ids: "recently-active"`, `removed` next to `torrents` lists the numeric ID
 in the last 60 seconds. The RPC actor records confirmed removals from both Transmission
 RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldest first.
 
+The supported fields include the required values used by Tremotesf's list, details,
+limits, peer, tracker, and web-seed views and `transmission-remote`'s list and information
+views. Tests replay their required field types in both formats, including paused torrents
+and magnets awaiting metadata. The compatibility target remains Transmission 4.0.6
+(RPC 17); this is not a claim that every Transmission method or setting is implemented.
+Sources: [RPC specification](https://github.com/transmission/transmission/blob/4.0.6/docs/rpc-spec.md),
+[transmission-remote](https://github.com/transmission/transmission/blob/4.0.6/utils/remote.cc),
+and [Tremotesf request schemas](https://github.com/equeim/tremotesf-android/tree/6f8590ccb38c4948ef76a8cfcc806a94b07c66bd/rpc/src/main/kotlin/org/equeim/tremotesf/rpc/requests).
+
+Additional detail fields:
+
+| Field | Value |
+|---|---|
+| `magnetLink` | Engine-generated magnet URI with the current trackers and full v1/v2 identities, including both for hybrid torrents. |
+| `comment`, `creator`, `dateCreated`, `isPrivate`, `pieceSize`, `pieceCount`, `webseeds` | Metainfo values, with empty strings/arrays, zero, or false before metadata arrives. |
+| `recheckProgress` | Fraction of settled check decisions during active verification, including paused rechecks; queued verification reports zero. Failed/missing checks advance progress, trusted/skipped pieces count as settled, and in-flight checks remain outstanding. |
+| `webseedsSendingToUs` | Web seeds with running download tasks in the latest engine sample; zero while paused or outside downloading. |
+| `activityDate` | Unix seconds when the session last sampled an increase in either payload counter; unknown dates are zero. Polling, labels, rechecking, and counter resets alone do not update it. Unlike Transmission, ntd does not persist this date across restarts. |
+| `startDate` | Unix seconds when this daemon observed a transition into running, or zero until known; not persisted across restarts. |
+| `peers` | Typed connection rows with endpoint, client, choke/interest flags, transport, encryption, rates, and progress. |
+| `peersFrom` | Source counts for the sampled connected peers; the engine does not expose Transmission's full retained peer pool. |
+| `trackerStats` | Rows share IDs with `trackers`. Announce state, error, counts, and relative schedule come from the engine. `host` includes the port. Relative times are converted to Unix seconds at sampling. `lastAnnounceTime` approximates a completed attempt's reply time with its start time; it is zero for an in-flight or unknown attempt. `hasScraped` indicates a retained successful scrape. The latest scrape result, scrape dates, timeout flags, last announce peer counts, and backup selection are unavailable and use neutral values (false, zero, −1, or empty strings). A false `lastScrapeSucceeded` is not a measured failure. |
+| `pieces` | Base64-encoded MSB-first verified-piece bitfield, or an empty string when no piece map is available. |
+| `bandwidthPriority`, `group` | Normal priority (0) and no bandwidth group (`""`). Echoes are accepted; changes return an unsupported-argument error. |
+| `etaIdle` | Unknown (−1); the engine uses active seeding time instead of Transmission's idle timer. |
+| `haveUnchecked`, `corruptEver`, `editDate`, `manualAnnounceTime` | Zero: these separate counters or timestamps are not exposed by the engine. |
+| `isStalled` | False, consistent with the disabled stalled-queue exemption. |
+| `source`, `torrentFile` | Empty strings; no source tag or internal torrent-file path is exported. |
+
 | Field | Value |
 |---|---|
 | `id` | `row.id.0` |
@@ -550,7 +839,7 @@ RPC and the native HTTP API. It keeps at most 1,024 removals, dropping the oldes
 | `labels` | `row.labels` (new) |
 | `queuePosition` | `queue_position` or −1 |
 | `peersConnected`, `peersSendingToUs`, `peersGettingFromUs` | `peers`, `peers_sending`, `peers_receiving` |
-| `metadataPercentComplete` | 0 while `FetchingMetadata`, else 1 |
+| `metadataPercentComplete` | 1 when metainfo is available, otherwise 0, including paused magnets |
 | `files` | Objects with `name`, `length`, and `bytesCompleted`. Names are relative to the download directory and include the torrent's root directory for multi-file torrents. |
 | `fileStats` | Objects with `bytesCompleted`, boolean `wanted`, and numeric `priority`. |
 | `wanted`, `priorities` | Parallel arrays. `wanted` uses 0/1 in both row formats, as in Transmission 4.0.6. Priorities are −1, 0, and 1 for low, normal, and high. |
@@ -565,19 +854,29 @@ The arrays are empty until metadata is available. `bytesCompleted`
 counts verified bytes and any received blocks within each file's byte range. Torrents
 restored while paused report data recorded in the matching resume checkpoint. Skipped
 files report unwanted with normal priority.
+Wanting a skipped file invalidates its previous length and durability verdicts.
+Materializing data from a sidecar also drains old I/O and performs a full recheck
+before restoring verified progress. The priority reply acknowledges the edit,
+not completion of that check. Paused torrents stay paused throughout.
 During removal, the daemon omits an individual torrent from a file query if its actor
 is held for payload deletion. Other selected torrents still return their file rows.
 
 The daemon samples file rows only for these four fields and copies paths only for `files`.
-Requests beyond 16,384 file rows across the selected torrents or the 32 MiB file
-projection budget return `too many files requested`. Narrow the torrent IDs if a
-combined request exceeds the budget. [Transmission 4.0.6 file fields](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L293-L314)
+The 32 MiB file projection budget covers all selected torrents, charging per-row
+overhead and worst-case JSON path escaping. The maximum row count follows from this
+byte budget; there is no separate 16,384-row cap. This supports clients such as
+transmission-remote-gtk that request every torrent's file arrays on connection.
+Requests exceeding the budget return `too many files requested`, never truncated
+arrays. Narrow the torrent IDs if a combined request exceeds the budget.
+[Transmission 4.0.6 file fields](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L293-L314)
 
 Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait, 4 download,
 5 seed-wait, 6 seed):
 
-| `TorrentState` | status | Why |
+| State or verification phase | status | Why |
 |---|---|---|
+| Verification queued | 1 | Waiting for verification to start, including a paused recheck |
+| Verification checking | 2 | Actively checking existing data, including a paused recheck |
 | `Paused`, `Error` | 0 | |
 | `Checking` | 2 | |
 | `Moving` | 1 | Not stopped/seeding, so Sonarr does not import while files move |
@@ -587,6 +886,11 @@ Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait,
 
 While a completion move is pending, a completed torrent reports 4 even if it is already
 seeding from the incomplete folder. An active move reports 1.
+Verification phase takes precedence over pause, transfer-queue, and pending
+completion heuristics. Errors and storage moves retain their own status.
+Verification never resumes a paused torrent's transfers; after the check,
+its reported status returns to stopped. Zero verification progress does not
+mean queued: the engine reports waiting and active checks separately.
 
 The daemon caches metainfo file counts once metadata is available and drops
 the entry on removal. When requested, rate caps and seeding goals are read from the
@@ -712,6 +1016,11 @@ Both change the public `nt-api`, so each PR updates `docs/ARCHITECTURE.md` and
 SIGINT/SIGTERM (Ctrl-C on Windows): stop accepting, give in-flight requests up to 2 s,
 then drain admitted live settings writes before `engine.shutdown().await` releases the
 state directory lock. `tracing` to stderr, level from `RUST_LOG` or `--log-level`.
+The packaged service waits for shutdown without a systemd stop deadline. Slow filesystem
+writes can outlast the engine's asynchronous task timeouts; killing the process after
+60 seconds can interrupt its final checkpoints. A stuck filesystem can therefore leave
+the service stopping indefinitely. An administrator can force termination, but the next
+start must then use crash recovery rather than assume shutdown completed.
 The Debian package includes an opt-in systemd service. See the
 [package documentation](../apps/ntd/README.md#debian--ubuntu-package) for installation and configuration.
 

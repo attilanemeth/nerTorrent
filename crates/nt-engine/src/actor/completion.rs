@@ -108,6 +108,9 @@ impl Entry {
 impl Actor {
     pub(super) async fn begin_completion_move(&mut self, i: usize) {
         let entry = &self.entries[i];
+        if self.rechecks.contains(entry.id) {
+            return;
+        }
         let Some(completion) = &entry.completion else {
             return;
         };
@@ -137,6 +140,7 @@ impl Actor {
     }
 
     pub(super) async fn resume_with_completion(&mut self, i: usize) -> Result<(), CommandError> {
+        self.rechecks.require_settled(self.entries[i].id)?;
         let Some(completion) = &self.entries[i].completion else {
             return self.resume(i).await;
         };
@@ -254,9 +258,9 @@ fn has_payload(root: &DeleteRoot, meta: &Metainfo) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    for (_, file) in removal_entries(meta).filter(|(_, file)| !file.is_symlink()) {
+    for (index, _) in removal_entries(meta).filter(|(_, file)| !file.is_symlink()) {
         if directory
-            .removal_entry_evidence(&removal_path(meta, file)?)?
+            .removal_entry_evidence(&removal_path(meta, index)?)?
             .is_some_and(|evidence| evidence.kind == RemovalKind::File)
         {
             return Ok(true);

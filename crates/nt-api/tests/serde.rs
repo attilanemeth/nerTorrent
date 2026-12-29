@@ -52,6 +52,8 @@ fn commands_and_results_round_trip() {
     for command in [
         Command::AddTorrent {
             source: MetainfoSource::Bytes(vec![0, 255]),
+            root_name: None,
+            path_mappings: Vec::new(),
             incomplete_path: None,
             save_path: "downloads".into(),
             paused: true,
@@ -61,6 +63,8 @@ fn commands_and_results_round_trip() {
         },
         Command::AddTorrent {
             source: MetainfoSource::Path(file.into()),
+            root_name: Some("Existing folder".into()),
+            path_mappings: Vec::new(),
             save_path: "downloads".into(),
             incomplete_path: Some("incomplete".into()),
             paused: false,
@@ -188,6 +192,32 @@ fn command_defaults_do_not_delete_data_or_start_paused() {
 }
 
 #[test]
+fn import_path_mappings_default_and_round_trip() {
+    let legacy = json!({"add_torrent": {
+        "source": {"bytes": [1, 2]}, "save_path": "downloads"
+    }});
+    let command: Command = serde_json::from_value(legacy.clone()).unwrap();
+    assert!(
+        matches!(&command, Command::AddTorrent { path_mappings, .. } if path_mappings.is_empty())
+    );
+    assert!(
+        serde_json::to_value(command).unwrap()["add_torrent"]
+            .get("path_mappings")
+            .is_none()
+    );
+    let mut mapped = legacy.clone();
+    mapped["add_torrent"]["path_mappings"] =
+        json!([["folder", "existing"], ["folder/a", "other/b"]]);
+    let command: Command = serde_json::from_value(mapped).unwrap();
+    round_trip(&command);
+    for invalid in [json!(null), json!({}), json!([["a"]]), json!([["a", 1]])] {
+        let mut value = legacy.clone();
+        value["add_torrent"]["path_mappings"] = invalid;
+        assert!(serde_json::from_value::<Command>(value).is_err());
+    }
+}
+
+#[test]
 fn add_commands_round_trip_all_preallocation_modes() {
     for (mode, field) in [
         (Some(Preallocation::Sparse), json!("sparse")),
@@ -200,6 +230,8 @@ fn add_commands_round_trip_all_preallocation_modes() {
                 "add_torrent",
                 Command::AddTorrent {
                     source: MetainfoSource::Bytes(vec![0, 255]),
+                    root_name: None,
+                    path_mappings: Vec::new(),
                     incomplete_path: None,
                     save_path: "downloads".into(),
                     paused: false,
@@ -240,6 +272,8 @@ fn add_commands_round_trip_sparse_file_priorities() {
             "add_torrent",
             Command::AddTorrent {
                 source: MetainfoSource::Path("example.torrent".into()),
+                root_name: None,
+                path_mappings: Vec::new(),
                 incomplete_path: None,
                 save_path: "downloads".into(),
                 paused: false,

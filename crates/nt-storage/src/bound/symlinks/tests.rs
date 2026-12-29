@@ -134,13 +134,16 @@ mod unix {
     use std::fs;
     use std::io;
     use std::os::unix::fs::symlink;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use bytes::Bytes;
 
     use super::*;
     use crate::Storage;
-    use crate::bound::{BoundFilePool, BoundFileStorage, PreparedLayout, SaveDirectory};
+    use crate::bound::{
+        BoundFilePool, BoundFileStorage, OutputMutationOutcome, OutputMutationPhase,
+        OutputMutationTracker, PreparedLayout, RemovalAttempt, RemovalEvidence, SaveDirectory,
+    };
 
     const LINK: &str = "root/a-links/deep/link";
     const ALIAS: &str = "root/data/alias";
@@ -662,6 +665,76 @@ mod unix {
             Path::new(TARGET)
         );
         assert_eq!(fs::read(new.path().join(PAYLOAD)).unwrap(), b"data");
+    }
+
+    #[test]
+    fn journaled_link_refusal_does_not_freeze_a_matching_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("root/a-links/deep")).unwrap();
+        fs::create_dir_all(temp.path().join("root/data")).unwrap();
+        fs::write(temp.path().join(PAYLOAD), b"data").unwrap();
+        symlink(TARGET, temp.path().join(LINK)).unwrap();
+        symlink(".", temp.path().join(ALIAS)).unwrap();
+        let layout = layout(&fixture(false), SymlinkPolicy::Create);
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&outcomes);
+        let tracker = OutputMutationTracker::new(move |event| {
+            if let OutputMutationPhase::Finish(outcome) = event.phase {
+                captured.lock().unwrap().push(outcome);
+            }
+        });
+        let root =
+            SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
+                .unwrap();
+        let ambiguous = root
+            .removal_entry_evidence(Path::new(LINK))
+            .unwrap()
+            .unwrap();
+        let verified = root
+            .removal_entry_evidence(Path::new(ALIAS))
+            .unwrap()
+            .unwrap();
+        if verified.verify(verified, RemovalAttempt::Replay).is_err() {
+            // This filesystem cannot provide evidence for any safe replay deletion.
+            return;
+        }
+        let ambiguous = RemovalEvidence::new(
+            ambiguous.identity,
+            ambiguous.kind,
+            ambiguous.len,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let result = layout.remove_journaled_links(
+            &root,
+            |path| {
+                if path == Path::new(LINK) {
+                    Some(ambiguous)
+                } else if path == Path::new(ALIAS) {
+                    Some(verified)
+                } else {
+                    None
+                }
+            },
+            RemovalAttempt::Replay,
+        );
+
+        assert!(result.is_err());
+        assert!(!tracker.is_frozen());
+        assert_eq!(
+            fs::read_link(temp.path().join(LINK)).unwrap(),
+            Path::new(TARGET)
+        );
+        missing(temp.path(), ALIAS);
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            [
+                OutputMutationOutcome::Applied,
+                OutputMutationOutcome::Applied
+            ]
+        );
     }
 
     #[test]

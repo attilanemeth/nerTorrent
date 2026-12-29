@@ -45,6 +45,14 @@ magnets start when their file lists arrive and skip suspicious files according t
 settings. Turn off **Start magnets when their file list arrives** to choose files later
 from the library. You can fix invalid links and retry failed ones in the same sheet.
 
+## Import existing renamed files
+
+The daemon and CLI can reuse files whose names or nested folders differ from the
+torrent. Supply local path mappings at import, add paused, and verify the data
+before starting. Mappings survive restart and preserve the original torrent
+metadata. See [renamed files and folders](docs/DAEMON.md#importing-renamed-files-and-nested-folders)
+for RPC and native API options.
+
 ## Play while downloading (desktop)
 
 The desktop app can play audio and video files while they download, with seeking. It hands the file to an external media player, so a player has to be chosen once.

@@ -16,8 +16,8 @@
 //! * Unskipping a diverted file ([`Selection::apply`]) copies its bytes out of the slots of
 //!   its first and last piece into the real file, which creates it. A write into the interior
 //!   of a diverted file (a piece that was in flight when the file was skipped, so it can only
-//!   be a leftover) creates the file the same way: the real file then exists and the file is
-//!   no longer diverted.
+//!   be a leftover) is deferred until the actor has drained old work and invalidated trust;
+//!   the same verified merge and following full check then materialize the file.
 //! * A skipped file that already exists on disk keeps serving reads and writes. Writes
 //!   extend it only as far as the written bytes, regardless of the preallocation mode.
 //! * Only wanted zero-length files are created. A zero-length file is created when
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::{Bytes, BytesMut};
-use nt_core::PieceIndex;
+use nt_core::{Bitfield, PieceIndex};
 use nt_metainfo::Metainfo;
 use nt_picker::Priority;
 use nt_storage::bound::BoundFileStorage;
@@ -181,6 +181,13 @@ fn parts_error(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), PartsIoError(error))
 }
 
+fn copy_io_error(error: &io::Error) -> io::Error {
+    error.raw_os_error().map_or_else(
+        || io::Error::new(error.kind(), error.to_string()),
+        io::Error::from_raw_os_error,
+    )
+}
+
 impl std::fmt::Debug for Selection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Selection").finish_non_exhaustive()
@@ -197,6 +204,8 @@ struct State {
     unsynced_merges: BTreeSet<usize>,
     /// A new binding must rewrite these bytes before its flush can make them durable.
     replay_merges: bool,
+    /// An interior write asked to materialize this file; the actor must drain and recheck first.
+    pending_materialize: Option<usize>,
 }
 
 impl Selection {
@@ -213,6 +222,7 @@ impl Selection {
                 ndiverted: 0,
                 unsynced_merges: BTreeSet::new(),
                 replay_merges: false,
+                pending_materialize: None,
             }),
             parts: Mutex::new(None),
             parts_at,
@@ -241,6 +251,7 @@ impl Selection {
                 ndiverted: st.ndiverted,
                 unsynced_merges: st.unsynced_merges.clone(),
                 replay_merges: !st.unsynced_merges.is_empty(),
+                pending_materialize: st.pending_materialize,
             }),
             parts: Mutex::new(parts),
             parts_at: self.parts_at.clone(),
@@ -254,10 +265,6 @@ impl Selection {
     /// The selective storage over this selection.
     pub(crate) fn storage(self: &Arc<Self>) -> Arc<SelectiveStorage> {
         Arc::new(SelectiveStorage::new(Arc::clone(self)))
-    }
-
-    pub(crate) fn needs_merge_replay(&self) -> bool {
-        self.read().replay_merges
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {
@@ -289,13 +296,64 @@ impl Selection {
     /// wanted zero-length files.
     /// Blocking (stats files, may copy a few pieces); run on a blocking or disk thread.
     ///
+    /// This test helper treats every piece as unverified, preserving partial spill
+    /// slots. The torrent actor uses [`Selection::apply_with_verified`] so a verified merge
+    /// cannot manufacture bytes from a short or missing slot.
+    ///
     /// # Errors
     /// I/O errors while inspecting a file, reading the parts or writing the real file.
+    #[cfg(test)]
     pub(crate) fn apply(&self, skipped: &[bool]) -> Result<(), ApplyError> {
+        self.apply_inner(skipped, None)
+    }
+
+    /// Applies a selection with the pieces whose current bytes are already trusted.
+    /// Verified boundary ranges must be read in full; unverified ranges retain partial-spill
+    /// semantics. The actor drains and rechecks a diverted merge before trusting the result.
+    pub(crate) fn apply_with_verified(
+        &self,
+        skipped: &[bool],
+        verified: &Bitfield,
+    ) -> Result<(), ApplyError> {
+        self.apply_inner(skipped, Some(verified))
+    }
+
+    /// Whether applying this selection can merge sidecar bytes into payload files. Such a
+    /// merge needs the actor's recheck drain before any old have-bit or checkpoint can trust
+    /// the changed backing store.
+    pub(crate) fn needs_merge_recheck(&self, skipped: &[bool]) -> bool {
+        let st = self.read();
+        if st.replay_merges || !st.unsynced_merges.is_empty() || st.pending_materialize.is_some() {
+            return true;
+        }
+        self.inner
+            .layout()
+            .files()
+            .iter()
+            .enumerate()
+            .any(|(i, file)| {
+                !file.pad
+                    && file.length != 0
+                    && st.skipped[i]
+                    && st.diverted[i]
+                    && !skipped.get(i).copied().unwrap_or(false)
+            })
+    }
+
+    /// Whether an interior write is waiting for the actor's merge recheck.
+    pub(crate) fn materialize_pending(&self) -> bool {
+        self.read().pending_materialize.is_some()
+    }
+
+    fn apply_inner(&self, skipped: &[bool], verified: Option<&Bitfield>) -> Result<(), ApplyError> {
         let mut st = self.write();
+        if let Some(file) = st.pending_materialize {
+            self.merge(&mut st, file, verified)?;
+            st.pending_materialize = None;
+        }
         if st.replay_merges {
             for &file in &st.unsynced_merges {
-                self.copy_boundaries(file)?;
+                self.copy_boundaries(file, verified)?;
             }
             st.replay_merges = false;
         }
@@ -333,7 +391,7 @@ impl Selection {
                     st.ndiverted += 1;
                 }
             } else if !now && was && st.diverted[i] {
-                self.merge(&mut st, i)?;
+                self.merge(&mut st, i, verified)?;
             }
             st.skipped[i] = now;
         }
@@ -391,12 +449,35 @@ impl Selection {
         (st.ndiverted != 0).then(|| st.diverted.clone())
     }
 
+    /// A sidecar sync failed and no full recheck has revalidated its contents since then.
+    pub(crate) fn has_parts_writeback_error(&self) -> bool {
+        self.parts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|parts| parts.writeback_error.is_some())
+    }
+
+    /// Marks the sidecar as read by a full recheck. The old error remains sticky until a
+    /// real sync succeeds, so this alone never makes the torrent durable or checkpointable.
+    pub(crate) fn mark_parts_revalidated(&self) {
+        let mut guard = self.parts.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(parts) = guard.as_mut() {
+            parts.revalidated = true;
+        }
+    }
+
     /// Copies the parts of diverted file `file` into the real file and ends the diversion.
-    fn merge(&self, st: &mut State, file: usize) -> Result<(), ApplyError> {
+    fn merge(
+        &self,
+        st: &mut State,
+        file: usize,
+        verified: Option<&Bitfield>,
+    ) -> Result<(), ApplyError> {
         if !st.diverted[file] {
             return Ok(());
         }
-        if self.copy_boundaries(file)? {
+        if self.copy_boundaries(file, verified)? {
             st.unsynced_merges.insert(file);
         }
         st.diverted[file] = false;
@@ -404,8 +485,13 @@ impl Selection {
         Ok(())
     }
 
-    /// Returns whether any boundary bytes were written.
-    fn copy_boundaries(&self, file: usize) -> Result<bool, ApplyError> {
+    /// Returns whether any boundary bytes were written. Only a verified range requires an
+    /// exact sidecar read; an incomplete download may legitimately have a partial slot.
+    fn copy_boundaries(
+        &self,
+        file: usize,
+        verified: Option<&Bitfield>,
+    ) -> Result<bool, ApplyError> {
         let layout = self.inner.layout();
         let pl = u64::from(layout.piece_length());
         let start: u64 = layout.files()[..file].iter().map(|f| f.length).sum();
@@ -421,12 +507,20 @@ impl Selection {
             }
             // Offsets and lengths are inside one piece, so they fit `u32`.
             let (off, len) = ((a - p_start) as u32, (b - a) as usize);
+            let required = verified.is_some_and(|bits| bits.get(piece as u32));
             let mut buf = vec![0; len];
             let found = self
-                .with_parts(|p| match p.read(piece as u32, off, &mut buf) {
-                    Ok(()) => Ok(true),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-                    Err(e) => Err(e),
+                .with_parts(|p| {
+                    let result = if required {
+                        p.read_exact(piece as u32, off, &mut buf)
+                    } else {
+                        p.read(piece as u32, off, &mut buf)
+                    };
+                    match result {
+                        Ok(()) => Ok(true),
+                        Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(false),
+                        Err(e) => Err(e),
+                    }
                 })
                 .map_err(ApplyError::Parts)?;
             if found {
@@ -452,14 +546,16 @@ impl Selection {
         }
     }
 
-    /// Ends the diversion of `file` because something is written into its interior.
+    /// Defers an interior write until the actor has drained old work and invalidated trust.
+    /// `apply_inner` performs the merge with the saved verified bitfield and the following full
+    /// check revalidates every changed piece. The interrupted write is retried by the picker.
     fn materialize(&self, file: usize) -> io::Result<()> {
         let mut st = self.write();
-        self.merge(&mut st, file).map_err(|error| match error {
-            ApplyError::Payload(_, e) => e,
-            ApplyError::Parts(e) => parts_error(e),
-        })?;
-        self.finish_merges(&mut st)
+        st.pending_materialize = Some(file);
+        Err(parts_error(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "materializing a diverted file requires a recheck",
+        )))
     }
 
     /// True if `piece` lies inside one real file (no other file shares it).
@@ -683,6 +779,20 @@ impl Storage for SelectiveStorage {
         self.sel.inner.create_empty_files_except(&st.skipped)
     }
 
+    fn partial_file_indices(&self) -> Vec<usize> {
+        self.sel.inner.partial_file_indices()
+    }
+
+    fn publish_verified_files(&self, files: &[usize]) -> io::Result<()> {
+        let st = self.sel.read();
+        let files: Vec<_> = files
+            .iter()
+            .copied()
+            .filter(|&file| !st.skipped[file] && !st.diverted[file])
+            .collect();
+        self.sel.inner.publish_verified_files(&files)
+    }
+
     fn prepare_files(&self) -> io::Result<()> {
         let st = self.sel.read();
         self.sel.inner.prepare_files_except(&st.skipped)
@@ -722,6 +832,12 @@ struct Parts {
     piece_length: u64,
     slots: HashMap<u32, u32>,
     backend: Backend,
+    /// The first sync failure remains visible until a full recheck and a successful sync.
+    writeback_error: Option<io::Error>,
+    /// A full recheck discarded the old have/partial state and read the current sidecar.
+    revalidated: bool,
+    #[cfg(test)]
+    fail_sync: Option<io::Error>,
 }
 
 enum Backend {
@@ -746,6 +862,10 @@ impl Parts {
                 piece_length,
                 slots: HashMap::new(),
                 backend: Backend::Memory(Vec::new()),
+                writeback_error: None,
+                revalidated: false,
+                #[cfg(test)]
+                fail_sync: None,
             });
         };
         fs::create_dir_all(dir)?;
@@ -805,6 +925,10 @@ impl Parts {
                 data_path,
                 idx_path,
             },
+            writeback_error: None,
+            revalidated: false,
+            #[cfg(test)]
+            fail_sync: None,
         })
     }
 
@@ -877,7 +1001,76 @@ impl Parts {
         }
     }
 
+    /// Reads a range whose bytes are already trusted. Unlike a partial spill read, EOF and
+    /// unwritten memory are errors rather than an invitation to invent zero bytes.
+    fn read_exact(&mut self, piece: u32, offset: u32, out: &mut [u8]) -> io::Result<()> {
+        let Some(&slot) = self.slots.get(&piece) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "verified data of a skipped file is not on disk",
+            ));
+        };
+        match &mut self.backend {
+            Backend::Memory(slots) => {
+                let buf = slots.get(slot as usize).map_or(&[][..], Vec::as_slice);
+                let start = offset as usize;
+                let end = start.checked_add(out.len()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "parts range overflow")
+                })?;
+                let source = buf.get(start..end).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "verified data in the parts store is truncated",
+                    )
+                })?;
+                out.copy_from_slice(source);
+                Ok(())
+            }
+            Backend::Files { data, .. } => {
+                data.seek(SeekFrom::Start(
+                    u64::from(slot) * self.piece_length + u64::from(offset),
+                ))?;
+                data.read_exact(out)
+            }
+        }
+    }
+
     fn sync(&mut self) -> io::Result<()> {
+        if let Some(error) = self.writeback_error.as_ref()
+            && !self.revalidated
+        {
+            return Err(copy_io_error(error));
+        }
+        #[cfg(test)]
+        let injected = self.fail_sync.take();
+        #[cfg(not(test))]
+        let injected: Option<io::Error> = None;
+        let result = match injected {
+            Some(error) => Err(error),
+            None => self.sync_files(),
+        };
+        match result {
+            Ok(()) => {
+                if self.revalidated {
+                    // The full recheck discarded every old verdict. This sync covers the
+                    // bytes that replaced them, so the earlier failure no longer applies.
+                    self.writeback_error = None;
+                }
+                self.revalidated = false;
+                Ok(())
+            }
+            Err(error) => {
+                if self.writeback_error.is_none() {
+                    self.writeback_error = Some(copy_io_error(&error));
+                }
+                // Keep `revalidated` set after a failed post-recheck sync: the recheck is
+                // still valid, and a later real sync may finish the recovery.
+                Err(error)
+            }
+        }
+    }
+
+    fn sync_files(&mut self) -> io::Result<()> {
         if let Backend::Files { data, idx, .. } = &mut self.backend {
             data.sync_data()?;
             idx.sync_data()?;
@@ -1056,13 +1249,34 @@ mod tests {
     }
 
     #[test]
-    fn a_write_into_the_interior_of_a_diverted_file_creates_it() {
+    fn an_interior_write_defers_materialize_until_the_verified_merge() {
         let root = tempfile::tempdir().unwrap();
         let (sel, s) = storage(root.path(), None);
         sel.apply(&[false, true, false]).unwrap();
         write_all(&s, &[1, 3]);
         assert!(!root.path().join("b").exists());
-        write_all(&s, &[2]); // a stale in-flight piece completes
+
+        let error = s
+            .write(
+                PieceIndex(2),
+                0,
+                &[Bytes::copy_from_slice(&content()[20..30])],
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(sel.materialize_pending());
+        assert_eq!(sel.diverted(), 1);
+        assert!(!root.path().join("b").exists());
+
+        // The actor supplies the pre-drain verified bits. Exact boundary reads succeed here;
+        // the following full check is responsible for trusting the changed pieces.
+        let mut verified = Bitfield::new(5);
+        verified.set(1);
+        verified.set(3);
+        sel.apply_with_verified(&[false, true, false], &verified)
+            .unwrap();
+        assert!(!sel.materialize_pending());
+        write_all(&s, &[2]); // the picker retries the interrupted interior piece
         assert_eq!(sel.diverted(), 0);
         assert_eq!(
             std::fs::read(root.path().join("b")).unwrap(),
@@ -1103,6 +1317,9 @@ mod tests {
                 &s.read_piece(PieceIndex(1)).unwrap()[..],
                 &content()[10..20]
             );
+            // A deliberately short skipped file is flushable; wanting it later restores the
+            // ordinary exact-length check (covered by the parent storage regressions).
+            s.flush().unwrap();
         }
     }
 
@@ -1126,6 +1343,87 @@ mod tests {
         sel.apply(&[false, false, false]).unwrap();
         assert!(!parts.exists());
         assert_eq!(sel.diverted(), 0);
+    }
+
+    #[test]
+    fn a_verified_merge_rejects_truncated_parts_instead_of_zero_filling() {
+        for state in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let st = tempfile::tempdir().unwrap();
+            let (sel, s) = storage(root.path(), state.then(|| st.path()));
+            sel.apply(&[false, true, false]).unwrap();
+            write_all(&s, &[0, 1, 3, 4]);
+            {
+                let mut guard = sel.parts.lock().unwrap();
+                let parts = guard.as_mut().unwrap();
+                match &mut parts.backend {
+                    Backend::Memory(slots) => slots[0].truncate(7),
+                    Backend::Files { data, .. } => data.set_len(7).unwrap(),
+                }
+            }
+            let mut verified = Bitfield::new(5);
+            verified.set(1); // b's first boundary occupies bytes 5..10 of slot zero.
+            let error = sel
+                .apply_with_verified(&[false, false, false], &verified)
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                ApplyError::Parts(ref e) if e.kind() == io::ErrorKind::UnexpectedEof
+            ));
+            assert!(!root.path().join("b").exists());
+            assert_eq!(sel.diverted(), 1);
+        }
+    }
+
+    #[test]
+    fn a_verified_merge_rejects_a_missing_slot_but_a_partial_merge_allows_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (sel, _s) = storage(root.path(), None);
+        sel.apply(&[false, true, false]).unwrap();
+        let mut verified = Bitfield::new(5);
+        verified.set(1);
+        assert!(matches!(
+            sel.apply_with_verified(&[false, false, false], &verified),
+            Err(ApplyError::Parts(ref e)) if e.kind() == io::ErrorKind::NotFound
+        ));
+        assert!(!root.path().join("b").exists());
+
+        // The same absent slot is legitimate for an incomplete download. Only the boundary
+        // that was actually spilled is merged; no zero-filled remainder is invented. Disable
+        // allocation here so Sparse preextension cannot mask the partial merge's exact length.
+        let root = tempfile::tempdir().unwrap();
+        let (sel, s) = storage_with_preallocation(root.path(), None, Preallocation::None);
+        sel.apply(&[false, true, false]).unwrap();
+        write_all(&s, &[1]);
+        sel.apply(&[false, false, false]).unwrap();
+        assert_eq!(fs::read(root.path().join("b")).unwrap(), &content()[15..20]);
+        assert_eq!(sel.diverted(), 0);
+    }
+
+    #[test]
+    fn a_parts_writeback_error_is_sticky_until_revalidated_and_synced() {
+        let root = tempfile::tempdir().unwrap();
+        let st = tempfile::tempdir().unwrap();
+        let (sel, s) = storage(root.path(), Some(st.path()));
+        sel.apply(&[false, true, false]).unwrap();
+        write_all(&s, &[0, 1, 3, 4]);
+        s.flush().unwrap();
+        sel.parts.lock().unwrap().as_mut().unwrap().fail_sync =
+            Some(io::Error::other("injected parts sync failure"));
+
+        assert!(s.flush().is_err());
+        assert!(sel.has_parts_writeback_error());
+        // A later successful payload flush and a one-shot sidecar failure must not erase it.
+        assert!(s.flush().is_err());
+        assert!(sel.has_parts_writeback_error());
+
+        sel.mark_parts_revalidated();
+        assert!(
+            sel.has_parts_writeback_error(),
+            "revalidation alone is not a durability barrier"
+        );
+        s.flush().unwrap();
+        assert!(!sel.has_parts_writeback_error());
     }
 
     #[test]

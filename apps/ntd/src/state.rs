@@ -13,7 +13,7 @@ use ntops::speed::{
 use ntops::{LabelDefinition, validate_label_definitions};
 use serde::{Deserialize, Serialize};
 
-use crate::config::Config;
+use crate::config::{Config, open_trusted_directory};
 
 /// The file name inside `state_dir`.
 pub const FILE_NAME: &str = "ntd.json";
@@ -329,21 +329,46 @@ pub fn load(path: &Path) -> Result<Option<LiveSettings>, String> {
     }
 }
 
+/// Whether a published settings update reached durable storage.
+#[derive(Debug)]
+pub enum SaveOutcome {
+    Durable,
+    /// The new settings are visible, but their directory sync failed.
+    Published(std::io::Error),
+}
+
 /// Writes the file through a temporary file and a rename. The file can hold the proxy password,
 /// so on Unix it is readable by its owner only.
 ///
 /// # Errors
-/// The file cannot be written.
-pub fn save(path: &Path, settings: &LiveSettings) -> std::io::Result<()> {
-    let dir = path
+/// The file cannot be written or published. A failure after publication is returned
+/// as [`SaveOutcome::Published`]; callers must keep the new settings and retry durability.
+pub fn save(path: &Path, settings: &LiveSettings) -> std::io::Result<SaveOutcome> {
+    save_synced(path, settings, |directory| directory.sync_entries())
+}
+
+pub(crate) fn save_synced(
+    path: &Path,
+    settings: &LiveSettings,
+    sync_directory: impl FnOnce(&nt_storage::bound::SaveDirectory) -> std::io::Result<()>,
+) -> std::io::Result<SaveOutcome> {
+    let parent = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    let (dir, directory) =
+        open_trusted_directory(parent, "state_dir").map_err(std::io::Error::other)?;
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "settings path has no file name",
+        )
+    })?;
+    let output = dir.join(name);
     let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
     // `NamedTempFile` creates the file with mode 0600 on Unix; the permissions are set again
     // explicitly so the result does not depend on the crate's default.
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -352,8 +377,11 @@ pub fn save(path: &Path, settings: &LiveSettings) -> std::io::Result<()> {
     }
     file.write_all(&bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
+    file.persist(&output).map_err(|e| e.error)?;
+    Ok(match sync_directory(&directory) {
+        Ok(()) => SaveOutcome::Durable,
+        Err(error) => SaveOutcome::Published(error),
+    })
 }
 
 /// Applies queue slots, seeding goals and public tracker announce policy.
@@ -375,6 +403,61 @@ pub async fn apply_session_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_sync_failure_keeps_the_published_settings_visible_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path(dir.path());
+        let previous = LiveSettings::default();
+        assert!(matches!(
+            save(&path, &previous).unwrap(),
+            SaveOutcome::Durable
+        ));
+        let next = LiveSettings {
+            seed_queue_size: 17,
+            ..previous
+        };
+        let outcome = save_synced(&path, &next, |_| {
+            Err(std::io::Error::other("directory sync failed"))
+        })
+        .unwrap();
+        assert!(matches!(outcome, SaveOutcome::Published(_)));
+        assert_eq!(load(&path).unwrap().unwrap(), next);
+        assert!(matches!(save(&path, &next).unwrap(), SaveOutcome::Durable));
+        assert_eq!(load(&path).unwrap().unwrap(), next);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_save_resolves_a_trusted_alias_and_its_missing_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let original = alias.join("missing/chain/ntd.json");
+        let settings = LiveSettings {
+            seed_queue_size: 23,
+            ..LiveSettings::default()
+        };
+
+        assert!(matches!(
+            save(&original, &settings).unwrap(),
+            SaveOutcome::Durable
+        ));
+
+        let resolved = real.join("missing/chain/ntd.json");
+        assert!(resolved.is_file());
+        assert_eq!(load(&original).unwrap(), Some(settings));
+        assert_eq!(
+            std::fs::read_dir(resolved.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
+    }
 
     #[test]
     fn legacy_settings_default_to_empty_label_definitions() {
