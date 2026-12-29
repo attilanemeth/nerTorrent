@@ -54,6 +54,126 @@ async fn wait_verified(actor: &Actor, id: TorrentId) {
 }
 
 #[tokio::test]
+async fn paused_seed_restore_displays_checkpoint_without_starting_payload_io() {
+    const PIECE: u32 = 16_384;
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let root = work.path().join("downloads");
+    let built = data::build(&root, "seed", &Layout::uniform(1, 32_768), PIECE, 17).unwrap();
+    let meta = Metainfo::from_bytes(&built.torrent).unwrap();
+    let canonical = root.join(meta.storage_file_path(0).join("/"));
+    let partial = nt_storage::partial_file_path(&canonical);
+    let payload = fs::read(&canonical).unwrap();
+    fs::rename(&canonical, &partial).unwrap();
+    let mut actor = offline_actor_session(
+        state.clone(),
+        None,
+        nt_session::SymlinkPolicy::Skip,
+        Some(state.clone()),
+    )
+    .await;
+    let CommandOutcome::Added { id } = actor
+        .command(Command::AddSeed {
+            source: MetainfoSource::Bytes(built.torrent),
+            root_name: None,
+            path_mappings: Vec::new(),
+            save_path: root.clone(),
+            paused: true,
+            labels: Vec::new(),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected add");
+    };
+    verify(&mut actor, id).await;
+    let hash = actor.entries[0].meta.as_ref().unwrap().info_hash;
+    actor.stop().await;
+    drop(actor);
+    let checkpoint = nt_resume::load_record(&state.join("resume"), hash)
+        .unwrap()
+        .unwrap();
+    assert!(checkpoint.data.have.is_full());
+    let mut saved = load_state(&state).unwrap();
+    // Older versions erased these counters on every paused seed-only restore.
+    saved.torrents[0].verified_bytes = 0;
+    saved.torrents[0].selection = None;
+
+    for (case, expected) in [
+        ("complete", 32_768),
+        ("incomplete", 16_384),
+        ("old-skipped-selection", 32_768),
+        ("needs-revalidation", 0),
+        ("wrong-root", 0),
+        ("missing-checkpoint", 0),
+    ] {
+        let mut record = checkpoint.clone();
+        match case {
+            "incomplete" => {
+                record.data.have.clear(1);
+            }
+            "old-skipped-selection" => record.data.file_priorities.fill(0),
+            "needs-revalidation" => record.data.needs_revalidation = true,
+            "wrong-root" => record.data.save_path = work.path().join("different"),
+            _ => {}
+        }
+        nt_resume::write_atomic(&state.join("resume"), hash, &record.encode().unwrap()).unwrap();
+        if case == "missing-checkpoint" {
+            nt_resume::remove(&state.join("resume"), hash).unwrap();
+            // A stale library total must not fabricate a complete read-only checkpoint.
+            saved.torrents[0].verified_bytes = 32_768;
+        }
+        save_state(&state, &saved).unwrap();
+        let mut restored = Actor::start(
+            state.clone(),
+            SessionConfig {
+                state_dir: Some(state.clone()),
+                listen_addr: None,
+                enable_trackers: false,
+                enable_dht: false,
+                enable_lsd: false,
+                enable_portmap: false,
+                ..Default::default()
+            },
+            100,
+            Arc::new(Shared::default()),
+        )
+        .await
+        .unwrap();
+        assert!(restored.entries[0].handle.is_none(), "{case}");
+        let row = &restored.shared.snapshot_with_status().0.torrents[&id].row;
+        assert_eq!(row.state, nt_api::snapshot::TorrentState::Paused, "{case}");
+        assert_eq!(row.verification, nt_api::snapshot::VerificationState::Idle);
+        assert_eq!(row.verified_bytes, expected, "{case}");
+        assert_eq!(row.wanted_verified_bytes, expected, "{case}");
+        assert_eq!(row.wanted_bytes, 32_768, "{case}");
+        assert_eq!(
+            u64::from(row.pieces_have),
+            expected / u64::from(PIECE),
+            "{case}"
+        );
+        let table = restored
+            .file_table(
+                id,
+                nt_session::FileTableRequest {
+                    max_rows: 10,
+                    max_bytes: 4096,
+                    completed_bytes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(table.rows[0].completed_bytes, expected, "{case}");
+        assert_eq!(table.rows[0].priority, nt_session::FilePriority::Normal);
+        assert!(!canonical.exists(), "{case}");
+        assert_eq!(fs::read(&partial).unwrap(), payload);
+        restored.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn seed_only_convert_share_restart_and_remove_without_payload_changes() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");

@@ -806,10 +806,12 @@ impl Entry {
         stopped: Option<(Arc<Metainfo>, nt_session::StoppedSelection)>,
     ) {
         if self.seed_only() {
+            // Read-only progress needs a matching checkpoint, not just list counters.
+            // It is a historical paused display; the session still rechecks shared
+            // payload before seeding, even when its size and timestamp are unchanged.
             self.verified_bytes = 0;
             self.selection = None;
             self.offline_files = None;
-            return;
         }
         let Some((meta, stopped)) = stopped else {
             return;
@@ -1604,6 +1606,7 @@ impl Actor {
             let verified = e.verified_bytes;
             let priorities = e.paused.then(|| session_priorities(&e.file_priorities));
             let magnet_selection = e.magnet_selection;
+            let seed_only = e.seed_only();
             let other = e.other_storage_root().map(OutputRoot::from);
             blocking(move || {
                 let root = &recorded.path;
@@ -1631,7 +1634,11 @@ impl Actor {
                             let ranges = magnet
                                 .as_ref()
                                 .map_or(&[][..], |m| m.select_only.as_slice());
-                            let selection = if magnet_selection.is_confirmed() {
+                            let selection = if seed_only {
+                                // Seed-only actors require every file, regardless of
+                                // priorities in an older writable checkpoint.
+                                session.stopped_confirmed_selection(meta, root, &[])
+                            } else if magnet_selection.is_confirmed() {
                                 session.stopped_confirmed_selection(meta, root, &priorities)
                             } else {
                                 session.stopped_selection(meta, root, ranges, &priorities)
