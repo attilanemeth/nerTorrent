@@ -1135,8 +1135,9 @@ capacity for small additions. Output claims are checked and published atomically
 current ownership index. Unrelated new claims do not restart an existing candidate's filesystem
 probe; retiring or rebinding claims can require a fresh probe. Library publication stays
 serialized, and a pending add becomes visible only after its commit.
-Metainfo loading also reserves a slot and backlog capacity for small, unscoped in-memory
-requests, so stalled metainfo-file reads cannot consume their loading capacity.
+Metainfo loading also reserves a slot and backlog capacity for small in-memory requests,
+including scoped RPC requests, so stalled metainfo-file reads cannot consume their loading
+capacity. Scope validation still runs before loading.
 
 Verification startup also runs outside the command loop. Admission publishes
 `verification = queued`; a paused torrent starts paused before any automatic check, allocation,

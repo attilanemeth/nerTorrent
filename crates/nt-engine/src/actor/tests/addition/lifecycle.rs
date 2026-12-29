@@ -516,11 +516,22 @@ async fn path_source_is_charged_its_actual_retained_bytes() {
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)] // The latch blocks path loads on their own threads.
 async fn small_bytes_add_completes_behind_held_path_loads() {
+    small_bytes_add_behind_held_path_loads(false).await;
+}
+
+#[tokio::test]
+async fn scoped_small_bytes_add_completes_behind_held_path_loads() {
+    small_bytes_add_behind_held_path_loads(true).await;
+}
+
+#[allow(clippy::await_holding_lock)] // The latch blocks path loads on their own threads.
+async fn small_bytes_add_behind_held_path_loads(scoped: bool) {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
     let root = work.path().join("payload");
+    std::fs::create_dir(&root).unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
     let actor = offline_actor(state.clone()).await;
     let hold = actor.shared.hold_path_loads();
     let guard = hold.latch.lock().unwrap();
@@ -535,12 +546,28 @@ async fn small_bytes_add_completes_behind_held_path_loads() {
     // A non-cheap (large) in-memory import parks behind the blocked loads.
     let parked = enqueue(&engine, reserved(&root, "big", 1, 128 * 1024)).await;
     // A small in-memory import uses the reserved loading slot and completes.
-    let small = enqueue(&engine, add_command(&root, "small", 2)).await;
-    let small_result = tokio::time::timeout(CONTROL_DEADLINE, small)
-        .await
-        .expect("the small in-memory add was starved behind held path loads")
-        .unwrap();
-    assert!(matches!(small_result, Ok(CommandOutcome::Added { .. })));
+    let small_result = tokio::time::timeout(CONTROL_DEADLINE, async {
+        let command = add_command(&root, "small", 2);
+        if scoped {
+            engine
+                .command_with_save_scopes(
+                    command,
+                    crate::SaveScopes {
+                        save: crate::SavePathScope {
+                            allowed_root: root.clone(),
+                            resolved_path: root.clone(),
+                        },
+                        incomplete: None,
+                    },
+                )
+                .await
+        } else {
+            engine.command(command).await
+        }
+    })
+    .await;
+    // Release even on a regression, so blocked filesystem workers cannot hang
+    // runtime shutdown after the watchdog expires.
     drop(guard);
     for path in paths {
         tokio::time::timeout(WATCHDOG, path)
@@ -556,6 +583,10 @@ async fn small_bytes_add_completes_behind_held_path_loads() {
         .unwrap();
     engine.shutdown().await;
     task.await.unwrap();
+    assert!(matches!(
+        small_result.expect("the small in-memory add was starved behind held path loads"),
+        Ok(CommandOutcome::Added { .. })
+    ));
 }
 
 #[tokio::test]

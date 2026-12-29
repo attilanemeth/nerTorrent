@@ -23,11 +23,12 @@ const MAX_LARGE_ADDS: usize = 1;
 const MAX_LOADING_ADDS: usize = 4;
 /// At most this many expensive loads (a filesystem metainfo read or a large
 /// in-memory buffer) run at once. One of the [`MAX_LOADING_ADDS`] load slots is
-/// reserved for a cheap in-memory import, so a small `Bytes`/magnet RPC is never
-/// queued behind a full set of stalled filesystem reads.
+/// reserved for a small in-memory import, including a scoped RPC request.
+/// Scope checks still run before loading; the reserve prevents metainfo-file
+/// reads from occupying every slot, not arbitrary stalls in the scope itself.
 const MAX_EXPENSIVE_LOADING: usize = MAX_LOADING_ADDS - 1;
-/// A cheap load is an in-memory `Bytes`/magnet import with no save scopes and at
-/// most this many retained bytes; it cannot stall on the filesystem.
+/// Maximum retained request bytes for a small in-memory `Bytes`/magnet load.
+/// This includes any save scopes, which still require filesystem validation.
 const CHEAP_LOAD_BYTES: usize = 64 * 1024;
 /// Files (excluding pads) at or above this count classify a torrent as "large".
 const LARGE_FILE_THRESHOLD: usize = 1024;
@@ -63,7 +64,7 @@ struct Active {
     key: String,
     /// Whether the candidate is "large" (see [`LARGE_FILE_THRESHOLD`]).
     large: bool,
-    /// Whether the load is cheap (small in-memory `Bytes`/magnet, no scopes).
+    /// Whether the metainfo load is small and in-memory (`Bytes`/magnet).
     cheap: bool,
     /// Retained-metainfo estimate, carried across the load/prepare split.
     bytes: usize,
@@ -90,11 +91,10 @@ pub(super) fn is_add(command: &Command) -> bool {
     )
 }
 
-/// A cheap load is a small in-memory import that cannot stall on the
-/// filesystem: a `Bytes` metainfo or a magnet URI, with no save scopes to
-/// recheck, whose retained request bytes fit [`CHEAP_LOAD_BYTES`].
-fn is_cheap_load(command: &Command, scopes: Option<&SaveScopes>, bytes: usize) -> bool {
-    if bytes > CHEAP_LOAD_BYTES || scopes.is_some() {
+/// Reserve metainfo-loading capacity for small in-memory imports. Scoped RPC
+/// requests qualify too; `Loaded::load` still validates their scopes first.
+fn is_cheap_load(command: &Command, bytes: usize) -> bool {
+    if bytes > CHEAP_LOAD_BYTES {
         return false;
     }
     match command {
@@ -150,7 +150,7 @@ impl Request {
             _ => unreachable!("only add messages enter the preparation queue"),
         };
         let bytes = request_bytes(&command, scopes.as_ref());
-        let cheap = is_cheap_load(&command, scopes.as_ref(), bytes);
+        let cheap = is_cheap_load(&command, bytes);
         Self {
             command,
             scopes,
