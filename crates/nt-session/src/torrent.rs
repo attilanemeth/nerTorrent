@@ -4451,21 +4451,18 @@ impl Actor {
             self.apply_pause();
         }
         if let Some(mut r) = restored {
-            // Metadata and length matches establish neither the bytes nor publication
-            // eligibility of an unfinished physical file.
-            for piece in self.partial_check.iter_ones() {
-                r.trusted.clear(piece);
-            }
+            // Writable partial files need fresh verdicts before publication.
+            // Read-only storage never publishes them and can reuse the same
+            // metadata-validated checkpoint as a canonical payload.
             if !self.seed_only() {
-                for piece in r.trusted.iter_ones() {
-                    self.mark_checked_piece(piece);
+                for piece in self.partial_check.iter_ones() {
+                    r.trusted.clear(piece);
                 }
             }
-            self.pieces_resumed = if self.seed_only() {
-                0
-            } else {
-                r.trusted.count_ones()
-            };
+            for piece in r.trusted.iter_ones() {
+                self.mark_checked_piece(piece);
+            }
+            self.pieces_resumed = r.trusted.count_ones();
             self.banned.restore(r.bans);
             self.ckpt.checkpointed_secs = (r.stats.active_secs, r.stats.seeding_secs);
             self.ckpt.base = nt_resume::Stats {
@@ -4509,14 +4506,14 @@ impl Actor {
 
     /// True if this check has to read `piece`.
     fn check_wanted(&self, piece: u32) -> bool {
-        if self.full_recheck || self.seed_only() || self.partial_check.get(piece) {
+        if self.full_recheck || (!self.seed_only() && self.partial_check.get(piece)) {
             return true;
         }
         if let Some(known) = &self.rebind_known {
             return known.get(piece);
         }
         self.check_candidates.as_ref().is_some_and(|m| m.get(piece))
-            || ((self.move_verifying() || !self.skip_mask.get(piece))
+            || ((self.seed_only() || self.move_verifying() || !self.skip_mask.get(piece))
                 && self.check_mask.as_ref().is_none_or(|m| m.get(piece)))
     }
 

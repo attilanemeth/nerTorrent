@@ -687,8 +687,10 @@ which upgrades schema 1 and gates older binaries. Both the engine's library clai
 and the session's live reservations allow reader/reader overlap and reject overlap
 with a writer, including physical aliases. The concrete bound storage rejects
 writes and relocation, verifies existing lengths instead of allocating files, and
-preserves read-only access across rechecks and rebinds. Session checks ignore
-checkpoint trust for seed-only pieces and fail on incomplete data before transfers.
+preserves read-only access across rechecks and rebinds. Seed-only startup reuses
+metadata-validated checkpoint pieces, including physical `.part` files that it
+never publishes. Changed files and explicit rechecks still hash payload data.
+Incomplete seed-only data fails before transfers.
 Seed-only entries cannot move, change file selection, or delete payload; their
 `TorrentRow::seed_only` flag is included in snapshot diffs. The wire metadata and
 the identity of each swarm remain independent. Native uploads expose `seedOnly`;

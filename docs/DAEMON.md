@@ -660,10 +660,13 @@ accept writable adds. Resume checkpoints alone do not encode read-only access.
 To roll back, stop the daemon and restore the complete pre-upgrade state backup
 before running the previous binary.
 
-A paused seed-only add or restore reports zero verified bytes until Resume or
-Recheck performs its full check. Rechecking large libraries reads the full
-payload for each distinct torrent and can take substantial time. Send conversion
-in a separate `torrent-set` request; combining it with other edits is rejected.
+A paused seed-only restore displays progress from a matching resume checkpoint.
+Resume validates the checkpoint against the bound files and reuses unchanged
+verified pieces, including read-only `.part` payloads. Missing or invalid
+checkpoints and changed files require verification; an explicit Recheck always
+reads the full payload. As with writable fast resume, external edits that preserve
+file sizes and timestamps require an explicit Recheck. Send conversion in a
+separate `torrent-set` request; combining it with other edits is rejected.
 After repairing missing or corrupt seed-only data, Recheck retries verification
 without downloading. The library rejects removal of payload symlinks in this mode.
 The `nt verify` command also uses read-only verification and disables peer discovery

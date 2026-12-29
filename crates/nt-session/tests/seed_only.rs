@@ -187,7 +187,116 @@ async fn seed_only_cannot_share_a_live_writer() {
 }
 
 #[tokio::test]
-async fn seed_only_restart_revalidates_even_an_unchanged_checkpoint_timestamp() {
+async fn seed_only_restart_reuses_verified_canonical_and_partial_payloads() {
+    for partial in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let data = vec![7; 32768];
+        let canonical = root.path().join("shared.bin");
+        let physical = if partial {
+            root.path().join("shared.bin.part")
+        } else {
+            canonical.clone()
+        };
+        fs::write(&physical, &data).unwrap();
+        let modified = fs::metadata(&physical).unwrap().modified().unwrap();
+        let cfg = || SessionConfig {
+            state_dir: Some(state.path().to_path_buf()),
+            ..config()
+        };
+        let meta = torrent("checkpoint", &data);
+        let session = Session::new(cfg()).await.unwrap();
+        let handle = session
+            .add_torrent_with_options(meta.clone(), root.path(), options())
+            .unwrap();
+        let first = settled(&handle).await;
+        assert_eq!(first.state, TorrentState::Seeding);
+        assert_eq!(first.pieces_rechecked, 2);
+        session.shutdown().await;
+
+        let session = Session::new(cfg()).await.unwrap();
+        let handle = session
+            .add_torrent_with_options(meta, root.path(), options())
+            .unwrap();
+        let restored = settled(&handle).await;
+        assert_eq!(restored.state, TorrentState::Seeding, "{restored:?}");
+        assert_eq!(restored.pieces_resumed, 2);
+        assert_eq!(restored.pieces_rechecked, 0);
+        assert_eq!(restored.downloaded, 0);
+        handle.pause().await.unwrap();
+        handle.resume().await.unwrap();
+        assert_eq!(settled(&handle).await.pieces_rechecked, 0);
+        handle.recheck().await.unwrap();
+        let rechecked = settled(&handle).await;
+        assert_eq!(rechecked.state, TorrentState::Seeding);
+        assert_eq!(rechecked.pieces_rechecked, 2);
+        assert_eq!(fs::read(&physical).unwrap(), data);
+        assert_eq!(
+            fs::metadata(&physical).unwrap().modified().unwrap(),
+            modified
+        );
+        if partial {
+            assert!(!canonical.exists());
+        }
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn seed_only_restart_checks_changed_payload_and_missing_checkpoints() {
+    for case in ["changed-file", "missing-file", "missing-checkpoint"] {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let path = root.path().join("shared.bin");
+        fs::write(&path, b"right").unwrap();
+        let cfg = || SessionConfig {
+            state_dir: Some(state.path().to_path_buf()),
+            ..config()
+        };
+        let meta = torrent("checkpoint", b"right");
+        let session = Session::new(cfg()).await.unwrap();
+        let handle = session
+            .add_torrent_with_options(meta.clone(), root.path(), options())
+            .unwrap();
+        assert_eq!(settled(&handle).await.state, TorrentState::Seeding);
+        session.shutdown().await;
+        match case {
+            "changed-file" => {
+                let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                fs::write(&path, b"wrong").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_times(fs::FileTimes::new().set_modified(modified + Duration::from_secs(5)))
+                    .unwrap();
+            }
+            "missing-file" => fs::remove_file(&path).unwrap(),
+            "missing-checkpoint" => {
+                nt_resume::remove(&state.path().join("resume"), meta.info_hash).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let session = Session::new(cfg()).await.unwrap();
+        let handle = session
+            .add_torrent_with_options(meta, root.path(), options())
+            .unwrap();
+        let restored = settled(&handle).await;
+        assert_eq!(restored.pieces_resumed, 0, "{case}");
+        assert_eq!(restored.downloaded, 0, "{case}");
+        if case == "missing-checkpoint" {
+            assert_eq!(restored.state, TorrentState::Seeding);
+            assert_eq!(restored.pieces_rechecked, 1);
+        } else {
+            assert_eq!(restored.state, TorrentState::Error, "{restored:?}");
+            assert_eq!(restored.pieces_have, 0);
+        }
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn seed_only_explicit_recheck_ignores_an_unchanged_checkpoint_timestamp() {
     let root = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
     let path = root.path().join("shared.bin");
@@ -212,8 +321,16 @@ async fn seed_only_restart_revalidates_even_an_unchanged_checkpoint_timestamp() 
         .unwrap();
     let session = Session::new(cfg()).await.unwrap();
     let handle = session
-        .add_torrent_with_options(torrent("one", b"right"), root.path(), options())
+        .add_torrent_with_options(
+            torrent("one", b"right"),
+            root.path(),
+            AddTorrentOptions {
+                start_paused: true,
+                ..options()
+            },
+        )
         .unwrap();
+    handle.recheck().await.unwrap();
     let stats = settled(&handle).await;
     assert_eq!(stats.state, TorrentState::Error, "{stats:?}");
     assert_eq!(stats.downloaded, 0);

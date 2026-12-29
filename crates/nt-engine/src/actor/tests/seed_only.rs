@@ -169,6 +169,19 @@ async fn paused_seed_restore_displays_checkpoint_without_starting_payload_io() {
         assert_eq!(table.rows[0].priority, nt_session::FilePriority::Normal);
         assert!(!canonical.exists(), "{case}");
         assert_eq!(fs::read(&partial).unwrap(), payload);
+        if case == "complete" {
+            run(&mut restored, Command::Resume { id }).await.unwrap();
+            let mut handle = restored.entries[0].handle.as_ref().unwrap().clone();
+            let stats = tokio::time::timeout(Duration::from_secs(10), handle.wait_active_seeding())
+                .await
+                .unwrap();
+            assert_eq!(stats.pieces_rechecked, 0);
+            assert_eq!(stats.pieces_resumed, 2);
+            assert_eq!(stats.verified_bytes, 32_768);
+            assert_eq!(stats.downloaded, 0);
+            assert!(!canonical.exists());
+            assert_eq!(fs::read(&partial).unwrap(), payload);
+        }
         restored.stop().await;
     }
 }

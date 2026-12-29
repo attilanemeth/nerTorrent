@@ -807,8 +807,8 @@ impl Entry {
     ) {
         if self.seed_only() {
             // Read-only progress needs a matching checkpoint, not just list counters.
-            // It is a historical paused display; the session still rechecks shared
-            // payload before seeding, even when its size and timestamp are unchanged.
+            // It is a historical paused display; activation validates the checkpoint
+            // against the bound payload before reusing its verified pieces.
             self.verified_bytes = 0;
             self.selection = None;
             self.offline_files = None;
