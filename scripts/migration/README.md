@@ -33,8 +33,8 @@ Before using it:
 4. Provide its original metainfo archive, import plans, credentials through
    `MIGRATION_AUTH`, and a live process-identity command.
 
-The helper takes the migration lock and checks that the recorded controller has
-exited. It audits the barrier torrent's identity, paths, selections, and labels
+The helper takes both migration-worker locks and checks that the recorded
+controller has exited. It audits the barrier torrent's identity, paths, selections, and labels
 against the plan, verifies the archived metainfo's checksum, and submits the
 same torrent once with the negotiated session token. Only an explicit
 `torrent-duplicate` response qualifies. A changed token is not automatically
@@ -74,12 +74,15 @@ daemon identity, and take a fresh snapshot before requeuing anything. Preserve
 the original uncertainty and receipt in recovery history. Time passing, an
 absent snapshot alone, or a new controller PID is insufficient.
 
-## Helper checks
+## Controller and helper checks
 
 ```sh
 python3 scripts/migration/test-daemon-instance.py
 python3 scripts/migration/test-add-barrier.py
 python3 scripts/migration/test-captured-receipt.py
+python3 scripts/migration/test-migration-pipeline.py
+python3 scripts/migration/test-migration-config.py
+python3 scripts/migration/test-migration-atomic-json.py
 ```
 
 These tests use local fixtures and mocked RPC calls.
