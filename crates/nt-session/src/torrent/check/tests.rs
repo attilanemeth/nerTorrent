@@ -190,6 +190,13 @@ async fn next(io: &mut mpsc::UnboundedReceiver<IoEvent>) -> IoEvent {
         .expect("actor channel closed")
 }
 
+async fn finish_initial_probe(actor: &mut Actor, io: &mut mpsc::UnboundedReceiver<IoEvent>) {
+    assert!(actor.resume_pending);
+    let event = next(io).await;
+    assert!(matches!(event, IoEvent::ResumeLoaded(_)));
+    observe(actor, event);
+}
+
 fn observe(actor: &mut Actor, mut event: IoEvent) {
     if let IoEvent::CheckRead {
         read,
@@ -567,6 +574,7 @@ async fn verification_admission_is_visible_at_zero_progress_while_paused() {
 
     // Pause starts this check without granting any transfer or network permission.
     actor.pause();
+    finish_initial_probe(&mut actor, &mut io).await;
     assert_eq!(stats.borrow().state, TorrentState::Paused);
     assert_eq!(stats.borrow().verification, VerificationState::Queued);
     assert_eq!(actor.pieces_rechecked, 1, "submission is not admission");
@@ -627,6 +635,7 @@ async fn selection_holds_unstarted_checks_but_does_not_hide_admitted_work() {
     // Hold selection completion as the actor would while its worker owns the job.
     actor.select.busy = true;
     actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
     assert_eq!(stats.borrow().verification, VerificationState::Queued);
     assert_eq!(actor.check_in_flight, 0);
     actor.select.busy = false;
@@ -687,6 +696,7 @@ async fn granted_range_waits_for_disk_admission_before_reporting_checking() {
             .unwrap()
     );
     actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
     assert!(
         actor.reads.waiter.is_none(),
         "the range has its buffer permit"
@@ -718,6 +728,7 @@ async fn first_grant_during_descriptor_backoff_stays_queued_and_failure_clears_p
         actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
     let held = session.shared.store.try_reserve(BLOCK).unwrap();
     actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
     drop(held);
     let granted = next_grant(&mut actor, &mut io).await;
     let retry_at = maintenance::now() + Duration::from_secs(30);
@@ -1023,6 +1034,7 @@ async fn cancelled_initial_read_drains_and_a_prior_generation_cannot_finish_the_
         actor_with_metainfo(&session, dir.path(), metainfo(BLOCK_SIZE, b"good"));
     actor.check_deferred = false;
     actor.start_check();
+    finish_initial_probe(&mut actor, &mut io).await;
     let read = next(&mut io).await;
     let IoEvent::CheckRead { read: old, .. } = &read else {
         panic!("initial disk read");
@@ -1074,6 +1086,7 @@ async fn zero_store_spill_and_initial_check_share_one_fully_charged_short_tail_s
     assert_eq!(session.shared.verify.0.reserved_bytes(), BLOCK);
     assert_eq!(spill.verification_state(), VerificationState::Idle);
     initial.start_check();
+    finish_initial_probe(&mut initial, &mut initial_io).await;
     assert!(initial.reads.waiter.is_some());
     tokio::task::yield_now().await;
     assert!(initial_io.try_recv().is_err());
@@ -1182,6 +1195,7 @@ async fn contention_spills_share_four_mib_while_positive_store_initial_check_rea
     let (mut initial, _, mut io, _) =
         actor_with_metainfo(&session, &dir, metainfo(data.len() as u32, &data));
     initial.start_check();
+    finish_initial_probe(&mut initial, &mut io).await;
     let whole = next(&mut io).await;
     assert!(
         matches!(whole, IoEvent::CheckRead { result: Ok(ref data), ref permit, .. }

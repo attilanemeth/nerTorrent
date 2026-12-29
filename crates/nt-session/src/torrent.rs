@@ -4329,23 +4329,32 @@ impl Actor {
     }
 
     fn load_resume_for_check(&mut self) {
-        let (Some(dir), Some(meta)) = (self.ckpt.dir.clone(), self.meta.as_ref()) else {
+        let Some(meta) = self.meta.as_ref() else {
             self.pump_check();
             return;
         };
+        let dir = self.ckpt.dir.clone();
         let meta = Arc::clone(meta);
         let ctx = Arc::clone(&self.ctx);
         let root = self.save_dir.clone();
         let revalidate = self.revalidate_resume;
         self.resume_pending = true;
         tokio::task::spawn_blocking(move || {
-            let loaded = resume::load(
-                &dir,
-                &meta,
+            let mut loaded = dir.as_ref().map_or_else(resume::Loaded::default, |dir| {
+                resume::load(
+                    dir,
+                    &meta,
+                    ctx.storage.layout(),
+                    &root,
+                    &ctx.stat,
+                    revalidate,
+                )
+            });
+            loaded.payload_absent = resume::nothing_on_disk(
+                dir.as_deref(),
+                meta.info_hash,
                 ctx.storage.layout(),
-                &root,
                 &ctx.stat,
-                revalidate,
             );
             let _ = ctx.io.send(IoEvent::ResumeLoaded(Box::new(loaded)));
         });
@@ -4414,12 +4423,14 @@ impl Actor {
         }
         // No piece to read: every piece stays absent. The check still runs its usual end
         // (file preparation, the new transfer state) but needs no slot.
-        self.check_mask = Some(Bitfield::new(self.ctx.num_pieces));
+        // Normal startup confirms absence before submitting any piece reads,
+        // including files reserved under a physical `.part` name.
         self.start_deferred_check();
     }
 
     fn on_resume_loaded(&mut self, loaded: resume::Loaded) {
         let resume::Loaded {
+            payload_absent,
             restored,
             paused,
             file_priorities,
@@ -4479,6 +4490,12 @@ impl Actor {
             if !self.seed_only() {
                 self.restored_partial = r.partial;
             }
+        }
+        if payload_absent {
+            // Partial-file reservations also cover files that do not exist yet.
+            // Their mandatory recheck mask must not turn absence into one failed
+            // filesystem read per piece.
+            self.check_next = self.ctx.num_pieces;
         }
         self.pump_check();
     }

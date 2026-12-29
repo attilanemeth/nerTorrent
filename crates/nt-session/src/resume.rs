@@ -302,6 +302,8 @@ pub(crate) struct Snapshot {
 /// What [`load`] found besides the trusted pieces: facts that outlive a distrusted record.
 #[derive(Debug, Default)]
 pub(crate) struct Loaded {
+    /// No payload files exist and there is no data checkpoint to recover.
+    pub(crate) payload_absent: bool,
     /// `None`: do a full check.
     pub(crate) restored: Option<Restored>,
     /// The record's `paused` bit.
@@ -640,6 +642,7 @@ pub(crate) fn load(
         Vec::new()
     };
     let unusable = |restored| Loaded {
+        payload_absent: false,
         restored,
         paused,
         file_priorities: file_priorities.clone(),

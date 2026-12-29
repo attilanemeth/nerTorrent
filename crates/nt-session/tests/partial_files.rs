@@ -81,6 +81,31 @@ async fn published(root: &Path, name: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn absent_payload_skips_piece_reads_with_and_without_saved_state() {
+    let data = vec![3; PIECE * 32];
+    for (saved_state, checking_slots) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mut cfg = config(saved_state.then(|| state.path()), false);
+        cfg.queue.active_checking = checking_slots;
+        let session = Session::new(cfg).await.unwrap();
+        let handle = session
+            .add_torrent(torrent(&[("missing.bin", &data)]), root.path())
+            .unwrap();
+        let stats = wait_for_stats(&handle, TIMEOUT, "empty initial check", |stats| {
+            stats.state == TorrentState::Downloading
+        })
+        .await;
+        assert_eq!(stats.pieces_rechecked, 0, "saved_state={saved_state}");
+        assert_eq!(stats.pieces_have, 0);
+        assert_eq!(stats.verified_bytes, 0);
+        assert!(!root.path().join("payload/missing.bin").exists());
+        assert!(!root.path().join("payload/missing.bin.part").exists());
+        session.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adopted_partial_bytes_are_checked_and_not_downloaded_again() {
     let data: Vec<_> = (0..PIECE * 3 + 19).map(|i| (i % 251) as u8).collect();
     let meta = torrent(&[("a.bin", &data)]);
