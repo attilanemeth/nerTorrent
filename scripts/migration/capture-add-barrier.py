@@ -99,8 +99,12 @@ def capture(args):
         isinstance(part, str) and part for part in command
     ):
         raise RuntimeError("instance command must be a nonempty JSON argv array")
-    with (base / "transmission-full-migration.lock").open("a") as lock:
+    with (
+        (base / "transmission-full-migration.lock").open("a") as lock,
+        (base / "transmission-awak-cross-seeds.lock").open("a") as earlier_lock,
+    ):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(earlier_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         controller = json.loads(
             (base / "transmission-full-migration-controller.json").read_text()
         )

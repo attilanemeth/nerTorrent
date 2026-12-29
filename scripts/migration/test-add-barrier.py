@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+import fcntl
 import hashlib
 import importlib.util
 import io
@@ -179,6 +180,18 @@ class BarrierTests(unittest.TestCase):
             self.run_capture()
         self.assertEqual(self.mutation_calls, [])
         self.assertFalse(self.args.output.exists())
+
+    def test_either_active_producer_prevents_capture(self):
+        for name in (
+            "transmission-full-migration.lock",
+            "transmission-awak-cross-seeds.lock",
+        ):
+            with self.subTest(lock=name), (self.base / name).open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    self.run_capture()
+                self.assertEqual(self.mutation_calls, [])
+                self.assertFalse(self.args.output.exists())
 
 
 if __name__ == "__main__":

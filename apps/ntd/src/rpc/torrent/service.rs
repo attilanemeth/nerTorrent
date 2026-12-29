@@ -42,11 +42,7 @@ const LARGE_FILE_THRESHOLD: usize = 1024;
 /// so large imports must not occupy the reserved small-import capacity.
 fn is_large_metainfo(bytes: &[u8]) -> bool {
     Metainfo::from_bytes(bytes).is_ok_and(|meta| {
-        meta.files
-            .iter()
-            .filter(|file| !file.pad)
-            .count()
-            >= LARGE_FILE_THRESHOLD
+        meta.files.iter().filter(|file| !file.pad).count() >= LARGE_FILE_THRESHOLD
     })
 }
 
@@ -59,7 +55,11 @@ async fn file_count(engine: &Engine, id: TorrentId) -> Result<Option<usize>, Com
 
 enum Work {
     Ready(oneshot::Sender<()>),
-    Add(Box<(Command, SaveScopes)>, oneshot::Sender<Reply>, OwnedSemaphorePermit),
+    Add(
+        Box<(Command, SaveScopes)>,
+        oneshot::Sender<Reply>,
+        OwnedSemaphorePermit,
+    ),
     Set(Args, oneshot::Sender<Reply>, OwnedSemaphorePermit),
     Removed(TorrentId, Instant, oneshot::Sender<()>),
 }
@@ -206,7 +206,9 @@ impl Service {
         let permit = if large {
             Arc::clone(&self.large_slots)
                 .try_acquire_owned()
-                .map_err(|_| "the daemon is busy with another large import; retry shortly".to_owned())?
+                .map_err(|_| {
+                    "the daemon is busy with another large import; retry shortly".to_owned()
+                })?
         } else {
             Arc::clone(&self.small_slots)
                 .try_acquire_owned()
@@ -216,7 +218,10 @@ impl Service {
         drop(args);
         let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
         let scopes = paths.scopes;
-        Self::call(&self.tx, |reply| Work::Add(Box::new((command, scopes)), reply, permit)).await?
+        Self::call(&self.tx, |reply| {
+            Work::Add(Box::new((command, scopes)), reply, permit)
+        })
+        .await?
     }
 
     pub async fn get(&self, args: Args) -> Reply {
@@ -673,10 +678,7 @@ impl State {
             Ok(_) => return Err("engine did not return an added torrent".into()),
             Err(e) if e.code == CommandErrorCode::Duplicate => {
                 let snapshot = ctx.engine.snapshot();
-                let Some(torrent) = e
-                    .existing_id
-                    .and_then(|id| snapshot.torrents.get(&id))
-                else {
+                let Some(torrent) = e.existing_id.and_then(|id| snapshot.torrents.get(&id)) else {
                     // A concurrent add of the same info hash is still in flight and
                     // has not published its row, so no duplicate identity exists yet.
                     // Ask the client to retry: once the first add commits, this
