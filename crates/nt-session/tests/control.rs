@@ -668,9 +668,9 @@ fn a_paused_torrent_stays_paused_after_a_restart() {
             s.state == TorrentState::Paused && s.pieces_have == CUT_PIECES
         })
         .await;
-        // The completed first file is canonical; every piece touching the
-        // still-partial next file was freshly checked before staying paused.
-        assert_eq!(st.pieces_resumed, (all[0].1.len() / PIECE) as u32, "{st:?}");
+        // Both canonical and partial files reuse their matching checkpoints.
+        assert_eq!(st.pieces_resumed, CUT_PIECES, "{st:?}");
+        assert_eq!(st.pieces_rechecked, 0, "{st:?}");
         h.add_peers(vec![addr]).await;
         // The next snapshot containing the candidate is published after the actor's
         // dial decision. The address must still be queued while the torrent is paused.
