@@ -93,7 +93,7 @@ def capture(args):
     origin = args.url.rstrip("/")
     destination = origin + "/transmission/rpc"
     base = args.data_dir
-    library = runpy.run_path(str(base / "migrate-transmission.py"))
+    library = runpy.run_path(str(Path(__file__).with_name("migrate-transmission.py")))
     command = json.loads(args.instance_command)
     if not isinstance(command, list) or not command or not all(
         isinstance(part, str) and part for part in command

@@ -43,8 +43,12 @@ retried.
 The serial RPC permit must pass all earlier accepted inline additions before
 this duplicate can finish. A fresh snapshot then identifies absent hashes.
 Process identity, library identities, and the barrier torrent's settings must
-remain unchanged. The resulting private receipt records the exact uncertain
-attempts; the helper does not change the journal.
+remain unchanged. The resulting private capture records the exact uncertain
+attempts; the helper does not change the journal. Before consumption, split
+attempts by their original daemon instance and add `original_instance` to each
+resulting receipt. Historical receipts also need verified `old_process_dead: true`
+and `attempt_predates_replacement: true` evidence. Pin the SHA-256 only after this
+enrichment. An unannotated capture is deliberately rejected by the controller.
 
 Example command shape:
 
@@ -62,8 +66,8 @@ python3 scripts/migration/capture-add-barrier.py \
 The identity command must observe the same host as `--url`; use an SSH command
 when the daemon is remote. The data directory contains the legacy filenames
 `transmission-full-migration.json`, `transmission-full-migration-controller.json`,
-`transmission-awak-plan.json`, `transmission-extra-import-plan.json`, and
-`migrate-transmission.py`.
+`transmission-awak-plan.json`, and `transmission-extra-import-plan.json`.
+Python modules load from the script directory, independently of the data directory.
 
 Receipt consumers must match the destination, exact attempt records, and live
 daemon identity, and take a fresh snapshot before requeuing anything. Preserve
@@ -75,6 +79,13 @@ absent snapshot alone, or a new controller PID is insufficient.
 ```sh
 python3 scripts/migration/test-daemon-instance.py
 python3 scripts/migration/test-add-barrier.py
+python3 scripts/migration/test-captured-receipt.py
 ```
 
 These tests use local fixtures and mocked RPC calls.
+
+The [controller interface](INTERFACE.md) documents configuration, receipt
+application, bounded retries, and graceful shutdown. `verify-captured-receipt.py`
+pins one or more reviewed captures using paired `--receipt` and `--sha256`
+arguments; configure it as `NTD_MIGRATION_PROOF_COMMAND`. It verifies the
+provenance of the reviewed evidence, not process death by itself.
