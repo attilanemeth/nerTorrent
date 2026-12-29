@@ -182,39 +182,40 @@ impl Service {
     pub async fn add(&self, args: Args) -> Reply {
         let ctx = self.ctx.upgrade().ok_or(STOPPED)?;
         let options = AddOptions::parse(&args)?;
-        let paths = add_paths(&args, &ctx, options.labels.clone()).await?;
-        // Resolve URL sources before admitting the add to the serial edit worker.
+        // Resolve the metainfo source first (the URL fetch is engine-bounded),
+        // then classify by file count before admitting the add. The decode and
+        // parse are synchronous and bounded by the metainfo size.
         let metainfo = match add_url(&args)? {
-            Some(url) => {
-                drop(args);
-                ctx.engine.fetch_metainfo(url).await.map_err(|error| {
-                    if error.code == CommandErrorCode::Network {
-                        format!("Could not download the torrent: {}", error.message)
-                    } else {
-                        error.message
-                    }
-                })?
-            }
+            Some(url) => ctx.engine.fetch_metainfo(url).await.map_err(|error| {
+                if error.code == CommandErrorCode::Network {
+                    format!("Could not download the torrent: {}", error.message)
+                } else {
+                    error.message
+                }
+            })?,
             None => inline_metainfo(&args)?,
         };
         let large = match &metainfo {
             FetchedMetainfo::Magnet(_) => false,
             FetchedMetainfo::Torrent(bytes) => is_large_metainfo(bytes),
         };
-        let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
-        let scopes = paths.scopes;
-        // Small imports share reserved slots; a large import takes the single
-        // nonblocking slot so it cannot queue behind another stalled large import.
+        // Both slots are nonblocking, so a request never waits while holding its
+        // decoded metainfo. The filesystem scope check then runs under the
+        // acquired permit, so large requests cannot fill unbounded
+        // pre-classification capacity.
         let permit = if large {
             Arc::clone(&self.large_slots)
                 .try_acquire_owned()
                 .map_err(|_| "the daemon is busy with another large import; retry shortly".to_owned())?
         } else {
             Arc::clone(&self.small_slots)
-                .acquire_owned()
-                .await
-                .map_err(|_| STOPPED.to_owned())?
+                .try_acquire_owned()
+                .map_err(|_| "the daemon is busy with other imports; retry shortly".to_owned())?
         };
+        let paths = add_paths(&args, &ctx, options.labels.clone()).await?;
+        drop(args);
+        let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
+        let scopes = paths.scopes;
         Self::call(&self.tx, |reply| Work::Add(Box::new((command, scopes)), reply, permit)).await?
     }
 
@@ -672,11 +673,17 @@ impl State {
             Ok(_) => return Err("engine did not return an added torrent".into()),
             Err(e) if e.code == CommandErrorCode::Duplicate => {
                 let snapshot = ctx.engine.snapshot();
-                let identity = e
+                let Some(torrent) = e
                     .existing_id
                     .and_then(|id| snapshot.torrents.get(&id))
-                    .map(|torrent| Identity::from_row(&torrent.row))
-                    .ok_or(e.message)?;
+                else {
+                    // A concurrent add of the same info hash is still in flight and
+                    // has not published its row, so no duplicate identity exists yet.
+                    // Ask the client to retry: once the first add commits, this
+                    // becomes a proper torrent-duplicate reply.
+                    return Err("the daemon is busy adding this torrent; retry shortly".into());
+                };
+                let identity = Identity::from_row(&torrent.row);
                 return Ok(PreparedAdd {
                     reply: json!({"torrent-duplicate": identity_reply(&identity)}),
                     added: None,

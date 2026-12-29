@@ -39,13 +39,16 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
     let id = challenge.header("X-Transmission-Session-Id").unwrap();
     let headers = [("X-Transmission-Session-Id", id.to_owned())];
     let outside = d.download_dir.join("outside");
+    // A magnet is a valid (small) add source, so the download-dir is still
+    // resolved and validated even though no metainfo is present.
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
     for (method, args, key) in [
         (
             "torrent-add",
-            json!({"download-dir": outside}),
+            json!({"download-dir": outside, "filename": magnet}),
             "download-dir",
         ),
-        ("torrent-add", json!({}), "download-dir"),
+        ("torrent-add", json!({"filename": magnet}), "download-dir"),
         (
             "torrent-set-location",
             json!({"location": outside, "move": true}),
