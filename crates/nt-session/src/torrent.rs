@@ -4450,16 +4450,22 @@ impl Actor {
             self.ckpt.dirty = true;
             self.apply_pause();
         }
-        if let Some(mut r) = restored {
-            // Writable partial files need fresh verdicts before publication.
-            // Read-only storage never publishes them and can reuse the same
-            // metadata-validated checkpoint as a canonical payload.
-            if !self.seed_only() {
+        if let Some(r) = restored {
+            if r.revalidation_candidates.is_none() {
+                // Matching file metadata validates both present and missing pieces
+                // in the checkpoint. A physical .part name alone is not a reason
+                // to reread the file; changed files still need their hash proofs.
+                let mut partial_rechecks = Bitfield::new(self.ctx.num_pieces);
                 for piece in self.partial_check.iter_ones() {
-                    r.trusted.clear(piece);
+                    if r.recheck.get(piece) {
+                        partial_rechecks.set(piece);
+                    }
                 }
+                self.partial_check = partial_rechecks;
             }
             for piece in r.trusted.iter_ones() {
+                self.publication
+                    .verdict(self.ctx.storage.layout(), piece, true);
                 self.mark_checked_piece(piece);
             }
             self.pieces_resumed = r.trusted.count_ones();

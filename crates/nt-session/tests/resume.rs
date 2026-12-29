@@ -21,8 +21,8 @@ use nt_session::{
 const PIECE: usize = 32 * 1024;
 /// Pieces the partial seeder has (and so the leecher gets before it stalls).
 const CUT_PIECES: u32 = 24;
-/// Pieces wholly inside completed canonical files; piece 18 also touches c.bin.part.
-const CANONICAL_PIECES: u32 = 18;
+/// Pieces touching d.bin, which has not been created at the first checkpoint.
+const UNCREATED_PIECES: u32 = 4;
 
 fn data(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed | 1;
@@ -481,10 +481,10 @@ fn killed_download_resumes_without_refetching_recorded_pieces() {
     let rt = runtime();
     let total = total_pieces(&fx);
     let st = rt.block_on(second_run(&fx, |s| {
-        assert_eq!(s.pieces_resumed, CANONICAL_PIECES, "{s:?}");
+        assert_eq!(s.pieces_resumed, CUT_PIECES, "{s:?}");
         assert_eq!(s.pieces_have, CUT_PIECES, "{s:?}");
-        // Partial files are rehashed even with matching checkpoint metadata.
-        assert_eq!(s.pieces_rechecked, total - CANONICAL_PIECES, "{s:?}");
+        // Only the absent d.bin is checked; the recorded partial payload is reused.
+        assert_eq!(s.pieces_rechecked, UNCREATED_PIECES, "{s:?}");
     }));
     let remaining = u64::from(total - CUT_PIECES) * PIECE as u64;
     assert!(
@@ -501,7 +501,8 @@ fn clean_shutdown_resumes_too() {
     fx.first_run(Via::Torrent, Ending::Clean);
     let rt = runtime();
     let st = rt.block_on(second_run(&fx, |s| {
-        assert_eq!(s.pieces_resumed, CANONICAL_PIECES, "{s:?}");
+        assert_eq!(s.pieces_resumed, CUT_PIECES, "{s:?}");
+        assert_eq!(s.pieces_rechecked, UNCREATED_PIECES, "{s:?}");
     }));
     assert!(st.downloaded < u64::from(total_pieces(&fx)) * PIECE as u64);
     assert_same(fx.save.path(), &fx.files);
@@ -560,8 +561,8 @@ fn resized_file_is_rechecked() {
         // the end), so the recheck finds them again.
         assert_eq!(s.pieces_have, CUT_PIECES, "{s:?}");
         assert!(s.pieces_rechecked >= 19, "{s:?}");
-        // c.bin.part needs fresh proof too, leaving no cached piece eligible.
-        assert_eq!(s.pieces_resumed, 0, "{s:?}");
+        // The unchanged c.bin.part retains its recorded pieces after the shared boundary.
+        assert_eq!(s.pieces_resumed, CUT_PIECES - 19, "{s:?}");
     }));
 }
 
@@ -706,7 +707,7 @@ fn magnet_resumes_without_fetching_metadata_again() {
             .unwrap();
         assert_eq!(meta.info_hash, fx.meta.info_hash);
         let s = wait_state(&h, 30, |s| s.state == TorrentState::Downloading).await;
-        assert_eq!(s.pieces_resumed, CANONICAL_PIECES, "{s:?}");
+        assert_eq!(s.pieces_resumed, CUT_PIECES, "{s:?}");
         assert_eq!(s.pieces_have, CUT_PIECES, "{s:?}");
         h.add_peers(vec![addr]).await;
         let st = tokio::time::timeout(Duration::from_secs(60), h.wait_complete())

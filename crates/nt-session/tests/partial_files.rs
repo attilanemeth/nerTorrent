@@ -182,7 +182,7 @@ async fn paused_recheck_publishes_files_only_after_all_shared_pieces_verify() {
 }
 
 #[tokio::test]
-async fn restart_rechecks_partial_files_even_when_resume_claims_every_piece() {
+async fn restart_reuses_verified_partial_pieces_and_rechecks_changed_files() {
     let data = vec![9; PIECE * 2];
     let meta = torrent(&[("a.bin", &data)]);
     let root = tempfile::tempdir().unwrap();
@@ -198,25 +198,47 @@ async fn restart_rechecks_partial_files_even_when_resume_claims_every_piece() {
     assert_eq!(handle.stats().pieces_have, 1);
     session.shutdown().await;
 
-    // Preserve the saved size/mtime/identity while giving resume an incorrect have-set.
-    let resume_dir = state.path().join("resume");
-    let mut record = nt_resume::load_record(&resume_dir, meta.info_hash)
-        .unwrap()
-        .unwrap();
-    record.data.have.set(1);
-    nt_resume::write_atomic(&resume_dir, meta.info_hash, &record.encode().unwrap()).unwrap();
     let restarted = Session::new(config(Some(state.path()), false))
         .await
         .unwrap();
-    let handle = restarted.add_torrent(meta, root.path()).unwrap();
-    checked(&handle).await;
-    assert_eq!(handle.stats().pieces_resumed, 0);
+    let handle = restarted.add_torrent(meta.clone(), root.path()).unwrap();
+    wait_for_stats(&handle, TIMEOUT, "partial-file fast resume", |stats| {
+        stats.state == TorrentState::Downloading && stats.pieces_resumed == 1
+    })
+    .await;
+    assert_eq!(handle.stats().pieces_resumed, 1);
+    assert_eq!(handle.stats().pieces_rechecked, 0);
     assert_eq!(handle.stats().pieces_have, 1);
     assert!(!root.path().join("payload/a.bin").exists());
     assert_eq!(
         fs::read(root.path().join("payload/a.bin.part")).unwrap(),
         damaged
     );
+    restarted.shutdown().await;
+
+    // Repair the formerly missing piece and damage the formerly trusted piece.
+    // A changed timestamp must invalidate the whole file, not just missing pieces.
+    let part = root.path().join("payload/a.bin.part");
+    let modified = fs::metadata(&part).unwrap().modified().unwrap();
+    damaged = data.clone();
+    damaged[0] ^= 1;
+    fs::write(&part, &damaged).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&part)
+        .unwrap()
+        .set_modified(modified + Duration::from_secs(5))
+        .unwrap();
+    let restarted = Session::new(config(Some(state.path()), false))
+        .await
+        .unwrap();
+    let handle = restarted.add_torrent(meta, root.path()).unwrap();
+    checked(&handle).await;
+    assert_eq!(handle.stats().pieces_resumed, 0);
+    assert_eq!(handle.stats().pieces_rechecked, 2);
+    assert_eq!(handle.stats().pieces_have, 1);
+    assert!(!root.path().join("payload/a.bin").exists());
+    assert_eq!(fs::read(&part).unwrap(), damaged);
     restarted.shutdown().await;
 }
 

@@ -1,4 +1,4 @@
-//! Fresh per-file hash proofs and durable publication of physical `.part` files.
+//! Validated per-file hash proofs and durable publication of physical `.part` files.
 
 use std::ops::Range;
 
@@ -60,7 +60,8 @@ impl Publication {
 }
 
 impl Actor {
-    /// Every covering piece, including shared boundaries, must have a fresh hash proof.
+    /// Every covering piece, including shared boundaries, needs a hash proof from
+    /// this run or a metadata-validated checkpoint bound to the current storage.
     pub(super) fn verified_partial_files(&self) -> Vec<usize> {
         if self.seed_only() {
             return Vec::new();

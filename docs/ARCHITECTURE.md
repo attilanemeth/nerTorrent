@@ -748,9 +748,11 @@ content checks classify the effective local filenames.
 
 Bound payload storage reserves both each logical filename and its appended `.part`
 variant. It adopts an existing variant without changing metadata and refuses
-ambiguous pairs. New payloads use `.part`. The session supplies fresh verification
-proof for every piece covering a file before the disk worker syncs and publishes
-its normal name with a no-overwrite rename. Read-only storage never publishes.
+ambiguous pairs. New payloads use `.part`. Matching resume checkpoints retain
+verified pieces in partial files without rereading them. Publication requires a
+hash proof for every covering piece, either from this run or from a checkpoint
+validated against the bound files. The disk worker syncs and publishes the normal
+name with a no-overwrite rename. Read-only storage never publishes.
 Deletion journals record the physical variant so restart recovery cannot select a
 different file merely because its name exists.
 
