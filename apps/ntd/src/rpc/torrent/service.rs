@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 
 use nt_api::TorrentId;
 use nt_api::command::{
-    Command, CommandError, CommandErrorCode, CommandOutcome, DetailParts, Limits,
+    Command, CommandError, CommandErrorCode, CommandOutcome, DetailParts, FetchedMetainfo, Limits,
 };
 use nt_api::snapshot::{SeedingGoalsSource, Snapshot, TorrentRow, TorrentState};
 use nt_engine::{Engine, SaveScopes};
+use nt_metainfo::Metainfo;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinError, JoinSet};
@@ -26,6 +27,28 @@ use crate::state::LiveSettings;
 type Args = Map<String, Value>;
 const STOPPED: &str = "torrent RPC service has stopped";
 const MAX_IN_FLIGHT_REMOVALS: usize = 16;
+/// Concurrent small (magnet or few-file) imports the RPC admits. A separate
+/// single large-import slot means a stalled large import cannot block a small one.
+const MAX_SMALL_ADDS: usize = 3;
+/// Concurrent large (many-file) imports. One nonblocking slot: a further large
+/// import is rejected with Busy rather than queued behind the current one.
+const MAX_LARGE_ADDS: usize = 1;
+/// Files (excluding pads) at or above this count classify a torrent as "large",
+/// matching the engine's preparation lane threshold.
+const LARGE_FILE_THRESHOLD: usize = 1024;
+
+/// Whether a metainfo classifies as "large" (many files). Its ownership probe
+/// walks two paths per file and can hold a worker for minutes on a slow share,
+/// so large imports must not occupy the reserved small-import capacity.
+fn is_large_metainfo(bytes: &[u8]) -> bool {
+    Metainfo::from_bytes(bytes).is_ok_and(|meta| {
+        meta.files
+            .iter()
+            .filter(|file| !file.pad)
+            .count()
+            >= LARGE_FILE_THRESHOLD
+    })
+}
 
 async fn file_count(engine: &Engine, id: TorrentId) -> Result<Option<usize>, CommandError> {
     engine
@@ -36,14 +59,9 @@ async fn file_count(engine: &Engine, id: TorrentId) -> Result<Option<usize>, Com
 
 enum Work {
     Ready(oneshot::Sender<()>),
-    Add(AddRequest, oneshot::Sender<Reply>, OwnedSemaphorePermit),
+    Add(Box<(Command, SaveScopes)>, oneshot::Sender<Reply>, OwnedSemaphorePermit),
     Set(Args, oneshot::Sender<Reply>, OwnedSemaphorePermit),
     Removed(TorrentId, Instant, oneshot::Sender<()>),
-}
-
-enum AddRequest {
-    Direct(Args),
-    Downloaded(Box<(Command, SaveScopes)>),
 }
 
 enum Turn {
@@ -122,7 +140,8 @@ pub(in crate::rpc) struct Service {
     tx: mpsc::Sender<Work>,
     read_tx: mpsc::Sender<Read>,
     detail_tx: mpsc::Sender<Get>,
-    add_slot: Arc<Semaphore>,
+    small_slots: Arc<Semaphore>,
+    large_slots: Arc<Semaphore>,
     set_slot: Arc<Semaphore>,
     removal_slots: Arc<Semaphore>,
 }
@@ -140,7 +159,8 @@ impl Service {
             tx,
             read_tx,
             detail_tx,
-            add_slot: Arc::new(Semaphore::new(1)),
+            small_slots: Arc::new(Semaphore::new(MAX_SMALL_ADDS)),
+            large_slots: Arc::new(Semaphore::new(MAX_LARGE_ADDS)),
             set_slot: Arc::new(Semaphore::new(1)),
             removal_slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT_REMOVALS)),
         }
@@ -160,42 +180,42 @@ impl Service {
     }
 
     pub async fn add(&self, args: Args) -> Reply {
-        let Some(url) = add_url(&args)? else {
-            let permit = Arc::clone(&self.add_slot)
-                .acquire_owned()
-                .await
-                .map_err(|_| STOPPED.to_owned())?;
-            return Self::call(&self.tx, |reply| {
-                Work::Add(AddRequest::Direct(args), reply, permit)
-            })
-            .await?;
-        };
         let ctx = self.ctx.upgrade().ok_or(STOPPED)?;
         let options = AddOptions::parse(&args)?;
         let paths = add_paths(&args, &ctx, options.labels.clone()).await?;
-        drop(args);
         // Resolve URL sources before admitting the add to the serial edit worker.
-        let metainfo = ctx.engine.fetch_metainfo(url).await.map_err(|error| {
-            if error.code == CommandErrorCode::Network {
-                format!("Could not download the torrent: {}", error.message)
-            } else {
-                error.message
+        let metainfo = match add_url(&args)? {
+            Some(url) => {
+                drop(args);
+                ctx.engine.fetch_metainfo(url).await.map_err(|error| {
+                    if error.code == CommandErrorCode::Network {
+                        format!("Could not download the torrent: {}", error.message)
+                    } else {
+                        error.message
+                    }
+                })?
             }
-        })?;
+            None => inline_metainfo(&args)?,
+        };
+        let large = match &metainfo {
+            FetchedMetainfo::Magnet(_) => false,
+            FetchedMetainfo::Torrent(bytes) => is_large_metainfo(bytes),
+        };
         let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
         let scopes = paths.scopes;
-        let permit = Arc::clone(&self.add_slot)
-            .acquire_owned()
-            .await
-            .map_err(|_| STOPPED.to_owned())?;
-        Self::call(&self.tx, |reply| {
-            Work::Add(
-                AddRequest::Downloaded(Box::new((command, scopes))),
-                reply,
-                permit,
-            )
-        })
-        .await?
+        // Small imports share reserved slots; a large import takes the single
+        // nonblocking slot so it cannot queue behind another stalled large import.
+        let permit = if large {
+            Arc::clone(&self.large_slots)
+                .try_acquire_owned()
+                .map_err(|_| "the daemon is busy with another large import; retry shortly".to_owned())?
+        } else {
+            Arc::clone(&self.small_slots)
+                .acquire_owned()
+                .await
+                .map_err(|_| STOPPED.to_owned())?
+        };
+        Self::call(&self.tx, |reply| Work::Add(Box::new((command, scopes)), reply, permit)).await?
     }
 
     pub async fn get(&self, args: Args) -> Reply {
@@ -440,14 +460,14 @@ impl State {
             Work::Ready(reply) => {
                 let _ = reply.send(());
             }
-            Work::Add(request, reply, permit) => {
+            Work::Add(prepared, reply, permit) => {
                 self.read
                     .pending
                     .retain(|id, _| !snapshot.torrents.contains_key(id));
                 let ctx = Arc::clone(ctx);
                 self.additions.spawn(async move {
                     CompletedAdd {
-                        result: Self::prepare_add(&ctx, request).await,
+                        result: Self::prepare_add(&ctx, *prepared).await,
                         reply,
                         _permit: permit,
                     }
@@ -643,17 +663,10 @@ impl State {
         }
     }
 
-    async fn prepare_add(ctx: &Context, request: AddRequest) -> Result<PreparedAdd, String> {
-        let (command, scopes) = match request {
-            AddRequest::Direct(args) => {
-                let options = AddOptions::parse(&args)?;
-                let paths = add_paths(&args, ctx, options.labels.clone()).await?;
-                let metainfo = inline_metainfo(&args)?;
-                let command = options.command(metainfo, paths.save_path, paths.incomplete_path)?;
-                (command, paths.scopes)
-            }
-            AddRequest::Downloaded(prepared) => *prepared,
-        };
+    async fn prepare_add(
+        ctx: &Context,
+        (command, scopes): (Command, SaveScopes),
+    ) -> Result<PreparedAdd, String> {
         let id = match ctx.engine.command_with_save_scopes(command, scopes).await {
             Ok(CommandOutcome::Added { id }) => id,
             Ok(_) => return Err("engine did not return an added torrent".into()),
@@ -938,6 +951,8 @@ impl State {
 
 #[cfg(test)]
 mod add_url_tests;
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod seed_only_tests;
 
@@ -1412,16 +1427,16 @@ mod tests {
             "paused": true
         }}));
         tokio::pin!(add);
+        // The add resolves its destination paths before its edit is queued
+        // behind the active bulk edit.
         tokio::select! {
-            biased;
             result = &mut add => panic!("add replied while the first save was held: {result}"),
-            () = ready(()) => {}
+            result = timeout(WATCHDOG, async {
+                while service.tx.capacity() != 0 {
+                    tokio::task::yield_now().await;
+                }
+            }) => result.expect("add must be queued before release"),
         }
-        assert_eq!(
-            service.tx.capacity(),
-            0,
-            "add must be queued before release"
-        );
         release_first.send(Ok(())).unwrap();
         timeout(WATCHDOG, add_entered)
             .await

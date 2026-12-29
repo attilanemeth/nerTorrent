@@ -3413,6 +3413,7 @@ dependencies = [
  "hyper",
  "nt-api",
  "nt-engine",
+ "nt-metainfo",
  "nt-ops",
  "nt-storage",
  "nt-web",
