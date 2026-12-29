@@ -859,9 +859,13 @@ During removal, the daemon omits an individual torrent from a file query if its 
 is held for payload deletion. Other selected torrents still return their file rows.
 
 The daemon samples file rows only for these four fields and copies paths only for `files`.
-Requests beyond 16,384 file rows across the selected torrents or the 32 MiB file
-projection budget return `too many files requested`. Narrow the torrent IDs if a
-combined request exceeds the budget. [Transmission 4.0.6 file fields](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L293-L314)
+The 32 MiB file projection budget covers all selected torrents, charging per-row
+overhead and worst-case JSON path escaping. The maximum row count follows from this
+byte budget; there is no separate 16,384-row cap. This supports clients such as
+transmission-remote-gtk that request every torrent's file arrays on connection.
+Requests exceeding the budget return `too many files requested`, never truncated
+arrays. Narrow the torrent IDs if a combined request exceeds the budget.
+[Transmission 4.0.6 file fields](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L293-L314)
 
 Status mapping (Transmission: 0 stopped, 1 check-wait, 2 check, 3 download-wait, 4 download,
 5 seed-wait, 6 seed):

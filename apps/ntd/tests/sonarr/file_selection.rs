@@ -260,7 +260,7 @@ async fn transmission_file_selection_replay() {
 }
 
 #[tokio::test]
-async fn transmission_selection_accepts_indices_beyond_the_get_row_limit() {
+async fn transmission_file_arrays_and_selection_work_beyond_the_former_row_limit() {
     use std::fmt::Write as _;
 
     let daemon = start_in_process(AUTH_CONFIG).await;
@@ -272,14 +272,16 @@ async fn transmission_selection_accepts_indices_beyond_the_get_row_limit() {
     metainfo.push_str("e4:name4:many12:piece lengthi32768e6:pieces20:aaaaaaaaaaaaaaaaaaaaee");
     let added = rpc(&daemon, &headers, &paused_add(metainfo.as_bytes())).await;
     let id = &added["torrent-added"]["id"];
-    let result = rpc_response(
+    let result = rpc(
         &daemon,
         &headers,
         &json!({"method": "torrent-get", "arguments": {"ids": [id], "fields": ["wanted"]}})
             .to_string(),
     )
     .await;
-    assert_eq!(result["result"], "too many files requested");
+    let wanted = result["torrents"][0]["wanted"].as_array().unwrap();
+    assert_eq!(wanted.len(), 16_385);
+    assert!(wanted.iter().all(|value| value == 1));
     for args in [
         json!({"ids": [id], "priority-high": [16_384]}),
         json!({"ids": [id], "files-unwanted": []}),

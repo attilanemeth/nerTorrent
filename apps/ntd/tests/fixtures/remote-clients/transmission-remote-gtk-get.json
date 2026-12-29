@@ -1,0 +1,18 @@
+{
+  "method": "torrent-get",
+  "arguments": {
+    "fields": [
+      "eta", "peers", "peersFrom", "files", "peersSendingToUs",
+      "peersGettingFromUs", "webseedsSendingToUs", "peersConnected",
+      "haveValid", "haveUnchecked", "rateUpload", "rateDownload", "status",
+      "isFinished", "isPrivate", "addedDate", "downloadedEver", "uploadedEver",
+      "corruptEver", "sizeWhenDone", "queuePosition", "id", "name", "percentDone",
+      "comment", "totalSize", "metadataPercentComplete", "leftUntilDone",
+      "announceURL", "errorString", "trackerStats", "dateCreated", "downloadDir",
+      "creator", "hashString", "doneDate", "honorsSessionLimits", "uploadLimit",
+      "uploadLimited", "downloadLimit", "downloadLimited", "bandwidthPriority",
+      "seedRatioLimit", "seedRatioMode", "peer-limit", "activityDate", "magnetLink",
+      "error", "errorString", "wanted", "priorities", "recheckProgress"
+    ]
+  }
+}

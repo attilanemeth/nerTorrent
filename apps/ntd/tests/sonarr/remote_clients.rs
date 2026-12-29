@@ -4,6 +4,64 @@ use super::*;
 const FIELD_TYPES: &str = include_str!("../fixtures/remote-clients/torrent-fields.json");
 
 #[tokio::test]
+async fn transmission_remote_gtk_refresh_returns_the_whole_large_library() {
+    use std::fmt::Write as _;
+
+    // GTK's initial and periodic torrent-get include files, wanted, and priorities
+    // for every torrent: src/requests.c::torrent_get in transmission-remote-gtk.
+    // Each torrent fits the former 16,384-row limit, but their combined table does not.
+    const FILES: usize = 9_000;
+    let daemon = start_in_process(AUTH_CONFIG).await;
+    let headers = rpc_headers(&daemon).await;
+    for root in ["first", "other"] {
+        let mut metainfo = String::from("d4:infod5:filesl");
+        for index in 0..FILES {
+            write!(metainfo, "d6:lengthi1e4:pathl5:{index:05}ee").unwrap();
+        }
+        write!(
+            metainfo,
+            "e4:name5:{root}12:piece lengthi32768e6:pieces20:aaaaaaaaaaaaaaaaaaaaee"
+        )
+        .unwrap();
+        rpc(&daemon, &headers, &paused_add(metainfo.as_bytes())).await;
+    }
+
+    let mut request: Value = serde_json::from_str(include_str!(
+        "../fixtures/remote-clients/transmission-remote-gtk-get.json"
+    ))
+    .unwrap();
+    for format in ["objects", "table"] {
+        request["arguments"]["format"] = json!(format);
+        let reply = rpc(&daemon, &headers, &request.to_string()).await;
+        let rows = reply["torrents"].as_array().unwrap();
+        let (data, columns) = if format == "table" {
+            (&rows[1..], rows[0].as_array())
+        } else {
+            (&rows[..], None)
+        };
+        assert_eq!(data.len(), 2);
+        for row in data {
+            let field = |name: &str| match columns {
+                Some(names) => &row[names.iter().position(|key| key == name).unwrap()],
+                None => &row[name],
+            };
+            let name = field("name").as_str().unwrap();
+            let files = field("files").as_array().unwrap();
+            assert_eq!(files.len(), FILES);
+            assert_eq!(files[0]["name"], format!("{name}/00000"));
+            assert_eq!(files[FILES - 1]["name"], format!("{name}/08999"));
+            assert!(files.iter().all(|file| file["bytesCompleted"] == 0));
+            for (key, expected) in [("wanted", 1), ("priorities", 0)] {
+                let values = field(key).as_array().unwrap();
+                assert_eq!(values.len(), FILES);
+                assert!(values.iter().all(|value| value == expected));
+            }
+        }
+    }
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
 #[ignore = "requires a transmission-remote executable (TRANSMISSION_REMOTE)"]
 async fn transmission_remote_smoke() {
     let daemon = start(AUTH_CONFIG).await;
