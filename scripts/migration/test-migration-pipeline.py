@@ -2236,6 +2236,27 @@ class RecoveryTests(OfflineCase):
         receipt["old_process_dead"] = True
         self.assertEqual(migration.apply_recovery_receipt(receipt), "requeued")
 
+    def test_restart_after_committed_requeue_has_no_pending(self):
+        migration = self.migration([1])
+        attempt = self.make_ambiguous(migration, 1)
+        receipt = self.make_receipt(migration, attempt, current_instance="daemon-B")
+        self.assertEqual(migration.apply_recovery_receipt(receipt), "requeued")
+        self.assertEqual(migration.report["requeued_adds"], [digest(1)])
+
+        migration.import_all()
+        self.assertNotIn(digest(1), migration.requeued)
+        self.assertNotIn(digest(1), migration.report["requeued_adds"])
+        self.assertNotIn(digest(1), migration.report["pipeline"]["requeued_adds"])
+        add_calls = self.daemon.events.count(("add_started", 1))
+        self.assertEqual(add_calls, 1)
+
+        restarted = self.migration([1], report=copy.deepcopy(self.journals[-1]))
+        self.assertEqual(list(restarted.requeued), [])
+        self.assertEqual(restarted.report["requeued_adds"], [])
+        restarted.import_all()
+        self.assertEqual(self.daemon.events.count(("add_started", 1)), add_calls)
+        self.assertEqual(restarted.report["requeued_adds"], [])
+
     def test_requeue_during_active_verification_does_not_drain(self):
         self.daemon.auto_finish = False
         self.daemon.seed(2, active=True)
@@ -2314,6 +2335,36 @@ class RecoveryEdgeTests(OfflineCase):
         self.assertEqual(recovered["attempt_id"], attempt["attempt_id"])
         self.assertEqual(recovered["state"], "unknown")
 
+    def test_interrupted_unknown_requeue_is_preserved_without_retry(self):
+        migration = self.migration([1])
+        first = self.make_ambiguous(migration, 1)
+        receipt = self.make_receipt(migration, first, current_instance="daemon-B")
+        self.assertEqual(migration.apply_recovery_receipt(receipt), "requeued")
+
+        # Scheduling and saving before attempt creation must not erase intent.
+        self.assertEqual(migration._take_requeued(), [digest(1)])
+        migration.save()
+        # A later attempt is interrupted after its issuing intent is durable.
+        migration.begin_add_attempt(digest(1))
+        journal = copy.deepcopy(self.journals[-1])
+        self.assertIn(digest(1), journal["requeued_adds"])
+        restarted = self.migration([1], report=journal)
+        self.assertIn(digest(1), restarted.requeued)
+        self.assertIn(digest(1), restarted.report["requeued_adds"])
+        self.assertEqual(
+            restarted.report["ambiguous_adds"][digest(1)]["state"], "unknown"
+        )
+        self.assertEqual(restarted._actionable_requeued(), [])
+
+        restarted.import_all()
+        self.assertEqual(self.daemon.events.count(("add_started", 1)), 0)
+        self.assertIn(digest(1), restarted.requeued)
+        self.assertIn(digest(1), restarted.report["requeued_adds"])
+        self.assertIn(digest(1), restarted.report["pipeline"]["requeued_adds"])
+        self.assertEqual(
+            restarted.report["ambiguous_adds"][digest(1)]["state"], "unknown"
+        )
+
     def test_multi_hash_capture_is_atomic(self):
         first = {"reason": "first"}
         second = {"reason": "second"}
@@ -2381,15 +2432,20 @@ class RecoveryEdgeTests(OfflineCase):
         self.assertNotIn(digest(1), migration.requeued)
 
     def test_permanent_rejection_is_not_retried(self):
-        self.daemon.reject_add.add(1)
         migration = self.migration([1])
+        attempt = self.make_ambiguous(migration, 1)
+        receipt = self.make_receipt(migration, attempt, current_instance="daemon-B")
+        self.assertEqual(migration.apply_recovery_receipt(receipt), "requeued")
+        self.daemon.reject_add.add(1)
         migration.import_all()
         history = migration.report["add_attempt_history"]
-        self.assertEqual(len(history), 1)
-        self.assertEqual(history[0]["rejection_kind"], "rpc_rejected")
+        self.assertEqual(len(history), 2)
+        self.assertEqual(history[-1]["rejection_kind"], "rpc_rejected")
         self.assertEqual(self.daemon.events.count(("add_started", 1)), 1)
         self.assertIn("mock rejected", migration.record(digest(1))["blocked"])
         self.assertNotIn(digest(1), migration.requeued)
+        self.assertNotIn(digest(1), migration.report["requeued_adds"])
+        self.assertNotIn(digest(1), migration.report["pipeline"]["requeued_adds"])
 
     def test_stop_is_respected_during_backpressure_backoff(self):
         self.daemon.add_busy_remaining[1] = 8

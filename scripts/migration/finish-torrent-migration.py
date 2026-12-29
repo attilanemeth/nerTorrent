@@ -158,7 +158,14 @@ class Migration:
             raise RuntimeError("destination changed")
         self.instance_identity = api["instance_identity"]
         self.proof_verifier = api["proof_verifier"]
-        self.requeued = collections.deque(self.report.get("requeued_adds", []))
+        saved_requeued = self.report.get("requeued_adds")
+        if saved_requeued is None:
+            # Older journals persisted only the pipeline mirror.
+            saved_requeued = self.report.get("pipeline", {}).get("requeued_adds", [])
+        self.requeued = collections.deque(saved_requeued)
+        # Scheduling is transient; the durable queue retains intent until a
+        # definite outcome. In particular, issuing/unknown work is not retryable.
+        self.requeue_taken = set()
         self.stop_requested = False
         self.stop_announced = False
         VerificationBatch.__init__.__globals__["submit_guard"] = self._check_stop
@@ -351,6 +358,9 @@ class Migration:
             )
             for i in sorted(self.quarantined)
         }
+        # The top-level queue is authoritative on restart. Keep the pipeline
+        # field only as a compatibility mirror for older operators.
+        self.report["requeued_adds"] = list(self.requeued)
         self.report["pipeline"] = {
             "batch_ids": list(self.active.ids) if self.active is not None else [],
             "pending_ids": sorted(self.active.pending) if self.active is not None else [],
@@ -458,8 +468,7 @@ class Migration:
             cleared = {**attempt, **details, "state": "committed"}
         self.report["ambiguous_adds"].pop(digest, None)
         record.setdefault("reconciled_adds", []).append(cleared)
-        if digest in self.requeued:
-            self.requeued.remove(digest)
+        self._finish_requeue(digest)
         if torrent_id not in self.ready and torrent_id not in self.quarantined:
             self.ready.append(torrent_id)
         self.save()
@@ -898,19 +907,26 @@ class Migration:
         if digest not in self.requeued:
             self.requeued.append(digest)
 
+    def _finish_requeue(self, digest):
+        """Prune durable intent only after a definite terminal outcome."""
+        self.requeue_taken.discard(digest)
+        if digest in self.requeued:
+            self.requeued.remove(digest)
+
     def _actionable_requeued(self):
         current = self.report.get("current_add_attempt")
         return [
             digest for digest in self.requeued
-            if digest not in self.report.get("ambiguous_adds", {})
+            if digest not in self.requeue_taken
+            and digest not in self.report.get("ambiguous_adds", {})
             and (current is None or current.get("hash") != digest)
         ]
 
     def _take_requeued(self):
         actionable = self._actionable_requeued()
-        self.requeued = collections.deque(
-            digest for digest in self.requeued if digest not in actionable
-        )
+        # Do not dequeue here: a save or crash before the attempt is durable
+        # must not erase the only pending intent.
+        self.requeue_taken.update(actionable)
         return actionable
 
     def _record_attempt_epoch(self, attempt):
@@ -962,8 +978,8 @@ class Migration:
             raise Deferred("daemon instance changed during session negotiation")
         self.current_session_token = token
         self.importing = digest
-        if digest in self.requeued:
-            self.requeued.remove(digest)
+        # Keep the durable queue entry while issuing. Restart recovery turns an
+        # interrupted attempt into unknown intent, which remains non-actionable.
         self.save()
         return attempt, token
 
@@ -1089,8 +1105,7 @@ class Migration:
             torrent_id = self.by_hash[digest]
             self.audit(torrent_id, digest)
             self.claim(torrent_id, digest)
-            if digest in self.requeued:
-                self.requeued.remove(digest)
+            self._finish_requeue(digest)
             return torrent_id
         if expected.get("requires_compatibility_links"):
             if not COMPAT_MOUNT:
@@ -1212,6 +1227,7 @@ class Migration:
         recovery["finish_attempt"](
             self.report, attempt, "committed", torrent_id=torrent_id
         )
+        self._finish_requeue(digest)
         self.record(digest).pop("blocked", None)
         if (torrent_id not in self.ready and torrent_id not in self.checked
                 and torrent_id not in self.quarantined):
@@ -1259,6 +1275,8 @@ class Migration:
             self._check_stop()
             for index, digest in enumerate(missing):
                 self._check_stop()
+                if digest in self.requeued:
+                    self.requeue_taken.add(digest)
                 self.poll_checks()
                 self.prepare_owners(missing[index:index + BATCH_SIZE])
                 try:
@@ -1276,9 +1294,11 @@ class Migration:
                     emit("import_waiting_for_owner", hash=digest, owner=error.torrent_id)
                 except (Deferred, RPCRejected) as error:
                     self.record(digest)["blocked"] = str(error)
-                    if (digest in self.requeued
-                            and digest not in self.report.get("ambiguous_adds", {})):
-                        self.requeued.remove(digest)
+                    if digest in self.report.get("ambiguous_adds", {}):
+                        # Unknown intent stays durable but is never actionable.
+                        self.requeue_taken.discard(digest)
+                    else:
+                        self._finish_requeue(digest)
                     self.save()
                     emit("import_deferred", hash=digest, name=self.expected[digest]["name"], reason=str(error))
                 self.poll_checks()
