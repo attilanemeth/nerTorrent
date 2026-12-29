@@ -557,6 +557,12 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         .clone();
     let running = handle.stats().state;
     actor.publish_command_effects();
+    assert!(handle.stats().seeding_clock.started_at.is_some());
+    let inspecting = handle.clone();
+    let (observed, inspection_state) = oneshot::channel();
+    actor.outputs.after_next_snapshot(move || {
+        let _ = observed.send(inspecting.stats().seeding_clock.started_at);
+    });
     let (entered, release) = actor
         .shared
         .gate_save(SaveMatch::Removal(id, RemovalSavePhase::Publish));
@@ -571,6 +577,11 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         result = &mut remove => panic!("remove replied before publication: {result:?}"),
         result = tokio::time::timeout(SAVE_WATCHDOG, entered) => result.unwrap().unwrap(),
     }
+    assert_eq!(
+        inspection_state.await.unwrap(),
+        None,
+        "payload transfers must stop before ownership inspection",
+    );
     let read = async {
         assert_eq!(
             engine
@@ -617,6 +628,7 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         nt_api::snapshot::TorrentState::Seeding
     );
     assert_eq!(handle.stats().state, running);
+    assert!(handle.stats().seeding_clock.started_at.is_some());
     assert_eq!(fs::read(payload).unwrap(), contents);
     let stored = load_state(&state).unwrap();
     assert_eq!(stored.torrents[0].id, id);
@@ -634,6 +646,49 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         .await
         .unwrap();
     task.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn running_removal_restores_transfers_after_ownership_inspection_fails() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let mut actor = start_goals_actor(&state, None).await;
+    let missing = work.path().join("missing");
+    add_paused(&mut actor, &missing, torrent("other", 1))
+        .await
+        .unwrap();
+    let (id, root) = add_seeding(&mut actor, work.path(), 69).await;
+    let handle = actor
+        .running_handle(actor.find(id).unwrap())
+        .unwrap()
+        .clone();
+    let running = handle.stats().state;
+    assert!(handle.stats().seeding_clock.started_at.is_some());
+    let [directory, name] = Layout::path(0);
+    let payload = root.join("payload").join(directory).join(name);
+    let contents = fs::read(&payload).unwrap();
+    std::os::unix::fs::symlink(&root, &missing).unwrap();
+    let inspecting = handle.clone();
+    let (observed, inspection_state) = oneshot::channel();
+    actor.outputs.after_next_snapshot(move || {
+        let _ = observed.send(inspecting.stats().seeding_clock.started_at);
+    });
+
+    let error = actor
+        .command(Command::Remove {
+            id,
+            delete_files: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert_eq!(inspection_state.await.unwrap(), None);
+    assert_eq!(handle.stats().state, running);
+    assert!(handle.stats().seeding_clock.started_at.is_some());
+    assert_eq!(fs::read(payload).unwrap(), contents);
+    assert!(load_state(&state).unwrap().pending_deletes.is_empty());
+    actor.stop().await;
 }
 
 #[tokio::test]

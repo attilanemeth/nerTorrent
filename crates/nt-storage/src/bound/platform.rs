@@ -553,13 +553,58 @@ mod unix {
         crate::bench_counters::record(|c| &mut c.file_opens);
         // NONBLOCK allows fstat to reject a FIFO without blocking a disk worker.
         let flags = match access {
-            Access::Inspect | Access::Read => OFlags::RDONLY,
+            // Metadata inspection needs a pinned entry, not a payload read handle.
+            // On CIFS a read open can require a slow server-side open/close even
+            // when the caller only needs fstat. file_info still rejects non-files.
+            #[cfg(target_os = "linux")]
+            Access::Inspect => OFlags::PATH,
+            #[cfg(not(target_os = "linux"))]
+            Access::Inspect => OFlags::RDONLY,
+            Access::Read => OFlags::RDONLY,
             Access::Write => OFlags::RDWR,
             Access::Create => OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
         } | OFlags::NOFOLLOW
             | OFlags::CLOEXEC
             | OFlags::NONBLOCK;
         Ok(openat(parent, name, flags, Mode::from_bits_truncate(0o666))?.into())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn inspection_pins_metadata_without_opening_payload_for_reads() {
+        use std::os::unix::fs::FileExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("payload");
+        std::fs::write(&path, b"data").unwrap();
+        std::fs::hard_link(&path, temp.path().join("alias")).unwrap();
+        let parent = open_claim_root(temp.path()).unwrap();
+        let file = open_file(&parent, OsStr::new("payload"), Access::Inspect).unwrap();
+        let info = file_info(&file).unwrap();
+        assert_eq!(info.len, 4);
+        assert_eq!(info.links, 2);
+        let mut bytes = [0; 4];
+        assert_eq!(
+            file.read_at(&mut bytes, 0).unwrap_err().raw_os_error(),
+            Some(rustix::io::Errno::BADF.raw_os_error())
+        );
+        let readable = open_file(&parent, OsStr::new("payload"), Access::Read).unwrap();
+        assert_eq!(readable.read_at(&mut bytes, 0).unwrap(), 4);
+        assert_eq!(&bytes, b"data");
+        assert_eq!(file_info(&readable).unwrap().identity, info.identity);
+
+        // The metadata-only handle remains bound to its original inode.
+        std::fs::rename(&path, temp.path().join("old")).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        assert_eq!(file_info(&file).unwrap().identity, info.identity);
+        assert_eq!(file_info(&file).unwrap().len, 4);
+
+        std::os::unix::fs::symlink("old", temp.path().join("symlink")).unwrap();
+        let link = open_file(&parent, OsStr::new("symlink"), Access::Inspect).unwrap();
+        assert_eq!(
+            file_info(&link).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     fn identity(metadata: &Metadata) -> FileIdentity {

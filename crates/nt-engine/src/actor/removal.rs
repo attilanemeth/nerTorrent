@@ -90,15 +90,48 @@ pub(super) fn prepare(
             .unwrap_or_default(),
     };
     async move {
+        if input.record.roots.is_empty() {
+            return Err(io_err(&io::Error::other(
+                "cannot recover the torrent's claimed save directory",
+            )));
+        }
+        input
+            .record
+            .validate_roots()
+            .map_err(|error| io_err(&error))?;
+        // Stop transfers before the potentially slow ownership scan. Keep the
+        // reversible hold until deletion is published, restoring it on failure.
+        let held = match &handle {
+            Some(handle) => Some(
+                handle
+                    .prepare_payload_removal()
+                    .await
+                    .map_err(|error| io_err(&error))?,
+            ),
+            None => None,
+        };
         let id = input.record.id;
         let roots: Vec<_> = input.record.roots.iter().map(OutputRoot::from).collect();
         let heap_bytes = roots.capacity() * size_of::<OutputRoot>()
             + roots.iter().map(OutputRoot::heap_bytes).sum::<usize>();
-        let (exclusive, adopted_meta) = session
+        let inspection = session
             .run_disk_maintenance(heap_bytes, move || Ok(outputs.inspect_removal(id, &roots)))
             .await
-            .map_err(|error| io_err(&error))??;
+            .map_err(|error| io_err(&error))
+            .and_then(|result| result);
+        let (exclusive, adopted_meta) = match inspection {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(held) = held {
+                    held.restore().await;
+                }
+                return Err(error);
+            }
+        };
         if !exclusive {
+            if let Some(held) = held {
+                held.restore().await;
+            }
             return if interrupted_move {
                 Err(cmd_err(
                     CommandErrorCode::InvalidState,
@@ -109,7 +142,7 @@ pub(super) fn prepare(
             };
         }
         input.meta = input.meta.or(adopted_meta);
-        prepare_evidence(dir, &session, input, handle, offline_verified)
+        prepare_evidence(dir, &session, input, handle, offline_verified, held)
             .await
             .map(Some)
             .map_err(|error| io_err(&error))
@@ -122,17 +155,8 @@ async fn prepare_evidence(
     mut input: EvidenceInput,
     handle: Option<TorrentHandle>,
     offline_verified: u64,
+    held: Option<PreparedPayloadRemoval>,
 ) -> io::Result<Prepared> {
-    if input.record.roots.is_empty() {
-        return Err(io::Error::other(
-            "cannot recover the torrent's claimed save directory",
-        ));
-    }
-    input.record.validate_roots()?;
-    let held = match &handle {
-        Some(handle) => Some(handle.prepare_payload_removal().await?),
-        None => None,
-    };
     let verified_bytes = match &handle {
         Some(handle) => {
             let stats = handle.stats();
