@@ -1052,13 +1052,16 @@ async fn a_partial_seed_can_go_quiet_with_a_saved_leaf_and_no_hash_job() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pause_queue_hold_and_checking_keep_active_maintenance() {
+async fn standby_can_be_quiet_but_pause_and_checking_keep_active_maintenance() {
     let session = session().await;
     let dir = tempfile::tempdir().expect("save directory");
     let (mut actor, _, _, _) = actor(&session, dir.path());
     seed(&mut actor);
     actor.set_queued(true);
-    assert!(!actor.quiet_eligible());
+    assert!(
+        actor.quiet_eligible(),
+        "an idle standby seed needs no active polling"
+    );
     actor.set_queued(false);
     assert!(actor.quiet_eligible());
     actor.pause();

@@ -41,8 +41,8 @@ pub(crate) use actor_stats::ActorStats;
 use actor_stats::{OBSERVE_INTERVAL, Observation, SeedRun};
 
 use crate::queue::{
-    QueueConfig, QueueManager, TorrentId as QId, TorrentInfo, TorrentState as QState,
-    TorrentStats as QStats,
+    QueueConfig, QueueManager, SeedAdmission, TorrentId as QId, TorrentInfo,
+    TorrentState as QState, TorrentStats as QStats,
 };
 use crate::queue_state::{self, Saved};
 use crate::stats::{TorrentState, TorrentStats};
@@ -52,6 +52,7 @@ use crate::trackers::swarm::Source as SwarmSource;
 /// Retry pending controls well inside the two-second incoming grant grace.
 const CONTROL_RETRY: Duration = Duration::from_millis(250);
 const INCOMING_RETRY: Duration = Duration::from_secs(1);
+const PRESSURE_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// Messages the task's channel holds before senders wait (or, for the synchronous senders,
 /// hand the message to a short-lived task).
 const CHANNEL_CAP: usize = 1024;
@@ -296,6 +297,8 @@ struct Entry {
     desired_hold: bool,
     /// A hold or grant already in the actor's mailbox.
     hold_ack: Option<oneshot::Receiver<()>>,
+    /// Reserves capacity while a grant is in flight, before the actor publishes it.
+    hold_in_flight: Option<bool>,
     /// The acknowledgement of the goal pause (the actor answers once it applied it).
     pause_ack: Option<oneshot::Receiver<()>>,
     /// The saved position this torrent is ordered by until the user moves anything.
@@ -359,14 +362,17 @@ impl Entry {
         true
     }
 
-    fn hold_update(&self) -> Option<Ctl> {
-        let snap = self
-            .snap
-            .as_ref()
-            .filter(|s| !s.outside() && (s.metadata_handoff || s.queued != self.desired_hold))?;
+    fn hold_update(&self, force: bool) -> Option<Ctl> {
+        let snap = self.snap.as_ref().filter(|s| {
+            !s.outside()
+                && (s.metadata_handoff
+                    || s.queued != self.desired_hold
+                    || (self.hold_in_flight.is_some() && self.hold_ack.is_none()))
+        })?;
         Some(Ctl::Queue {
             held: self.desired_hold,
             generation: snap.generation,
+            force: self.desired_hold && force,
         })
     }
 
@@ -387,11 +393,28 @@ impl Entry {
     }
 
     fn poll_hold_ack(&mut self) {
-        if let Some(ack) = &mut self.hold_ack
-            && ack.try_recv() != Err(oneshot::error::TryRecvError::Empty)
-        {
-            self.hold_ack = None;
+        if let Some(ack) = &mut self.hold_ack {
+            match ack.try_recv() {
+                Ok(()) => {
+                    self.hold_ack = None;
+                    self.hold_in_flight = None;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    // A dropped reply is not proof that admitted writes drained.
+                    // Retry the control and keep its reservation until acknowledged.
+                    self.hold_ack = None;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
         }
+    }
+
+    fn occupies_seed_slot(&self) -> bool {
+        self.auto_managed
+            && self.snap.is_some_and(|snap| {
+                queue_state_of(snap.state).0 == QState::Seeding
+                    && (!snap.queued || self.hold_in_flight.is_some())
+            })
     }
 
     /// Records a goal pause or its subsequent user resume. The ack can prove the pause
@@ -476,6 +499,7 @@ pub(crate) struct Snap {
     complete: bool,
     durable: bool,
     incoming: bool,
+    seed_admission: SeedAdmission,
     explicit_resume: bool,
     seed: SeedRun,
     /// Lifetime seed time carried into this actor from its resume record.
@@ -498,6 +522,7 @@ impl From<&TorrentStats> for Snap {
             complete: s.state != TorrentState::FetchingMetadata && s.pieces_remaining == 0,
             durable: s.is_durable_finished(),
             incoming: false,
+            seed_admission: SeedAdmission::default(),
             explicit_resume: false,
             seed: SeedRun::default(),
             seed_base: None,
@@ -506,6 +531,17 @@ impl From<&TorrentStats> for Snap {
 }
 
 impl Snap {
+    pub(crate) fn with_seed_admission(mut self, admission: SeedAdmission) -> Self {
+        self.seed_admission = admission;
+        self
+    }
+
+    /// The internal transfer hold differs from public `queued` for standby seeds.
+    pub(crate) fn with_queue_hold(mut self, held: bool) -> Self {
+        self.queued = held;
+        self
+    }
+
     pub(crate) fn with_generation(mut self, generation: u64) -> Self {
         self.generation = generation;
         self
@@ -547,6 +583,7 @@ impl Snap {
             || self.complete != next.complete
             || self.durable != next.durable
             || self.incoming != next.incoming
+            || self.seed_admission != next.seed_admission
             || self.seed != next.seed
             || self.seed_base != next.seed_base
             || (next.running_seed() && self.ratio_inputs() != next.ratio_inputs())
@@ -638,6 +675,7 @@ struct Task {
     replies: Vec<(oneshot::Sender<bool>, bool)>,
     /// A `Close` was received: write the final state and end.
     closing: bool,
+    last_pressure_log: Option<Instant>,
     #[cfg(test)]
     counts: StepCounts,
     #[cfg(test)]
@@ -707,6 +745,7 @@ impl Task {
             write: None,
             replies: Vec::new(),
             closing: false,
+            last_pressure_log: None,
             #[cfg(test)]
             counts: StepCounts::default(),
             #[cfg(test)]
@@ -1037,6 +1076,7 @@ impl Task {
                 pause_pending: false,
                 desired_hold: true,
                 hold_ack: None,
+                hold_in_flight: None,
                 pause_ack: None,
                 restore_key: saved.position,
             },
@@ -1178,7 +1218,9 @@ impl Task {
                 }
                 self.mgr
                     .update_stats(id, snap.queue_stats(e.elapsed(seed_now)));
-                if e.hold_update().is_some() {
+                self.mgr.update_seed_admission(id, snap.seed_admission, now);
+                self.mgr.set_seed_admitted(id, !snap.queued, now);
+                if e.hold_update(self.mgr.force_seed_hold(id)).is_some() {
                     self.pending_holds.insert(raw);
                 }
             }
@@ -1257,34 +1299,14 @@ impl Task {
             for change in self.mgr.evaluate(now) {
                 if let Some(e) = self.entries.get_mut(&change.id.0) {
                     e.desired_hold = !change.active;
-                    if e.hold_update().is_some() {
+                    if e.hold_update(false).is_some() {
                         self.pending_holds.insert(change.id.0);
                     }
                 }
             }
+            self.log_seed_pressure(now);
         }
-        self.pending_holds.retain(|raw| {
-            let Some(e) = self.entries.get_mut(raw) else {
-                return false;
-            };
-            if e.hold_ack.is_some() {
-                return true;
-            }
-            let Some(control) = e.hold_update() else {
-                return false;
-            };
-            #[cfg(test)]
-            {
-                self.counts.hold_attempts += 1;
-            }
-            if let Ok(permit) = e.tx.try_reserve() {
-                let (reply, ack) = oneshot::channel();
-                permit.send(TorrentMsg::Control(control, reply));
-                e.hold_ack = Some(ack);
-            }
-            // Keep retrying until the actor reports the desired state.
-            true
-        });
+        self.apply_holds();
         if self.view_dirty {
             self.publish_view();
         }
@@ -1304,6 +1326,137 @@ impl Task {
             deadline.include(now.checked_add(INCOMING_RETRY), StepCause::Incoming);
         }
         deadline
+    }
+
+    /// Applies holds first. A demotion keeps its slot until the actor acknowledges
+    /// draining uploads; unrelated downloads, checks and free slots proceed.
+    fn apply_holds(&mut self) {
+        let capacity = self.mgr.seed_capacity();
+        let mut occupied = self
+            .entries
+            .values()
+            .filter(|e| e.occupies_seed_slot())
+            .count();
+        let mut pending: Vec<_> = self.pending_holds.iter().copied().collect();
+        pending.sort_by_key(|raw| {
+            let Some(e) = self.entries.get(raw) else {
+                return (0, 0);
+            };
+            if e.desired_hold {
+                (0, 0)
+            } else if e.auto_managed
+                && e.snap
+                    .is_some_and(|snap| queue_state_of(snap.state).0 == QState::Seeding)
+            {
+                (
+                    2,
+                    self.mgr
+                        .seed_grant_order()
+                        .iter()
+                        .position(|id| id.0 == *raw)
+                        .unwrap_or(usize::MAX),
+                )
+            } else {
+                (1, 0)
+            }
+        });
+        for raw in pending {
+            if !self.apply_hold(raw, capacity, &mut occupied) {
+                self.pending_holds.remove(&raw);
+            }
+        }
+    }
+
+    fn apply_hold(&mut self, raw: u32, capacity: usize, occupied: &mut usize) -> bool {
+        let force = self.mgr.force_seed_hold(QId(raw));
+        let Some(e) = self.entries.get_mut(&raw) else {
+            return false;
+        };
+        if e.hold_ack.is_some() {
+            return true;
+        }
+        if e.hold_in_flight == Some(false) && e.snap.is_some_and(|snap| !snap.queued) {
+            // An applied grant needs no drain barrier. Its publication proves
+            // admission even if the acknowledgement sender was dropped.
+            e.hold_in_flight = None;
+        }
+        let Some(control) = e.hold_update(force) else {
+            return false;
+        };
+        let reserves_seed_slot = !e.desired_hold
+            && e.auto_managed
+            && e.snap
+                .is_some_and(|snap| queue_state_of(snap.state).0 == QState::Seeding)
+            && !e.occupies_seed_slot();
+        if reserves_seed_slot && *occupied >= capacity {
+            return true;
+        }
+        #[cfg(test)]
+        {
+            self.counts.hold_attempts += 1;
+        }
+        if let Ok(permit) = e.tx.try_reserve() {
+            let (reply, ack) = oneshot::channel();
+            permit.send(TorrentMsg::Control(control, reply));
+            e.hold_ack = Some(ack);
+            e.hold_in_flight = Some(e.desired_hold);
+            *occupied += usize::from(reserves_seed_slot);
+        }
+        true
+    }
+
+    fn seed_pressure(&self, now: Instant) -> crate::queue::SeedPressure {
+        let mut pressure = self.mgr.seed_pressure(now);
+        pressure.protected_transfers = 0;
+        pressure.pending_requests = 0;
+        for (&raw, e) in &self.entries {
+            let Some(snap) = e
+                .snap
+                .filter(|snap| e.auto_managed && queue_state_of(snap.state).0 == QState::Seeding)
+            else {
+                continue;
+            };
+            let retiring =
+                e.occupies_seed_slot() && (e.desired_hold || e.hold_in_flight == Some(true));
+            let protected = retiring || self.mgr.seed_is_protected(QId(raw), now);
+            pressure.protected_transfers += usize::from(protected);
+            pressure.pending_requests += usize::from(
+                !protected
+                    && snap.queued
+                    && (snap.seed_admission.incoming || snap.seed_admission.interested),
+            );
+        }
+        pressure.estimated_needed = pressure
+            .protected_transfers
+            .saturating_add(pressure.pending_requests);
+        pressure.additional_slots_needed = pressure
+            .estimated_needed
+            .saturating_sub(self.mgr.seed_capacity());
+        pressure
+    }
+
+    fn log_seed_pressure(&mut self, now: Instant) {
+        if self
+            .last_pressure_log
+            .is_some_and(|last| now.saturating_duration_since(last) < PRESSURE_LOG_INTERVAL)
+        {
+            return;
+        }
+        let pressure = self.seed_pressure(now);
+        if pressure.pending_requests == 0 || pressure.additional_slots_needed == 0 {
+            return;
+        }
+        self.last_pressure_log = Some(now);
+        tracing::warn!(
+            configured_seed_slots = pressure.configured_slots,
+            effective_seed_capacity = self.mgr.seed_capacity(),
+            eligible_seeds = pressure.eligible_seeds,
+            protected_seed_transfers = pressure.protected_transfers,
+            pending_seed_requests = pressure.pending_requests,
+            estimated_needed = pressure.estimated_needed,
+            additional_slots_needed = pressure.additional_slots_needed,
+            "seed transfer capacity exhausted; incoming peers are waiting"
+        );
     }
 
     fn publish_view(&mut self) {

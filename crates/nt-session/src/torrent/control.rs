@@ -10,10 +10,11 @@
 //!   that check (a crash before then restarts it unpaused: no record exists yet to carry it).
 //!   The session does not decide what a restart does with a record that says paused beyond
 //!   restoring it; callers that always want to run (the CLI) call `resume` after adding.
-//! * **Queue hold** (`Ctl::Queue`, from the session's queue task) is a second, transient cause
-//!   of the same quiet state: the effective `paused` is `user_paused || queued`. Only the
-//!   user's part is written to the resume record and published as `state == Paused`; a held
-//!   torrent reports `queued`. A torrent from a file starts held, with its initial check
+//! * **Queue hold** (`Ctl::Queue`, from the session's queue task) suspends checks and downloads.
+//!   Finished torrents instead enter seed standby: discovery stays available, but a transfer
+//!   grant is required to dial or upload, including Allowed Fast. Only the user's pause is
+//!   written to the resume record and published as `state == Paused`; held checks/downloads
+//!   report `queued`. A torrent from a file starts held, with its initial check
 //!   waiting for its slot. A managed torrent that needs to download after a check waits
 //!   for a new grant. Existing metadata connections stay metadata-only until that decision.
 //! * **Resume** undoes it: trackers `started`, DHT registered again, connections again. The
@@ -100,23 +101,36 @@ impl Actor {
     pub(super) fn await_queue_grant(&mut self) {
         self.queue_generation = self.queue_generation.wrapping_add(1);
         self.queued = true;
+        self.seed_negotiating_until = None;
+        self.sync_upload_gate();
     }
 
-    /// The queue manager (re)allocated this torrent's slot: `queued` means it must not run.
+    /// The queue manager (re)allocated transfer capacity; held seeds stay discoverable.
     /// A torrent whose initial check is still waiting for its slot starts it now.
     pub(super) fn set_queued(&mut self, queued: bool) {
+        let changed = self.queued != queued;
         if queued {
             self.cancel_metadata_handoff();
         } else {
             self.metadata_handoff = false;
         }
         self.queued = queued;
+        if changed {
+            self.seed_negotiating_until = None;
+        }
         // During a storage move nothing may touch the files: the queue's grant only changes
         // `queued`, and the move's own resume applies it afterwards.
         if !queued && self.mv.is_none() {
             self.start_deferred_check();
         }
         self.apply_pause();
+        if !queued && !self.paused {
+            self.begin_seed_negotiation();
+            self.start_pending_incoming();
+            self.connect_peers(super::maintenance::now());
+        }
+        self.rechoke_now(super::maintenance::now());
+        self.publish();
         self.pump_chunks();
     }
 
@@ -139,11 +153,17 @@ impl Actor {
     /// Applies user pause, queue hold, and a pending file selection with verified metadata
     /// to the torrent's effective pause.
     pub(super) fn apply_pause(&mut self) {
-        let stopped = self.user_paused || self.held_metadata.is_some() || self.removal.is_some();
+        let stopped = self.user_paused
+            || self.held_metadata.is_some()
+            || self.removal.is_some()
+            || self.mv.is_some();
         if stopped {
             self.cancel_metadata_handoff();
         }
-        let want = stopped || self.queued;
+        let want = stopped || (self.queued && !self.is_finished());
+        // The payload gate also covers Allowed Fast, which ordinary choking permits.
+        // Close it before acknowledging a demotion or publishing standby availability.
+        self.sync_upload_gate();
         if want == self.paused {
             self.sync_transfer_clocks();
             self.publish();
@@ -154,6 +174,7 @@ impl Actor {
         } else {
             self.leave_pause();
         }
+        self.sync_upload_gate();
         self.sync_upload_only();
     }
 

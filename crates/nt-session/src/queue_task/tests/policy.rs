@@ -177,11 +177,11 @@ fn eager_and_deadline_steps_agree_on_rate_thresholds_state_grace_and_shared_slot
     r.rates(2049);
     assert!(r.at(150).is_empty());
     r.rates(2047);
-    assert_eq!(r.at(180), [change(1, true), change(3, true)]);
+    assert_eq!(r.at(180), [change(1, true)]);
     r.rates(2303);
     assert!(r.at(210).is_empty());
     r.rates(2304);
-    assert_eq!(r.at(240), [change(1, false), change(3, false)]);
+    assert_eq!(r.at(240), [change(1, false)]);
     r.rates(2305);
     assert!(r.at(270).is_empty());
 

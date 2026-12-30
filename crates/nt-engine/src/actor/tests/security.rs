@@ -684,7 +684,7 @@ async fn local_payload_deletion_uses_the_root_captured_at_add() {
 }
 
 #[tokio::test]
-async fn remove_with_data_keeps_both_names_linked_after_paused_adds() {
+async fn remove_with_data_keeps_both_names_linked_while_stopped() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
     let seed = work.path().join("seed");
@@ -701,8 +701,14 @@ async fn remove_with_data_keeps_both_names_linked_after_paused_adds() {
     assert!(actor.entries.iter().all(|entry| entry.handle.is_none()));
     assert!(!first_path.exists() && !second_path.exists());
 
+    // Startup reconciles external aliases. Creating them while the actor is
+    // live would bypass the supported mutation notifications and ownership index.
+    actor.stop().await;
+    drop(actor);
     fs::write(&first_path, b"ownership").unwrap();
     fs::hard_link(&first_path, &second_path).unwrap();
+    let mut actor = offline(&state).await;
+    assert!(actor.entries.iter().all(|entry| entry.handle.is_none()));
     assert_eq!(
         actor
             .command(Command::Remove {

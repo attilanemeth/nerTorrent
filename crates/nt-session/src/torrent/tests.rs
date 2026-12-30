@@ -10,6 +10,7 @@ use crate::{SaveLocation, SaveVolume, Session, SessionConfig, UtpPolicy};
 
 mod rebind;
 mod saved_privacy;
+mod seed_admission;
 mod tracker_registration;
 mod verify_write;
 
@@ -195,6 +196,7 @@ async fn assert_only_fresh_queue_grant_dials(
         Ctl::Queue {
             held: false,
             generation,
+            force: false,
         },
         reply,
     );
@@ -219,6 +221,7 @@ async fn assert_only_fresh_queue_grant_dials(
             Ctl::Queue {
                 held: false,
                 generation: actor.queue_generation,
+                force: false,
             },
             reply,
         ))

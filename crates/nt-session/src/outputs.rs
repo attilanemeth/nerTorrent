@@ -690,6 +690,12 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
+    fn mutation_tempdir() -> tempfile::TempDir {
+        // Mutation observations require canonical roots; macOS's temp directory
+        // normally uses /var, a symlink to /private/var.
+        tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+    }
+
     fn keys(root: &Path, paths: &[&str]) -> Vec<OutputPathKey> {
         let files = paths
             .iter()
@@ -1110,7 +1116,7 @@ mod tests {
 
     #[test]
     fn mutation_marks_only_affected_owners_and_current_finish_clears() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         std::fs::write(temp.path().join("b"), b"b").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
@@ -1137,7 +1143,7 @@ mod tests {
 
     #[test]
     fn stale_finish_retains_frozen_conflict_hint_until_idle_rebind() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let (a, b) = (Id20([1; 20]), Id20([2; 20]));
@@ -1165,7 +1171,7 @@ mod tests {
 
     #[test]
     fn invalidation_marks_source_and_aliases_dirty_without_freezing() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         std::fs::write(temp.path().join("b"), b"b").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
@@ -1201,7 +1207,7 @@ mod tests {
 
     #[test]
     fn simultaneous_disjoint_logical_rechecks_use_candidate_scopes() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         let table = Arc::new(Mutex::new(OutputTable::default()));
         let mut owners = Vec::new();
         let mut storages = Vec::new();
@@ -1328,7 +1334,7 @@ mod tests {
 
     #[test]
     fn conflicting_logical_candidate_retains_whole_root_scope() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("original.bin"), b"x").unwrap();
         std::fs::hard_link(
             temp.path().join("original.bin"),
@@ -1401,7 +1407,7 @@ mod tests {
 
     #[test]
     fn read_only_sharing_survives_dirty_logical_rebind() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("shared.bin"), b"data").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let (a, b, c, d) = (Id20([1; 20]), Id20([2; 20]), Id20([3; 20]), Id20([4; 20]));
@@ -1434,7 +1440,7 @@ mod tests {
 
     #[test]
     fn real_whole_root_mutation_still_blocks_disjoint_candidates() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         let table = Arc::new(Mutex::new(OutputTable::default()));
         let engine = Arc::new(Mutex::new(EngineLike::default()));
         let owner = Id20([1; 20]);
@@ -1473,7 +1479,7 @@ mod tests {
 
     #[test]
     fn unmatched_finish_distinguishes_invalidation_from_uncertainty() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         std::fs::write(temp.path().join("b"), b"b").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
@@ -1507,7 +1513,7 @@ mod tests {
 
     #[test]
     fn ancestor_change_stays_dirty_until_fresh_reservations() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let (a, b) = (Id20([1; 20]), Id20([2; 20]));
         let mut table = OutputTable::default();
@@ -1540,7 +1546,7 @@ mod tests {
 
     #[test]
     fn directory_leaf_creation_is_a_topology_change() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let a = Id20([1; 20]);
         let mut table = OutputTable::default();
@@ -1564,7 +1570,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn regular_file_creation_is_an_identity_update() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let a = Id20([1; 20]);
         let mut table = OutputTable::default();
@@ -1586,7 +1592,7 @@ mod tests {
 
     #[test]
     fn overlapping_finishes_balance_counts_without_clearing_frozen() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let a = Id20([1; 20]);
@@ -1621,7 +1627,7 @@ mod tests {
 
     #[test]
     fn begin_waits_for_reserve_and_mutation_follows_commit() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         std::fs::write(temp.path().join("b"), b"b").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
@@ -1657,8 +1663,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn active_internal_alias_uses_event_identity_and_scopes() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
+        let first = mutation_tempdir();
+        let second = mutation_tempdir();
         std::fs::write(first.path().join("source"), b"x").unwrap();
         std::fs::hard_link(first.path().join("source"), second.path().join("alias")).unwrap();
         let root = SaveDirectory::open(first.path()).unwrap();
@@ -1694,7 +1700,7 @@ mod tests {
 
     #[test]
     fn warm_disjoint_reserve_does_not_read_tracked_pending_keys() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         let mut table = OutputTable::default();
         for index in 1..=64u8 {
             let owner = Id20([index; 20]);
@@ -1715,7 +1721,7 @@ mod tests {
 
     #[test]
     fn active_conflict_does_not_scan_active_owner_keys() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("candidate"), b"x").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let active = Id20([1; 20]);
@@ -1739,7 +1745,7 @@ mod tests {
 
     #[test]
     fn removing_one_owner_preserves_other_identity_indices() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         std::fs::write(temp.path().join("b"), b"b").unwrap();
         let (a, b, c) = (Id20([1; 20]), Id20([2; 20]), Id20([3; 20]));
@@ -1762,7 +1768,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn shared_identity_is_removed_only_after_its_last_path() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("original"), b"x").unwrap();
         std::fs::hard_link(temp.path().join("original"), temp.path().join("alias")).unwrap();
         let owner = Id20([1; 20]);
@@ -1785,7 +1791,7 @@ mod tests {
 
     #[test]
     fn late_finish_after_release_does_not_recreate_owner() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = mutation_tempdir();
         std::fs::write(temp.path().join("a"), b"a").unwrap();
         let root = SaveDirectory::open(temp.path()).unwrap();
         let a = Id20([1; 20]);

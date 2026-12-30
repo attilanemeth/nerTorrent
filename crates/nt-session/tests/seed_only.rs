@@ -125,11 +125,16 @@ async fn seed_only_shared_payload_serves_two_distinct_swarms_and_rechecks() {
     for meta in [a, b] {
         let destination = tempfile::tempdir().unwrap();
         let peer = Session::new(config()).await.unwrap();
-        let download = peer.add_torrent(meta, destination.path()).unwrap();
+        let mut download = peer.add_torrent(meta, destination.path()).unwrap();
         download
             .add_peers(vec![session.local_addr().unwrap()])
             .await;
-        assert_eq!(settled(&download).await.state, TorrentState::Seeding);
+        // Seeding alone can precede the flush and publication of shared.bin.part.
+        let completed = tokio::time::timeout(Duration::from_secs(30), download.wait_complete())
+            .await
+            .expect("cross-seed download did not become durable");
+        assert_eq!(completed.state, TorrentState::Seeding, "{completed:?}");
+        assert!(completed.is_durable_complete(), "{completed:?}");
         assert_eq!(
             fs::read(destination.path().join("shared.bin")).unwrap(),
             data

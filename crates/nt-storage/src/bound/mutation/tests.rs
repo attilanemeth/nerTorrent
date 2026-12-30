@@ -15,6 +15,12 @@ use crate::bound::{
 use crate::layout::SymlinkTarget;
 use crate::{LayoutFile, Storage, StorageLayout};
 
+fn tempdir() -> tempfile::TempDir {
+    // Mutation observations require canonical roots; macOS's temp directory
+    // normally uses /var, a symlink to /private/var.
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 fn recorder() -> (OutputMutationTracker, Arc<Mutex<Vec<OutputMutationEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
@@ -33,7 +39,7 @@ fn scopes(root: &SaveDirectory, paths: &[&str]) -> Vec<OutputMutationScope> {
 
 #[test]
 fn finish_carries_fresh_old_and_new_observations() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("old"), b"payload").unwrap();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
@@ -82,7 +88,7 @@ fn finish_carries_fresh_old_and_new_observations() {
 
 #[test]
 fn drop_finishes_uncertain_without_a_post_observation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -108,7 +114,7 @@ fn drop_finishes_uncertain_without_a_post_observation() {
 
 #[test]
 fn uncertain_finish_blocks_mutation_until_recovery() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -131,7 +137,7 @@ fn uncertain_finish_blocks_mutation_until_recovery() {
 
 #[test]
 fn atomic_freeze_stops_first_guard_and_invalidates_old_tokens() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -157,7 +163,7 @@ fn atomic_freeze_stops_first_guard_and_invalidates_old_tokens() {
 
 #[test]
 fn active_mutation_rejects_recovery_even_with_current_token() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, _) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -174,7 +180,7 @@ fn active_mutation_rejects_recovery_even_with_current_token() {
 
 #[test]
 fn newer_uncertain_finish_invalidates_recovery_token() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, _) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -189,7 +195,7 @@ fn newer_uncertain_finish_invalidates_recovery_token() {
 
 #[test]
 fn freeze_racing_recovery_restores_the_new_freeze() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -229,7 +235,7 @@ fn freeze_racing_recovery_restores_the_new_freeze() {
 
 #[test]
 fn freeze_is_rechecked_after_the_pre_walk() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -259,7 +265,7 @@ fn freeze_is_rechecked_after_the_pre_walk() {
 
 #[test]
 fn in_memory_invalidation_does_not_freeze_local_tracker() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let guard = tracker.guard_uncertain(vec![OutputMutationScope::whole_root(
         temp.path(),
@@ -313,7 +319,7 @@ fn empty_guard_outcome_comes_from_permit_not_observations() {
 
 #[test]
 fn overlapping_post_walk_cannot_publish_stale_observations() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("payload"), b"payload").unwrap();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
@@ -365,7 +371,7 @@ fn overlapping_post_walk_cannot_publish_stale_observations() {
 
 #[test]
 fn independent_trackers_have_unique_mutation_ids_and_local_generations() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (first, first_events) = recorder();
     let (second, second_events) = recorder();
     let scope = || OutputMutationScope::whole_root(temp.path(), temp.path());
@@ -383,7 +389,7 @@ fn independent_trackers_have_unique_mutation_ids_and_local_generations() {
 
 #[test]
 fn read_only_observation_does_not_advance_generation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("payload"), b"payload").unwrap();
     let (tracker, _) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
@@ -417,7 +423,7 @@ fn assert_paired(events: &[OutputMutationEvent]) {
 
 #[test]
 fn tracked_root_creation_emits_whole_root_begin_and_finish() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = temp.path().join("missing").join("root");
     let bound =
@@ -451,7 +457,7 @@ fn tracked_root_creation_emits_whole_root_begin_and_finish() {
 
 #[test]
 fn create_and_part_publication_emit_real_scoped_events() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -510,7 +516,7 @@ fn create_and_part_publication_emit_real_scoped_events() {
 
 #[test]
 fn failed_create_durability_clears_early_identity_before_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -555,7 +561,7 @@ fn failed_create_durability_clears_early_identity_before_cleanup() {
 
 #[test]
 fn early_identity_does_not_bypass_creation_serialization() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, _) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker)).unwrap();
     let layout = StorageLayout::new(
@@ -610,7 +616,7 @@ fn early_identity_does_not_bypass_creation_serialization() {
 
 #[test]
 fn tracked_payload_removal_emits_fresh_absence() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("payload"), b"payload").unwrap();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
@@ -652,7 +658,7 @@ fn tracked_payload_removal_emits_fresh_absence() {
 
 #[test]
 fn changed_payload_evidence_is_applied_and_preserves_sibling_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("changed"), b"payload").unwrap();
     std::fs::write(temp.path().join("matching"), b"payload").unwrap();
     let (tracker, events) = recorder();
@@ -689,7 +695,7 @@ fn changed_payload_evidence_is_applied_and_preserves_sibling_cleanup() {
 
 #[test]
 fn replay_without_incarnation_evidence_is_applied_and_preserves_sibling_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("ambiguous"), b"x").unwrap();
     std::fs::write(temp.path().join("verified"), b"x").unwrap();
     let (tracker, events) = recorder();
@@ -743,7 +749,7 @@ fn replay_without_incarnation_evidence_is_applied_and_preserves_sibling_cleanup(
 
 #[test]
 fn payload_evidence_inspection_failure_remains_uncertain() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("payload"), b"payload").unwrap();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
@@ -772,7 +778,7 @@ fn payload_evidence_inspection_failure_remains_uncertain() {
 
 #[test]
 fn reversible_move_and_undo_emit_both_root_scopes() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let old = temp.path().join("old");
     let new = temp.path().join("new");
     std::fs::create_dir(&old).unwrap();
@@ -823,7 +829,7 @@ fn reversible_move_and_undo_emit_both_root_scopes() {
 
 #[test]
 fn exdev_rename_fallback_preserves_tracker_gate() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let old = temp.path().join("old");
     let new = temp.path().join("new");
     std::fs::create_dir(&old).unwrap();
@@ -881,7 +887,7 @@ fn exdev_rename_fallback_preserves_tracker_gate() {
 
 #[test]
 fn unknown_rename_error_remains_uncertain() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("source"), b"x").unwrap();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
@@ -909,7 +915,7 @@ fn unknown_rename_error_remains_uncertain() {
 
 #[test]
 fn concurrent_parent_mkdir_collision_preserves_gate() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -941,7 +947,7 @@ fn concurrent_parent_mkdir_collision_preserves_gate() {
 
 #[test]
 fn staging_exists_retries_without_freezing_or_overwrite() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let old = temp.path().join("old");
     let new = temp.path().join("new");
     std::fs::create_dir(&old).unwrap();
@@ -1012,7 +1018,7 @@ fn staging_exists_retries_without_freezing_or_overwrite() {
 
 #[test]
 fn remove_not_found_is_applied_and_preserves_original_error() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))
         .unwrap();
@@ -1046,7 +1052,7 @@ fn remove_not_found_is_applied_and_preserves_original_error() {
 
 #[test]
 fn whole_root_observation_retains_surviving_ancestor_after_remove() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     let root_path = temp.path().join("root");
     std::fs::create_dir(&root_path).unwrap();
     let (tracker, events) = recorder();
@@ -1081,7 +1087,7 @@ fn whole_root_observation_retains_surviving_ancestor_after_remove() {
 #[cfg(unix)]
 #[test]
 fn symlink_create_and_remove_emit_fresh_entry_observations() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempdir();
     std::fs::write(temp.path().join("target"), b"target").unwrap();
     let (tracker, events) = recorder();
     let root = SaveDirectory::open_within_tracked(temp.path(), None, false, Some(tracker.clone()))

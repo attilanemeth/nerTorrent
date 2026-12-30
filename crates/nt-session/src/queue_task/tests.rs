@@ -77,7 +77,8 @@ fn register(task: &mut Task, ih: Id20, state: TorrentState, queued: bool) -> Reg
 fn controls(rx: &mut mpsc::Receiver<TorrentMsg>) -> Vec<Ctl> {
     let mut out = Vec::new();
     while let Ok(m) = rx.try_recv() {
-        if let TorrentMsg::Control(c, _) = m {
+        if let TorrentMsg::Control(c, reply) = m {
+            let _ = reply.send(());
             out.push(c);
         }
     }
@@ -93,9 +94,460 @@ fn take_grant(reg: &mut Reg, generation: u64) -> oneshot::Sender<()> {
         Ctl::Queue {
             held: false,
             generation,
+            force: false,
         }
     );
     ack
+}
+
+#[test]
+fn incoming_replacement_waits_for_seed_release_without_blocking_a_check() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut incumbent = register(&mut t, IH, TorrentState::Seeding, false);
+    let mut waiting = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now, Duration::ZERO);
+    let TorrentMsg::Control(Ctl::Queue { held: true, .. }, release) = incumbent
+        .rx
+        .try_recv()
+        .expect("idle seed must be displaced immediately")
+    else {
+        panic!("expected seed standby control");
+    };
+    assert!(
+        waiting.rx.is_empty(),
+        "replacement used a slot before release"
+    );
+
+    let mut checking = register(&mut t, Id20([9; 20]), TorrentState::Checking, true);
+    t.step_at(now, Duration::ZERO);
+    take_grant(&mut checking, 0).send(()).unwrap();
+    assert!(waiting.rx.is_empty());
+
+    // Applying the hold closes the upload gate, but previously admitted writes
+    // still own the slot until the actor acknowledges that they have drained.
+    incumbent.stats.send_modify(|snap| snap.queued = true);
+    t.step_at(now, Duration::ZERO);
+    assert!(
+        waiting.rx.is_empty(),
+        "a draining upload still owns its slot"
+    );
+    release.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    take_grant(&mut waiting, 0).send(()).unwrap();
+}
+
+#[test]
+fn an_unrelated_delayed_demotion_does_not_hold_a_free_seed_slot() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 2,
+        ..QueueConfig::default()
+    });
+    let mut stalled = register(&mut t, IH, TorrentState::Seeding, false);
+    let mut released = register(&mut t, Id20([8; 20]), TorrentState::Seeding, false);
+    let first = register(&mut t, Id20([9; 20]), TorrentState::Seeding, true);
+    let mut second = register(&mut t, Id20([10; 20]), TorrentState::Seeding, true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    second
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now, Duration::ZERO);
+    first
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now + Duration::from_secs(1), Duration::ZERO);
+    let _delayed_release = stalled.rx.try_recv().unwrap();
+    let TorrentMsg::Control(Ctl::Queue { held: true, .. }, release) =
+        released.rx.try_recv().unwrap()
+    else {
+        panic!("expected the other idle seed to be demoted");
+    };
+    assert!(first.rx.is_empty());
+    assert!(second.rx.is_empty());
+
+    released.stats.send_modify(|snap| snap.queued = true);
+    release.send(()).unwrap();
+    t.step_at(now + Duration::from_secs(1), Duration::ZERO);
+    take_grant(&mut second, 0).send(()).unwrap();
+    assert!(
+        first.rx.is_empty(),
+        "the older, higher-ID request must get the free slot"
+    );
+}
+
+#[test]
+fn a_grant_in_flight_reserves_capacity_until_the_actor_releases_it() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut first = register(&mut t, IH, TorrentState::Seeding, true);
+    let mut waiting = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    let first_grant = take_grant(&mut first, 0);
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now, Duration::ZERO);
+    assert!(
+        waiting.rx.is_empty(),
+        "unapplied grant was double-allocated"
+    );
+    first.stats.send_modify(|snap| snap.queued = false);
+    first_grant.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    let TorrentMsg::Control(Ctl::Queue { held: true, .. }, release) = first.rx.try_recv().unwrap()
+    else {
+        panic!("expected the superseded grant to be released");
+    };
+    assert!(waiting.rx.is_empty());
+    first.stats.send_modify(|snap| snap.queued = true);
+    release.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    take_grant(&mut waiting, 0).send(()).unwrap();
+}
+
+#[test]
+fn sustained_seed_pressure_logs_at_most_once_per_minute() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let incumbent = register(&mut t, IH, TorrentState::Seeding, false);
+    let waiting = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    let start = t.clock.borrow().at;
+    incumbent
+        .stats
+        .send_modify(|snap| snap.seed_admission.uploading = true);
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(start, Duration::ZERO);
+    assert_eq!(t.last_pressure_log, Some(start));
+    for seconds in 1..60 {
+        let now = start + Duration::from_secs(seconds);
+        t.step_at(now, Duration::ZERO);
+        assert_eq!(t.last_pressure_log, Some(start));
+    }
+    let now = start + PRESSURE_LOG_INTERVAL;
+    t.step_at(now, Duration::ZERO);
+    assert_eq!(t.last_pressure_log, Some(now));
+    let pressure = t.mgr.seed_pressure(now);
+    assert_eq!(pressure.configured_slots, 1);
+    assert_eq!(pressure.eligible_seeds, 2);
+    assert_eq!(pressure.estimated_needed, 2);
+}
+
+#[test]
+fn delayed_release_cannot_consume_an_unserved_requests_lease_or_fifo_position() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut incumbent = register(&mut t, IH, TorrentState::Seeding, false);
+    let younger = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    let mut older = register(&mut t, Id20([9; 20]), TorrentState::Seeding, true);
+    let start = t.clock.borrow().at;
+    t.step_at(start, Duration::ZERO);
+    older
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(start, Duration::ZERO);
+    let TorrentMsg::Control(Ctl::Queue { held: true, .. }, release) =
+        incumbent.rx.try_recv().unwrap()
+    else {
+        panic!("expected idle eviction")
+    };
+    younger
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(start + Duration::from_secs(1), Duration::ZERO);
+    let after_delay = start + Duration::from_secs(61);
+    t.step_at(after_delay, Duration::ZERO);
+    assert!(
+        t.mgr.is_active(QId(2)),
+        "the older request has not been served"
+    );
+    assert!(!t.mgr.seed_is_protected(QId(2), after_delay));
+    assert!(older.rx.is_empty());
+    assert!(younger.rx.is_empty());
+    let pressure = t.seed_pressure(after_delay);
+    assert_eq!(
+        (pressure.protected_transfers, pressure.pending_requests),
+        (1, 2)
+    );
+    assert_eq!(pressure.estimated_needed, 3);
+
+    incumbent.stats.send_modify(|snap| snap.queued = true);
+    release.send(()).unwrap();
+    t.step_at(after_delay, Duration::ZERO);
+    let grant = take_grant(&mut older, 0);
+    assert!(younger.rx.is_empty());
+    let applied = after_delay + Duration::from_secs(7);
+    t.step_at(applied, Duration::ZERO);
+    assert!(!t.mgr.seed_is_protected(QId(2), applied));
+    older.stats.send_modify(|snap| {
+        snap.queued = false;
+        snap.seed_admission.incoming = false;
+        snap.seed_admission.interested = true;
+    });
+    grant.send(()).unwrap();
+    t.step_at(applied, Duration::ZERO);
+    assert_eq!(
+        t.mgr.next_evaluation(),
+        Some(applied + crate::queue::SEED_NEGOTIATION_GRACE)
+    );
+    t.step_at(
+        applied + crate::queue::SEED_NEGOTIATION_GRACE,
+        Duration::ZERO,
+    );
+    assert!(matches!(
+        older.rx.try_recv().unwrap(),
+        TorrentMsg::Control(Ctl::Queue { held: true, .. }, _)
+    ));
+    assert!(
+        younger.rx.is_empty(),
+        "the next grant still needs a release ACK"
+    );
+}
+
+#[test]
+fn cancelled_pregrant_demand_does_not_take_a_waiters_turn() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut incumbent = register(&mut t, IH, TorrentState::Seeding, false);
+    let cancelled = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    let mut waiting = register(&mut t, Id20([9; 20]), TorrentState::Seeding, true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    cancelled
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now, Duration::ZERO);
+    let TorrentMsg::Control(_, release) = incumbent.rx.try_recv().unwrap() else {
+        panic!("expected eviction")
+    };
+    cancelled
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = false);
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    incumbent.stats.send_modify(|snap| snap.queued = true);
+    release.send(()).unwrap();
+    t.step_at(now + Duration::from_secs(1), Duration::ZERO);
+    assert!(cancelled.rx.is_empty());
+    take_grant(&mut waiting, 0).send(()).unwrap();
+}
+
+#[test]
+fn closed_demotion_reply_is_not_proof_that_live_uploads_drained() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut incumbent = register(&mut t, IH, TorrentState::Seeding, false);
+    let mut waiting = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now, Duration::ZERO);
+    drop(incumbent.rx.try_recv().unwrap());
+    incumbent.stats.send_modify(|snap| snap.queued = true);
+    t.step_at(now, Duration::ZERO);
+    assert!(waiting.rx.is_empty());
+    let TorrentMsg::Control(Ctl::Queue { held: true, .. }, release) =
+        incumbent.rx.try_recv().unwrap()
+    else {
+        panic!("the unacknowledged hold must be retried")
+    };
+    release.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    take_grant(&mut waiting, 0).send(()).unwrap();
+}
+
+#[test]
+fn a_stale_generation_grant_reply_cannot_start_an_admission_lease() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut stale = register(&mut t, IH, TorrentState::Seeding, true);
+    let mut waiting = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    let now = t.clock.borrow().at;
+    stale
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now, Duration::ZERO);
+    let stale_grant = take_grant(&mut stale, 0);
+    stale.stats.send_modify(|snap| {
+        snap.generation = 1;
+        snap.seed_admission.incoming = false;
+    });
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    stale_grant.send(()).unwrap();
+    t.step_at(now + Duration::from_secs(1), Duration::ZERO);
+    assert!(!t.mgr.seed_is_protected(QId(0), now));
+    assert!(stale.rx.is_empty());
+    take_grant(&mut waiting, 0).send(()).unwrap();
+}
+
+#[test]
+fn a_forced_seed_rejoining_management_cannot_overallocate_the_transfer_pool() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut forced = register(&mut t, IH, TorrentState::Seeding, false);
+    let mut managed = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    t.entries.get_mut(&0).unwrap().set_auto_managed(false);
+    managed
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    let grant = take_grant(&mut managed, 0);
+    managed.stats.send_modify(|snap| {
+        snap.queued = false;
+        snap.seed_admission.incoming = false;
+        snap.seed_admission.uploading = true;
+    });
+    grant.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    t.entries.get_mut(&0).unwrap().set_auto_managed(true);
+    let waiting = register(&mut t, Id20([9; 20]), TorrentState::Seeding, true);
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    t.step_at(now, Duration::ZERO);
+    assert!(matches!(
+        forced.rx.try_recv().unwrap(),
+        TorrentMsg::Control(Ctl::Queue { held: true, .. }, _)
+    ));
+    assert!(waiting.rx.is_empty());
+    assert!(
+        managed.rx.is_empty(),
+        "the useful managed upload must survive"
+    );
+}
+
+#[test]
+fn reducing_seed_slots_to_zero_forces_a_productive_hold_and_waits_for_drain() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let mut uploading = register(&mut t, IH, TorrentState::Seeding, false);
+    let mut waiting = register(&mut t, Id20([8; 20]), TorrentState::Seeding, true);
+    uploading
+        .stats
+        .send_modify(|snap| snap.seed_admission.uploading = true);
+    waiting
+        .stats
+        .send_modify(|snap| snap.seed_admission.incoming = true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 0,
+        ..QueueConfig::default()
+    });
+    t.step_at(now, Duration::ZERO);
+    let TorrentMsg::Control(
+        Ctl::Queue {
+            held: true,
+            force: true,
+            ..
+        },
+        drain,
+    ) = uploading.rx.try_recv().unwrap()
+    else {
+        panic!("an explicit zero must override productive-upload protection")
+    };
+    uploading.stats.send_modify(|snap| {
+        snap.queued = true;
+        snap.seed_admission.uploading = false;
+    });
+    t.step_at(now, Duration::ZERO);
+    assert!(
+        t.entries[&0].occupies_seed_slot(),
+        "the last write is still draining"
+    );
+    assert!(waiting.rx.is_empty());
+    drain.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    assert!(!t.entries[&0].occupies_seed_slot());
+    assert!(
+        waiting.rx.is_empty(),
+        "zero transfer slots must remain disabled"
+    );
+    t.mgr.set_config(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    t.step_at(now, Duration::ZERO);
+    take_grant(&mut waiting, 0).send(()).unwrap();
+}
+
+#[test]
+fn higher_priority_shared_capacity_explicitly_forces_a_seed_hold() {
+    let mut t = task();
+    t.mgr.set_config(QueueConfig {
+        active_limit: 1,
+        ..QueueConfig::default()
+    });
+    let mut uploading = register(&mut t, IH, TorrentState::Seeding, false);
+    uploading
+        .stats
+        .send_modify(|snap| snap.seed_admission.uploading = true);
+    let now = t.clock.borrow().at;
+    t.step_at(now, Duration::ZERO);
+    let mut checking = register(&mut t, Id20([8; 20]), TorrentState::Checking, true);
+    t.step_at(now, Duration::ZERO);
+    let TorrentMsg::Control(
+        Ctl::Queue {
+            held: true,
+            force: true,
+            ..
+        },
+        drain,
+    ) = uploading.rx.try_recv().unwrap()
+    else {
+        panic!("the shared limit must retain check priority")
+    };
+    take_grant(&mut checking, 0).send(()).unwrap();
+    assert!(t.entries[&0].occupies_seed_slot());
+    uploading.stats.send_modify(|snap| {
+        snap.queued = true;
+        snap.seed_admission.uploading = false;
+    });
+    drain.send(()).unwrap();
+    t.step_at(now, Duration::ZERO);
+    assert!(!t.entries[&0].occupies_seed_slot());
 }
 
 #[test]
@@ -158,6 +610,7 @@ fn a_magnet_handoff_receives_a_hold_even_while_queued() {
         Ctl::Queue {
             held: true,
             generation: 1,
+            force: false,
         }
     );
     a.stats.send_modify(|s| s.metadata_handoff = false);
@@ -524,23 +977,25 @@ fn periodic_and_dirty_evaluations_refresh_seed_rank_with_no_new_stats() {
             controls(&mut a.rx),
             [Ctl::Queue {
                 held: true,
-                generation: 0
+                generation: 0,
+                force: false,
             }]
         );
+        assert!(b.rx.is_empty(), "the old slot has not been released");
+        assert_eq!(t.counts.hold_attempts, 1);
+        a.stats.send_modify(|snap| snap.queued = true);
+        let applied = if dirty { just_before } else { deadline };
+        let seed_now = t.clock.borrow().elapsed;
+        t.step_at(applied, seed_now);
         assert_eq!(
             controls(&mut b.rx),
             [Ctl::Queue {
                 held: false,
-                generation: 0
+                generation: 0,
+                force: false,
             }]
         );
-        assert_eq!(
-            t.counts,
-            StepCounts {
-                hold_attempts: 2,
-                ..Default::default()
-            }
-        );
+        assert_eq!(t.counts.hold_attempts, 1);
     }
 }
 

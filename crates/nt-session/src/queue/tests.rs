@@ -23,7 +23,17 @@ fn change(id: u32, active: bool) -> Change {
 }
 
 fn changes(queue: &mut QueueManager, now: Instant) -> Vec<Change> {
-    queue.evaluate(now).collect()
+    let changes: Vec<_> = queue.evaluate(now).collect();
+    // Pure-policy fixtures apply controls synchronously; task tests cover delayed
+    // grants and release acknowledgements.
+    for change in &changes {
+        queue.set_seed_admitted(change.id, change.active, now);
+    }
+    assert!(
+        queue.evaluate(now).next().is_none(),
+        "applying a grant changed its selection"
+    );
+    changes
 }
 
 #[test]
@@ -272,6 +282,266 @@ fn measured_seed(seeders: u32) -> TorrentStats {
     }
 }
 
+fn admission(queue: &mut QueueManager, id: u32, now: Instant, input: SeedAdmission) {
+    queue.update_seed_admission(TorrentId(id), input, now);
+}
+
+fn incoming() -> SeedAdmission {
+    SeedAdmission {
+        incoming: true,
+        ..SeedAdmission::default()
+    }
+}
+
+#[test]
+fn incoming_immediately_replaces_the_least_recently_useful_idle_seed() {
+    let start = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 3,
+        ..QueueConfig::default()
+    });
+    for id in 0..4 {
+        add(&mut queue, id, Seeding);
+    }
+    assert_eq!(
+        changes(&mut queue, start),
+        [change(0, true), change(1, true), change(2, true)]
+    );
+    for (id, seconds) in [(0, 3), (1, 1), (2, 2)] {
+        admission(
+            &mut queue,
+            id,
+            start,
+            SeedAdmission {
+                last_activity: Some(start + Duration::from_secs(seconds)),
+                ..SeedAdmission::default()
+            },
+        );
+    }
+    let now = start + Duration::from_secs(4);
+    admission(&mut queue, 3, now, incoming());
+    assert_eq!(queue.next_evaluation(), None);
+    assert_eq!(
+        changes(&mut queue, now),
+        [change(1, false), change(3, true)]
+    );
+    assert_eq!(queue.next_evaluation(), Some(now + SEED_NEGOTIATION_GRACE));
+}
+
+#[test]
+fn live_uploads_are_protected_even_with_zero_sampled_rate() {
+    let start = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    add(&mut queue, 0, Seeding);
+    add(&mut queue, 1, Seeding);
+    assert_eq!(changes(&mut queue, start), [change(0, true)]);
+    admission(
+        &mut queue,
+        0,
+        start,
+        SeedAdmission {
+            uploading: true,
+            ..SeedAdmission::default()
+        },
+    );
+    admission(&mut queue, 1, start, incoming());
+    assert!(changes(&mut queue, start).is_empty());
+    let pressure = queue.seed_pressure(start);
+    assert_eq!(pressure.configured_slots, 1);
+    assert_eq!(pressure.eligible_seeds, 2);
+    assert_eq!(pressure.protected_transfers, 1);
+    assert_eq!(pressure.pending_requests, 1);
+    assert_eq!(pressure.estimated_needed, 2);
+    assert_eq!(pressure.additional_slots_needed, 1);
+
+    admission(&mut queue, 0, start, SeedAdmission::default());
+    assert_eq!(
+        changes(&mut queue, start),
+        [change(0, false), change(1, true)]
+    );
+}
+
+#[test]
+fn interest_and_repeated_incoming_do_not_renew_a_negotiation_lease() {
+    let start = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    for id in 0..3 {
+        add(&mut queue, id, Seeding);
+    }
+    admission(&mut queue, 0, start, incoming());
+    assert_eq!(changes(&mut queue, start), [change(0, true)]);
+    let first_wait = start + Duration::from_secs(1);
+    admission(&mut queue, 1, first_wait, incoming());
+    admission(
+        &mut queue,
+        2,
+        first_wait + Duration::from_secs(1),
+        incoming(),
+    );
+    let interested = SeedAdmission {
+        interested: true,
+        negotiating_until: Some(start + SEED_NEGOTIATION_GRACE),
+        ..incoming()
+    };
+    admission(&mut queue, 0, first_wait, interested);
+    assert!(changes(&mut queue, first_wait).is_empty());
+    for seconds in 2..SEED_NEGOTIATION_GRACE.as_secs() {
+        let now = start + Duration::from_secs(seconds);
+        admission(&mut queue, 0, now, interested);
+        assert!(changes(&mut queue, now).is_empty());
+        assert_eq!(
+            queue.next_evaluation(),
+            Some(start + SEED_NEGOTIATION_GRACE)
+        );
+    }
+    assert_eq!(
+        changes(&mut queue, start + SEED_NEGOTIATION_GRACE),
+        [change(0, false), change(1, true)]
+    );
+    // The displaced silent peer remains interested, but rejoins behind the
+    // request that has not had a turn. Its old timestamp cannot monopolize turns.
+    assert_eq!(
+        changes(&mut queue, start + SEED_NEGOTIATION_GRACE * 2),
+        [change(1, false), change(2, true)]
+    );
+}
+
+#[test]
+fn outbound_candidates_are_weaker_than_incoming_demand() {
+    let now = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    for id in 0..3 {
+        add(&mut queue, id, Seeding);
+    }
+    admission(
+        &mut queue,
+        1,
+        now,
+        SeedAdmission {
+            candidates: true,
+            ..SeedAdmission::default()
+        },
+    );
+    admission(&mut queue, 2, now, incoming());
+    assert_eq!(changes(&mut queue, now), [change(2, true)]);
+}
+
+#[test]
+fn candidate_only_waiters_rotate_at_the_applied_probe_deadline() {
+    let start = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    let candidates = SeedAdmission {
+        candidates: true,
+        ..SeedAdmission::default()
+    };
+    for id in 0..3 {
+        add(&mut queue, id, Seeding);
+        admission(
+            &mut queue,
+            id,
+            start + Duration::from_secs(u64::from(id)),
+            candidates,
+        );
+    }
+    assert_eq!(changes(&mut queue, start), [change(0, true)]);
+    for seconds in 1..SEED_NEGOTIATION_GRACE.as_secs() {
+        let now = start + Duration::from_secs(seconds);
+        admission(&mut queue, 0, now, candidates);
+        assert!(changes(&mut queue, now).is_empty());
+        assert_eq!(
+            queue.next_evaluation(),
+            Some(start + SEED_NEGOTIATION_GRACE)
+        );
+    }
+    assert_eq!(
+        changes(&mut queue, start + SEED_NEGOTIATION_GRACE),
+        [change(0, false), change(1, true)]
+    );
+    assert_eq!(
+        changes(&mut queue, start + SEED_NEGOTIATION_GRACE * 2),
+        [change(1, false), change(2, true)]
+    );
+}
+
+#[test]
+fn candidate_probes_cannot_displace_uploads_or_overtake_inbound_demand() {
+    let start = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    for id in 0..3 {
+        add(&mut queue, id, Seeding);
+    }
+    assert_eq!(changes(&mut queue, start), [change(0, true)]);
+    admission(
+        &mut queue,
+        0,
+        start,
+        SeedAdmission {
+            uploading: true,
+            ..SeedAdmission::default()
+        },
+    );
+    admission(
+        &mut queue,
+        1,
+        start,
+        SeedAdmission {
+            candidates: true,
+            ..SeedAdmission::default()
+        },
+    );
+    admission(&mut queue, 2, start, incoming());
+    assert!(changes(&mut queue, start + SEED_NEGOTIATION_GRACE).is_empty());
+    admission(
+        &mut queue,
+        0,
+        start + SEED_NEGOTIATION_GRACE,
+        SeedAdmission::default(),
+    );
+    assert_eq!(
+        changes(&mut queue, start + SEED_NEGOTIATION_GRACE),
+        [change(0, false), change(2, true)]
+    );
+}
+
+#[test]
+fn seed_demand_cannot_take_check_download_or_disabled_capacity() {
+    let now = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_limit: 2,
+        ..QueueConfig::default()
+    });
+    add(&mut queue, 0, Checking);
+    add(&mut queue, 1, Downloading);
+    add(&mut queue, 2, Seeding);
+    admission(&mut queue, 2, now, incoming());
+    assert_eq!(changes(&mut queue, now), [change(0, true), change(1, true)]);
+    assert_eq!(queue.seed_pressure(now).additional_slots_needed, 1);
+    queue.set_config(QueueConfig {
+        active_seeds: 0,
+        ..QueueConfig::default()
+    });
+    assert!(changes(&mut queue, now).is_empty());
+    assert!(!queue.is_active(TorrentId(2)));
+    queue.set_auto_managed(TorrentId(2), false);
+    assert_eq!(changes(&mut queue, now), [change(2, true)]);
+    assert_eq!(queue.seed_pressure(now).eligible_seeds, 0);
+}
+
 #[test]
 fn scarce_seed_wins_at_first_evaluation_after_incumbent_protection() {
     for (arrival, first_due_after_protection) in [(29, 149), (30, 120)] {
@@ -372,7 +642,7 @@ fn displaced_seed_waits_before_taking_another_incumbents_slot() {
 }
 
 #[test]
-fn slow_transfers_keep_their_slots_long_enough_to_admit_waiting_transfers() {
+fn slow_downloads_expand_but_seed_transfer_capacity_remains_bounded() {
     let start = Instant::now();
     let config = QueueConfig {
         active_downloads: 1,
@@ -383,14 +653,6 @@ fn slow_transfers_keep_their_slots_long_enough_to_admit_waiting_transfers() {
     for (id, state) in (0..).zip([Downloading, Downloading, Seeding, Seeding]) {
         add(&mut queue, id, state);
     }
-    let mut seed_stats = [
-        TorrentStats::default(),
-        TorrentStats {
-            seeding_time: Duration::from_secs(15),
-            ..TorrentStats::default()
-        },
-    ];
-    queue.update_stats(TorrentId(3), seed_stats[1]);
     let mut active = BTreeSet::new();
     assert_eq!(
         observe(&mut queue, start, &mut active),
@@ -398,16 +660,10 @@ fn slow_transfers_keep_their_slots_long_enough_to_admit_waiting_transfers() {
     );
 
     for tick in 1..=12 {
-        for (id, stats) in (2..).map(TorrentId).zip(&mut seed_stats) {
-            if active.contains(&id) {
-                stats.seeding_time += EVALUATION_INTERVAL;
-                queue.update_stats(id, *stats);
-            }
-        }
         let elapsed = EVALUATION_INTERVAL * tick;
         let delta = observe(&mut queue, start + elapsed, &mut active);
         if elapsed == config.slow_grace_period {
-            assert_eq!(delta, [change(1, true), change(3, true)]);
+            assert_eq!(delta, [change(1, true)]);
         } else {
             assert!(delta.is_empty(), "tick {tick}: {delta:?}");
         }
@@ -415,7 +671,7 @@ fn slow_transfers_keep_their_slots_long_enough_to_admit_waiting_transfers() {
 }
 
 #[test]
-fn grace_and_hysteresis_use_the_rate_for_each_transfer_class() {
+fn download_rate_controls_slow_exemption_but_seed_rate_cannot_expand_capacity() {
     let start = Instant::now();
     let config = QueueConfig {
         active_downloads: 1,
@@ -462,7 +718,7 @@ fn grace_and_hysteresis_use_the_rate_for_each_transfer_class() {
     assert!(changes(&mut queue, now).is_empty());
     now += EVALUATION_INTERVAL;
     rates(&mut queue, SLOW_RATE - 1);
-    assert_eq!(changes(&mut queue, now), [change(1, true), change(3, true)]);
+    assert_eq!(changes(&mut queue, now), [change(1, true)]);
 
     for rate in [SLOW_RATE + 1, SLOW_RATE - 1, RECOVERY_RATE - 1, SLOW_RATE] {
         now += EVALUATION_INTERVAL;
@@ -471,10 +727,7 @@ fn grace_and_hysteresis_use_the_rate_for_each_transfer_class() {
     }
     now += EVALUATION_INTERVAL;
     rates(&mut queue, RECOVERY_RATE);
-    assert_eq!(
-        changes(&mut queue, now),
-        [change(1, false), change(3, false)]
-    );
+    assert_eq!(changes(&mut queue, now), [change(1, false)]);
 }
 
 #[test]
@@ -505,10 +758,7 @@ fn waiting_and_state_transitions_do_not_age_the_new_grace_period() {
     assert!(queue.set_state(TorrentId(1), Seeding));
     assert!(changes(&mut queue, now).is_empty());
     assert!(changes(&mut queue, now + EVALUATION_INTERVAL).is_empty());
-    assert_eq!(
-        changes(&mut queue, now + config.slow_grace_period),
-        [change(3, true)]
-    );
+    assert!(changes(&mut queue, now + config.slow_grace_period).is_empty());
 }
 
 #[test]
@@ -611,7 +861,7 @@ fn check_limits(
             Downloading => {
                 downloading += usize::from(in_grace || torrent.stats.down_rate >= RECOVERY_RATE)
             }
-            Seeding => seeding += usize::from(in_grace || torrent.stats.up_rate >= RECOVERY_RATE),
+            Seeding => seeding += 1,
             Paused => unreachable!("paused activity checked above"),
         }
     }
@@ -626,7 +876,7 @@ fn check_limits(
 }
 
 #[test]
-fn two_thousand_torrents_reach_total_limit_and_stop_emitting_deltas() {
+fn two_thousand_torrents_preserve_transfer_limits_and_download_progress() {
     let config = QueueConfig {
         active_downloads: 8,
         active_seeds: 20,
@@ -677,13 +927,11 @@ fn two_thousand_torrents_reach_total_limit_and_stop_emitting_deltas() {
                 queue.update_stats(id, torrent.stats);
             }
         }
-        let delta = observe(&mut queue, now, &mut active);
+        observe(&mut queue, now, &mut active);
         let total = check_limits(config, &mut torrents, &active, now);
         if tick >= 140 {
-            assert_eq!(total, config.active_limit);
-            assert!(delta.is_empty(), "tick {tick}: {delta:?}");
+            assert!(total > config.active_downloads + config.active_seeds);
             assert!(active.contains(&TorrentId(2)));
-            assert!(active.contains(&TorrentId(6)));
         }
         assert!(observe(&mut queue, now, &mut active).is_empty());
     }

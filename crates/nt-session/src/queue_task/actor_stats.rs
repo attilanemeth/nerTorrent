@@ -40,7 +40,7 @@ impl Observation {
     }
 }
 
-/// Elapsed queue seed time on this actor, in units of the session seed clock.
+/// Elapsed seed availability time, including standby, in units of the session seed clock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SeedRun {
     pub(super) settled: Duration,
@@ -163,6 +163,18 @@ impl ActorStats {
         if self.sender().send_if_modified(|current| {
             let changed = current.incoming != incoming;
             current.incoming = incoming;
+            current.seed_admission.incoming = incoming;
+            changed
+        }) {
+            self.wake.notify_one();
+        }
+    }
+
+    pub(crate) fn publish_seed_admission(&self, admission: crate::queue::SeedAdmission) {
+        if self.sender().send_if_modified(|current| {
+            let changed = current.seed_admission != admission;
+            current.seed_admission = admission;
+            current.incoming = admission.incoming;
             changed
         }) {
             self.wake.notify_one();

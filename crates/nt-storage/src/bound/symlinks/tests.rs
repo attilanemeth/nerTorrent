@@ -669,7 +669,8 @@ mod unix {
 
     #[test]
     fn journaled_link_refusal_does_not_freeze_a_matching_sibling() {
-        let temp = tempfile::tempdir().unwrap();
+        // Tracked observations use canonical roots, including on macOS.
+        let temp = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         fs::create_dir_all(temp.path().join("root/a-links/deep")).unwrap();
         fs::create_dir_all(temp.path().join("root/data")).unwrap();
         fs::write(temp.path().join(PAYLOAD), b"data").unwrap();

@@ -15,6 +15,8 @@ pub const EVALUATION_INTERVAL: Duration = Duration::from_secs(30);
 const SLOW_RATE: u64 = 2 * 1024;
 const RECOVERY_RATE: u64 = SLOW_RATE + 256;
 const DEFAULT_SLOW_GRACE_PERIOD: Duration = Duration::from_secs(120);
+/// Gives an admitted peer time to express interest and begin transferring.
+pub const SEED_NEGOTIATION_GRACE: Duration = Duration::from_secs(5);
 
 /// Limits for auto-managed torrents. Zero disables the corresponding slots;
 /// `usize::MAX` means unlimited. The defaults are libtorrent's (3 downloads, 5 seeds,
@@ -24,15 +26,14 @@ pub struct QueueConfig {
     pub active_downloads: usize,
     pub active_seeds: usize,
     pub active_checking: usize,
-    /// Includes slow transfers and checking torrents.
+    /// Includes slow downloads and checking torrents. Discoverable standby seeds use no slots.
     pub active_limit: usize,
-    /// Continuous active time in the same transfer state before a torrent can
-    /// be exempt from its class limit.
+    /// Continuous active download time before a slow download can be exempt
+    /// from its class limit.
     pub slow_grace_period: Duration,
-    /// Protects newly active seeds and lowers the priority of displaced seeds
-    /// for this long. Defaults to 120 seconds. Set it at least as long as
-    /// `slow_grace_period` to protect slow seeds until they qualify for an
-    /// exemption. The shared active limit still takes precedence.
+    /// Protects newly active seeds from ordinary ranking changes and lowers the
+    /// priority of displaced seeds for this long. Incoming demand can displace an
+    /// idle seed immediately. The shared active limit still takes precedence.
     pub seed_hysteresis_period: Duration,
 }
 
@@ -94,6 +95,34 @@ pub struct TorrentStats {
     pub seeding_time: Duration,
 }
 
+/// Actor-observed demand, separate from sampled rates and tracker ranking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeedAdmission {
+    /// At least one inbound peer is waiting for transfer admission.
+    pub incoming: bool,
+    /// An eligible peer wants our data, even if it is currently choked.
+    pub interested: bool,
+    /// Payload is being sent or upload work is in flight, including between rate samples.
+    pub uploading: bool,
+    /// There is an actionable outbound peer candidate.
+    pub candidates: bool,
+    /// The actor's bounded handshake/interest lease.
+    pub negotiating_until: Option<Instant>,
+    /// Last useful upload activity; announces and grants do not refresh this.
+    pub last_activity: Option<Instant>,
+}
+
+/// A point-in-time estimate of seed transfer demand, not library size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SeedPressure {
+    pub configured_slots: usize,
+    pub eligible_seeds: usize,
+    pub protected_transfers: usize,
+    pub pending_requests: usize,
+    pub estimated_needed: usize,
+    pub additional_slots_needed: usize,
+}
+
 /// Tracker-reported peer counts used to rank seeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwarmCounts {
@@ -127,14 +156,27 @@ struct Torrent {
     // Start in the current state when active, last stop for inactive seeds.
     activity_changed_at: Option<Instant>,
     slow: bool,
+    admission: SeedAdmission,
+    incoming_since: Option<Instant>,
+    candidate_since: Option<Instant>,
+    /// An applied actor grant, distinct from the policy's selected reservation.
+    admitted: bool,
+    /// The last evaluation knowingly reclaimed a productive seed for a hard limit.
+    force_hold: bool,
+    /// Starts once per applied admission; repeated demand cannot renew this lease.
+    negotiation_until: Option<Instant>,
 }
 
 impl Torrent {
+    fn seed_protected(&self, now: Instant) -> bool {
+        self.admission.uploading
+            || (self.admitted && self.negotiation_until.is_some_and(|until| now < until))
+    }
+
     fn update_slow(&mut self, info: TorrentInfo, now: Instant, grace: Duration) {
         let rate = match info.state {
             TorrentState::Downloading => self.stats.down_rate,
-            TorrentState::Seeding => self.stats.up_rate,
-            TorrentState::Checking | TorrentState::Paused => return,
+            TorrentState::Seeding | TorrentState::Checking | TorrentState::Paused => return,
         };
         let threshold = if self.slow { RECOVERY_RATE } else { SLOW_RATE };
         self.slow = self.active
@@ -235,10 +277,14 @@ fn order_seeds(seeds: &mut [SeedRank], known: &mut Vec<SeedRank>) {
 /// by ascending `seeders / max(1, leechers)`, with ties in baseline order.
 /// Both ratios are compared exactly. Unknown counts keep their baseline position.
 ///
-/// An active transfer can become slow after its grace period at less than
+/// An active download can become slow after its grace period at less than
 /// 2048 B/s. It remains slow below 2304 B/s. Only already-active transfers
 /// qualify, so a waiting torrent's zero rate cannot bypass the class limit.
 /// Pausing, losing the active slot or changing state resets the grace period.
+/// Seeds retain a strict transfer limit: unselected seeds remain discoverable
+/// through the caller's standby mode. Incoming demand displaces the least
+/// recently used idle seed, but not a protected upload or admission lease.
+/// Explicit class limits and higher-priority shared capacity retain precedence.
 #[derive(Debug)]
 pub struct QueueManager {
     config: QueueConfig,
@@ -251,6 +297,9 @@ pub struct QueueManager {
     changes: Vec<Change>,
     last_evaluation: Option<Instant>,
     dirty: bool,
+    seed_capacity: usize,
+    admission_deadline: Option<Instant>,
+    seed_grant_order: Vec<TorrentId>,
 }
 
 impl QueueManager {
@@ -266,6 +315,9 @@ impl QueueManager {
             changes: Vec::new(),
             last_evaluation: None,
             dirty: true,
+            seed_capacity: 0,
+            admission_deadline: None,
+            seed_grant_order: Vec::new(),
         }
     }
 
@@ -288,6 +340,12 @@ impl QueueManager {
                 selected: false,
                 activity_changed_at: None,
                 slow: false,
+                admission: SeedAdmission::default(),
+                incoming_since: None,
+                candidate_since: None,
+                admitted: false,
+                force_hold: false,
+                negotiation_until: None,
             },
         );
         match info.state {
@@ -328,6 +386,134 @@ impl QueueManager {
         true
     }
 
+    /// Publishes live seed demand and requests immediate evaluation when it changes.
+    /// Repeating an observation never extends a negotiation lease.
+    pub fn update_seed_admission(
+        &mut self,
+        id: TorrentId,
+        admission: SeedAdmission,
+        now: Instant,
+    ) -> bool {
+        let Some(torrent) = self.torrents.get_mut(&id).filter(|torrent| {
+            torrent
+                .info
+                .is_some_and(|info| info.state == TorrentState::Seeding)
+        }) else {
+            return false;
+        };
+        if torrent.admission == admission {
+            return false;
+        }
+        let demand = admission.incoming || admission.interested;
+        let previous_demand = torrent.admission.incoming || torrent.admission.interested;
+        if demand && !previous_demand {
+            torrent.incoming_since = Some(now);
+        } else if !demand {
+            torrent.incoming_since = None;
+        }
+        if admission.candidates && !torrent.admission.candidates {
+            torrent.candidate_since = Some(now);
+        } else if !admission.candidates {
+            torrent.candidate_since = None;
+        }
+        if torrent.admitted
+            && (admission.interested
+                || admission.candidates
+                || admission.negotiating_until.is_some_and(|until| now < until))
+            && torrent.negotiation_until.is_none()
+        {
+            torrent.negotiation_until = admission
+                .negotiating_until
+                .or_else(|| now.checked_add(SEED_NEGOTIATION_GRACE));
+        }
+        let changed = SeedAdmission {
+            last_activity: admission.last_activity,
+            ..torrent.admission
+        } != admission;
+        torrent.admission = admission;
+        self.dirty |= changed;
+        changed
+    }
+
+    /// Confirms the actor's applied transfer gate. A selected reservation alone
+    /// must neither consume a negotiation lease nor move a request behind others.
+    pub fn set_seed_admitted(&mut self, id: TorrentId, admitted: bool, now: Instant) -> bool {
+        let Some(torrent) = self.torrents.get_mut(&id).filter(|torrent| {
+            torrent
+                .info
+                .is_some_and(|info| info.state == TorrentState::Seeding)
+        }) else {
+            return false;
+        };
+        if torrent.admitted == admitted {
+            return false;
+        }
+        torrent.admitted = admitted;
+        torrent.negotiation_until = (admitted
+            && (torrent.admission.incoming
+                || torrent.admission.interested
+                || torrent.admission.candidates
+                || torrent
+                    .admission
+                    .negotiating_until
+                    .is_some_and(|until| now < until)))
+        .then(|| {
+            torrent
+                .admission
+                .negotiating_until
+                .or_else(|| now.checked_add(SEED_NEGOTIATION_GRACE))
+        })
+        .flatten();
+        self.dirty |= !admitted || torrent.negotiation_until.is_some();
+        true
+    }
+
+    pub fn seed_pressure(&self, now: Instant) -> SeedPressure {
+        let mut pressure = SeedPressure {
+            configured_slots: self.config.active_seeds,
+            ..SeedPressure::default()
+        };
+        for torrent in self.torrents.values().filter(|torrent| {
+            torrent
+                .info
+                .is_some_and(|info| info.auto_managed && info.state == TorrentState::Seeding)
+        }) {
+            pressure.eligible_seeds += 1;
+            pressure.protected_transfers += usize::from(torrent.seed_protected(now));
+            pressure.pending_requests += usize::from(
+                !torrent.admitted
+                    && !torrent.seed_protected(now)
+                    && (torrent.admission.incoming || torrent.admission.interested),
+            );
+        }
+        pressure.estimated_needed = pressure
+            .protected_transfers
+            .saturating_add(pressure.pending_requests);
+        pressure.additional_slots_needed =
+            pressure.estimated_needed.saturating_sub(self.seed_capacity);
+        pressure
+    }
+
+    pub(crate) fn seed_capacity(&self) -> usize {
+        self.seed_capacity
+    }
+
+    pub(crate) fn seed_grant_order(&self) -> &[TorrentId] {
+        &self.seed_grant_order
+    }
+
+    pub(crate) fn seed_is_protected(&self, id: TorrentId, now: Instant) -> bool {
+        self.torrents
+            .get(&id)
+            .is_some_and(|torrent| torrent.seed_protected(now))
+    }
+
+    pub(crate) fn force_seed_hold(&self, id: TorrentId) -> bool {
+        self.torrents
+            .get(&id)
+            .is_some_and(|torrent| torrent.force_hold)
+    }
+
     /// Refreshes inputs that change with elapsed time even without new actor stats.
     pub(crate) fn refresh_seed_inputs(
         &mut self,
@@ -354,6 +540,12 @@ impl QueueManager {
         let previous = std::mem::replace(&mut info.state, state);
         torrent.activity_changed_at = None;
         torrent.slow = false;
+        torrent.admission = SeedAdmission::default();
+        torrent.incoming_since = None;
+        torrent.candidate_since = None;
+        torrent.admitted = false;
+        torrent.force_hold = false;
+        torrent.negotiation_until = None;
         self.leave_state_queue(previous, id);
         match state {
             TorrentState::Checking => self.checking.push(id),
@@ -442,7 +634,11 @@ impl QueueManager {
         if self.dirty {
             return None;
         }
-        self.last_evaluation?.checked_add(EVALUATION_INTERVAL)
+        let periodic = self.last_evaluation?.checked_add(EVALUATION_INTERVAL)?;
+        Some(
+            self.admission_deadline
+                .map_or(periodic, |at| periodic.min(at)),
+        )
     }
 
     /// Evaluates a dirty or due queue and commits the new active set.
@@ -507,11 +703,12 @@ impl QueueManager {
             TorrentState::Downloading,
             self.config.active_downloads,
         );
+        self.seed_capacity = slots.total.min(self.config.active_seeds);
+        self.ranked_seeds.clear();
         if slots.total == 0 {
             return;
         }
         let seed_cutoff = now.checked_sub(self.config.seed_hysteresis_period);
-        self.ranked_seeds.clear();
         self.ranked_seeds.extend(
             self.seeding
                 .iter()
@@ -539,6 +736,41 @@ impl QueueManager {
                 }),
         );
         order_seeds(&mut self.ranked_seeds, &mut self.known_seeds);
+        let has_waiters = self.ranked_seeds.iter().any(|seed| {
+            let torrent = &self.torrents[&seed.id];
+            (!torrent.active || !torrent.admitted)
+                && (torrent.admission.incoming
+                    || torrent.admission.interested
+                    || torrent.admission.candidates)
+        });
+        // Stable sorting preserves the established swarm ranking within each class.
+        self.ranked_seeds.sort_by(|a, b| {
+            let a = &self.torrents[&a.id];
+            let b = &self.torrents[&b.id];
+            let class = |torrent: &Torrent| {
+                if torrent.seed_protected(now) {
+                    0
+                } else if (!torrent.active || !torrent.admitted)
+                    && (torrent.admission.incoming || torrent.admission.interested)
+                {
+                    1
+                } else if (!torrent.active || !torrent.admitted) && torrent.admission.candidates {
+                    2
+                } else if has_waiters && torrent.active {
+                    3
+                } else if torrent.admission.candidates {
+                    4
+                } else {
+                    5
+                }
+            };
+            class(a).cmp(&class(b)).then_with(|| match class(a) {
+                1 => a.incoming_since.cmp(&b.incoming_since),
+                2 => a.candidate_since.cmp(&b.candidate_since),
+                3 => b.admission.last_activity.cmp(&a.admission.last_activity),
+                _ => Ordering::Equal,
+            })
+        });
         slots.select(
             &mut self.torrents,
             self.ranked_seeds.iter().map(|seed| seed.id),
@@ -548,11 +780,17 @@ impl QueueManager {
     }
 
     fn commit(&mut self, now: Instant) {
+        self.admission_deadline = None;
         self.torrents.retain(|&id, torrent| {
             let forced = torrent
                 .info
                 .is_some_and(|info| !info.auto_managed && info.state != TorrentState::Paused);
             let active = std::mem::take(&mut torrent.selected) || forced;
+            torrent.force_hold = !active
+                && torrent.admission.uploading
+                && torrent
+                    .info
+                    .is_some_and(|info| info.state == TorrentState::Seeding);
             if active != torrent.active {
                 self.changes.push(Change { id, active });
                 let stopped_seeding = torrent.activity_changed_at.is_some()
@@ -560,15 +798,44 @@ impl QueueManager {
                         .info
                         .is_some_and(|info| info.state == TorrentState::Seeding);
                 torrent.activity_changed_at = (active || stopped_seeding).then_some(now);
+                if !active && torrent.admitted {
+                    if torrent.admission.incoming || torrent.admission.interested {
+                        // A serviced but silent peer rejoins behind existing waiters.
+                        // Keeping its original arrival would starve later demands.
+                        torrent.incoming_since = Some(now);
+                    }
+                    if torrent.admission.candidates {
+                        torrent.candidate_since = Some(now);
+                    }
+                }
                 torrent.active = active;
             } else if active {
                 torrent.activity_changed_at.get_or_insert(now);
             }
             torrent.slow &= active;
+            if torrent.admitted
+                && let Some(until) = torrent.negotiation_until.filter(|&until| until > now)
+            {
+                self.admission_deadline = Some(
+                    self.admission_deadline
+                        .map_or(until, |earliest| earliest.min(until)),
+                );
+            }
             torrent.info.is_some()
         });
         self.changes
             .sort_unstable_by_key(|change| (change.active, change.id));
+        self.seed_grant_order.clear();
+        self.seed_grant_order.extend(
+            self.ranked_seeds
+                .iter()
+                .filter(|seed| {
+                    self.torrents
+                        .get(&seed.id)
+                        .is_some_and(|torrent| torrent.active)
+                })
+                .map(|seed| seed.id),
+        );
     }
 }
 

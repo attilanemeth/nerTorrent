@@ -487,7 +487,10 @@ async fn periodic_policy_reverses_seed_rank_with_no_new_publications() {
     let policy = count(&h, StepCause::Policy);
     advance(SECOND + MILLIS).await;
     assert_eq!(count(&h, StepCause::Policy), policy + 1);
-    assert!(matches!(a.control().await.0, Ctl::Queue { held: true, .. }));
+    let (control, release) = a.control().await;
+    assert!(matches!(control, Ctl::Queue { held: true, .. }));
+    a.set_state(TorrentState::Seeding, true);
+    release.send(()).unwrap();
     assert!(matches!(
         b.control().await.0,
         Ctl::Queue { held: false, .. }

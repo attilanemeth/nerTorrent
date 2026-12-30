@@ -227,6 +227,7 @@ impl Actor {
             && !self.private
             && self.network.as_ref().is_some_and(|n| n.has_utp())
             && !self.paused
+            && !self.queued
             && matches!(
                 self.state,
                 TorrentState::Downloading | TorrentState::Seeding | TorrentState::Finished

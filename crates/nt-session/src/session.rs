@@ -2567,16 +2567,17 @@ impl TorrentHandle {
 
     /// Waits until every wanted piece is verified and the data is flushed to disk.
     /// Completion can be reported while the torrent is [queued](TorrentStats::queued).
-    /// Call [`Self::wait_active_seeding`] to also wait for a queue grant.
+    /// Call [`Self::wait_active_seeding`] to also wait for seeding availability.
     /// Returns the latest snapshot if the torrent fails or stops first.
     pub async fn wait_complete(&mut self) -> TorrentStats {
         self.wait_for_stats(TorrentStats::is_durable_finished).await
     }
 
-    /// Waits until the torrent is durably complete for its wanted files and is active
-    /// for uploading, in [`TorrentState::Seeding`] or [`TorrentState::Finished`].
-    /// A queue hold, user pause or storage move can delay this. Returns the latest
-    /// snapshot if the torrent fails or stops first.
+    /// Waits until the torrent is durably complete for its wanted files and available
+    /// for seeding, in [`TorrentState::Seeding`] or [`TorrentState::Finished`].
+    /// Includes discoverable standby seeds; payload transfer still requires admission.
+    /// A user pause or storage move can delay availability. Returns the latest snapshot
+    /// if the torrent fails or stops first.
     pub async fn wait_active_seeding(&mut self) -> TorrentStats {
         self.wait_for_stats(TorrentStats::is_active_seeding).await
     }

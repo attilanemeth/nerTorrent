@@ -198,6 +198,7 @@ pub struct TorrentStats {
     /// The queue is holding this torrent back from joining the swarm. Its `state` is the
     /// one it will return to and its data can already be durable. Never set while
     /// `state` is [`TorrentState::Paused`] by the user, who is outside the queue.
+    /// Discoverable standby seeds report false even without a payload transfer grant.
     pub queued: bool,
     /// Payload bytes sent over the torrent's whole life (earlier runs included, from the
     /// resume record, when there is a state directory).
@@ -211,9 +212,9 @@ pub struct TorrentStats {
     pub seeding_secs: u64,
     /// Downloading clock, excluding verification, queue holds and pauses.
     pub downloading_clock: TransferClock,
-    /// Seeding clock at publication, including partial seeds and excluding queue holds and
-    /// pauses. The active anchor reflects capped time at publication. For a live sample
-    /// that also accounts for subsequent observation gaps, use
+    /// Seeding clock at publication, including partial and discoverable standby seeds,
+    /// excluding pauses and storage moves. The active anchor reflects capped time at
+    /// publication. For a live sample that also accounts for subsequent observation gaps, use
     /// [`crate::TorrentHandle::transfer_seconds_at`].
     pub seeding_clock: TransferClock,
     /// Unix seconds when the torrent was first added. An older checkpoint without
@@ -351,7 +352,8 @@ impl TorrentStats {
         self.state != TorrentState::FetchingMetadata && self.pieces_remaining == 0 && self.durable
     }
 
-    /// All wanted pieces are durable and the torrent is active for uploading.
+    /// All wanted pieces are durable and the torrent is available for seeding.
+    /// Includes discoverable standby seeds awaiting payload transfer admission.
     #[must_use]
     pub fn is_active_seeding(&self) -> bool {
         matches!(self.state, TorrentState::Seeding | TorrentState::Finished)

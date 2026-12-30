@@ -648,16 +648,11 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
     task.await.unwrap();
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn running_removal_restores_transfers_after_ownership_inspection_fails() {
     let work = tempfile::tempdir().unwrap();
     let state = work.path().join("state");
     let mut actor = start_goals_actor(&state, None).await;
-    let missing = work.path().join("missing");
-    add_paused(&mut actor, &missing, torrent("other", 1))
-        .await
-        .unwrap();
     let (id, root) = add_seeding(&mut actor, work.path(), 69).await;
     let handle = actor
         .running_handle(actor.find(id).unwrap())
@@ -668,7 +663,11 @@ async fn running_removal_restores_transfers_after_ownership_inspection_fails() {
     let [directory, name] = Layout::path(0);
     let payload = root.join("payload").join(directory).join(name);
     let contents = fs::read(&payload).unwrap();
-    std::os::unix::fs::symlink(&root, &missing).unwrap();
+    // Fail the deleting candidate's probe without changing any live payload.
+    // Unrelated owners are represented by the authoritative index, not rescanned.
+    actor
+        .outputs
+        .fail_next_removal_observation(io::Error::other("injected candidate observation failure"));
     let inspecting = handle.clone();
     let (observed, inspection_state) = oneshot::channel();
     actor.outputs.after_next_snapshot(move || {
@@ -683,6 +682,11 @@ async fn running_removal_restores_transfers_after_ownership_inspection_fails() {
         .await
         .unwrap_err();
     assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(
+        error
+            .message
+            .contains("injected candidate observation failure")
+    );
     assert_eq!(inspection_state.await.unwrap(), None);
     assert_eq!(handle.stats().state, running);
     assert!(handle.stats().seeding_clock.started_at.is_some());
@@ -1379,7 +1383,7 @@ async fn remove_with_data_checks_the_extra_root_from_an_uncertain_move() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn remove_with_data_is_retryable_when_a_competing_root_cannot_be_inspected() {
+async fn remove_with_data_is_retryable_when_a_competing_root_has_no_startup_baseline() {
     use std::os::unix::fs::symlink;
 
     let work = tempfile::tempdir().unwrap();
@@ -1390,18 +1394,26 @@ async fn remove_with_data_is_retryable_when_a_competing_root_cannot_be_inspected
     let payload = candidate.join("payload");
     fs::write(&payload, b"x").unwrap();
     let mut actor = offline_actor(state.clone()).await;
-    assert!(
+    let CommandOutcome::Added { id: owner } =
         add_paused(&mut actor, &owner_root, torrent("other", 1))
             .await
-            .is_ok()
-    );
+            .unwrap()
+    else {
+        panic!("expected Added");
+    };
     let CommandOutcome::Added { id } = add_paused(&mut actor, &candidate, torrent("payload", 2))
         .await
         .unwrap()
     else {
         panic!("expected Added");
     };
+    // External payload changes are supported only while stopped. Startup must
+    // retain the competitor's reservation when its baseline cannot be observed.
+    actor.stop().await;
+    drop(actor);
     symlink(&candidate, &owner_root).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    assert!(actor.outputs.is_frozen(owner));
     let before = load_state(&state).unwrap();
     let remove = Command::Remove {
         id,
@@ -1409,12 +1421,16 @@ async fn remove_with_data_is_retryable_when_a_competing_root_cannot_be_inspected
     };
     assert_eq!(
         actor.command(remove.clone()).await.unwrap_err().code,
-        CommandErrorCode::Io
+        CommandErrorCode::Busy
     );
     assert!(actor.find(id).is_some());
     assert_eq!(load_state(&state).unwrap(), before);
     assert_eq!(fs::read(&payload).unwrap(), b"x");
+    actor.stop().await;
+    drop(actor);
     fs::remove_file(owner_root).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    assert!(!actor.outputs.is_frozen(owner));
     assert_eq!(
         actor.command(remove).await.unwrap(),
         CommandOutcome::Accepted

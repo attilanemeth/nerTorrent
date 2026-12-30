@@ -239,7 +239,7 @@ fn possible_magnet_root_blocks_payload_deletion_until_removal_is_published() {
 }
 
 #[test]
-fn removal_retries_when_a_magnet_claim_is_published_after_the_snapshot() {
+fn removal_checks_a_magnet_claim_published_after_the_snapshot() {
     use std::{fs, sync::mpsc, thread};
 
     fn metainfo(name: &str) -> Arc<Metainfo> {
@@ -294,6 +294,423 @@ fn removal_retries_when_a_magnet_claim_is_published_after_the_snapshot() {
     resume.send(()).unwrap();
     let (exclusive, _) = removal.join().unwrap().unwrap();
     assert!(!exclusive);
+}
+
+#[test]
+fn small_removal_observes_only_its_payload_in_a_large_library() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    let outputs = Outputs::default();
+    let owner = TorrentId(1);
+    outputs.insert(owner, paths(&base, "payload")).unwrap();
+    // Match the reported library's shape: 1,702 torrents and 30,528 files,
+    // including the two particularly large 10,892- and 6,122-file layouts.
+    for index in 0..1701 {
+        let count = match index {
+            0 => 10_892,
+            1 => 6_122,
+            _ => 7 + usize::from(index - 2 < 1620),
+        };
+        let layout = StorageLayout::new(
+            (0..count)
+                .map(|file| LayoutFile {
+                    path: format!("unrelated-{index}/file-{file}").into(),
+                    length: 1,
+                    pad: false,
+                })
+                .collect(),
+            1,
+        )
+        .unwrap();
+        outputs.restore(
+            TorrentId(index as u64 + 2),
+            Some(root(&base)),
+            Ok(RestoredOutput::Known(OutputPaths::resolve(
+                Arc::new(layout),
+                root(&base),
+            ))),
+            None,
+        );
+    }
+    assert_eq!(outputs.initialize_index().unwrap().observed, 30_528 * 2);
+    outputs.freeze_removal(owner);
+    OBSERVATIONS.with(|count| count.set(0));
+    assert!(outputs.inspect_removal(owner, &[root(&base)]).unwrap().0);
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
+}
+
+#[test]
+fn removal_does_not_repeat_observation_for_unrelated_claim_changes() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    outputs.insert(TorrentId(2), paths(&base, "other")).unwrap();
+    outputs.freeze_removal(TorrentId(1));
+    let concurrent = Arc::clone(&outputs);
+    let changed = base.clone();
+    *outputs.after_removal_observation.lock().unwrap() = Some(Box::new(move || {
+        concurrent.set_read_only(TorrentId(2));
+        concurrent.release(TorrentId(2));
+        concurrent
+            .insert(TorrentId(3), paths(&changed, "new"))
+            .unwrap();
+        let tracker = concurrent.host_mutation_tracker();
+        let guard = tracker
+            .guard(vec![OutputMutationScope::new(
+                OutputMutationRoot::new(None, changed.clone(), changed),
+                Some("unrelated-directory".into()),
+            )])
+            .unwrap();
+        guard.finish(OutputMutationOutcome::Applied).unwrap();
+    }));
+    OBSERVATIONS.with(|count| count.set(0));
+    assert!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap()
+            .0
+    );
+    // Two variants each for the removal and concurrently admitted torrent.
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 4);
+}
+
+#[test]
+fn removal_checks_extra_root_claims_published_after_observation() {
+    for alias in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let extra = base.join("extra");
+        std::fs::create_dir(&extra).unwrap();
+        std::fs::write(extra.join("payload"), b"keep").unwrap();
+        let competing = if alias {
+            std::fs::hard_link(extra.join("payload"), base.join("alias")).unwrap();
+            paths(&base, "alias")
+        } else {
+            paths(&extra, "payload")
+        };
+        let outputs = Arc::new(Outputs::default());
+        outputs
+            .insert(TorrentId(1), paths(&base, "payload"))
+            .unwrap();
+        outputs.freeze_removal(TorrentId(1));
+        let concurrent = Arc::clone(&outputs);
+        *outputs.after_removal_observation.lock().unwrap() = Some(Box::new(move || {
+            // This root is not reserved by owner 1 until inspection commits.
+            concurrent.insert(TorrentId(2), competing).unwrap();
+        }));
+        OBSERVATIONS.with(|count| count.set(0));
+        assert!(
+            !outputs
+                .inspect_removal(TorrentId(1), &[root(&base), root(&extra)])
+                .unwrap()
+                .0
+        );
+        assert_eq!(OBSERVATIONS.with(|count| count.get()), 6);
+        assert_eq!(std::fs::read(extra.join("payload")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn removal_retries_only_when_its_own_mutation_generation_changes() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    outputs.freeze_removal(TorrentId(1));
+    let tracker = outputs.mutation_tracker(TorrentId(1));
+    let changed = base.clone();
+    *outputs.after_removal_observation.lock().unwrap() = Some(Box::new(move || {
+        let guard = tracker
+            .guard(vec![OutputMutationScope::new(
+                OutputMutationRoot::new(None, changed.clone(), changed),
+                Some("payload".into()),
+            )])
+            .unwrap();
+        guard.finish(OutputMutationOutcome::Applied).unwrap();
+    }));
+    OBSERVATIONS.with(|count| count.set(0));
+    assert!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap()
+            .0
+    );
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 4);
+}
+
+#[test]
+fn removal_rejects_an_in_flight_alias_mutation() {
+    use nt_storage::bound::{OutputMutationOutcome, OutputMutationRoot, OutputMutationScope};
+
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    std::fs::write(base.join("payload"), b"x").unwrap();
+    std::fs::hard_link(base.join("payload"), base.join("alias")).unwrap();
+    let outputs = Arc::new(Outputs::default());
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    outputs.freeze_removal(TorrentId(1));
+    let tracker = outputs.host_mutation_tracker();
+    let changed = base.clone();
+    let (held, release) = std::sync::mpsc::channel();
+    *outputs.after_removal_observation.lock().unwrap() = Some(Box::new(move || {
+        let guard = tracker
+            .guard(vec![OutputMutationScope::new(
+                OutputMutationRoot::new(None, changed.clone(), changed),
+                Some("alias".into()),
+            )])
+            .unwrap();
+        held.send(guard).unwrap();
+    }));
+    assert_eq!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap_err()
+            .code,
+        CommandErrorCode::Busy
+    );
+    release
+        .recv()
+        .unwrap()
+        .finish(OutputMutationOutcome::Applied)
+        .unwrap();
+}
+
+#[test]
+fn removal_requires_competitor_baselines_even_when_their_paths_are_disjoint() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Outputs::default();
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    restored_claim(&outputs, 2, &base, "other", false);
+    outputs.freeze_removal(TorrentId(1));
+    assert_eq!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap_err()
+            .code,
+        CommandErrorCode::Busy
+    );
+    outputs.initialize_index().unwrap();
+    assert!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap()
+            .0
+    );
+    restored_claim(&outputs, 3, &base, "another", false);
+    outputs.release(TorrentId(3));
+    assert!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap()
+            .0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_startup_observation_keeps_indexed_removal_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    std::os::unix::fs::symlink(&base, base.join("linked-parent")).unwrap();
+    let outputs = Outputs::default();
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    restored_claim(&outputs, 2, &base, "linked-parent/other", false);
+    let report = outputs.initialize_index().unwrap();
+    assert_eq!(report.unresolved, vec![TorrentId(2)]);
+    assert!(outputs.is_frozen(TorrentId(2)));
+    outputs.freeze_removal(TorrentId(1));
+    assert_eq!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap_err()
+            .code,
+        CommandErrorCode::Busy
+    );
+}
+
+#[test]
+fn removal_cannot_publish_after_its_hold_is_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let outputs = Arc::new(Outputs::default());
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    outputs.freeze_removal(TorrentId(1));
+    let concurrent = Arc::clone(&outputs);
+    *outputs.after_removal_observation.lock().unwrap() = Some(Box::new(move || {
+        concurrent.set_removing(TorrentId(1), false);
+    }));
+    assert_eq!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base)])
+            .unwrap_err()
+            .code,
+        CommandErrorCode::Busy
+    );
+    assert!(
+        outputs.lock().claims[&TorrentId(1)]
+            .extra_removal_paths
+            .is_empty()
+    );
+}
+
+#[test]
+fn removal_reserves_extra_root_variants_and_releases_them_on_rollback() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    let extra = base.join("extra");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("payload.part"), b"partial").unwrap();
+    std::fs::hard_link(extra.join("payload.part"), base.join("alias")).unwrap();
+    let outputs = Outputs::default();
+    outputs
+        .insert(TorrentId(1), paths(&base, "payload"))
+        .unwrap();
+    outputs.freeze_removal(TorrentId(1));
+    assert!(
+        outputs
+            .inspect_removal(TorrentId(1), &[root(&base), root(&extra)])
+            .unwrap()
+            .0
+    );
+    for competing in [paths(&extra, "payload"), paths(&base, "alias")] {
+        assert_eq!(
+            outputs.insert(TorrentId(2), competing).unwrap_err().code,
+            CommandErrorCode::Busy
+        );
+    }
+    assert_eq!(
+        outputs.lock().claims[&TorrentId(1)]
+            .observation
+            .as_ref()
+            .unwrap()
+            .paths()
+            .len(),
+        4
+    );
+    outputs.set_removing(TorrentId(1), false);
+    assert_eq!(
+        outputs.lock().claims[&TorrentId(1)]
+            .observation
+            .as_ref()
+            .unwrap()
+            .paths()
+            .len(),
+        2
+    );
+    outputs.insert(TorrentId(2), paths(&base, "alias")).unwrap();
+    outputs.release(TorrentId(2));
+    outputs
+        .insert(TorrentId(2), paths(&extra, "payload"))
+        .unwrap();
+}
+
+#[test]
+fn indexed_removal_preserves_read_only_sharing_and_partial_aliases() {
+    for partial in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let name = if partial { "payload.part" } else { "payload" };
+        std::fs::write(base.join(name), b"shared").unwrap();
+        std::fs::hard_link(base.join(name), base.join("alias")).unwrap();
+        let outputs = Outputs::default();
+        // A restored graph can include sharing even though a new writer would
+        // be rejected. Deletion must protect the reader's physical ownership.
+        restored_claim(&outputs, 1, &base, "payload", false);
+        restored_claim(&outputs, 2, &base, "alias", true);
+        outputs.initialize_index().unwrap();
+        outputs.freeze_removal(TorrentId(1));
+        assert!(
+            !outputs
+                .inspect_removal(TorrentId(1), &[root(&base)])
+                .unwrap()
+                .0
+        );
+        assert_eq!(std::fs::read(base.join(name)).unwrap(), b"shared");
+    }
+}
+
+#[test]
+fn replay_uses_fresh_bootstrap_then_candidate_only_indexed_checks() {
+    for initialized in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let outputs = Outputs::default();
+        restored_claim(&outputs, 1, &base, "other", false);
+        outputs.update(|table| {
+            table.insert_claim(
+                TorrentId(2),
+                Claim {
+                    pending_roots: vec![OutputPaths::whole_root(root(&base))],
+                    removal: RemovalState::Published,
+                    ..Claim::default()
+                },
+            );
+        });
+        if initialized {
+            outputs.initialize_index().unwrap();
+        }
+        OBSERVATIONS.with(|count| count.set(0));
+        outputs
+            .recover_removal(TorrentId(2), vec![paths(&base, "payload")])
+            .unwrap();
+        assert_eq!(
+            OBSERVATIONS.with(|count| count.get()),
+            if initialized { 2 } else { 4 }
+        );
+        if initialized {
+            assert!(outputs.lock().claims[&TorrentId(2)].observation.is_some());
+        }
+    }
+}
+
+#[test]
+fn indexed_replay_keeps_a_partial_file_shared_with_a_reader() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().canonicalize().unwrap();
+    std::fs::write(base.join("payload.part"), b"keep").unwrap();
+    std::fs::hard_link(base.join("payload.part"), base.join("alias")).unwrap();
+    let outputs = Outputs::default();
+    restored_claim(&outputs, 1, &base, "alias", true);
+    outputs.update(|table| {
+        table.insert_claim(
+            TorrentId(2),
+            Claim {
+                pending_roots: vec![OutputPaths::whole_root(root(&base))],
+                removal: RemovalState::Published,
+                ..Claim::default()
+            },
+        );
+    });
+    outputs.initialize_index().unwrap();
+    OBSERVATIONS.with(|count| count.set(0));
+    assert!(
+        outputs
+            .recover_removal(TorrentId(2), vec![paths(&base, "payload")])
+            .is_err()
+    );
+    assert_eq!(OBSERVATIONS.with(|count| count.get()), 2);
+    let table = outputs.lock();
+    assert_eq!(table.claims[&TorrentId(2)].pending_roots.len(), 1);
+    assert_eq!(std::fs::read(base.join("payload.part")).unwrap(), b"keep");
 }
 
 #[test]

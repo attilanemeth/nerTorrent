@@ -129,21 +129,22 @@ mod tests {
         let file = || File::open(temp.path()).unwrap();
         let mut roots = Roots::new();
         let key = |i| (identity(i), MOUNT, PathBuf::from(format!("/d{i}")));
-        let dropped: Vec<_> = (0..300)
+        // Keep descriptor usage below macOS's default limit, including concurrent tests.
+        let dropped: Vec<_> = (0..80)
             .map(|i| roots.get_or_insert(key(i), file()).0)
             .collect();
         drop(dropped);
-        let live: Vec<_> = (300..400)
+        let live: Vec<_> = (80..100)
             .map(|i| roots.get_or_insert(key(i), file()).0)
             .collect();
-        // 300 dead and 100 live: the sweep at 512 entries has not run yet.
-        assert_eq!(roots.open.len(), 400);
-        let more: Vec<_> = (400..520)
+        // 80 dead and 20 live: the sweep at 128 entries has not run yet.
+        assert_eq!(roots.open.len(), 100);
+        let more: Vec<_> = (100..140)
             .map(|i| roots.get_or_insert(key(i), file()).0)
             .collect();
         assert_eq!(roots.open.len(), live.len() + more.len());
-        // Swept at 512 entries down to the 212 live ones; the next sweep is at twice that.
-        assert_eq!(roots.sweep_at, 2 * 212);
+        // Swept at 128 entries down to the 48 live ones; the next sweep is at twice that.
+        assert_eq!(roots.sweep_at, 2 * 48);
     }
 
     #[test]

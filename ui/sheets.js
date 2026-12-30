@@ -1285,6 +1285,7 @@ function goalFields(goals, onChange) {
     rows: [
       row(h('label', { class: 'chk' }, ratioOn, h('span', {}, 'Stop at ratio')), h('div', { class: 'gc' }, ratioIn)),
       row(h('label', { class: 'chk' }, timeOn, h('span', {}, 'Stop after seeding for')), h('div', { class: 'gc' }, timeIn, unit)),
+      h('p', { class: 'psec-note' }, 'Seeding time includes idle time while the torrent is available to peers.'),
     ],
     value,
     patch() {
@@ -1925,7 +1926,7 @@ export async function settingsSheet() {
       ...(alt ? [...group('Alternative speed limits'), ...alt.nodes] : []),
       ...group('Queue', '0 disables that kind of slot.'),
       settingsRow('Active downloads', num('queue.active_downloads', 0, 10000)),
-      settingsRow('Active seeds', num('queue.active_seeds', 0, 10000)),
+      settingsRow('Active seeds', num('queue.active_seeds', 0, 10000), 'Concurrent seed transfers. Idle seeds stay advertised and can request a slot when a peer needs data.'),
       settingsRow('Active checking', num('queue.active_checking', 0, 10000)),
       settingsRow('Total active', num('queue.active_limit', 0, 100000)),
       ...group('Seeding', 'Default goals for torrents without their own. When a goal is reached the torrent is paused.'),
@@ -2130,7 +2131,10 @@ function showWebSettingsSheet() {
     const n = h('input', { class: 'field num', type: 'number', min: 0, max: 10000, step: 1, value: draft[key], disabled: !draft[en] });
     on.addEventListener('change', () => { draft[en] = on.checked; n.disabled = !on.checked; });
     n.addEventListener('change', () => { const v = intIn(n, 0, 10000, draft[key]); n.value = v; draft[key] = v; });
-    const row = settingsRow(label, [n, toggle.node], null, n);
+    const note = base === 'seed_queue'
+      ? 'Concurrent seed transfers. Idle seeds stay advertised and can request a slot when a peer needs data.'
+      : null;
+    const row = settingsRow(label, [n, toggle.node], note, n);
     qualifySettingsToggle(row, toggle);
     return row;
   };

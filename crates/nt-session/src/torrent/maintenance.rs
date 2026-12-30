@@ -33,6 +33,7 @@ impl Actor {
             && !self.paused
             && self.peers.is_empty()
             && self.pending_incoming.is_empty()
+            && self.seed_hold.is_none()
             && self.candidates.is_empty()
             && self.mv.is_none()
             && !self.recheck_drain
@@ -76,6 +77,9 @@ impl Actor {
 
     fn earlier_obligation(&mut self, now: Instant, deadline: Instant) -> Instant {
         let mut next = deadline;
+        if let Some(until) = self.seed_negotiating_until.filter(|&until| until > now) {
+            next = next.min(until);
+        }
         if let Some(at) = self.checkpoint_deadline(now) {
             next = next.min(at);
         }

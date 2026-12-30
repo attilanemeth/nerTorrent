@@ -5,7 +5,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -157,6 +157,8 @@ pub(crate) enum PeerCmd {
     Cancel(BlockRef),
     /// `true` = choke the peer, `false` = unchoke.
     Choke(bool),
+    /// Discard accepted payload and acknowledge after the preceding write completes.
+    SuspendUploads(u64),
     /// Blocks went back to the picker: drop the "nothing to request" back-off and ask again.
     Retry,
     /// Pull streaming work even with a full pipeline or during empty-reply backoff.
@@ -229,6 +231,10 @@ pub(crate) struct PeerCounters {
     pub(crate) down: AtomicU64,
     /// Payload bytes sent to the peer.
     pub(crate) up: AtomicU64,
+    /// Transfer admission is stronger than choking: it also gates Allowed Fast.
+    pub(crate) upload_suspended: AtomicBool,
+    /// Accepted requests, outstanding reads, or payload awaiting a completed write.
+    pub(crate) upload_work: AtomicUsize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1158,6 +1164,11 @@ impl<S: PeerIo> Peer<S> {
             let ticked = matches!(input, Input::Tick);
             match input {
                 Input::Mailbox(Some(PeerCmd::Close)) => return self.flush().await,
+                Input::Mailbox(Some(PeerCmd::SuspendUploads(epoch))) => {
+                    self.suspend_uploads();
+                    self.flush().await?;
+                    self.emit(PeerEvent::UploadSuspended(epoch)).await?;
+                }
                 Input::Buffered => self.process_buffer().await?,
                 Input::Read(n) => self.on_socket_read(read_from, n).await?,
                 Input::Mailbox(Some(PeerCmd::MetadataReady { ctx, have })) => {
@@ -1200,6 +1211,7 @@ impl<S: PeerIo> Peer<S> {
                 self.flush().await?;
             }
             self.gauge.store(self.outstanding.len(), Ordering::Relaxed);
+            self.update_upload_work();
         }
     }
 
@@ -1420,17 +1432,19 @@ impl<S: PeerIo> Peer<S> {
         let len = self.wbuf.len();
         let payload = std::mem::take(&mut self.wbuf_payload);
         let buf = self.wbuf.split().freeze();
-        let write = tokio::time::timeout(WRITE_TIMEOUT, self.io.write_bytes(buf));
-        tokio::pin!(write);
-        let written = match &self.close {
-            Some(close) => tokio::select! {
-                biased;
-                r = &mut write => Some(r),
-                // Finish the same (possibly partial, encrypted) write on graceful close,
-                // without holding shutdown hostage to a peer whose socket stays full.
-                at = close.closed_at() => tokio::time::timeout_at(at + CLOSE_WRITE_GRACE, write).await.ok(),
-            },
-            None => Some(write.await),
+        let written = {
+            let write = tokio::time::timeout(WRITE_TIMEOUT, self.io.write_bytes(buf));
+            tokio::pin!(write);
+            match &self.close {
+                Some(close) => tokio::select! {
+                    biased;
+                    r = &mut write => Some(r),
+                    // Finish the same (possibly partial, encrypted) write on graceful close,
+                    // without holding shutdown hostage to a peer whose socket stays full.
+                    at = close.closed_at() => tokio::time::timeout_at(at + CLOSE_WRITE_GRACE, write).await.ok(),
+                },
+                None => Some(write.await),
+            }
         };
         self.write_pending.set_coarse(0);
         let Some(written) = written else {
@@ -1445,12 +1459,14 @@ impl<S: PeerIo> Peer<S> {
             self.counters.up.fetch_add(payload, Ordering::Relaxed);
         }
         self.bw.charge(Direction::Upload, len);
+        self.update_upload_work();
         Ok(())
     }
 
     // Publish buffer changes before yielding to the actor or transport. Encoding and
     // decoding several frames in one poll need no intermediate atomic updates.
     fn update_buffer_gauges(&mut self) {
+        self.update_upload_work();
         self.read_capacity
             .set_coarse(self.read_sizing.held(&self.rbuf));
         self.write_pending.set_coarse(self.wbuf.len());
@@ -1966,15 +1982,50 @@ impl<S: PeerIo> Peer<S> {
     }
 
     fn on_request(&mut self, b: BlockRef) {
-        let accept = (!self.peer_choked
-            || (self.allowed_out_has(b.piece.0) && self.allowed_served < self.allowed_serve_cap()))
+        let accept = !self.counters.upload_suspended.load(Ordering::Acquire)
+            && (!self.peer_choked
+                || (self.allowed_out_has(b.piece.0)
+                    && self.allowed_served < self.allowed_serve_cap()))
             && self.valid_request(&b)
             && self.requests.len() < MAX_INCOMING_REQUESTS;
         if accept {
             self.requests.push_back(b);
+            self.update_upload_work();
         } else if self.fast {
             encode(&Message::RejectRequest(b), &mut self.wbuf);
         }
+    }
+
+    fn update_upload_work(&self) {
+        let work = self.requests.len()
+            + self
+                .in_flight
+                .iter()
+                .filter(|(_, dropped)| !dropped)
+                .count()
+            + usize::from(self.wbuf_payload != 0);
+        self.counters.upload_work.store(work, Ordering::Release);
+    }
+
+    fn suspend_uploads(&mut self) {
+        if !self.peer_choked {
+            self.peer_choked = true;
+            encode(&Message::Choke, &mut self.wbuf);
+        }
+        for block in self.requests.drain(..) {
+            if self.fast {
+                encode(&Message::RejectRequest(block), &mut self.wbuf);
+            }
+        }
+        for (block, dropped) in &mut self.in_flight {
+            if !*dropped {
+                *dropped = true;
+                if self.fast {
+                    encode(&Message::RejectRequest(*block), &mut self.wbuf);
+                }
+            }
+        }
+        self.update_upload_work();
     }
 
     /// A choke drops every upload request we had accepted: queued ones and reads in flight.
@@ -2003,7 +2054,9 @@ impl<S: PeerIo> Peer<S> {
 
     fn pump_uploads(&mut self) {
         // Owing the limiter: no new piece data until the earlier bytes are paid for.
-        if self.bw.blocked(Direction::Upload) {
+        if self.counters.upload_suspended.load(Ordering::Acquire)
+            || self.bw.blocked(Direction::Upload)
+        {
             return;
         }
         let cap = if self.bw.limited(Direction::Upload) {
@@ -2107,7 +2160,11 @@ impl<S: PeerIo> Peer<S> {
             {
                 continue; // dropped by a choke and rejected already
             }
-            let Some(block) = data.as_mut().map(|d| std::mem::take(&mut d[i])) else {
+            let Some(block) = data
+                .as_mut()
+                .filter(|_| !self.counters.upload_suspended.load(Ordering::Acquire))
+                .map(|d| std::mem::take(&mut d[i]))
+            else {
                 if self.fast {
                     encode(&Message::RejectRequest(b), &mut self.wbuf);
                 }
@@ -2283,7 +2340,7 @@ impl<S: PeerIo> Peer<S> {
                     );
                 }
             }
-            PeerCmd::MetadataReady { .. } | PeerCmd::Close => {}
+            PeerCmd::MetadataReady { .. } | PeerCmd::Close | PeerCmd::SuspendUploads(_) => {}
         }
     }
 

@@ -11,7 +11,7 @@ use nt_bencode::OwnedValue;
 use nt_metainfo::Metainfo;
 use nt_session::queue::QueueConfig;
 use nt_session::{Session, SessionConfig, TorrentHandle, TorrentState, TorrentStats};
-use nt_wire::{Handshake, Reserved};
+use nt_wire::{Decoder, Handshake, Message, Reserved, encode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -152,24 +152,100 @@ async fn queued_seed(listen: bool) -> (Session, TorrentHandle, tempfile::TempDir
         .await
         .unwrap();
     assert_eq!(stats.state, TorrentState::Seeding);
-    assert!(stats.queued && stats.is_durable_finished(), "{stats:?}");
+    assert!(!stats.queued && stats.is_durable_finished(), "{stats:?}");
     (session, h, dir)
 }
 
 #[tokio::test]
-async fn durable_completion_can_precede_active_seeding() {
+async fn standby_seed_is_available_without_consuming_a_transfer_grant() {
     let (session, mut h, _dir) = queued_seed(false).await;
-    assert!(
-        timeout(Duration::from_millis(100), h.wait_active_seeding())
-            .await
-            .is_err()
-    );
+    let stats = timeout(Duration::from_secs(1), h.wait_active_seeding())
+        .await
+        .expect("standby seed remains available");
+    assert!(stats.is_active_seeding());
     session.set_queue_limits(unlimited());
     let stats = timeout(Duration::from_secs(10), h.wait_active_seeding())
         .await
         .expect("the queue did not activate the completed torrent");
     assert_eq!(stats.state, TorrentState::Seeding);
     assert!(stats.is_active_seeding(), "{stats:?}");
+}
+
+#[tokio::test]
+async fn inbound_seed_demand_transfers_before_the_queue_waiter_expires() {
+    let session = Session::new(cfg(
+        true,
+        QueueConfig {
+            active_downloads: 3,
+            active_seeds: 5,
+            active_checking: usize::MAX,
+            ..QueueConfig::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let fixtures: Vec<_> = (100..106).map(fixture).collect();
+    let dirs: Vec<_> = fixtures
+        .iter()
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect();
+    let mut handles = Vec::new();
+    for (f, dir) in fixtures.iter().zip(&dirs) {
+        std::fs::write(dir.path().join(&f.name), &f.bytes).unwrap();
+        let mut handle = session.add_torrent(meta(f), dir.path()).unwrap();
+        timeout(Duration::from_secs(10), handle.wait_complete())
+            .await
+            .unwrap();
+        handles.push(handle);
+    }
+    assert!(handles.iter().all(|handle| !handle.stats().queued));
+    let target = &handles[5];
+    timeout(Duration::from_secs(2), async {
+        let mut socket = initiate_handshake(&session, target).await;
+        let mut out = BytesMut::new();
+        encode(&Message::Interested, &mut out);
+        socket.write_all(&out).await.unwrap();
+        let mut buf = BytesMut::new();
+        while Handshake::decode(&mut buf).unwrap().is_none() {
+            assert_ne!(socket.read_buf(&mut buf).await.unwrap(), 0);
+        }
+        let decoder = Decoder::default();
+        loop {
+            if let Some(message) = decoder.decode(&mut buf).unwrap() {
+                if message == Message::Unchoke {
+                    break;
+                }
+            } else {
+                assert_ne!(socket.read_buf(&mut buf).await.unwrap(), 0);
+            }
+        }
+        out.clear();
+        encode(
+            &Message::Request(nt_core::BlockRef {
+                piece: nt_core::PieceIndex(0),
+                offset: 0,
+                len: nt_core::BLOCK_SIZE,
+            }),
+            &mut out,
+        );
+        socket.write_all(&out).await.unwrap();
+        loop {
+            match decoder.decode(&mut buf).unwrap() {
+                Some(Message::Piece { data, .. }) => {
+                    assert_eq!(
+                        &data[..],
+                        &fixtures[5].bytes[..nt_core::BLOCK_SIZE as usize]
+                    );
+                    break;
+                }
+                Some(_) => {}
+                None => assert_ne!(socket.read_buf(&mut buf).await.unwrap(), 0),
+            }
+        }
+    })
+    .await
+    .expect("incoming demand must not wait for the 120-second seed grace");
+    session.shutdown().await;
 }
 
 async fn initiate_handshake(session: &Session, h: &TorrentHandle) -> TcpStream {
@@ -289,7 +365,11 @@ async fn at_most_the_limit_download_at_once_and_the_rest_start_as_others_finish(
                 "a queued torrent connects: {s:?}"
             );
         }
-        if all.iter().all(|s| s.state == TorrentState::Seeding) {
+        // Seeding begins before the final flush publishes the canonical payload name.
+        if all
+            .iter()
+            .all(|s| s.state == TorrentState::Seeding && s.is_durable_complete())
+        {
             break;
         }
         assert!(
@@ -658,7 +738,12 @@ async fn a_move_in_progress_defers_the_queues_decisions() {
                 "I/O during the move: {s:?}"
             );
         }
-        if all.iter().all(|s| s.state == TorrentState::Seeding) && moving.is_finished() {
+        // Keep checking move/queue invariants until both canonical payloads are durable.
+        if all
+            .iter()
+            .all(|s| s.state == TorrentState::Seeding && s.is_durable_complete())
+            && moving.is_finished()
+        {
             break;
         }
         assert!(Instant::now() < deadline, "did not finish: {all:?}");

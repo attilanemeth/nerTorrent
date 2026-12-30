@@ -3,7 +3,7 @@
 mod comparison;
 mod identity;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::ops::Bound::{Included, Unbounded};
 use std::path::{Path, PathBuf};
@@ -330,7 +330,7 @@ struct Claim {
     variant_index: HashMap<(PathBuf, PathBuf), (usize, PathKind)>,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum RemovalState {
     #[default]
     Active,
@@ -363,6 +363,13 @@ pub(super) struct IndexReport {
 }
 
 impl Claim {
+    fn needs_removal_baseline(&self) -> bool {
+        self.observation.is_none()
+            && (self.paths().any(|paths| !paths.files.is_empty())
+                || !self.pending_roots.is_empty()
+                || (self.removal != RemovalState::Published && self.possible_magnet_root.is_some()))
+    }
+
     fn paths(&self) -> impl Iterator<Item = &ResolvedOutput> {
         self.paths
             .iter()
@@ -475,6 +482,11 @@ struct ClaimTable {
     in_flight: HashMap<u64, InFlightMutation>,
     /// Number of claims whose output path could not be resolved (O(1) deleting gate).
     unresolved_count: usize,
+    /// Claims with reservations but no physical baseline. Destructive checks
+    /// cannot prove disjointness against them from the reverse index.
+    unobserved: HashSet<TorrentId>,
+    /// Startup narrows pending deletions before the first full index build.
+    initialized: bool,
 }
 
 enum Role {
@@ -603,6 +615,14 @@ impl ClaimTable {
                 }
             }
         }
+        if deleting
+            && self.unobserved.len() > usize::from(self.unobserved.contains(&admission.self_id))
+        {
+            return Err(cmd_err(
+                CommandErrorCode::Busy,
+                "output ownership has not been established for another torrent; recheck it",
+            ));
+        }
         for tagged in admission.observed.paths() {
             let mut owners = self
                 .physical
@@ -715,6 +735,11 @@ impl ClaimTable {
         if claim.unresolved {
             self.unresolved_count += 1;
         }
+        if claim.needs_removal_baseline() {
+            self.unobserved.insert(id);
+        } else {
+            self.unobserved.remove(&id);
+        }
         let observation = claim.observation.clone();
         self.claims.insert(id, claim);
         if let Some(observation) = observation {
@@ -723,6 +748,7 @@ impl ClaimTable {
     }
 
     fn release(&mut self, id: TorrentId) {
+        self.unobserved.remove(&id);
         let kinded = self.claims.get(&id).map(Claim::kinded_outputs);
         if let Some(kinded) = kinded {
             for (kind, output) in &kinded {
@@ -748,6 +774,14 @@ impl ClaimTable {
         new: &[(PathKind, ResolvedOutput)],
     ) {
         self.binding_revision += 1;
+        if let Some(claim) = self.claims.get_mut(&id) {
+            claim.generation += 1;
+            if claim.needs_removal_baseline() {
+                self.unobserved.insert(id);
+            } else {
+                self.unobserved.remove(&id);
+            }
+        }
         for (kind, output) in old {
             self.lexical.remove(id, *kind, &output.full_paths());
         }
@@ -793,6 +827,7 @@ impl ClaimTable {
         if let Some(old) = old {
             self.physical.remove(id, &old);
         }
+        self.unobserved.remove(&id);
         self.physical.insert(id, &observation);
         if let Some(claim) = self.claims.get_mut(&id) {
             let variant_index = claim.compute_variant_index();
@@ -1026,6 +1061,10 @@ pub(super) struct Outputs {
     after_admission_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     after_recovery_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_removal_observation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    removal_observation_error: Mutex<Option<io::Error>>,
 }
 
 impl Outputs {
@@ -1037,6 +1076,11 @@ impl Outputs {
     #[cfg(test)]
     pub(super) fn after_next_snapshot(&self, hook: impl FnOnce() + Send + 'static) {
         *self.after_snapshot.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_removal_observation(&self, error: io::Error) {
+        *self.removal_observation_error.lock().unwrap() = Some(error);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ClaimTable> {
@@ -1149,9 +1193,8 @@ impl Outputs {
         ))
     }
 
-    /// A fresh full-observation transaction used for destructive checks: a
-    /// deletion must re-observe competitors rather than trust the index, because
-    /// a stale identity could otherwise erase another claim's files.
+    /// Startup-only destructive comparison, before competitor baselines have
+    /// been installed. Live checks use the authoritative indexes instead.
     fn transact_fresh<T>(
         &self,
         snapshot: impl Fn(&ClaimTable) -> Result<Vec<Comparison>, CommandError>,
@@ -1188,6 +1231,120 @@ impl Outputs {
         Err(cmd_err(
             CommandErrorCode::Busy,
             "output claims changed during inspection; retry the command",
+        ))
+    }
+
+    /// Observe only the deleting owner, then compare against the current indexes.
+    /// The held torrent cannot start new payload work. Scoped mutation generations
+    /// detect changes to its aliases without retrying for unrelated library edits.
+    fn transact_removal<T>(
+        &self,
+        id: TorrentId,
+        check: Check,
+        replay_paths: Option<&[ResolvedOutput]>,
+        roots: &[OutputRoot],
+        publish: impl FnOnce(
+            &mut ClaimTable,
+            bool,
+            Vec<ResolvedOutput>,
+            ClaimObservation<FileIdentity>,
+        ) -> Result<T, CommandError>,
+    ) -> Result<T, CommandError> {
+        let expected = if replay_paths.is_some() {
+            RemovalState::Published
+        } else {
+            RemovalState::Preparing
+        };
+        for _ in 0..MAX_CLAIM_ATTEMPTS {
+            let (generation, mut admission, retained) = {
+                let table = self.lock();
+                let claim = table
+                    .claims
+                    .get(&id)
+                    .filter(|claim| claim.removal == expected)
+                    .ok_or_else(|| {
+                        cmd_err(CommandErrorCode::Busy, "the removal claim changed; retry")
+                    })?;
+                let candidates = replay_paths.map_or_else(
+                    || {
+                        claim
+                            .layout()
+                            .into_iter()
+                            .flat_map(|_| claim.paths().cloned())
+                            .collect()
+                    },
+                    <[ResolvedOutput]>::to_vec,
+                );
+                let retained = if replay_paths.is_none() {
+                    claim
+                        .kinded_outputs()
+                        .into_iter()
+                        .filter(|(kind, _)| *kind != PathKind::Main)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                (
+                    claim.generation,
+                    Admission::new(id, false, candidates, check),
+                    retained,
+                )
+            };
+            #[cfg(test)]
+            {
+                let hook = self.after_snapshot.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let extra = admission.include_removal_roots(roots);
+            // Preserve the claim's variant order for subsequent scoped updates.
+            let kinded = admission
+                .candidates
+                .iter()
+                .map(|output| (PathKind::Main, Arc::clone(output)))
+                .collect::<Vec<_>>();
+            let mut probe = ClaimProbe::default();
+            #[cfg(test)]
+            if let Some(error) = self.removal_observation_error.lock().unwrap().take() {
+                return Err(io_err(&error));
+            }
+            admission.observed =
+                observe_outputs(&kinded, &mut probe).map_err(|error| io_err(&error))?;
+            let retained =
+                observe_outputs(&retained, &mut probe).map_err(|error| io_err(&error))?;
+            #[cfg(test)]
+            {
+                let hook = self.after_removal_observation.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let mut table = self.lock();
+            let Some(claim) = table.claims.get(&id) else {
+                return Err(cmd_err(CommandErrorCode::Busy, "the removal claim changed"));
+            };
+            if claim.generation != generation || claim.removal != expected {
+                continue;
+            }
+            if claim.in_flight != 0 {
+                return Err(cmd_err(
+                    CommandErrorCode::Busy,
+                    "an output is being changed during removal; retry",
+                ));
+            }
+            let exclusive = table.decide(&admission)?;
+            let mut observation = admission.observed;
+            observation
+                .paths_mut()
+                .extend(retained.paths().iter().cloned());
+            let result = publish(&mut table, exclusive, extra, observation)?;
+            table.revision += 1;
+            return Ok(result);
+        }
+        Err(cmd_err(
+            CommandErrorCode::Busy,
+            "the torrent's outputs changed during removal inspection; retry",
         ))
     }
 
@@ -1694,32 +1851,25 @@ impl Outputs {
         id: TorrentId,
         roots: &[OutputRoot],
     ) -> Result<(bool, Option<Arc<Metainfo>>), CommandError> {
-        self.transact_fresh(
-            |table| {
-                let paths = table
-                    .claims
-                    .get(&id)
-                    .filter(|claim| {
-                        claim.removal == RemovalState::Preparing && claim.layout().is_some()
-                    })
-                    .into_iter()
-                    .flat_map(Claim::paths)
-                    .cloned()
-                    .collect();
-                Ok(vec![table.compare(id, paths, Check::LiveRemoval)])
-            },
+        self.transact_removal(
+            id,
+            Check::LiveRemoval,
+            None,
             roots,
-            |table, exclusive, extra| {
+            |table, exclusive, extra, observation| {
                 if exclusive {
+                    let old = table.claims[&id].kinded_outputs();
                     let meta = {
                         let claim = table
                             .claims
                             .get_mut(&id)
                             .expect("removal claim was checked");
-                        claim.extra_removal_paths = extra;
+                        claim.extra_removal_paths.extend(extra);
                         claim.magnet_meta.clone()
                     };
-                    table.mark_dirty(id);
+                    let new = table.claims[&id].kinded_outputs();
+                    table.reindex_lexical(id, &old, &new);
+                    table.reobserve(id, observation);
                     Ok((true, meta))
                 } else {
                     Ok((false, None))
@@ -1753,6 +1903,35 @@ impl Outputs {
         id: TorrentId,
         paths: Vec<ResolvedOutput>,
     ) -> io::Result<()> {
+        if self.lock().initialized {
+            return self
+                .transact_removal(
+                    id,
+                    Check::Replay,
+                    Some(&paths),
+                    &[],
+                    |table, exclusive, _, observation| {
+                        if !exclusive {
+                            return Err(cmd_err(
+                                CommandErrorCode::Busy,
+                                "pending deletion overlaps another torrent",
+                            ));
+                        }
+                        table.release(id);
+                        table.insert_claim(
+                            id,
+                            Claim {
+                                paths: paths.clone(),
+                                removal: RemovalState::Published,
+                                observation: Some(observation),
+                                ..Claim::default()
+                            },
+                        );
+                        Ok(())
+                    },
+                )
+                .map_err(|error| io::Error::other(error.message));
+        }
         let compare_paths = paths.clone();
         self.transact_fresh(
             move |table| {
@@ -1791,19 +1970,58 @@ impl Outputs {
         self.update(|table| {
             if let Some(claim) = table.claims.get_mut(&id) {
                 claim.removal = RemovalState::Preparing;
+                claim.generation += 1;
             }
         });
     }
 
     pub(super) fn set_removing(&self, id: TorrentId, removing: bool) {
         self.update(|table| {
+            let old = table
+                .claims
+                .get(&id)
+                .filter(|claim| !removing && !claim.extra_removal_paths.is_empty())
+                .map(Claim::kinded_outputs);
+            let mut trimmed = None;
             if let Some(claim) = table.claims.get_mut(&id) {
+                claim.generation += 1;
                 claim.removal = if removing {
                     RemovalState::Published
                 } else {
+                    if !claim.extra_removal_paths.is_empty()
+                        && let Some(observation) = &claim.observation
+                    {
+                        let extra_variants = claim
+                            .extra_removal_paths
+                            .iter()
+                            .map(|paths| paths.entry_count() * 2)
+                            .sum::<usize>();
+                        let main_variants = observation
+                            .paths()
+                            .iter()
+                            .take_while(|path| path.kind == PathKind::Main)
+                            .count();
+                        let mut observation = observation.clone();
+                        observation
+                            .paths_mut()
+                            .drain(main_variants - extra_variants..main_variants);
+                        trimmed = Some(observation);
+                    }
                     claim.extra_removal_paths.clear();
                     RemovalState::Active
                 };
+                if claim.needs_removal_baseline() {
+                    table.unobserved.insert(id);
+                } else {
+                    table.unobserved.remove(&id);
+                }
+            }
+            if let Some(old) = old {
+                let new = table.claims[&id].kinded_outputs();
+                table.reindex_lexical(id, &old, &new);
+                if let Some(observation) = trimmed {
+                    table.reobserve(id, observation);
+                }
             }
         });
     }
@@ -1864,6 +2082,7 @@ impl Outputs {
                 ),
             );
         }
+        table.initialized = true;
         Ok(report)
     }
 

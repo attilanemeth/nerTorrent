@@ -451,7 +451,7 @@ Writable settings take effect immediately. The daemon saves policy changes to `n
 | `alt-speed-time-enabled` | Weekly schedule enable flag, `false` by default. |
 | `alt-speed-time-begin`, `alt-speed-time-end` | Local minutes since midnight (0–1439). Defaults are 540 (09:00) and 1020 (17:00). The start is inclusive and the end is exclusive. |
 | `alt-speed-time-day` | Start-day bitmask (0–127). Sunday is 1, Monday 2, Tuesday 4, Wednesday 8, Thursday 16, Friday 32, Saturday 64. Defaults to 127 (every day). An enabled schedule requires at least one day. |
-| `download-queue-size`, `download-queue-enabled`, `seed-queue-size`, `seed-queue-enabled` | Download and seeding queue slots and their enabled flags. |
+| `download-queue-size`, `download-queue-enabled`, `seed-queue-size`, `seed-queue-enabled` | Download and seed-transfer slots and their enabled flags. Verified idle seeds remain available for discovery while waiting for transfer admission. |
 | `seedRatioLimit`, `seedRatioLimited` | Default seeding ratio and its enabled flag. The engine applies the ratio in thousandths. |
 | `idle-seeding-limit`, `idle-seeding-limit-enabled` | Default active seeding time limit in minutes and its enabled flag. |
 
@@ -645,6 +645,15 @@ Recheck explicitly retries ownership reconciliation after the old storage work
 has stopped. Stop the daemon before repairing payloads externally. Periodic
 checks aid detection and recovery; they do not make concurrent external changes
 supported.
+
+Runtime payload deletion observes the target's paths and checks them against the
+maintained ownership indexes. It does not re-stat every unrelated torrent before
+deleting a small target. Unknown ownership evidence still prevents deletion.
+The explicit removal hold stops peer admissions and drains payload work before
+identity-checked cleanup; an idle, available seed is not considered stopped.
+The deletion journal remains until cleanup finishes. Network-filesystem latency
+and the number of files being removed can still delay completion, but unrelated
+library size does not determine the target's metadata scan.
 
 Native uploads accept JSON `seedOnly` or raw-query `seed_only`. The native
 `set_seed_only` command takes `{"id":"42"}`; desktop add commands also accept
@@ -892,6 +901,15 @@ Verification never resumes a paused torrent's transfers; after the check,
 its reported status returns to stopped. Zero verification progress does not
 mean queued: the engine reports waiting and active checks separately.
 
+An available seed does not need an upload slot merely to announce its presence.
+Verified, resumed seeds remain discoverable and report seeding while idle. Incoming
+peer demand triggers transfer admission immediately; an idle slot holder yields in
+least-recently-used order. Actual uploads and brief admission negotiations retain
+their slots. If demand exceeds capacity, peers can still time out while waiting:
+the daemon logs the configured seed limit, effective capacity, current demand, and estimated required
+capacity at most once per minute. A large seed library alone is not evidence that
+the transfer limit needs to equal the library size.
+
 The daemon caches metainfo file counts once metadata is available and drops
 the entry on removal. When requested, rate caps and seeding goals are read from the
 engine in one batch so an edit through either API is visible on the next request.
@@ -899,8 +917,9 @@ engine in one batch so an edit through either API is visible on the next request
 Transmission's idle limit measures minutes without seeding activity. Sonarr and Radarr
 use a per-torrent `seedIdleLimit` as a total seeding time goal. The daemon maps both the
 per-torrent and session idle fields to cumulative active seeding time. It excludes time
-spent paused, held in the queue, or shut down. Verification is excluded from both transfer
-clocks. A time goal stops the torrent in the first whole seeding second beyond the limit.
+spent paused, moving storage, or shut down. Discoverable standby seeds count as available
+seeding time; download queue holds and verification do not advance transfer clocks.
+A time goal stops the torrent in the first whole seeding second beyond the limit.
 On the first start after upgrading, completed legacy torrents stopped by a goal exactly at
 their minute-aligned time limit receive the first second beyond the limit. A manual pause
 keeps its original count. The stored count is available after restart.

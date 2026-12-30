@@ -43,6 +43,8 @@ impl Actor {
             || matches!(self.state, TorrentState::Checking | TorrentState::Error)
             || self.user_paused
             || self.mv.is_some()
+            || self.removal.is_some()
+            || self.held_metadata.is_some()
             || self.banned.contains(&BanKey::of(addr))
             || self.fd_starved(super::maintenance::now())
         {
@@ -54,8 +56,8 @@ impl Actor {
             self.shared.ip_filter.note_blocked(1);
             return;
         }
-        if self.paused {
-            if self.queued {
+        if self.paused || self.queued {
+            if self.queued && (!self.paused || !self.is_finished()) {
                 self.expire_pending_incoming();
                 if self.pending_incoming.len() < MAX_PENDING
                     && let Some(slot) = self.shared.admission.try_queue_waiter()
@@ -65,6 +67,8 @@ impl Actor {
                         deadline: Instant::now() + QUEUE_GRACE,
                         _slot: slot,
                     });
+                    self.publish_seed_demand();
+                    // Downloads still use the existing bounded queue-waiter signal.
                     self.queue_stats.publish_incoming(true);
                 }
             }
@@ -96,15 +100,20 @@ impl Actor {
         {}
         if was_waiting && self.pending_incoming.is_empty() {
             self.queue_stats.publish_incoming(false);
+            self.publish_seed_demand();
         }
     }
 
     pub(super) fn start_pending_incoming(&mut self) {
+        if self.queued || self.paused {
+            return;
+        }
         self.sync_private_tracker();
         while let Some(pending) = self.pending_incoming.pop_front() {
             if pending.deadline > Instant::now() {
                 self.on_incoming(pending.peer);
             }
         }
+        self.publish_seed_demand();
     }
 }

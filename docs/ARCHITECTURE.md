@@ -443,6 +443,19 @@ discard partial evidence and buffered ranges and drain outstanding callbacks.
   (minimum one, maximum 16) across torrents. Held sockets retain their normal connection permit.
   The socket buffers provide backpressure while they wait. Activation runs the usual peer
   admission checks. User pause and shutdown close held sockets, as does expiry.
+  Verified seeds separate discovery readiness from transfer admission: a standby seed stays
+  advertised and accepts incoming demand without occupying a transfer slot. A transfer hold
+  gates dialing and uploads rather than pausing the seed's tracker registration. Incoming
+  demand wakes the queue policy immediately and can replace the least-recently-used idle
+  holder. Active uploads remain protected during ordinary idle reclamation; explicit
+  limit reductions can drain them to enforce the new limit. A fixed five-second
+  negotiation lease begins when admission takes effect. Repeated interest alone
+  does not extend that lease. Replacement grants wait for the actor's held-state
+  publication and completed peer-write barriers. The queue task remains responsive
+  while these releases finish.
+  Seed pressure diagnostics are session-wide and rate-limited to once per minute. They
+  distinguish the configured transfer limit from the number of available seeds and estimate
+  the slots needed for current protected transfers plus pending demand.
 - **Bandwidth:** hierarchical token bucket (global → torrent → peer), refilled on a 100 ms tick by one owner;
   peers pay for the bytes they just read or wrote with grants of up to 64 KiB (see DECISIONS); TCP and uTP share the bucket; DHT has its own cap.
   Limited web seed lanes stream one GET per planned range and request up to 16 KiB of quota before

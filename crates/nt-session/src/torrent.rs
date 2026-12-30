@@ -72,6 +72,7 @@ mod rebind;
 mod relocate;
 mod removal;
 pub use removal::{CommittedPayloadRemoval, PreparedPayloadRemoval};
+mod seed_admission;
 mod selection;
 mod streaming;
 #[cfg(test)]
@@ -233,6 +234,9 @@ pub(crate) enum Ctl {
     Queue {
         held: bool,
         generation: u64,
+        /// A known capacity reduction must drain even productive uploads.
+        /// This bypasses idle-eviction refusal, never the upload barrier or generation check.
+        force: bool,
     },
 }
 
@@ -262,6 +266,8 @@ pub(crate) enum PeerEvent {
     Have(u32),
     /// The peer's interest in our pieces.
     Interested(bool),
+    /// Upload gate applied and the preceding socket write finished.
+    UploadSuspended(u64),
     WantBlocks(BlockPull),
     /// Like `WantBlocks`, but the remote peer chokes us: only blocks of the pieces it
     /// advertised as Allowed Fast (BEP 6) may be requested.
@@ -1143,7 +1149,7 @@ struct Actor {
     /// blocks; the output reservation and the in-memory piece state stay.
     paused: bool,
     /// The user's own pause (`TorrentHandle::pause`), the only part of `paused` the resume
-    /// record keeps. `paused` is this or `queued`.
+    /// record keeps. A queue hold also pauses unfinished torrents; finished ones stay available.
     user_paused: bool,
     /// Defer the automatic initial check until resume or an explicit recheck.
     start_paused: bool,
@@ -1157,6 +1163,12 @@ struct Actor {
     metadata_handoff: bool,
     /// Routed connections waiting briefly for a queue grant.
     pending_incoming: VecDeque<PendingIncoming>,
+    seed_negotiating_until: Option<Instant>,
+    seed_last_activity: Option<Instant>,
+    seed_work_started: Option<Instant>,
+    seed_uploaded_seen: u64,
+    seed_hold_epoch: u64,
+    seed_hold: Option<seed_admission::SeedHold>,
     /// The initial check waits for its slot (`queued` at the start).
     check_deferred: bool,
     defer_check_for_move: bool,
@@ -1838,6 +1850,12 @@ fn make_actor(
         queue_generation: 0,
         metadata_handoff: false,
         pending_incoming: VecDeque::new(),
+        seed_negotiating_until: None,
+        seed_last_activity: None,
+        seed_work_started: None,
+        seed_uploaded_seen: 0,
+        seed_hold_epoch: 0,
+        seed_hold: None,
         check_deferred: defer_check_for_move || file_start_paused,
         defer_check_for_move,
         slot_pending: queued,
@@ -2134,9 +2152,30 @@ impl Actor {
                     }
                     Ctl::Recheck => self.recheck(),
                     Ctl::Reannounce => self.reannounce(),
-                    Ctl::Queue { held, generation } => {
+                    Ctl::Queue {
+                        held,
+                        generation,
+                        force,
+                    } => {
                         if generation == self.queue_generation {
+                            let demoting_seed = held && !self.queued && self.is_finished();
+                            if demoting_seed && !force {
+                                let now = maintenance::now();
+                                self.sample_seed_activity(now);
+                                if self.seed_admission(now).uploading {
+                                    // The scheduler selected an idle snapshot, but useful work
+                                    // started before its control arrived. Publish the refusal
+                                    // before replying: the task must keep this seat occupied.
+                                    self.publish();
+                                    let _ = reply.send(());
+                                    return;
+                                }
+                            }
                             self.set_queued(held);
+                            if demoting_seed {
+                                self.acknowledge_seed_hold(reply);
+                                return;
+                            }
                         }
                     }
                 }
@@ -2331,6 +2370,9 @@ impl Actor {
         };
         let outstanding = Arc::new(AtomicUsize::new(0));
         let counters = Arc::new(PeerCounters::default());
+        counters
+            .upload_suspended
+            .store(!self.payload_upload_allowed(), Ordering::Release);
         let source = if outgoing {
             self.last_tracker.filter(|_| self.private).map_or_else(
                 || self.known.get(&addr).map_or(Source::Manual, |i| i.source),
@@ -2388,6 +2430,7 @@ impl Actor {
                 snubbed: false,
             },
         );
+        self.begin_seed_negotiation();
         tokio::spawn(peer::run(
             self.network.clone(),
             Arc::clone(&self.ctx),
@@ -2405,6 +2448,11 @@ impl Actor {
     }
 
     fn on_peer(&mut self, key: u32, ev: PeerEvent) {
+        if let PeerEvent::UploadSuspended(epoch) = ev {
+            self.seed_peer_suspended(key, Some(epoch));
+            self.publish_seed_demand();
+            return;
+        }
         if matches!(
             ev,
             PeerEvent::Disconnected | PeerEvent::Closed | PeerEvent::NetworkLost
@@ -2760,6 +2808,7 @@ impl Actor {
             | PeerEvent::Disconnected
             | PeerEvent::Closed
             | PeerEvent::NetworkLost => {}
+            PeerEvent::UploadSuspended(_) => {}
         }
     }
 
@@ -2829,6 +2878,7 @@ impl Actor {
         let Some(p) = self.peers.remove(&key) else {
             return;
         };
+        self.seed_peer_suspended(key, None);
         let now = maintenance::now();
         self.choker.remove_peer(choker::PeerId(key));
         if p.registered {
@@ -2935,6 +2985,7 @@ impl Actor {
             self.refresh_tracker_counters();
             self.publish();
         }
+        self.publish_seed_demand();
     }
 
     // ---- received blocks ----------------------------------------------------------------
@@ -4018,6 +4069,7 @@ impl Actor {
             return;
         }
         self.state = state;
+        self.sync_upload_gate();
         if !self.is_finished() {
             self.flush_retry = false;
         }
@@ -4027,8 +4079,8 @@ impl Actor {
 
     fn sync_transfer_clocks(&mut self) {
         let now = maintenance::now();
-        let running = !self.paused && !self.queued && !self.user_paused;
-        let downloading = running && self.state == TorrentState::Downloading;
+        let running = !self.paused && !self.user_paused;
+        let downloading = running && !self.queued && self.state == TorrentState::Downloading;
         let seeding = running && self.is_finished();
         self.ckpt.downloading.set_running(downloading, now);
         self.queue_stats.set_seeding(seeding);
@@ -4067,6 +4119,15 @@ impl Actor {
         // Attribution state is only useful while pieces can still fail.
         self.key_addrs = HashMap::new();
         self.set_state(self.finished_state());
+        if self
+            .shared
+            .queue
+            .view_with_saved(&self.ctx.info_hash)
+            .is_none_or(|view| view.auto_managed)
+        {
+            self.await_queue_grant();
+            self.apply_pause();
+        }
         self.sync_upload_only();
         self.ckpt
             .base
@@ -4658,13 +4719,13 @@ impl Actor {
         let complete = self.picker.is_complete();
         // A checking grant must never authorize a managed download, even if the actor
         // already used its initial slot or still has the magnet's metadata connections.
-        let download_handoff = !complete
-            && self
-                .shared
-                .queue
-                .view_with_saved(&self.ctx.info_hash)
-                .is_none_or(|view| view.auto_managed);
-        let hand_back = (self.slot_pending && !self.upgrade_peers) || download_handoff;
+        let transfer_handoff = self
+            .shared
+            .queue
+            .view_with_saved(&self.ctx.info_hash)
+            .is_none_or(|view| view.auto_managed);
+        let download_handoff = !complete && transfer_handoff;
+        let hand_back = (self.slot_pending && !self.upgrade_peers) || transfer_handoff;
         if hand_back {
             self.slot_pending = false;
             self.metadata_handoff = download_handoff
@@ -4767,6 +4828,7 @@ impl Actor {
     // ---- periodic work ------------------------------------------------------------------
 
     fn on_tick(&mut self, now: Instant) {
+        self.sample_seed_activity(now);
         self.sync_private_tracker();
         self.probe_stalled_disk(now);
         self.storage_tick(now);
@@ -4901,6 +4963,7 @@ impl Actor {
             return;
         };
         if self.paused
+            || self.queued
             || self.saved_metadata_pending
             || !matches!(
                 self.state,
@@ -5073,6 +5136,9 @@ impl Actor {
         // Independent baselines prevent resets or a saturated sum from hiding a transfer.
         // A reset alone is not activity.
         let active = down > self.last_downloaded || up > self.last_uploaded;
+        if up > self.last_uploaded {
+            self.seed_last_activity = Some(maintenance::now());
+        }
         self.last_downloaded = down;
         self.last_uploaded = up;
         if active {
@@ -5096,6 +5162,8 @@ impl Actor {
             .with_generation(self.queue_generation)
             .with_metadata_handoff(self.metadata_handoff)
             .with_seed_base(self.ckpt.base.seeding_secs)
+            .with_queue_hold(self.queued)
+            .with_seed_admission(self.seed_admission(maintenance::now()))
     }
 
     fn stats_snapshot(&self, now: Instant) -> TorrentStats {
@@ -5228,7 +5296,7 @@ impl Actor {
             invalid_file_index: self.invalid_file_index,
             durable: self.durable,
             moving: self.mv.is_some(),
-            queued: self.queued && !self.user_paused,
+            queued: self.queued && !self.user_paused && !self.is_finished(),
             total_uploaded: record.uploaded,
             total_downloaded: record.downloaded,
             active_secs: record.active_secs,
