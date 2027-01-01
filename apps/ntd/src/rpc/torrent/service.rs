@@ -781,7 +781,8 @@ impl State {
         );
         let needs_tracker_list = projection.includes(&["trackerList"]);
         let needs_tracker_stats = projection.includes(&["trackerStats"]);
-        let needs_tracker_ids = needs_tracker_stats || projection.includes(&["trackers"]);
+        let needs_trackers = projection.includes(&["trackers"]);
+        let needs_tracker_ids = needs_tracker_stats || needs_trackers;
         let needs_summary = needs_tracker_list
             || needs_tracker_ids
             || projection.includes(&[
@@ -907,15 +908,21 @@ impl State {
                         .iter()
                         .map(|sample| ((u64::from(sample.tier), sample.url.as_str()), sample))
                         .collect();
-                    values.tracker_stats = values
-                        .trackers
-                        .iter()
+                    // Statistics add fields to these rows. Keep a second copy only
+                    // when the response also includes the plain tracker list.
+                    let trackers = if needs_trackers {
+                        values.trackers.clone()
+                    } else {
+                        std::mem::take(&mut values.trackers)
+                    };
+                    values.tracker_stats = trackers
+                        .into_iter()
                         .map(|tracker| {
                             let sample = tracker["tier"]
                                 .as_u64()
                                 .zip(tracker["announce"].as_str())
                                 .and_then(|key| samples.get(&key).copied());
-                            fields::detail::tracker_stats(tracker.clone(), sample, now)
+                            fields::detail::tracker_stats(tracker, sample, now)
                         })
                         .collect();
                 }

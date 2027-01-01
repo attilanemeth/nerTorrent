@@ -133,7 +133,7 @@ pub(super) fn idle_mode(goals: SeedingGoalsView) -> u8 {
     )
 }
 
-type RenderDetail = fn(&TorrentRow, &Values) -> Value;
+type RenderDetail = fn(&TorrentRow, &mut Values) -> Value;
 
 enum Field {
     Snapshot(fn(&TorrentRow) -> Value),
@@ -141,7 +141,7 @@ enum Field {
 }
 
 impl Field {
-    fn render(&self, row: &TorrentRow, values: &Values) -> Value {
+    fn render(&self, row: &TorrentRow, values: &mut Values) -> Value {
         match self {
             Self::Snapshot(render) => render(row),
             Self::Detail(render) => render(row, values),
@@ -257,7 +257,7 @@ fn lookup_detail(name: &str) -> Option<RenderDetail> {
                 }
             )
         },
-        "magnetLink" => |_, v| json!(v.magnet_link),
+        "magnetLink" => |_, v| Value::String(std::mem::take(&mut v.magnet_link)),
         "startDate" => |_, v| json!(v.start_date),
         "comment" => |_, v| {
             json!(
@@ -299,14 +299,14 @@ fn lookup_detail(name: &str) -> Option<RenderDetail> {
                     .map_or(&[][..], |d| d.web_seeds.as_slice())
             )
         },
-        "peers" => |_, v| json!(v.peers),
+        "peers" => |_, v| Value::Array(std::mem::take(&mut v.peers)),
         "peersFrom" => |_, v| {
             v.peers_from
-                .clone()
+                .take()
                 .unwrap_or_else(|| detail::peers_from(&[]))
         },
-        "trackerStats" => |_, v| json!(v.tracker_stats),
-        "pieces" => |_, v| json!(v.pieces),
+        "trackerStats" => |_, v| Value::Array(std::mem::take(&mut v.tracker_stats)),
+        "pieces" => |_, v| Value::String(std::mem::take(&mut v.pieces)),
         "desiredAvailable" => |row, v| json!(v.desired_available.min(left_until_done(row))),
         "downloadLimit" => |_, v| json!(v.download_limit.bytes_per_second / 1000),
         "downloadLimited" => |_, v| json!(v.download_limit.enabled),
@@ -371,8 +371,8 @@ fn lookup_detail(name: &str) -> Option<RenderDetail> {
                 .map(|file| json!(priority_number(file.priority)))
                 .collect()
         },
-        "trackerList" => |_, v| json!(v.tracker_list),
-        "trackers" => |_, v| json!(v.trackers),
+        "trackerList" => |_, v| Value::String(std::mem::take(&mut v.tracker_list)),
+        "trackers" => |_, v| Value::Array(std::mem::take(&mut v.trackers)),
         _ => return None,
     })
 }
@@ -424,17 +424,19 @@ impl Projection {
         if self.table {
             torrents.push(self.fields.iter().map(|(name, _)| json!(name)).collect());
         }
-        torrents.extend(rows.map(|(row, values)| {
+        // Parsed fields are unique. Each owned detail has one consumer, so move
+        // prepared JSON into the response rather than deep-copying it at every poll.
+        torrents.extend(rows.map(|(row, mut values)| {
             if self.table {
                 self.fields
                     .iter()
-                    .map(|(_, field)| field.render(row, &values))
+                    .map(|(_, field)| field.render(row, &mut values))
                     .collect()
             } else {
                 Value::Object(
                     self.fields
                         .iter()
-                        .map(|(name, field)| (name.clone(), field.render(row, &values)))
+                        .map(|(name, field)| (name.clone(), field.render(row, &mut values)))
                         .collect(),
                 )
             }
@@ -445,6 +447,12 @@ impl Projection {
         )]))
     }
 }
+
+#[cfg(test)]
+mod bench;
+
+#[cfg(test)]
+mod ownership_tests;
 
 #[cfg(test)]
 mod tests {
@@ -467,20 +475,20 @@ mod tests {
         ] {
             let mut row = TorrentRow::new(TorrentId(7), "example".into(), "/data".into(), state);
             row.wanted_bytes = 16;
-            let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
+            let mut values = Values::new(None, SeedingGoalsView::default(), Limits::default());
             let finished = lookup("isFinished").expect("field");
             assert_eq!(status(&row), incomplete, "{state:?}");
-            assert_eq!(finished.render(&row, &values), false);
+            assert_eq!(finished.render(&row, &mut values), false);
             row.progress = Progress::COMPLETE;
             row.wanted_verified_bytes = 16;
             assert_eq!(status(&row), complete, "{state:?}");
-            assert_eq!(finished.render(&row, &values), false);
+            assert_eq!(finished.render(&row, &mut values), false);
         }
     }
 
     #[test]
     fn verification_phase_overrides_pause_queue_and_completion_presentation() {
-        let values = Values::new(None, Default::default(), Default::default());
+        let mut values = Values::new(None, Default::default(), Default::default());
         for state in [
             TorrentState::Paused,
             TorrentState::Queued,
@@ -500,8 +508,11 @@ mod tests {
             ] {
                 row.verification = verification;
                 assert_eq!(status(&row), expected, "{state:?} {verification:?}");
-                assert_eq!(lookup("isFinished").unwrap().render(&row, &values), false);
-                assert_eq!(lookup("eta").unwrap().render(&row, &values), -1);
+                assert_eq!(
+                    lookup("isFinished").unwrap().render(&row, &mut values),
+                    false
+                );
+                assert_eq!(lookup("eta").unwrap().render(&row, &mut values), -1);
                 row.complete_path = Some("/finished".into());
                 assert_eq!(
                     status(&row),
@@ -511,8 +522,11 @@ mod tests {
                 row.complete_path = None;
             }
             row.verification = VerificationState::Idle;
-            assert_eq!(lookup("eta").unwrap().render(&row, &values), 8);
-            assert_eq!(lookup("isFinished").unwrap().render(&row, &values), true);
+            assert_eq!(lookup("eta").unwrap().render(&row, &mut values), 8);
+            assert_eq!(
+                lookup("isFinished").unwrap().render(&row, &mut values),
+                true
+            );
         }
     }
 
@@ -681,7 +695,7 @@ mod tests {
         row.peers = 2;
         row.peers_sending = 1;
         row.peers_receiving = 2;
-        let values = Values {
+        let mut values = Values {
             goals: SeedingGoalsView {
                 ratio_milli: Some(2250),
                 source: SeedingGoalsSource::Custom,
@@ -710,7 +724,9 @@ mod tests {
         .expect("object")
         {
             assert_eq!(
-                lookup(name).expect("supported field").render(&row, &values),
+                lookup(name)
+                    .expect("supported field")
+                    .render(&row, &mut values),
                 *expected,
                 "{name}"
             );
@@ -722,7 +738,7 @@ mod tests {
             "/data".into(),
             TorrentState::FetchingMetadata,
         );
-        let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
+        let mut values = Values::new(None, SeedingGoalsView::default(), Limits::default());
         for (name, expected) in json!({
             "totalSize": 0, "eta": -1, "uploadRatio": -1.0, "doneDate": 0, "addedDate": 0,
             "error": 0, "errorString": "", "queuePosition": -1, "seedRatioMode": 0,
@@ -734,7 +750,7 @@ mod tests {
             assert_eq!(
                 lookup(name)
                     .expect("supported field")
-                    .render(&empty, &values),
+                    .render(&empty, &mut values),
                 *expected,
                 "{name}"
             );
@@ -777,7 +793,7 @@ mod tests {
 
     #[test]
     fn recheck_progress_follows_phase_with_legacy_fallback() {
-        let values = Values::new(None, Default::default(), Default::default());
+        let mut values = Values::new(None, Default::default(), Default::default());
         let field = lookup("recheckProgress").unwrap();
         for state in [
             TorrentState::Paused,
@@ -790,7 +806,7 @@ mod tests {
             row.verification = VerificationState::Queued;
             assert_eq!(status(&row), 1);
             assert_eq!(
-                field.render(&row, &values),
+                field.render(&row, &mut values),
                 json!(0.0),
                 "stale counters while queued"
             );
@@ -801,7 +817,11 @@ mod tests {
             {
                 row.pieces_checked = checked;
                 row.pieces_check_total = total;
-                assert_eq!(field.render(&row, &values), json!(expected), "{state:?}");
+                assert_eq!(
+                    field.render(&row, &mut values),
+                    json!(expected),
+                    "{state:?}"
+                );
             }
 
             row.pieces_checked = 3;
@@ -813,18 +833,22 @@ mod tests {
                 0.0
             };
             assert_eq!(
-                field.render(&row, &values),
+                field.render(&row, &mut values),
                 json!(expected),
                 "legacy {state:?}"
             );
             row.state = TorrentState::Seeding;
             row.pieces_checked = 8;
-            assert_eq!(field.render(&row, &values), json!(0.0), "completed check");
+            assert_eq!(
+                field.render(&row, &mut values),
+                json!(0.0),
+                "completed check"
+            );
 
             for state in [TorrentState::Error, TorrentState::Moving] {
                 row.state = state;
                 row.verification = VerificationState::Checking;
-                assert_eq!(field.render(&row, &values), json!(0.0), "{state:?}");
+                assert_eq!(field.render(&row, &mut values), json!(0.0), "{state:?}");
                 assert_eq!(
                     status(&row),
                     if state == TorrentState::Error { 0 } else { 1 }
@@ -845,18 +869,18 @@ mod tests {
         row.pieces_checked = 3;
         row.pieces_check_total = 8;
         row.activity_date = Some(1_700_000_000);
-        let values = Values::new(None, SeedingGoalsView::default(), Limits::default());
+        let mut values = Values::new(None, SeedingGoalsView::default(), Limits::default());
         assert_eq!(
-            lookup("recheckProgress").unwrap().render(&row, &values),
+            lookup("recheckProgress").unwrap().render(&row, &mut values),
             json!(0.375)
         );
         assert_eq!(
-            lookup("activityDate").unwrap().render(&row, &values),
+            lookup("activityDate").unwrap().render(&row, &mut values),
             json!(1_700_000_000)
         );
         row.pieces_checked = 8;
         assert_eq!(
-            lookup("recheckProgress").unwrap().render(&row, &values),
+            lookup("recheckProgress").unwrap().render(&row, &mut values),
             json!(1.0)
         );
         for state in [
@@ -870,14 +894,16 @@ mod tests {
         ] {
             row.state = state;
             assert_eq!(
-                lookup("recheckProgress").unwrap().render(&row, &values),
+                lookup("recheckProgress").unwrap().render(&row, &mut values),
                 json!(0.0)
             );
         }
         row.state = TorrentState::Downloading;
         row.webseeds_sending = 2;
         assert_eq!(
-            lookup("webseedsSendingToUs").unwrap().render(&row, &values),
+            lookup("webseedsSendingToUs")
+                .unwrap()
+                .render(&row, &mut values),
             json!(2)
         );
         let args = json!({"fields": ["activityDate", "webseedsSendingToUs", "recheckProgress"]});

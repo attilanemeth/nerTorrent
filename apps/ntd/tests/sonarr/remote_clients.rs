@@ -490,7 +490,7 @@ async fn remote_details_use_metainfo_and_stable_tracker_ids() {
         json!({"ids": [id], "fields": ["trackerStats"]}),
     )
     .await;
-    assert_eq!(again["torrents"][0]["trackerStats"][0]["id"], tracker["id"]);
+    assert_eq!(&again["torrents"][0]["trackerStats"][0], tracker);
     rpc_call(
         &daemon,
         &headers,
