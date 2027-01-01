@@ -199,7 +199,8 @@ pub struct EngineSettings {
     pub active_downloads: usize,
     /// Torrents that seed at once; the rest wait in the queue. 0 = unlimited.
     pub active_seeds: usize,
-    /// Torrents that check their files at once. 0 = unlimited.
+    /// Torrents that check their files at once. Defaults to 0 (unlimited);
+    /// disk and hasher pools still bound execution.
     pub active_checking: usize,
     /// Pause a torrent when it has uploaded this percentage of what it downloaded (150 =
     /// ratio 1.5). A torrent found complete counts its size as downloaded. `None`: never.
@@ -250,7 +251,7 @@ impl Default for EngineSettings {
             max_metadata_kib: d.max_metadata_size / 1024,
             active_downloads: d.queue.active_downloads,
             active_seeds: d.queue.active_seeds,
-            active_checking: d.queue.active_checking,
+            active_checking: 0,
             share_ratio_limit_percent: None,
             seed_time_limit_mins: None,
             proxy: ProxySettings::default(),
@@ -429,6 +430,24 @@ impl EngineSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_defaults_do_not_cap_ready_torrents_and_preserve_explicit_limits() {
+        let legacy: EngineSettings = serde_json::from_str(r#"{"listen_port":7000}"#).unwrap();
+        let queue = legacy.session_config(None).queue;
+        assert_eq!((queue.active_downloads, queue.active_seeds), (3, 5));
+        assert_eq!(queue.active_checking, usize::MAX);
+        for (limit, expected) in [(0, usize::MAX), (1, 1), (6, 6)] {
+            let settings: EngineSettings =
+                serde_json::from_value(serde_json::json!({"active_checking": limit})).unwrap();
+            let saved = serde_json::to_string(&settings).unwrap();
+            let restored: EngineSettings = serde_json::from_str(&saved).unwrap();
+            assert_eq!(
+                restored.session_config(None).queue.active_checking,
+                expected
+            );
+        }
+    }
 
     #[test]
     fn metainfo_url_local_destinations_require_opt_in() {

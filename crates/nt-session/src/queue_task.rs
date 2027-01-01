@@ -105,6 +105,8 @@ pub(crate) enum Move {
 
 #[derive(Debug)]
 pub(crate) enum Msg {
+    ReserveRestoreOrder(Vec<Id20>, Arc<()>),
+    ReleaseRestoreOrder(Arc<()>),
     Register {
         ih: Id20,
         tx: mpsc::Sender<TorrentMsg>,
@@ -157,7 +159,33 @@ pub(crate) struct QueueHandle {
     steps: Arc<TestStepCounts>,
 }
 
+/// An order reservation has no actor, output claim, or admission slot.
+/// Dropping the batch discards ranks of failed/cancelled preparations.
+pub(crate) struct RestoreOrder {
+    queue: QueueHandle,
+    batch: Arc<()>,
+}
+
+impl Drop for RestoreOrder {
+    fn drop(&mut self) {
+        self.queue
+            .lifecycle(Msg::ReleaseRestoreOrder(Arc::clone(&self.batch)));
+    }
+}
+
 impl QueueHandle {
+    pub(crate) fn reserve_restored_order(&self, hashes: &[Id20]) -> RestoreOrder {
+        let batch = Arc::new(());
+        self.lifecycle(Msg::ReserveRestoreOrder(
+            hashes.to_vec(),
+            Arc::clone(&batch),
+        ));
+        RestoreOrder {
+            queue: self.clone(),
+            batch,
+        }
+    }
+
     pub(crate) fn register(
         &self,
         ih: Id20,
@@ -302,7 +330,7 @@ struct Entry {
     /// The acknowledgement of the goal pause (the actor answers once it applied it).
     pause_ack: Option<oneshot::Receiver<()>>,
     /// The saved position this torrent is ordered by until the user moves anything.
-    restore_key: Option<u32>,
+    restore_key: Option<(u32, u32)>,
 }
 
 struct Sampled {
@@ -649,6 +677,14 @@ impl Deadline {
     }
 }
 
+struct RestoreRank {
+    raw: u32,
+    position: u32,
+    saved_position: Option<u32>,
+    registered: bool,
+    batch: Arc<()>,
+}
+
 struct Task {
     mgr: QueueManager,
     entries: BTreeMap<u32, Entry>,
@@ -656,6 +692,9 @@ struct Task {
     pending_holds: BTreeSet<u32>,
     by_hash: HashMap<Id20, u32>,
     next_id: u32,
+    /// Stable initial-check IDs, allocated in library order before binding.
+    /// Entries are absent from the policy until their actors actually register.
+    restore_order: HashMap<Id20, RestoreRank>,
     /// Last known state of every torrent seen, in the session or not.
     saved: HashMap<Id20, Saved>,
     global_ratio: Option<f64>,
@@ -730,6 +769,7 @@ impl Task {
             pending_holds: BTreeSet::new(),
             by_hash: HashMap::new(),
             next_id: 0,
+            restore_order: HashMap::new(),
             saved,
             global_ratio: settings.share_ratio_limit,
             global_time: settings.seed_time_limit,
@@ -930,6 +970,45 @@ impl Task {
 
     fn on_msg(&mut self, msg: Msg, flushes: &mut Vec<oneshot::Sender<()>>) {
         match msg {
+            Msg::ReserveRestoreOrder(hashes, batch) => {
+                let unsaved_position = self
+                    .saved
+                    .values()
+                    .filter_map(|saved| saved.position)
+                    .max()
+                    .map_or(0, |position| position.saturating_add(1));
+                for ih in hashes {
+                    if self.by_hash.contains_key(&ih) || self.restore_order.contains_key(&ih) {
+                        continue;
+                    }
+                    self.restore_order.insert(
+                        ih,
+                        RestoreRank {
+                            raw: self.next_id,
+                            saved_position: self.saved.get(&ih).and_then(|saved| saved.position),
+                            position: self
+                                .saved
+                                .get(&ih)
+                                .and_then(|saved| saved.position)
+                                .unwrap_or_else(|| unsaved_position.saturating_add(self.next_id)),
+                            registered: false,
+                            batch: Arc::clone(&batch),
+                        },
+                    );
+                    self.next_id += 1;
+                }
+            }
+            Msg::ReleaseRestoreOrder(batch) => {
+                let before = self.restore_order.len();
+                self.restore_order
+                    .retain(|_, rank| !Arc::ptr_eq(&rank.batch, &batch));
+                // Compact persisted positions only after the whole batch has
+                // settled; an intermediate crash must retain earlier ranks.
+                if self.restore_order.len() != before {
+                    self.persist_dirty = true;
+                    self.persist_urgent = true;
+                }
+            }
             Msg::Register {
                 ih,
                 tx,
@@ -946,6 +1025,7 @@ impl Task {
                     };
                     // The user's order is the order now; saved positions no longer apply.
                     t.frozen = false;
+                    t.restore_order.clear();
                     e.restore_key = None;
                     for other in t.entries.values_mut() {
                         other.restore_key = None;
@@ -991,6 +1071,7 @@ impl Task {
                     self.retire(&[raw], false);
                 }
                 self.saved.remove(&ih);
+                self.restore_order.remove(&ih);
                 self.view
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -1046,16 +1127,36 @@ impl Task {
         }
         let saved = self.saved.get(&ih).copied().unwrap_or_default();
         let (state, forced) = queue_state_of(stats.borrow().state);
-        let raw = self.next_id;
-        self.next_id += 1;
-        let id = QId(raw);
-        self.mgr.add(
-            id,
-            TorrentInfo {
-                state,
-                auto_managed: saved.auto_managed && !forced,
+        let reserved = self
+            .restore_order
+            .get_mut(&ih)
+            .filter(|rank| !rank.registered)
+            .map(|rank| {
+                rank.registered = true;
+                (rank.raw, rank.position)
+            });
+        let raw = reserved.as_ref().map_or_else(
+            || {
+                let raw = self.next_id;
+                self.next_id += 1;
+                raw
             },
+            |(raw, _)| *raw,
         );
+        let id = QId(raw);
+        let info = TorrentInfo {
+            state,
+            auto_managed: saved.auto_managed && !forced,
+        };
+        let restore_key = if let Some((_, position)) = reserved {
+            self.mgr.add_restored(id, info);
+            // Saved user positions precede entries without a queue record;
+            // ties and missing positions retain library order.
+            Some((position, raw))
+        } else {
+            self.mgr.add(id, info);
+            saved.position.map(|position| (position, raw))
+        };
         self.entries.insert(
             raw,
             Entry {
@@ -1078,12 +1179,12 @@ impl Task {
                 hold_ack: None,
                 hold_in_flight: None,
                 pause_ack: None,
-                restore_key: saved.position,
+                restore_key,
             },
         );
         self.by_hash.insert(ih, raw);
         self.frozen = false;
-        if let Some(key) = saved.position
+        if let Some(key) = restore_key
             && self.mgr.position(id).is_some()
         {
             // Before the first torrent that is still ordered by a later saved position.
@@ -1116,7 +1217,11 @@ impl Task {
         let seed_now = self.clock.borrow().elapsed;
         for (&raw, e) in &self.entries {
             let mut saved = e.saved(self.mgr.position(QId(raw)), seed_now);
-            if self.frozen
+            if saved.position.is_some()
+                && let Some(rank) = self.restore_order.get(&e.ih)
+            {
+                saved.position = rank.saved_position;
+            } else if self.frozen
                 && let Some(old) = self.saved.get(&e.ih).and_then(|s| s.position)
             {
                 saved.position = Some(old);
@@ -1490,7 +1595,11 @@ impl Task {
         for (&raw, e) in &self.entries {
             let position = self.mgr.position(QId(raw));
             let mut saved = e.saved(position, seed_now);
-            if self.frozen
+            if saved.position.is_some()
+                && let Some(rank) = self.restore_order.get(&e.ih)
+            {
+                saved.position = rank.saved_position;
+            } else if self.frozen
                 && let Some(old) = self.saved.get(&e.ih).and_then(|s| s.position)
             {
                 saved.position = Some(old);

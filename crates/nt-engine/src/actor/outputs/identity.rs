@@ -192,6 +192,10 @@ impl<I> ClaimObservation<I> {
     pub(super) fn paths_mut(&mut self) -> &mut Vec<TaggedPath<I>> {
         &mut self.paths
     }
+
+    pub(super) fn into_paths(self) -> Vec<TaggedPath<I>> {
+        self.paths
+    }
 }
 
 /// Authoritative in-memory reverse owner index over physical observations.

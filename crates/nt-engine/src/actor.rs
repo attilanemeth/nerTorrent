@@ -58,6 +58,7 @@ mod queries;
 mod readers;
 mod recheck;
 mod removal;
+mod startup;
 use queries::{Replies, Response};
 use readers::EntryReaders;
 
@@ -1430,15 +1431,13 @@ impl Actor {
                     removal::restore_claim(&dir, &record, &outputs)?;
                 }
             }
-            let report = outputs.initialize_index()?;
+            let report = outputs.initialize_and_validate_read_only()?;
             tracing::info!(
                 observed = report.observed,
                 unresolved = report.unresolved.len(),
-                "initialized output ownership index"
+                "initialized and validated output ownership index"
             );
-            outputs
-                .validate_read_only()
-                .map_err(|error| io::Error::other(error.message))
+            Ok::<_, io::Error>(())
         })
         .await
         {
@@ -1451,9 +1450,7 @@ impl Actor {
         }
         // Install claims even for paused entries before any magnet can adopt cached metadata.
         tracing::info!(torrents = actor.entries.len(), "starting restored torrents");
-        for i in 0..actor.entries.len() {
-            actor.start_restored(i).await;
-        }
+        actor.start_restored_library().await;
         actor.publish();
         actor.start_recovery();
         tracing::info!("torrent library ready");

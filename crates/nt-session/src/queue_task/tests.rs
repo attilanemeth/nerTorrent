@@ -1,5 +1,186 @@
 use super::*;
 
+#[test]
+fn restored_ranks_do_not_admit_unbound_entries_or_revoke_running_checks() {
+    let mut task = task();
+    task.mgr.set_config(QueueConfig {
+        active_checking: 1,
+        ..QueueConfig::unlimited()
+    });
+    let hashes = [Id20([1; 20]), Id20([2; 20]), Id20([3; 20])];
+    let batch = Arc::new(());
+    task.on_msg(
+        Msg::ReserveRestoreOrder(hashes.to_vec(), Arc::clone(&batch)),
+        &mut Vec::new(),
+    );
+    assert!(task.entries.is_empty());
+    assert!(task.mgr.download_order().is_empty());
+    let mut small = register(&mut task, hashes[2], TorrentState::Checking, true);
+    let now = task.clock.borrow().at;
+    task.step_at(now, Duration::ZERO);
+    take_grant(&mut small, 0).send(()).unwrap();
+    small.stats.send_modify(|snap| snap.queued = false);
+    let mut second = register(&mut task, hashes[1], TorrentState::Checking, true);
+    let mut first = register(&mut task, hashes[0], TorrentState::Checking, true);
+    task.step_at(now, Duration::ZERO);
+    assert!(
+        controls(&mut small.rx).is_empty(),
+        "late binding revoked an admitted check"
+    );
+    assert!(controls(&mut first.rx).is_empty());
+    assert!(controls(&mut second.rx).is_empty());
+    assert_eq!(task.mgr.download_order(), &[QId(0), QId(1), QId(2)]);
+    small
+        .stats
+        .send_modify(|snap| snap.state = TorrentState::Downloading);
+    task.step_at(now, Duration::ZERO);
+    take_grant(&mut first, 0).send(()).unwrap();
+    assert!(
+        controls(&mut second.rx).is_empty(),
+        "pending checks lost reserved FIFO order"
+    );
+    task.on_msg(Msg::ReleaseRestoreOrder(batch), &mut Vec::new());
+    assert!(task.restore_order.is_empty());
+}
+
+#[test]
+fn cancelled_restore_ranks_leave_runtime_adds_at_the_tail() {
+    let mut task = task();
+    let batch = Arc::new(());
+    let hashes = [Id20([1; 20]), Id20([2; 20]), Id20([3; 20])];
+    task.on_msg(
+        Msg::ReserveRestoreOrder(hashes.to_vec(), Arc::clone(&batch)),
+        &mut Vec::new(),
+    );
+    let _ready = register(&mut task, hashes[1], TorrentState::Checking, true);
+    task.on_msg(Msg::ReleaseRestoreOrder(batch), &mut Vec::new());
+    assert!(task.restore_order.is_empty());
+    assert_eq!(task.entries.len(), 1);
+    let _retry = register(&mut task, hashes[0], TorrentState::Checking, true);
+    let _later = register(&mut task, hashes[2], TorrentState::Checking, true);
+    assert_eq!(task.mgr.download_order(), &[QId(1), QId(3), QId(4)]);
+}
+
+#[test]
+fn readiness_order_does_not_replace_saved_download_positions() {
+    let mut task = task();
+    let hashes = [Id20([1; 20]), Id20([2; 20]), Id20([3; 20])];
+    for (hash, position) in hashes.into_iter().zip([2, 0, 1]) {
+        task.saved.insert(
+            hash,
+            Saved {
+                position: Some(position),
+                ..Saved::default()
+            },
+        );
+    }
+    task.on_msg(
+        Msg::ReserveRestoreOrder(hashes.to_vec(), Arc::new(())),
+        &mut Vec::new(),
+    );
+    let _first_ready = register(&mut task, hashes[0], TorrentState::Checking, true);
+    let _second_ready = register(&mut task, hashes[2], TorrentState::Checking, true);
+    let _last_ready = register(&mut task, hashes[1], TorrentState::Checking, true);
+    assert_eq!(task.mgr.download_order(), &[QId(1), QId(2), QId(0)]);
+}
+
+#[test]
+fn partial_startup_snapshots_preserve_unbound_saved_ranks_until_batch_finishes() {
+    let mut task = task();
+    let hashes = [Id20([1; 20]), Id20([2; 20])];
+    for (hash, position) in hashes.into_iter().zip([0, 7]) {
+        task.saved.insert(
+            hash,
+            Saved {
+                position: Some(position),
+                ..Saved::default()
+            },
+        );
+    }
+    let batch = Arc::new(());
+    task.on_msg(
+        Msg::ReserveRestoreOrder(hashes.to_vec(), Arc::clone(&batch)),
+        &mut Vec::new(),
+    );
+    let _ready = register(&mut task, hashes[1], TorrentState::Checking, true);
+    task.snapshot(Duration::ZERO);
+    assert_eq!(task.saved[&hashes[0]].position, Some(0));
+    assert_eq!(task.saved[&hashes[1]].position, Some(7));
+    task.on_msg(Msg::ReleaseRestoreOrder(batch), &mut Vec::new());
+    task.snapshot(Duration::ZERO);
+    assert_eq!(task.saved[&hashes[1]].position, Some(0));
+}
+
+#[test]
+fn interrupted_first_start_does_not_persist_readiness_as_user_order() {
+    let mut task = task();
+    let hashes = [Id20([1; 20]), Id20([2; 20])];
+    let batch = Arc::new(());
+    task.on_msg(
+        Msg::ReserveRestoreOrder(hashes.to_vec(), Arc::clone(&batch)),
+        &mut Vec::new(),
+    );
+    let _ready = register(&mut task, hashes[1], TorrentState::Checking, true);
+    task.snapshot(Duration::ZERO);
+    assert!(
+        !task.saved.contains_key(&hashes[0]),
+        "unbound reservations persisted phantom records"
+    );
+    assert_eq!(
+        task.saved[&hashes[1]].position, None,
+        "a crash would put the later ready hash first"
+    );
+    task.on_msg(Msg::ReleaseRestoreOrder(batch), &mut Vec::new());
+    task.snapshot(Duration::ZERO);
+    assert_eq!(task.saved[&hashes[1]].position, Some(0));
+}
+
+#[test]
+fn restored_ready_checks_use_configured_capacity_above_four() {
+    let mut task = task();
+    task.mgr.set_config(QueueConfig {
+        active_checking: 6,
+        ..QueueConfig::default()
+    });
+    let hashes: Vec<_> = (0..9).map(|index| Id20([index; 20])).collect();
+    task.on_msg(
+        Msg::ReserveRestoreOrder(hashes.clone(), Arc::new(())),
+        &mut Vec::new(),
+    );
+    // The first reserved hash stays unbound. Ready checks still use all six
+    // configured slots; neither preparation workers nor reservations cap them.
+    let mut ready: Vec<_> = hashes[1..]
+        .iter()
+        .map(|&hash| register(&mut task, hash, TorrentState::Checking, true))
+        .collect();
+    let now = task.clock.borrow().at;
+    task.step_at(now, Duration::ZERO);
+    for (index, torrent) in ready.iter_mut().enumerate() {
+        if index < 6 {
+            take_grant(torrent, 0).send(()).unwrap();
+        } else {
+            assert!(controls(&mut torrent.rx).is_empty());
+        }
+    }
+}
+
+#[test]
+fn explicit_queue_move_supersedes_an_unfinished_restore_batch() {
+    let mut task = task();
+    let hashes = [Id20([1; 20]), Id20([2; 20]), Id20([3; 20])];
+    task.on_msg(
+        Msg::ReserveRestoreOrder(hashes.to_vec(), Arc::new(())),
+        &mut Vec::new(),
+    );
+    let _first = register(&mut task, hashes[0], TorrentState::Downloading, true);
+    let _third = register(&mut task, hashes[2], TorrentState::Downloading, true);
+    let (reply, _) = oneshot::channel();
+    task.on_msg(Msg::Move(hashes[0], Move::Bottom, reply), &mut Vec::new());
+    assert!(task.restore_order.is_empty());
+    let _late = register(&mut task, hashes[1], TorrentState::Downloading, true);
+    assert_eq!(task.mgr.download_order(), &[QId(2), QId(0), QId(3)]);
+}
+
 #[tokio::test]
 async fn close_ends_the_task_and_later_requests_fail_at_once() {
     let h = spawn(Settings {

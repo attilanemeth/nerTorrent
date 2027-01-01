@@ -329,6 +329,77 @@ fn incoming_immediately_replaces_the_least_recently_useful_idle_seed() {
 }
 
 #[test]
+fn incoming_reclaims_an_idle_seed_without_activity_before_a_used_seed() {
+    let start = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 2,
+        ..QueueConfig::default()
+    });
+    for id in 0..3 {
+        add(&mut queue, id, Seeding);
+    }
+    assert_eq!(
+        changes(&mut queue, start),
+        [change(0, true), change(1, true)]
+    );
+    admission(
+        &mut queue,
+        0,
+        start,
+        SeedAdmission {
+            last_activity: Some(start),
+            ..SeedAdmission::default()
+        },
+    );
+    let now = start + Duration::from_secs(1);
+    admission(&mut queue, 2, now, incoming());
+    assert_eq!(
+        changes(&mut queue, now),
+        [change(1, false), change(2, true)]
+    );
+}
+
+#[test]
+fn simultaneous_incoming_waiters_keep_swarm_order_not_id_or_activity_order() {
+    let start = Instant::now();
+    let mut queue = QueueManager::new(QueueConfig {
+        active_seeds: 1,
+        ..QueueConfig::default()
+    });
+    add(&mut queue, 0, Seeding);
+    admission(
+        &mut queue,
+        0,
+        start,
+        SeedAdmission {
+            uploading: true,
+            ..SeedAdmission::default()
+        },
+    );
+    assert_eq!(changes(&mut queue, start), [change(0, true)]);
+    let now = start + Duration::from_secs(2);
+    for (id, seeders, last_activity) in [(9, 1, start), (1, 20, now)] {
+        add(&mut queue, id, Seeding);
+        queue.update_stats(TorrentId(id), measured_seed(seeders));
+        admission(
+            &mut queue,
+            id,
+            now,
+            SeedAdmission {
+                last_activity: Some(last_activity),
+                ..incoming()
+            },
+        );
+    }
+    assert!(changes(&mut queue, now).is_empty());
+    admission(&mut queue, 0, now, SeedAdmission::default());
+    assert_eq!(
+        changes(&mut queue, now),
+        [change(0, false), change(9, true)]
+    );
+}
+
+#[test]
 fn live_uploads_are_protected_even_with_zero_sampled_rate() {
     let start = Instant::now();
     let mut queue = QueueManager::new(QueueConfig {
@@ -1236,6 +1307,15 @@ proptest! {
                 now += EVALUATION_INTERVAL;
                 let delta = observe(&mut queue, now, &mut active);
                 let total = check_limits(config, &mut torrents, &active, now);
+                let expected_grants: BTreeSet<_> = active.iter().copied().filter(|id| {
+                    torrents[id.0 as usize].is_some_and(|torrent| {
+                        torrent.info.auto_managed && torrent.info.state == Seeding
+                    })
+                }).collect();
+                prop_assert_eq!(
+                    queue.seed_grant_order().iter().copied().collect::<BTreeSet<_>>(),
+                    expected_grants,
+                );
                 let higher_priority_before = higher_priority_count;
                 higher_priority_count = active.iter().filter(|id| {
                     torrents[id.0 as usize].is_some_and(|torrent| {

@@ -65,6 +65,8 @@ pub(crate) struct Shared {
     control_mailbox: Arc<Semaphore>,
     pub(crate) cfg: SessionConfig,
     pub(crate) disk: DiskPool,
+    /// Bounded post-flush record work, separate from payload disk workers.
+    pub(crate) startup_checkpoints: Arc<crate::resume::checkpoint_executor::Executor>,
     pub(crate) hasher: HasherPool,
     pub(crate) store: StoreBuffer,
     /// Bounds web seed groups waiting for download credit before entering the shared store.
@@ -621,6 +623,7 @@ impl Session {
         let chunk_limit = partial.chunk_limit(store.capacity());
         let files = Arc::new(FilePool::new(cfg.max_open_files));
         let bound = Arc::new(BoundFilePool::new(cfg.max_open_files, Arc::clone(&files)));
+        let startup_checkpoints = Arc::new(crate::resume::checkpoint_executor::Executor::new()?);
         let queue = queue_task::spawn(queue_task::Settings {
             config: cfg.queue,
             share_ratio_limit: cfg.share_ratio_limit,
@@ -631,6 +634,7 @@ impl Session {
         let shared = Arc::new(Shared {
             control_mailbox: Arc::new(Semaphore::new(CONTROL_MAILBOX_BYTES)),
             disk: DiskPool::new(cfg.disk_threads, disk_queue),
+            startup_checkpoints,
             hasher: HasherPool::new(cfg.hasher_threads, 1024),
             store,
             webseed_staging: StoreBuffer::new(crate::webseed::STAGING_BYTES),
@@ -917,8 +921,9 @@ impl Session {
     /// Session teardown continues even when a torrent reports an error.
     ///
     /// # Errors
-    /// Returns the first torrent shutdown error, including failure to record storage loss,
-    /// or a timeout if the session cannot obtain all shutdown replies within its deadline.
+    /// Returns the first torrent shutdown error, including an incomplete final checkpoint
+    /// or failure to record storage loss. Also returns a timeout if the session cannot
+    /// obtain all shutdown replies within its deadline.
     pub async fn try_shutdown(&self) -> io::Result<()> {
         self.shared.close();
         // Stop every torrent: the queue task keeps each mailbox open, so without this the
@@ -950,6 +955,28 @@ impl Session {
                     "timed out waiting for torrents to stop",
                 )
             });
+        }
+        // Accepted post-flush continuations retain storage and write fences.
+        // Drain them before allowing a successor session to reuse this state.
+        match tokio::time::timeout(
+            SHUTDOWN_TASKS_TIMEOUT,
+            self.shared.startup_checkpoints.wait_stopped(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                stop_error.get_or_insert(error);
+            }
+            Err(_) => {
+                tracing::warn!("startup checkpoint workers did not stop in time");
+                stop_error.get_or_insert_with(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out draining startup checkpoint workers",
+                    )
+                });
+            }
         }
         if let Some(pm) = &self.portmap {
             pm.shutdown().await;
@@ -1056,6 +1083,19 @@ impl Session {
             .map_or((true, None, None), |v| {
                 (v.auto_managed, v.share_ratio_limit, v.seed_time_limit)
             })
+    }
+
+    /// Reserves initial-check FIFO ranks in library order before concurrent
+    /// restored storage preparation. Ready torrents may register in any order;
+    /// saved download positions still take precedence over library order.
+    ///
+    /// Call before starting restored actors and keep the returned guard until
+    /// their registration acknowledgements arrive. Reservations consume no
+    /// admission slots and do not bind storage. Dropping the guard releases
+    /// unused ranks. Ordinary runtime adds retain registration-order FIFO.
+    #[must_use = "retain the order guard until restored registrations finish"]
+    pub fn reserve_restored_torrent_order(&self, hashes: &[Id20]) -> impl Drop + use<> {
+        self.shared.queue.reserve_restored_order(hashes)
     }
 
     /// Whether storage jobs still hold a torrent's output reservation, including after
@@ -3385,8 +3425,8 @@ impl TorrentHandle {
     /// Stops the torrent as in [`TorrentHandle::shutdown`] and reports its result.
     ///
     /// # Errors
-    /// Returns an error if shutdown cannot record storage loss, including on timeout,
-    /// or if the actor stops without answering the request.
+    /// Returns an error if shutdown cannot finish its final checkpoint or record storage
+    /// loss, including on timeout, or if the actor stops without answering the request.
     pub async fn try_shutdown(&self) -> io::Result<()> {
         let (reply, result) = oneshot::channel();
         let request = torrent::ShutdownRequest::Plain(reply);

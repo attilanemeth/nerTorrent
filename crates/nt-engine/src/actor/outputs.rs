@@ -2,6 +2,7 @@
 
 mod comparison;
 mod identity;
+mod startup_observation;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
@@ -500,7 +501,109 @@ enum UpdatePlan {
 }
 
 impl ClaimTable {
-    /// Fresh full-observation comparison used only by startup validation.
+    fn read_only_comparisons(&self) -> Result<Vec<Comparison>, CommandError> {
+        let seeds: Vec<_> = self
+            .claims
+            .iter()
+            .filter(|(_, claim)| claim.read_only)
+            .collect();
+        for (_, claim) in &seeds {
+            if claim.unresolved || claim.paths.is_empty() || claim.moving_to.is_some() {
+                return Err(cmd_err(
+                    CommandErrorCode::InvalidState,
+                    "cannot resolve restored seed-only output claims",
+                ));
+            }
+        }
+        let batch = seeds.iter().all(|(_, claim)| {
+            claim.removal == RemovalState::Active && claim.pending_roots.is_empty()
+        });
+        let groups: Vec<_> = if batch {
+            seeds.first().map_or_else(Vec::new, |(id, _)| {
+                vec![(
+                    **id,
+                    seeds
+                        .iter()
+                        .flat_map(|(_, claim)| claim.paths.clone())
+                        .collect(),
+                )]
+            })
+        } else {
+            seeds
+                .iter()
+                .map(|(id, claim)| (**id, claim.paths.clone()))
+                .collect()
+        };
+        tracing::info!(
+            seed_only_torrents = seeds.len(),
+            ownership_passes = groups.len(),
+            "validating restored seed-only ownership"
+        );
+        let mut comparisons = Vec::with_capacity(groups.len());
+        for (id, candidates) in groups {
+            let mut comparison = self.compare(id, candidates, Check::Admission { pending: true });
+            comparison.read_only = true;
+            for (&other, writer) in &self.claims {
+                if other != id
+                    && !writer.read_only
+                    && writer.pending_roots.is_empty()
+                    && (writer.unresolved || writer.paths.is_empty())
+                {
+                    let root = writer.root.clone().ok_or_else(|| {
+                        cmd_err(
+                            CommandErrorCode::InvalidState,
+                            "cannot resolve restored writer output claims",
+                        )
+                    })?;
+                    comparison.competitors.push(Competitor {
+                        read_only: false,
+                        id: other,
+                        paths: OutputPaths::whole_root(root),
+                        removing: writer.removal != RemovalState::Active,
+                    });
+                }
+            }
+            comparisons.push(comparison);
+        }
+        Ok(comparisons)
+    }
+
+    /// Only called in index construction, before releasing the ownership lock or
+    /// starting torrents. Borrow this pass's observations; never cache a verdict.
+    fn validate_initialized_read_only(&self, unresolved: &[TorrentId]) -> Result<(), CommandError> {
+        let comparisons = self.read_only_comparisons()?;
+        if comparisons.is_empty() {
+            return Ok(());
+        }
+        let unresolved: HashSet<_> = unresolved.iter().copied().collect();
+        let mut observed = HashMap::new();
+        for (id, claim) in &self.claims {
+            if unresolved.contains(id) {
+                continue;
+            }
+            let Some(observation) = &claim.observation else {
+                continue;
+            };
+            let mut offset = 0;
+            for (_, output) in claim.kinded_outputs() {
+                let count = output.entry_count() * if output.is_whole() { 1 } else { 2 };
+                let paths = &observation.paths()[offset..offset + count];
+                // Claims retain each Arc for the entire comparison. Pointer identity
+                // selects an observation, not an on-disk identity or a path verdict.
+                observed.insert(Arc::as_ptr(&output), paths);
+                offset += count;
+            }
+        }
+        for mut comparison in comparisons {
+            // Unknown roots and failed observations use the comparison's strict
+            // fresh probe, including its early exit on the first physical conflict.
+            comparison.check_with(|output| observed.get(&Arc::as_ptr(output)).copied())?;
+        }
+        tracing::info!("restored seed-only ownership validated");
+        Ok(())
+    }
+
+    /// Full-observation comparison for startup validation and removal fallback.
     fn compare(&self, id: TorrentId, candidates: Vec<ResolvedOutput>, check: Check) -> Comparison {
         let mut comparison = Comparison {
             read_only: false,
@@ -1051,7 +1154,9 @@ fn scope_variant_index(
 }
 
 /// Shared by the engine, magnet adoption workers and deletion recovery. All
-/// ownership edits advance the revision. The mutex never covers filesystem I/O.
+/// ownership edits advance the revision. Live operations observe outside the
+/// mutex; startup validation may probe unresolved roots while holding it, before
+/// any torrent starts.
 #[derive(Default)]
 pub(super) struct Outputs {
     table: Mutex<ClaimTable>,
@@ -1373,74 +1478,9 @@ impl Outputs {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn validate_read_only(&self) -> Result<(), CommandError> {
-        let mut comparisons = Vec::new();
-        {
-            let table = self.lock();
-            let seeds: Vec<_> = table
-                .claims
-                .iter()
-                .filter(|(_, claim)| claim.read_only)
-                .collect();
-            for (_, claim) in &seeds {
-                if claim.unresolved || claim.paths.is_empty() || claim.moving_to.is_some() {
-                    return Err(cmd_err(
-                        CommandErrorCode::InvalidState,
-                        "cannot resolve restored seed-only output claims",
-                    ));
-                }
-            }
-            let batch = seeds.iter().all(|(_, claim)| {
-                claim.removal == RemovalState::Active && claim.pending_roots.is_empty()
-            });
-            let groups: Vec<_> = if batch {
-                seeds.first().map_or_else(Vec::new, |(id, _)| {
-                    vec![(
-                        **id,
-                        seeds
-                            .iter()
-                            .flat_map(|(_, claim)| claim.paths.clone())
-                            .collect(),
-                    )]
-                })
-            } else {
-                seeds
-                    .iter()
-                    .map(|(id, claim)| (**id, claim.paths.clone()))
-                    .collect()
-            };
-            tracing::info!(
-                seed_only_torrents = seeds.len(),
-                ownership_passes = groups.len(),
-                "validating restored seed-only ownership"
-            );
-            for (id, candidates) in groups {
-                let mut comparison =
-                    table.compare(id, candidates, Check::Admission { pending: true });
-                comparison.read_only = true;
-                for (&other, writer) in &table.claims {
-                    if other != id
-                        && !writer.read_only
-                        && writer.pending_roots.is_empty()
-                        && (writer.unresolved || writer.paths.is_empty())
-                    {
-                        let root = writer.root.clone().ok_or_else(|| {
-                            cmd_err(
-                                CommandErrorCode::InvalidState,
-                                "cannot resolve restored writer output claims",
-                            )
-                        })?;
-                        comparison.competitors.push(Competitor {
-                            read_only: false,
-                            id: other,
-                            paths: OutputPaths::whole_root(root),
-                            removing: writer.removal != RemovalState::Active,
-                        });
-                    }
-                }
-                comparisons.push(comparison);
-            }
-        }
+        let comparisons = self.lock().read_only_comparisons()?;
         for mut comparison in comparisons {
             comparison.check()?;
         }
@@ -2045,9 +2085,28 @@ impl Outputs {
     /// Observe every restored claim once and build the authoritative indexes. Call
     /// on a blocking worker after claims are restored and pending removals
     /// reserved, before any torrent starts.
+    #[cfg(test)]
     pub(super) fn initialize_index(&self) -> io::Result<IndexReport> {
+        self.initialize_index_checked(false)
+    }
+
+    /// Build and validate from one fresh observation pass before starting torrents.
+    /// A later call observes the filesystem again; no startup verdict is reused.
+    pub(super) fn initialize_and_validate_read_only(&self) -> io::Result<IndexReport> {
+        self.initialize_index_checked(true)
+    }
+
+    fn initialize_index_checked(&self, validate: bool) -> io::Result<IndexReport> {
+        self.initialize_index_with_workers(validate, startup_observation::WORKERS)
+    }
+
+    fn initialize_index_with_workers(
+        &self,
+        validate: bool,
+        workers: usize,
+    ) -> io::Result<IndexReport> {
         let mut report = IndexReport::default();
-        let claims: Vec<(TorrentId, Vec<(PathKind, ResolvedOutput)>)> = {
+        let mut claims: Vec<startup_observation::StartupClaim> = {
             let table = self.lock();
             table
                 .claims
@@ -2055,10 +2114,26 @@ impl Outputs {
                 .map(|(&id, claim)| (id, claim.kinded_outputs()))
                 .collect()
         };
-        let mut probe = ClaimProbe::default();
+        // Nearby roots keep each worker's bound ancestor chain useful. The ID
+        // tie-breaker also makes the fair scheduling order reproducible.
+        claims.sort_unstable_by(|(left_id, left), (right_id, right)| {
+            left.first()
+                .map(|(_, output)| &output.root.path)
+                .cmp(&right.first().map(|(_, output)| &output.root.path))
+                .then_with(|| left_id.cmp(right_id))
+        });
+        #[cfg(test)]
+        let latency = tests::STARTUP_OBSERVATION_LATENCY.with(|latency| latency.get());
+        let fresh = startup_observation::observe(&claims, workers, |probe, output, path| {
+            #[cfg(test)]
+            if !latency.is_zero() {
+                std::thread::sleep(latency);
+            }
+            probe.observe(&output.root.path, &output.root.allowed, path)
+        })?;
         let mut observations: Vec<(TorrentId, ClaimObservation<FileIdentity>)> = Vec::new();
-        for (id, kinded) in claims {
-            match observe_outputs(&kinded, &mut probe) {
+        for ((id, _), observation) in claims.into_iter().zip(fresh) {
+            match observation {
                 Ok(observation) => {
                     report.observed += observation.paths().len();
                     observations.push((id, observation));
@@ -2083,6 +2158,11 @@ impl Outputs {
             );
         }
         table.initialized = true;
+        if validate {
+            table
+                .validate_initialized_read_only(&report.unresolved)
+                .map_err(|error| io::Error::other(error.message))?;
+        }
         Ok(report)
     }
 

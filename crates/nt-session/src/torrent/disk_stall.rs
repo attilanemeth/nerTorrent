@@ -85,8 +85,9 @@ impl Actor {
                 .is_none_or(|episode| episode.generation != generation)
             {
                 let age_secs = age.as_secs();
+                let checkpoint_phase = self.ckpt.startup_progress.as_ref().map(|p| p.phase_name());
                 warn!(
-                    name = %self.name(), operation, age_secs,
+                    name = %self.name(), operation, age_secs, checkpoint_phase,
                     "disk job slow (no progress for {age_secs}s). The drive may be slow or a large file is being prepared"
                 );
                 self.disk_stall.reported = Some(ReportedStall {

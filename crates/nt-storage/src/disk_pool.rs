@@ -193,6 +193,7 @@ struct QueueEntry {
 // Keep the public DiskJob variants available for exhaustive matching by callers.
 enum QueuedJob {
     Disk(DiskJob),
+    ObservedDisk(Box<ObservedJob>),
     ReadBlocks(ReadBlocksJob),
     FileCheck(FileCheckJob),
     Maintenance {
@@ -205,9 +206,18 @@ enum QueuedJob {
     },
 }
 
+struct ObservedJob {
+    job: DiskJob,
+    on_start: Box<dyn FnOnce() + Send>,
+}
+
 impl QueuedJob {
     fn queued_bytes(&self) -> usize {
         match self {
+            Self::ObservedDisk(observed) => match &observed.job {
+                DiskJob::Read { len, .. } | DiskJob::VerifyRead { len, .. } => *len as usize,
+                _ => 0,
+            },
             Self::ReadBlocks(job) => job.batch.requested_bytes(),
             Self::CreateRead { bytes, .. } | Self::Maintenance { bytes, .. } => *bytes,
             Self::Disk(DiskJob::Read { len, .. } | DiskJob::VerifyRead { len, .. }) => {
@@ -223,6 +233,11 @@ impl QueuedJob {
     fn run(self) {
         match self {
             Self::Disk(job) => run(job),
+            Self::ObservedDisk(observed) => {
+                let ObservedJob { job, on_start } = *observed;
+                on_start();
+                run(job);
+            }
             Self::CreateRead { read, .. } => read(),
             Self::Maintenance { work, .. } => work(),
             Self::FileCheck(FileCheckJob {
@@ -248,6 +263,7 @@ impl QueuedJob {
     fn into_disk_job(self) -> DiskJob {
         match self {
             Self::Disk(job) => job,
+            Self::ObservedDisk(observed) => observed.job,
             _ => unreachable!("the sender returns the submitted job"),
         }
     }
@@ -356,6 +372,27 @@ impl DiskPool {
     pub fn try_submit(&self, job: DiskJob) -> Result<(), DiskQueueFull> {
         self.enqueue(QueuedJob::Disk(job), false)
             .map_err(|job| DiskQueueFull(job.into_disk_job()))
+    }
+
+    /// Submit a job with a worker-start notification, for measuring queue latency.
+    /// The callback runs immediately before the job and must not block or panic.
+    ///
+    /// # Errors
+    /// Returns the job under the same conditions as [`Self::try_submit`].
+    /// The callback is dropped on refusal; it is never called for a refused job.
+    pub fn try_submit_observed(
+        &self,
+        job: DiskJob,
+        on_start: impl FnOnce() + Send + 'static,
+    ) -> Result<(), DiskQueueFull> {
+        self.enqueue(
+            QueuedJob::ObservedDisk(Box::new(ObservedJob {
+                job,
+                on_start: Box::new(on_start),
+            })),
+            false,
+        )
+        .map_err(|job| DiskQueueFull(job.into_disk_job()))
     }
 
     /// Non-blocking submit of an upload batch on the same queue as other disk jobs.
@@ -569,6 +606,56 @@ mod tests {
         (0..n)
             .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8)
             .collect()
+    }
+
+    #[test]
+    fn observed_jobs_keep_read_limits_and_notify_only_when_dequeued() {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+        let disk = DiskPool::with_read_queue_bytes(1, 1, 256);
+        let dir = tempfile::tempdir().unwrap();
+        let (release, gate) = mpsc::channel();
+        let (started, running) = mpsc::channel();
+        assert!(disk.submit_maintenance(0, move || {
+            started.send(()).unwrap();
+            let _ = gate.recv_timeout(TIMEOUT);
+        }));
+        running.recv_timeout(TIMEOUT).unwrap();
+        let read = |len| DiskJob::Read {
+            storage: make(dir.path()),
+            piece: PieceIndex(0),
+            offset: 0,
+            len,
+            on_done: Box::new(|_| {}),
+        };
+        assert!(
+            disk.try_submit_observed(read(257), || panic!("oversized read started"))
+                .is_err()
+        );
+        let (events, received) = mpsc::channel();
+        let begin = events.clone();
+        disk.try_submit_observed(
+            DiskJob::Flush {
+                storage: make(dir.path()),
+                on_done: Box::new(move |_| {
+                    events.send("finished").unwrap();
+                }),
+            },
+            move || {
+                begin.send("started").unwrap();
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            received.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(
+            disk.try_submit_observed(read(1), || panic!("refused job started"))
+                .is_err()
+        );
+        release.send(()).unwrap();
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), "started");
+        assert_eq!(received.recv_timeout(TIMEOUT).unwrap(), "finished");
     }
 
     #[test]

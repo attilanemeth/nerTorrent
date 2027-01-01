@@ -1,5 +1,6 @@
 //! Decide ownership from a snapshot of the library's claims.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use nt_api::TorrentId;
@@ -7,7 +8,7 @@ use nt_api::command::{CommandError, CommandErrorCode};
 use nt_storage::bound::{ClaimProbe, FileIdentity};
 
 use super::super::io_err;
-use super::identity::{ClaimObservation, IdentityIndex, PathKind};
+use super::identity::{ClaimObservation, IdentityIndex, PathKind, TaggedPath};
 use super::{OutputPaths, OutputRoot, ResolvedOutput, cmd_err, observe_outputs};
 
 #[derive(Clone, Copy)]
@@ -45,9 +46,8 @@ impl Competitor {
     }
 }
 
-/// Fresh full-observation comparison, used only by startup validation where the
-/// on-disk state is re-checked rather than trusted (and where a full library
-/// walk is acceptable).
+/// Full-observation comparison for startup and conservative removal fallback.
+/// Startup can share its fresh index-building observations within the same pass.
 pub(super) struct Comparison {
     pub(super) read_only: bool,
     pub(super) candidates: Vec<ResolvedOutput>,
@@ -121,6 +121,13 @@ impl Comparison {
     }
 
     pub(super) fn check(&mut self) -> Result<bool, CommandError> {
+        self.check_with(|_| None)
+    }
+
+    pub(super) fn check_with<'a>(
+        &mut self,
+        mut cached: impl FnMut(&ResolvedOutput) -> Option<&'a [TaggedPath<FileIdentity>]>,
+    ) -> Result<bool, CommandError> {
         self.retain_read_only_sharers();
         let deleting = self.check.deleting();
         let pending = match self.lexical()? {
@@ -136,18 +143,25 @@ impl Comparison {
         let mut probe = probe_for(self.check, self.read_only, &self.competitors);
         let mut observed = Vec::new();
         for paths in &self.candidates {
-            for path in paths.observe(&mut probe) {
-                observed.push(path.map_err(|error| io_err(&error))?);
-            }
+            observed.push(match cached(paths) {
+                Some(paths) => Cow::Borrowed(paths),
+                None => Cow::Owned(
+                    observe_outputs(&[(PathKind::Main, Arc::clone(paths))], &mut probe)
+                        .map_err(|error| io_err(&error))?
+                        .into_paths(),
+                ),
+            });
         }
         let mut index = IdentityIndex::<FileIdentity>::default();
-        for path in &observed {
+        for tagged in observed.iter().flat_map(|group| group.iter()) {
+            let path = &tagged.path;
             index.insert(path.entry(), path.locations());
             if let Some(parent) = path.regular_file_parent() {
                 index.record_regular_file(parent, path.name_is_unresolved());
             }
         }
-        if let Some(other) = physical_conflict_fresh(&self.competitors, &index, &mut probe)? {
+        if let Some(other) = physical_conflict(&self.competitors, &index, &mut cached, &mut probe)?
+        {
             return if deleting {
                 Ok(false)
             } else {
@@ -157,7 +171,7 @@ impl Comparison {
         if let Some(error) = pending {
             return Err(error);
         }
-        physical_conflict_fresh(&self.pending, &index, &mut probe)?
+        physical_conflict(&self.pending, &index, &mut cached, &mut probe)?
             .map_or(Ok(true), |other| Err(other.error()))
     }
 }
@@ -238,22 +252,54 @@ fn probe_for(check: Check, read_only: bool, competitors: &[Competitor]) -> Claim
     }
 }
 
-fn physical_conflict_fresh<'a>(
+fn physical_conflict<'a, 'b>(
     competitors: &'a [Competitor],
     index: &IdentityIndex<'_, FileIdentity>,
+    cached: &mut impl FnMut(&ResolvedOutput) -> Option<&'b [TaggedPath<FileIdentity>]>,
     probe: &mut ClaimProbe,
 ) -> Result<Option<&'a Competitor>, CommandError> {
     for other in competitors {
-        for path in other.paths.observe(probe) {
-            let path = path.map_err(|error| io_err(&error))?;
-            if index.overlaps(path.entry(), path.locations())
-                || path.regular_file_parent().is_some_and(|parent| {
-                    index.may_share_regular_file(parent, path.name_is_unresolved())
-                })
-            {
-                return Ok(Some(other));
+        if let Some(paths) = cached(&other.paths) {
+            for tagged in paths {
+                let path = &tagged.path;
+                if overlaps(
+                    index,
+                    path.entry(),
+                    path.locations(),
+                    path.regular_file_parent(),
+                    path.name_is_unresolved(),
+                ) {
+                    return Ok(Some(other));
+                }
+            }
+        } else {
+            // Probe one variant at a time: an established conflict must win over
+            // an inaccessible later path, including during removal recovery.
+            for path in other.paths.observe(probe) {
+                let path = path.map_err(|error| io_err(&error))?;
+                if overlaps(
+                    index,
+                    path.entry(),
+                    path.locations(),
+                    path.regular_file_parent(),
+                    path.name_is_unresolved(),
+                ) {
+                    return Ok(Some(other));
+                }
             }
         }
     }
     Ok(None)
+}
+
+fn overlaps<'a>(
+    index: &IdentityIndex<'_, FileIdentity>,
+    entry: Option<FileIdentity>,
+    locations: impl Iterator<Item = (FileIdentity, &'a [String])>,
+    regular_file_parent: Option<FileIdentity>,
+    name_is_unresolved: bool,
+) -> bool {
+    index.overlaps(entry, locations)
+        || regular_file_parent
+            .is_some_and(|parent| index.may_share_regular_file(parent, name_is_unresolved))
 }

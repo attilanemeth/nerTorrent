@@ -1,6 +1,9 @@
 use super::*;
 
+mod startup;
+
 thread_local! {
+    pub(super) static STARTUP_OBSERVATION_LATENCY: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
     pub(super) static OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static ACTIVE_OBSERVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static ENTRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

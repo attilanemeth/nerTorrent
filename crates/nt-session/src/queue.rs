@@ -4,7 +4,7 @@
 //! checker and the schedulers for connections, announces and unchokes. Evaluate
 //! after a scheduling mutation, then again at the returned deadline.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -357,6 +357,26 @@ impl QueueManager {
             TorrentState::Seeding => self.seeding.push(id),
         }
         self.dirty = true;
+        true
+    }
+
+    /// A startup ID was reserved before storage preparation. Only ready actors
+    /// enter the manager; a missing earlier ID consumes no slot. Restore FIFO
+    /// among ready initial checks without changing runtime recheck ordering.
+    pub(crate) fn add_restored(&mut self, id: TorrentId, info: TorrentInfo) -> bool {
+        if !self.add(id, info) {
+            return false;
+        }
+        if info.state == TorrentState::Checking {
+            self.checking.pop();
+            // A late ready binding must not revoke a check already admitted.
+            let position = self
+                .checking
+                .iter()
+                .position(|other| other.0 > id.0 && !self.torrents[other].active)
+                .unwrap_or(self.checking.len());
+            self.checking.insert(position, id);
+        }
         true
     }
 
@@ -743,33 +763,25 @@ impl QueueManager {
                     || torrent.admission.interested
                     || torrent.admission.candidates)
         });
-        // Stable sorting preserves the established swarm ranking within each class.
-        self.ranked_seeds.sort_by(|a, b| {
-            let a = &self.torrents[&a.id];
-            let b = &self.torrents[&b.id];
-            let class = |torrent: &Torrent| {
-                if torrent.seed_protected(now) {
-                    0
-                } else if (!torrent.active || !torrent.admitted)
-                    && (torrent.admission.incoming || torrent.admission.interested)
-                {
-                    1
-                } else if (!torrent.active || !torrent.admitted) && torrent.admission.candidates {
-                    2
-                } else if has_waiters && torrent.active {
-                    3
-                } else if torrent.admission.candidates {
-                    4
-                } else {
-                    5
-                }
-            };
-            class(a).cmp(&class(b)).then_with(|| match class(a) {
-                1 => a.incoming_since.cmp(&b.incoming_since),
-                2 => a.candidate_since.cmp(&b.candidate_since),
-                3 => b.admission.last_activity.cmp(&a.admission.last_activity),
-                _ => Ordering::Equal,
-            })
+        // Compute one key per seed instead of looking up both torrents on every
+        // comparison. Stable ties preserve the established swarm ranking.
+        self.ranked_seeds.sort_by_cached_key(|seed| {
+            let torrent = &self.torrents[&seed.id];
+            if torrent.seed_protected(now) {
+                (0, None, Reverse(None))
+            } else if (!torrent.active || !torrent.admitted)
+                && (torrent.admission.incoming || torrent.admission.interested)
+            {
+                (1, torrent.incoming_since, Reverse(None))
+            } else if (!torrent.active || !torrent.admitted) && torrent.admission.candidates {
+                (2, torrent.candidate_since, Reverse(None))
+            } else if has_waiters && torrent.active {
+                (3, None, Reverse(torrent.admission.last_activity))
+            } else if torrent.admission.candidates {
+                (4, None, Reverse(None))
+            } else {
+                (5, None, Reverse(None))
+            }
         });
         slots.select(
             &mut self.torrents,
@@ -834,6 +846,8 @@ impl QueueManager {
                         .get(&seed.id)
                         .is_some_and(|torrent| torrent.active)
                 })
+                // Ranked seeds are auto-managed and cannot exceed this capacity.
+                .take(self.seed_capacity)
                 .map(|seed| seed.id),
         );
     }
@@ -860,7 +874,8 @@ impl ActiveSlots {
         mut class: usize,
     ) {
         for id in ids {
-            if self.total == 0 {
+            // Only downloads can bypass their class limit through the slow exemption.
+            if self.total == 0 || (class == 0 && state != TorrentState::Downloading) {
                 break;
             }
             let Some(torrent) = torrents.get_mut(&id) else {

@@ -161,13 +161,19 @@ impl Run {
     }
 
     async fn stop(self) -> Actor {
+        // These fixtures use virtual time for recovery. The external disk worker
+        // needs real time to finish the final checkpoint before its deadline.
+        tokio::time::resume();
         let (reply, stopped) = oneshot::channel();
         self.tx
             .send(TorrentMsg::Shutdown(ShutdownRequest::Plain(reply)))
             .await
             .unwrap();
-        stopped.await.unwrap().unwrap();
-        self.join.await.unwrap()
+        let result = stopped.await.unwrap();
+        let actor = self.join.await.unwrap();
+        tokio::time::pause();
+        result.unwrap();
+        actor
     }
 }
 
@@ -902,7 +908,7 @@ async fn marker_write_failure_blocks_recovery_and_retry_fences_an_older_checkpoi
     assert!(marker_reply(&mut actor, &mut io).await);
     before.data.needs_revalidation = true;
     assert_eq!(record(state.path(), &meta).unwrap(), before);
-    assert!(actor.shared.disk.try_submit(old).is_ok());
+    actor.submit_checkpoint_job(old);
     old_written.await.unwrap().unwrap();
     assert_eq!(record(state.path(), &meta).unwrap(), before);
 
