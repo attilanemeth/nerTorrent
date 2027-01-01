@@ -676,10 +676,9 @@ struct Driver {
     conns: HashMap<ConnectionKey, ConnState>,
     /// Connections that got input since they were last serviced.
     touched: HashSet<ConnectionKey>,
-    /// Finished connections that were not reapable yet because they still owed a datagram
-    /// (RESET, last ACK). Polling that output is what makes them reapable, and nt-utp does
-    /// not report that (its terminal deadline fires before the output is polled, once), so
-    /// they are looked at once more right after the next transmit pass. No timer involved.
+    /// Finished connections awaiting a post-output reapability check (RESET, last ACK).
+    /// Polling output need not produce another stream event. Linger-only connections
+    /// wait for their indexed deadline instead of being serviced on every driver turn.
     unreaped: Vec<ConnectionKey>,
     counters: Arc<Counters>,
     pmtu_mem: PmtuMemory,
@@ -1122,10 +1121,13 @@ impl Driver {
             self.socket.remove(key);
             self.conns.remove(&key);
             self.counters.connections.fetch_sub(1, Ordering::Relaxed);
-        } else if finished && st.closed.is_some() && !self.unreaped.contains(&key) {
-            // Only a connection that is closed can become reapable by polling its output; one
-            // that merely saw the peer's FIN (EOF delivered, write side still open) is not
-            // re-serviced on every turn.
+        } else if finished
+            && st.closed.is_some()
+            && conn.has_pending_terminal_output()
+            && !self.unreaped.contains(&key)
+        {
+            // Retry only after output can make progress. Timer expiry and new input
+            // already report the specific connection that needs service.
             self.unreaped.push(key);
         }
         if handed_off {

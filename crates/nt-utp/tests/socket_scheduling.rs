@@ -290,6 +290,7 @@ fn direct_mutation_changes_deadline_and_enqueues_reset() {
         })
     );
     assert!(!connection.is_reapable());
+    assert!(connection.has_pending_terminal_output());
     assert_eq!(socket.poll_timeout(), Some(now));
     assert_eq!(socket.handle_timeout_with_changes(now), &[key]);
     assert!(socket.handle_timeout_with_changes(now).is_empty());
@@ -303,6 +304,12 @@ fn direct_mutation_changes_deadline_and_enqueues_reset() {
         PacketType::Reset
     );
     assert_eq!(socket.poll_timeout(), None);
+    assert!(
+        !socket
+            .connection(key)
+            .expect("registered peer")
+            .has_pending_terminal_output()
+    );
     assert!(
         socket
             .connection(key)
