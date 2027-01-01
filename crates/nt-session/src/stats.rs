@@ -24,6 +24,18 @@ pub enum TorrentState {
     Error,
 }
 
+/// Verification activity independent of the torrent's pause and transfer-queue state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationState {
+    /// No verification is requested or running.
+    #[default]
+    Idle,
+    /// A check is waiting for admission, resources or earlier work to drain.
+    Queued,
+    /// Verification work has been admitted; no piece need have completed yet.
+    Checking,
+}
+
 /// Lifetime elapsed time for one transfer phase, with a monotonic anchor while running.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TransferClock {
@@ -67,6 +79,8 @@ impl TransferClock {
 pub struct TorrentStats {
     /// Current state.
     pub state: TorrentState,
+    /// Actual verification phase, including checks that run while user-paused.
+    pub verification: VerificationState,
     /// Verified pieces.
     pub pieces_have: u32,
     /// Total pieces.
@@ -155,6 +169,10 @@ pub struct TorrentStats {
     /// Pieces submitted by the checker, including relocation verification.
     /// An explicit recheck resets this count.
     pub pieces_rechecked: u32,
+    /// Settled check decisions, including failed, trusted, and skipped pieces.
+    pub pieces_checked: u32,
+    /// Piece space covered by the current check, or zero when not checking.
+    pub pieces_check_total: u32,
     /// High-water mark of this torrent's simultaneously held verification range permits,
     /// including the full slot charge with a zero-byte store.
     pub read_bytes_peak: u64,
@@ -180,6 +198,7 @@ pub struct TorrentStats {
     /// The queue is holding this torrent back from joining the swarm. Its `state` is the
     /// one it will return to and its data can already be durable. Never set while
     /// `state` is [`TorrentState::Paused`] by the user, who is outside the queue.
+    /// Discoverable standby seeds report false even without a payload transfer grant.
     pub queued: bool,
     /// Payload bytes sent over the torrent's whole life (earlier runs included, from the
     /// resume record, when there is a state directory).
@@ -193,9 +212,9 @@ pub struct TorrentStats {
     pub seeding_secs: u64,
     /// Downloading clock, excluding verification, queue holds and pauses.
     pub downloading_clock: TransferClock,
-    /// Seeding clock at publication, including partial seeds and excluding queue holds and
-    /// pauses. The active anchor reflects capped time at publication. For a live sample
-    /// that also accounts for subsequent observation gaps, use
+    /// Seeding clock at publication, including partial and discoverable standby seeds,
+    /// excluding pauses and storage moves. The active anchor reflects capped time at
+    /// publication. For a live sample that also accounts for subsequent observation gaps, use
     /// [`crate::TorrentHandle::transfer_seconds_at`].
     pub seeding_clock: TransferClock,
     /// Unix seconds when the torrent was first added. An older checkpoint without
@@ -203,6 +222,9 @@ pub struct TorrentStats {
     pub added_at: Option<i64>,
     /// Unix seconds when the torrent first completed, if it did.
     pub completed_at: Option<i64>,
+    /// Unix seconds of the most recently sampled payload transfer, if any.
+    /// Sampled from run-scoped byte counters; not persisted across restarts.
+    pub last_activity: Option<i64>,
     /// Pieces are requested in ascending order ([`crate::TorrentHandle::set_sequential`]).
     pub sequential: bool,
     /// A streaming window is set ([`crate::TorrentHandle::set_streaming_range`]).
@@ -221,6 +243,11 @@ impl TorrentStats {
     pub(crate) fn new(state: TorrentState, pieces_total: u32, total_bytes: u64) -> Self {
         Self {
             state,
+            verification: if state == TorrentState::Checking {
+                VerificationState::Queued
+            } else {
+                VerificationState::Idle
+            },
             pieces_have: 0,
             pieces_total,
             pieces_remaining: pieces_total,
@@ -261,6 +288,8 @@ impl TorrentStats {
             wasted_bytes: 0,
             pieces_resumed: 0,
             pieces_rechecked: 0,
+            pieces_checked: 0,
+            pieces_check_total: 0,
             read_bytes_peak: 0,
             dht_peers: 0,
             webseeds_active: 0,
@@ -279,6 +308,7 @@ impl TorrentStats {
             seeding_clock: TransferClock::default(),
             added_at: None,
             completed_at: None,
+            last_activity: None,
             sequential: false,
             streaming: false,
             symlinks_created: 0,
@@ -322,7 +352,8 @@ impl TorrentStats {
         self.state != TorrentState::FetchingMetadata && self.pieces_remaining == 0 && self.durable
     }
 
-    /// All wanted pieces are durable and the torrent is active for uploading.
+    /// All wanted pieces are durable and the torrent is available for seeding.
+    /// Includes discoverable standby seeds awaiting payload transfer admission.
     #[must_use]
     pub fn is_active_seeding(&self) -> bool {
         matches!(self.state, TorrentState::Seeding | TorrentState::Finished)

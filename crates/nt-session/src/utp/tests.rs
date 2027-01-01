@@ -8,6 +8,8 @@ use super::*;
 use nt_net::udp::{self, UdpMux};
 use nt_utp::pmtu::MAX_PAYLOAD_SIZE;
 
+mod cleanup;
+
 struct End {
     handle: UtpHandle,
     accept: mpsc::Receiver<UtpStream>,

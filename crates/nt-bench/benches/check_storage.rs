@@ -123,6 +123,7 @@ fn report(name: &str, operation: impl FnOnce()) {
         file_opens,
         metadata,
         identity_checks,
+        pending_identity_reads,
     } = counts;
     let hit_rate = if hits + misses == 0 {
         "n/a".to_owned()
@@ -130,12 +131,13 @@ fn report(name: &str, operation: impl FnOnce()) {
         format!("{:.1}%", 100.0 * hits as f64 / (hits + misses) as f64)
     };
     eprintln!(
-        "{name}: {counts:?}, hit rate {hit_rate}, per piece: root/dir/file opens {:.3}/{:.3}/{:.3}, metadata {:.3}, identity {:.3}",
+        "{name}: {counts:?}, hit rate {hit_rate}, per piece: root/dir/file opens {:.3}/{:.3}/{:.3}, metadata {:.3}, identity {:.3}, pending identity {:.3}",
         root_opens as f64 / f64::from(PIECES),
         dir_opens as f64 / f64::from(PIECES),
         file_opens as f64 / f64::from(PIECES),
         metadata as f64 / f64::from(PIECES),
         identity_checks as f64 / f64::from(PIECES),
+        pending_identity_reads as f64 / f64::from(PIECES),
     );
 }
 

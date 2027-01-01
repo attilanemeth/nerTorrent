@@ -94,6 +94,8 @@ pub(super) fn torrent(name: &str, digest: u8) -> Vec<u8> {
 pub(super) async fn add_paused(actor: &mut Actor, root: &Path, bytes: Vec<u8>) -> CommandResult {
     actor
         .command(Command::AddTorrent {
+            root_name: None,
+            path_mappings: Vec::new(),
             source: MetainfoSource::Bytes(bytes),
             incomplete_path: None,
             save_path: root.to_path_buf(),
@@ -123,10 +125,12 @@ fn remember_test_evidence(record: &mut StoredDelete, meta: &Metainfo) {
     );
 }
 
-fn stored_removal(state: &Path, id: u64, root: &Path, bytes: &[u8]) -> StoredDelete {
+pub(super) fn stored_removal(state: &Path, id: u64, root: &Path, bytes: &[u8]) -> StoredDelete {
     let path = root.canonicalize().unwrap();
     let meta = Metainfo::from_bytes(bytes).unwrap();
     let mut record = StoredDelete {
+        root_name: None,
+        path_mappings: Vec::new(),
         id: TorrentId(id),
         key: meta.info_hash.wire_id().to_hex(),
         other_key: None,
@@ -553,6 +557,12 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         .clone();
     let running = handle.stats().state;
     actor.publish_command_effects();
+    assert!(handle.stats().seeding_clock.started_at.is_some());
+    let inspecting = handle.clone();
+    let (observed, inspection_state) = oneshot::channel();
+    actor.outputs.after_next_snapshot(move || {
+        let _ = observed.send(inspecting.stats().seeding_clock.started_at);
+    });
     let (entered, release) = actor
         .shared
         .gate_save(SaveMatch::Removal(id, RemovalSavePhase::Publish));
@@ -567,6 +577,11 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         result = &mut remove => panic!("remove replied before publication: {result:?}"),
         result = tokio::time::timeout(SAVE_WATCHDOG, entered) => result.unwrap().unwrap(),
     }
+    assert_eq!(
+        inspection_state.await.unwrap(),
+        None,
+        "payload transfers must stop before ownership inspection",
+    );
     let read = async {
         assert_eq!(
             engine
@@ -613,6 +628,7 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         nt_api::snapshot::TorrentState::Seeding
     );
     assert_eq!(handle.stats().state, running);
+    assert!(handle.stats().seeding_clock.started_at.is_some());
     assert_eq!(fs::read(payload).unwrap(), contents);
     let stored = load_state(&state).unwrap();
     assert_eq!(stored.torrents[0].id, id);
@@ -630,6 +646,53 @@ async fn running_removal_responds_to_reads_and_restores_after_a_rejected_save() 
         .await
         .unwrap();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn running_removal_restores_transfers_after_ownership_inspection_fails() {
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    let mut actor = start_goals_actor(&state, None).await;
+    let (id, root) = add_seeding(&mut actor, work.path(), 69).await;
+    let handle = actor
+        .running_handle(actor.find(id).unwrap())
+        .unwrap()
+        .clone();
+    let running = handle.stats().state;
+    assert!(handle.stats().seeding_clock.started_at.is_some());
+    let [directory, name] = Layout::path(0);
+    let payload = root.join("payload").join(directory).join(name);
+    let contents = fs::read(&payload).unwrap();
+    // Fail the deleting candidate's probe without changing any live payload.
+    // Unrelated owners are represented by the authoritative index, not rescanned.
+    actor
+        .outputs
+        .fail_next_removal_observation(io::Error::other("injected candidate observation failure"));
+    let inspecting = handle.clone();
+    let (observed, inspection_state) = oneshot::channel();
+    actor.outputs.after_next_snapshot(move || {
+        let _ = observed.send(inspecting.stats().seeding_clock.started_at);
+    });
+
+    let error = actor
+        .command(Command::Remove {
+            id,
+            delete_files: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, CommandErrorCode::Io);
+    assert!(
+        error
+            .message
+            .contains("injected candidate observation failure")
+    );
+    assert_eq!(inspection_state.await.unwrap(), None);
+    assert_eq!(handle.stats().state, running);
+    assert!(handle.stats().seeding_clock.started_at.is_some());
+    assert_eq!(fs::read(payload).unwrap(), contents);
+    assert!(load_state(&state).unwrap().pending_deletes.is_empty());
+    actor.stop().await;
 }
 
 #[tokio::test]
@@ -911,6 +974,8 @@ async fn recovering_a_v2_hybrid_magnet_cleans_only_its_registered_session_files(
     let mut stored = load_state(&state).unwrap();
     let v2_save = v2_root.canonicalize().unwrap();
     let mut record = StoredDelete {
+        root_name: None,
+        path_mappings: Vec::new(),
         id: TorrentId(v1_id.0 + 1),
         key: v2_wire.to_hex(),
         other_key: Some(v1.to_hex()),
@@ -986,11 +1051,13 @@ async fn recovery_reads_a_kept_byte_add_at_the_parser_limit() {
     let mut stored = load_state(&state).unwrap();
     let path = root.canonicalize().unwrap();
     let entry = stored.torrents.pop().unwrap();
-    let StoredSource::File { path: kept } = entry.source else {
+    let StoredSource::File { path: kept, .. } = entry.source else {
         panic!("expected file");
     };
     let key = kept.file_stem().unwrap().to_str().unwrap().to_owned();
     let mut record = StoredDelete {
+        root_name: None,
+        path_mappings: Vec::new(),
         id,
         key,
         other_key: None,
@@ -1088,7 +1155,7 @@ fn pending_delete_records_storage_created_directories_for_restart() {
     let source = work.path().join("fixture");
     fs::write(&source, b"x").unwrap();
     fs::create_dir_all(root.join("torrent/user")).unwrap();
-    let path = root.join("torrent/user/owned/file");
+    let path = root.join("torrent/user/owned/file.part");
     let bytes = build_torrent(
         BuildInput::Files {
             name: "torrent".into(),
@@ -1121,6 +1188,8 @@ fn pending_delete_records_storage_created_directories_for_restart() {
         let mut actor = start_goals_actor(&state, None).await;
         let CommandOutcome::Added { id } = actor
             .command(Command::AddTorrent {
+                root_name: None,
+                path_mappings: Vec::new(),
                 source: MetainfoSource::Bytes(bytes),
                 incomplete_path: None,
                 save_path: root.clone(),
@@ -1314,7 +1383,7 @@ async fn remove_with_data_checks_the_extra_root_from_an_uncertain_move() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn remove_with_data_is_retryable_when_a_competing_root_cannot_be_inspected() {
+async fn remove_with_data_is_retryable_when_a_competing_root_has_no_startup_baseline() {
     use std::os::unix::fs::symlink;
 
     let work = tempfile::tempdir().unwrap();
@@ -1325,18 +1394,26 @@ async fn remove_with_data_is_retryable_when_a_competing_root_cannot_be_inspected
     let payload = candidate.join("payload");
     fs::write(&payload, b"x").unwrap();
     let mut actor = offline_actor(state.clone()).await;
-    assert!(
+    let CommandOutcome::Added { id: owner } =
         add_paused(&mut actor, &owner_root, torrent("other", 1))
             .await
-            .is_ok()
-    );
+            .unwrap()
+    else {
+        panic!("expected Added");
+    };
     let CommandOutcome::Added { id } = add_paused(&mut actor, &candidate, torrent("payload", 2))
         .await
         .unwrap()
     else {
         panic!("expected Added");
     };
+    // External payload changes are supported only while stopped. Startup must
+    // retain the competitor's reservation when its baseline cannot be observed.
+    actor.stop().await;
+    drop(actor);
     symlink(&candidate, &owner_root).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    assert!(actor.outputs.is_frozen(owner));
     let before = load_state(&state).unwrap();
     let remove = Command::Remove {
         id,
@@ -1344,12 +1421,16 @@ async fn remove_with_data_is_retryable_when_a_competing_root_cannot_be_inspected
     };
     assert_eq!(
         actor.command(remove.clone()).await.unwrap_err().code,
-        CommandErrorCode::Io
+        CommandErrorCode::Busy
     );
     assert!(actor.find(id).is_some());
     assert_eq!(load_state(&state).unwrap(), before);
     assert_eq!(fs::read(&payload).unwrap(), b"x");
+    actor.stop().await;
+    drop(actor);
     fs::remove_file(owner_root).unwrap();
+    let mut actor = start_goals_actor(&state, None).await;
+    assert!(!actor.outputs.is_frozen(owner));
     assert_eq!(
         actor.command(remove).await.unwrap(),
         CommandOutcome::Accepted

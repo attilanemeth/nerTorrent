@@ -1,6 +1,6 @@
 // Torrent list column definitions and state transitions. Safe to use without a DOM.
 import { labelsSortKey } from './filter.js';
-import { STATES } from './util.js';
+import { STATES, isVerifying, presentationState } from './util.js';
 
 const finiteOrNull = (value) => Number.isFinite(value) ? value : null;
 
@@ -11,14 +11,14 @@ export const COLUMNS = Object.freeze([
     get: (r) => r.content_size ?? (r.total_bytes > 0 ? r.total_bytes : null) },
   { key: 'progress', label: 'Progress', defaultWidth: 132, minWidth: 96,
     get: (r) => (r.state === 'fetching_metadata' ? null : r.progress) },
-  { key: 'state', label: 'State', defaultWidth: 144, minWidth: 88, get: (r) => STATES[r.state]?.order ?? 99 },
+  { key: 'state', label: 'State', defaultWidth: 144, minWidth: 88, get: (r) => STATES[presentationState(r)]?.order ?? 99 },
   { key: 'down', label: 'Down', defaultWidth: 96, minWidth: 72, num: true,
     get: (r) => (r.download_rate > 0 ? r.download_rate : null) },
   { key: 'up', label: 'Up', defaultWidth: 96, minWidth: 72, num: true,
     get: (r) => (r.upload_rate > 0 ? r.upload_rate : null) },
   { key: 'peers', label: 'Peers', defaultWidth: 68, minWidth: 56, num: true,
     get: (r) => (r.state === 'paused' ? null : r.peers) },
-  { key: 'eta', label: 'ETA', defaultWidth: 76, minWidth: 60, num: true, get: (r) => r.eta_secs },
+  { key: 'eta', label: 'ETA', defaultWidth: 76, minWidth: 60, num: true, get: (r) => isVerifying(r) ? null : r.eta_secs },
   { key: 'added', label: 'Added', defaultWidth: 152, minWidth: 112, get: (r) => finiteOrNull(r.added_at) },
   { key: 'completed', label: 'Completed', defaultWidth: 152, minWidth: 112, defaultVisible: false,
     get: (r) => finiteOrNull(r.completed_at) },

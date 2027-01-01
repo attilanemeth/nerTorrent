@@ -330,7 +330,9 @@ fn final_ack_is_repeated_after_loss() -> TestResult {
     let server_fin = take(&mut server, at(start, 20))?;
     client.handle_datagram(ack, at(start, 25))?;
     client.handle_datagram(server_fin, at(start, 25))?;
+    assert!(client.has_pending_terminal_output());
     let _lost_ack = take(&mut client, at(start, 25))?;
+    assert!(!client.has_pending_terminal_output());
     assert_eq!(client.state(), State::Closed);
     assert!(!client.is_reapable());
 
@@ -341,7 +343,9 @@ fn final_ack_is_repeated_after_loss() -> TestResult {
         PacketType::Fin
     );
     client.handle_datagram(retransmitted_fin, at(start, 1025))?;
+    assert!(client.has_pending_terminal_output());
     let final_ack = take(&mut client, at(start, 1025))?;
+    assert!(!client.has_pending_terminal_output());
     server.handle_datagram(final_ack, at(start, 1030))?;
     assert_eq!(server.state(), State::Closed);
     for peer in [&mut client, &mut server] {

@@ -105,6 +105,7 @@ impl Actor {
             self.choker
                 .update_peer(PeerId(key), peer_stats(peer, self.ctx.piece_length));
             self.run_choker(now, Pass::Event);
+            self.publish_seed_demand();
         }
     }
 
@@ -117,7 +118,11 @@ impl Actor {
     }
 
     fn run_choker(&mut self, now: Instant, pass: Pass) {
-        let mode = upload_mode(self.state, self.paused, !self.picker.we_have().none());
+        let mode = upload_mode(
+            self.state,
+            !self.payload_upload_allowed(),
+            !self.picker.we_have().none(),
+        );
         let ceiling = mode.and_then(|_| self.shared.bandwidth.upload_limit(&self.ctx.info_hash));
         let capacity = slot_capacity(mode, ceiling);
         if let Some(mode) = mode {

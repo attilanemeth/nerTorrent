@@ -9,7 +9,7 @@ pub(crate) fn print(meta: &Metainfo) {
 pub(crate) fn line(meta: &Metainfo) -> Option<String> {
     let check = check_content(meta);
     let first = check.samples.first()?;
-    let path = &meta.files[first.index].path;
+    let path = meta.storage_relative_path(first.index);
     let leaf = path.last().map_or("", String::as_str);
     let (stem, extension) = split_extension(leaf);
     let extension = if extension.is_empty()

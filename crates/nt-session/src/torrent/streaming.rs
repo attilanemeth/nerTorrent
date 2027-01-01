@@ -952,6 +952,7 @@ mod tests {
                 crate::torrent::Ctl::Queue {
                     held: false,
                     generation: actor.queue_generation,
+                    force: false,
                 },
                 reply,
             ))

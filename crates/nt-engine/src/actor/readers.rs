@@ -79,6 +79,9 @@ impl Actor {
         mode: ReadMode,
     ) -> Result<OpenReader, ReadError> {
         let i = self.find(id).ok_or(ReadError::NotFound)?;
+        if self.rechecks.contains(id) && matches!(mode, ReadMode::Playback { .. }) {
+            return Err(ReadError::Busy);
+        }
         let entry = &self.entries[i];
         if entry.pending_remove.is_some() {
             return Err(ReadError::NotFound);
@@ -134,6 +137,9 @@ impl Actor {
         request: ResumeReader,
     ) -> Result<TorrentHandle, ReadError> {
         let i = self.find(request.id).ok_or(ReadError::Stopped)?;
+        if self.rechecks.contains(request.id) {
+            return Err(ReadError::Busy);
+        }
         let entry = &self.entries[i];
         let readers = entry.readers.as_ref().ok_or(ReadError::Stopped)?;
         if !request.entry.same_channel(&readers.removed.subscribe()) {

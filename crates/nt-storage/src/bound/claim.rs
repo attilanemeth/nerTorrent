@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::{FileIdentity, platform, root};
 use crate::layout::key_component;
@@ -24,6 +25,7 @@ struct Directory {
     name: OsString,
     handle: File,
     identity: FileIdentity,
+    fat: OnceLock<bool>,
 }
 
 impl Directory {
@@ -33,7 +35,27 @@ impl Directory {
             name,
             handle,
             identity,
+            fat: OnceLock::new(),
         })
+    }
+
+    /// Classify this bound directory lazily. Successful answers are cached on this exact
+    /// handle; failures retain the historical per-leaf fallback and are retried later.
+    fn is_fat_with(&self, classify: impl FnOnce(&File) -> io::Result<bool>) -> bool {
+        if let Some(&fat) = self.fat.get() {
+            return fat;
+        }
+        match classify(&self.handle) {
+            Ok(fat) => {
+                let _ = self.fat.set(fat);
+                fat
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn is_fat(&self) -> bool {
+        self.is_fat_with(platform::claim_parent_is_fat)
     }
 }
 
@@ -48,7 +70,7 @@ pub(super) enum EntryIdentity {
 
 /// Existing identities and the folded names still needed to reach an output.
 /// An absent entry still has a destination relative to every verified ancestor.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ClaimPath {
     directories: Vec<FileIdentity>,
     components: Vec<String>,
@@ -120,7 +142,11 @@ impl ClaimProbe {
         allowed: &Path,
         relative: Option<&Path>,
     ) -> io::Result<ClaimPath> {
-        self.observe_with(save, allowed, relative, platform::claim_entry_identity)
+        self.observe_with(save, allowed, relative, |parent, name| {
+            platform::claim_entry_identity(&parent.handle, parent.identity, name, |_| {
+                parent.is_fat()
+            })
+        })
     }
 
     fn observe_with(
@@ -128,7 +154,7 @@ impl ClaimProbe {
         save: &Path,
         allowed: &Path,
         relative: Option<&Path>,
-        identify_entry: impl FnOnce(&File, FileIdentity, &std::ffi::OsStr) -> io::Result<EntryIdentity>,
+        identify_entry: impl FnOnce(&Directory, &std::ffi::OsStr) -> io::Result<EntryIdentity>,
     ) -> io::Result<ClaimPath> {
         let (volume, tail) = root::confined_tail(save, allowed)?;
         if relative.is_some_and(|path| {
@@ -204,7 +230,7 @@ impl ClaimProbe {
             && self.directories.len() == parent_depth + 1
         {
             let parent = &self.directories[parent_depth];
-            match identify_entry(&parent.handle, parent.identity, part.as_os_str()) {
+            match identify_entry(parent, part.as_os_str()) {
                 Ok(EntryIdentity::Stable { id, regular }) => {
                     observed.entry = Some(id.for_claim()?);
                     if regular && id.volume == parent.identity.volume {
@@ -241,7 +267,7 @@ mod tests {
         let mut probe = ClaimProbe::default();
         let requested = Some(Path::new("alias"));
         let named = probe
-            .observe_with(&root, &root, requested, |_, _, _| {
+            .observe_with(&root, &root, requested, |_, _| {
                 Ok(EntryIdentity::FatFile(Some("Actual Name".into())))
             })
             .unwrap();
@@ -252,7 +278,7 @@ mod tests {
         assert!(!named.name_is_unresolved());
 
         let unnamed = probe
-            .observe_with(&root, &root, requested, |_, _, _| {
+            .observe_with(&root, &root, requested, |_, _| {
                 Ok(EntryIdentity::FatFile(None))
             })
             .unwrap();
@@ -366,5 +392,279 @@ mod tests {
             observe("dangling/child").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    fn observe_classified(
+        probe: &mut ClaimProbe,
+        root: &Path,
+        relative: &Path,
+        classify: &mut impl FnMut(&File) -> io::Result<bool>,
+    ) -> io::Result<ClaimPath> {
+        probe.observe_with(root, root, Some(relative), move |parent, name| {
+            platform::claim_entry_identity(&parent.handle, parent.identity, name, |_| {
+                parent.is_fat_with(|handle| classify(handle))
+            })
+        })
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn classification_is_lazy_cached_and_scoped_to_each_bound_parent() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        // Empty regular files classify on both Apple and Linux; Apple skips
+        // non-empty files when their inode is stable.
+        fs::write(root.join("first"), b"").unwrap();
+        fs::write(root.join("second"), b"").unwrap();
+        fs::write(other.join("leaf"), b"").unwrap();
+
+        let calls = Cell::new(0usize);
+        let mut reject = |_: &File| -> io::Result<bool> {
+            panic!("classification must only run for an eligible regular leaf")
+        };
+        let mut probe = ClaimProbe::default();
+
+        let absent =
+            observe_classified(&mut probe, &root, Path::new("absent"), &mut reject).unwrap();
+        assert!(absent.entry().is_none());
+        let directory =
+            observe_classified(&mut probe, &root, Path::new("other"), &mut reject).unwrap();
+        assert!(directory.entry().is_some());
+        assert_eq!(directory.regular_file_parent(), None);
+        assert_eq!(calls.get(), 0);
+
+        let mut false_classifier = |_: &File| -> io::Result<bool> {
+            calls.set(calls.get() + 1);
+            Ok(false)
+        };
+        let first =
+            observe_classified(&mut probe, &root, Path::new("first"), &mut false_classifier)
+                .unwrap();
+        assert!(first.entry().is_some());
+        assert_eq!(calls.get(), 1);
+        let second = observe_classified(
+            &mut probe,
+            &root,
+            Path::new("second"),
+            &mut false_classifier,
+        )
+        .unwrap();
+        assert!(second.entry().is_some());
+        assert_eq!(calls.get(), 1, "false classification is cached per parent");
+
+        let mut fat_classifier = |_: &File| -> io::Result<bool> {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        };
+        let fat = observe_classified(
+            &mut probe,
+            &root,
+            Path::new("other/leaf"),
+            &mut fat_classifier,
+        )
+        .unwrap();
+        assert!(fat.entry().is_none());
+        assert!(fat.regular_file_parent().is_some());
+        assert!(!fat.name_is_unresolved());
+        assert_eq!(fat.locations().last().unwrap().1, ["leaf"]);
+        assert_eq!(
+            calls.get(),
+            2,
+            "a new bound parent is classified separately"
+        );
+
+        // Revisiting the root after truncating the child chain keeps the root
+        // Directory (and its cached answer).
+        let first_again =
+            observe_classified(&mut probe, &root, Path::new("first"), &mut reject).unwrap();
+        assert!(first_again.entry().is_some());
+        assert_eq!(calls.get(), 2);
+
+        // The truncated child directory was discarded, so its next visit gets a new
+        // Directory and a fresh classification.
+        let mut leaf_false = |_: &File| -> io::Result<bool> {
+            calls.set(calls.get() + 1);
+            Ok(false)
+        };
+        let leaf_again =
+            observe_classified(&mut probe, &root, Path::new("other/leaf"), &mut leaf_false)
+                .unwrap();
+        assert!(leaf_again.entry().is_some());
+        assert_eq!(calls.get(), 3);
+
+        // A new probe has no cache from the previous ownership comparison.
+        let mut fresh = ClaimProbe::default();
+        let fresh_first =
+            observe_classified(&mut fresh, &root, Path::new("first"), &mut leaf_false).unwrap();
+        assert!(fresh_first.entry().is_some());
+        assert_eq!(calls.get(), 4);
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn failed_classification_is_retried_and_fat_result_resolves_each_leaf_name() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for name in ["first", "second", "third"] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+
+        let calls = Cell::new(0usize);
+        let failures = Cell::new(0usize);
+        let successes = Cell::new(0usize);
+        let mut classify = |_: &File| -> io::Result<bool> {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call <= 2 {
+                failures.set(failures.get() + 1);
+                Err(io::Error::other("injected classification failure"))
+            } else {
+                successes.set(successes.get() + 1);
+                Ok(true)
+            }
+        };
+        let mut probe = ClaimProbe::default();
+
+        let first =
+            observe_classified(&mut probe, &root, Path::new("first"), &mut classify).unwrap();
+        assert!(first.entry().is_some());
+        assert!(first.regular_file_parent().is_some());
+        assert_eq!((calls.get(), failures.get(), successes.get()), (1, 1, 0));
+
+        // The failed call was not cached: the next eligible leaf retries it.
+        let second =
+            observe_classified(&mut probe, &root, Path::new("second"), &mut classify).unwrap();
+        assert!(second.entry().is_some());
+        assert_eq!((calls.get(), failures.get(), successes.get()), (2, 2, 0));
+
+        let third =
+            observe_classified(&mut probe, &root, Path::new("third"), &mut classify).unwrap();
+        assert!(third.entry().is_none());
+        assert!(third.regular_file_parent().is_some());
+        assert!(!third.name_is_unresolved());
+        assert_eq!(third.locations().last().unwrap().1, ["third"]);
+        assert_eq!((calls.get(), failures.get(), successes.get()), (3, 2, 1));
+
+        // The successful FAT answer is now cached, and each leaf still gets its
+        // own fresh lookup and on-disk spelling.
+        let first_again =
+            observe_classified(&mut probe, &root, Path::new("first"), &mut classify).unwrap();
+        assert!(first_again.entry().is_none());
+        assert!(first_again.regular_file_parent().is_some());
+        assert!(!first_again.name_is_unresolved());
+        assert_eq!(first_again.locations().last().unwrap().1, ["first"]);
+        assert_eq!((calls.get(), failures.get(), successes.get()), (3, 2, 1));
+    }
+
+    #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+    #[test]
+    fn false_classification_is_cached_but_leaf_lookup_is_fresh() {
+        use std::cell::Cell;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::write(root.join("existing"), b"").unwrap();
+        let calls = Cell::new(0usize);
+        let mut classify = |_: &File| -> io::Result<bool> {
+            calls.set(calls.get() + 1);
+            Ok(false)
+        };
+        let mut probe = ClaimProbe::default();
+
+        let missing =
+            observe_classified(&mut probe, &root, Path::new("later"), &mut classify).unwrap();
+        assert!(missing.entry().is_none());
+        assert_eq!(calls.get(), 0);
+
+        fs::write(root.join("later"), b"").unwrap();
+        let present =
+            observe_classified(&mut probe, &root, Path::new("later"), &mut classify).unwrap();
+        assert!(present.entry().is_some());
+        assert_eq!(calls.get(), 1);
+
+        let existing =
+            observe_classified(&mut probe, &root, Path::new("existing"), &mut classify).unwrap();
+        assert!(existing.entry().is_some());
+        assert_eq!(calls.get(), 1);
+
+        fs::remove_file(root.join("later")).unwrap();
+        let removed =
+            observe_classified(&mut probe, &root, Path::new("later"), &mut classify).unwrap();
+        assert!(removed.entry().is_none());
+        assert_eq!(calls.get(), 1, "fresh leaf stat still sees removal");
+
+        fs::write(root.join("later"), b"").unwrap();
+        let restored =
+            observe_classified(&mut probe, &root, Path::new("later"), &mut classify).unwrap();
+        assert!(restored.entry().is_some());
+        assert_eq!(calls.get(), 1, "fresh leaf stat still sees reappearance");
+    }
+
+    #[cfg(all(unix, any(target_vendor = "apple", target_os = "linux")))]
+    #[test]
+    fn nonregular_leaves_do_not_classify_their_parent() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("folder")).unwrap();
+        fs::write(root.join("folder/child"), b"").unwrap();
+        symlink("folder", root.join("link")).unwrap();
+
+        let mut reject = |_: &File| -> io::Result<bool> {
+            panic!("nonregular leaf must not classify its parent")
+        };
+        let mut probe = ClaimProbe::default();
+        let directory =
+            observe_classified(&mut probe, &root, Path::new("folder"), &mut reject).unwrap();
+        assert!(directory.entry().is_some());
+        assert_eq!(directory.regular_file_parent(), None);
+        let link = observe_classified(&mut probe, &root, Path::new("link"), &mut reject).unwrap();
+        assert!(link.entry().is_some());
+        assert_eq!(link.regular_file_parent(), None);
+        let absent =
+            observe_classified(&mut probe, &root, Path::new("missing"), &mut reject).unwrap();
+        assert!(absent.entry().is_none());
+
+        let calls = std::cell::Cell::new(0usize);
+        let mut classify = |_: &File| -> io::Result<bool> {
+            calls.set(calls.get() + 1);
+            Ok(false)
+        };
+        let child = observe_classified(&mut probe, &root, Path::new("folder/child"), &mut classify)
+            .unwrap();
+        assert!(child.entry().is_some());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn nonempty_stable_file_does_not_need_classification() {
+        use std::cell::Cell;
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let path = root.join("payload");
+        fs::write(&path, b"payload").unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), 0);
+
+        let calls = Cell::new(0usize);
+        let mut classify = |_: &File| -> io::Result<bool> {
+            calls.set(calls.get() + 1);
+            Ok(true)
+        };
+        let mut probe = ClaimProbe::default();
+        let observed =
+            observe_classified(&mut probe, &root, Path::new("payload"), &mut classify).unwrap();
+        assert!(observed.entry().is_some());
+        assert_eq!(calls.get(), 0);
     }
 }

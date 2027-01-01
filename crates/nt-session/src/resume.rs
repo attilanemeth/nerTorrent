@@ -42,11 +42,13 @@ use nt_core::{Bitfield, Id20, Id32, InfoHash, PieceIndex};
 use nt_metainfo::Metainfo;
 use nt_picker::Priority;
 use nt_resume::{BanMetadata, FileState, ResumeData, ResumeRecord, SaveVolume, Stats, Timestamp};
-use nt_storage::{FileStat, StorageLayout, bound::SaveDirectory};
+use nt_storage::{FileStat, OutputMutationTracker, StorageLayout, bound::SaveDirectory};
 use tracing::{info, warn};
 
 use crate::fdlimit::{DiskErr, StorageCheck};
 use crate::file_table::{Coverage, FileTable, FileTableRequest};
+
+pub(crate) mod checkpoint_executor;
 
 /// `BanMetadata::reason` of a peer banned for sending corrupt data.
 pub(crate) const BAN_CORRUPT: u32 = 1;
@@ -302,6 +304,8 @@ pub(crate) struct Snapshot {
 /// What [`load`] found besides the trusted pieces: facts that outlive a distrusted record.
 #[derive(Debug, Default)]
 pub(crate) struct Loaded {
+    /// No payload files exist and there is no data checkpoint to recover.
+    pub(crate) payload_absent: bool,
     /// `None`: do a full check.
     pub(crate) restored: Option<Restored>,
     /// The record's `paused` bit.
@@ -382,15 +386,31 @@ pub fn capture_save_location(
 }
 
 /// Opens a saved root, creating a previously absent suffix only on the pinned volume.
+#[cfg(test)]
 pub(crate) fn open_save_location(
     path: &Path,
     allowed: Option<&Path>,
     expected: Option<&SaveVolume>,
     create_missing: bool,
 ) -> io::Result<SaveDirectory> {
+    open_save_location_tracked(path, allowed, expected, create_missing, None)
+}
+
+/// Opens a saved root and attaches the owner's mutation tracker before any
+/// previously absent suffix is created.
+pub(crate) fn open_save_location_tracked(
+    path: &Path,
+    allowed: Option<&Path>,
+    expected: Option<&SaveVolume>,
+    create_missing: bool,
+    output_mutations: Option<OutputMutationTracker>,
+) -> io::Result<SaveDirectory> {
     if let Some(expected) = expected.filter(|_| create_missing) {
-        let root =
-            SaveDirectory::open_within_checking_parent(path, allowed, true, |parent, path| {
+        let root = SaveDirectory::open_within_checking_parent_tracked(
+            path,
+            allowed,
+            true,
+            |parent, path| {
                 if save_volume(parent, path)? != *expected {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
@@ -398,11 +418,13 @@ pub(crate) fn open_save_location(
                     ));
                 }
                 Ok(())
-            })?;
+            },
+            output_mutations,
+        )?;
         root.sync_new_root_parents()?;
         return Ok(root);
     }
-    SaveDirectory::open_within(path, allowed, false)
+    SaveDirectory::open_within_tracked(path, allowed, false, output_mutations)
 }
 
 /// A damaged checkpoint supplies no file evidence, but an I/O failure can be retried.
@@ -622,6 +644,7 @@ pub(crate) fn load(
         Vec::new()
     };
     let unusable = |restored| Loaded {
+        payload_absent: false,
         restored,
         paused,
         file_priorities: file_priorities.clone(),
@@ -887,6 +910,62 @@ impl PreparedCheckpoint {
         warned.store(false, Ordering::Relaxed);
         Ok(())
     }
+}
+
+/// Update counters without replacing the evidence that made an unchanged payload
+/// resumable. Call only after flushing, when no payload or settings change is pending.
+/// A restart still compares these original sizes and mtimes against fresh observations.
+/// Missing, invalidated, or mismatched records take the full inspection path.
+/// The root check precedes encoding, not an atomic filesystem/record publication.
+/// An unobserved detach can leave newer counters beside unchanged old file evidence;
+/// the caller's write sequence fences a subsequently observed storage-loss marker.
+pub(crate) fn prepare_stats_checkpoint(
+    dir: &Path,
+    layout: &StorageLayout,
+    snapshot: &Snapshot,
+    storage_check: Option<&StorageCheck>,
+) -> Result<Option<PreparedCheckpoint>, CheckpointError> {
+    let Some(storage_check) = storage_check else {
+        return Ok(None);
+    };
+    let mut record = match nt_resume::load_record(dir, snapshot.info_hash) {
+        Ok(Some(record)) => record,
+        Err(nt_resume::LoadError::Io(error)) => return Err(error.into()),
+        _ => return Ok(None),
+    };
+    let data = &record.data;
+    let bans: BTreeMap<_, _> = snapshot.bans.iter().copied().collect();
+    if data.needs_revalidation
+        || is_invalidated(data)
+        || data.info_hash != snapshot.info_hash
+        || data.save_path != snapshot.save_path
+        || data.save_volume != snapshot.save_volume
+        || data.files.len() != layout.files().len()
+        || data.have.len() != layout.num_pieces()
+        || data.have != snapshot.have
+        || data.hybrid_verified != snapshot.hybrid_verified
+        || data.partial_pieces != snapshot.partial
+        || data.paused != snapshot.paused
+        || data.file_priorities != snapshot.file_priorities
+        || data.sequential != snapshot.sequential
+        // Legacy records may contain banned addresses without any metadata.
+        || data.banned_peers.len() != bans.len()
+        || data.banned_peers.iter().any(|ip| !bans.contains_key(ip))
+        || record.ban_metadata != bans
+    {
+        return Ok(None);
+    }
+    // A clean flush may have no dirty handles. Still verify the bound root before
+    // publishing counters, including when a removable or network volume has gone.
+    storage_check
+        .verify()
+        .map_err(|error| CheckpointError::Payload(DiskErr::root_error("checkpoint root", error)))?;
+    record.data.stats = snapshot.stats.clone();
+    let bytes = record.encode().map_err(io::Error::other)?;
+    Ok(Some(PreparedCheckpoint {
+        info_hash: snapshot.info_hash,
+        bytes,
+    }))
 }
 
 /// Stats previously synced files and prepares the record before taking the write lock.
@@ -1274,6 +1353,15 @@ fn read_info(dir: &Path, wire_id: Id20, max: u32) -> (Option<(Bytes, Id20, Id32)
         false,
     )
 }
+
+#[cfg(test)]
+mod checkpoint_tests;
+
+#[cfg(test)]
+mod checkpoint_bench;
+
+#[cfg(test)]
+mod startup_checkpoint_bench;
 
 #[cfg(test)]
 mod marker_tests {

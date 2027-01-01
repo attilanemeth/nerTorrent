@@ -89,6 +89,18 @@ async fn disk_reply<T>(mut reply: oneshot::Receiver<T>) -> T {
 }
 
 fn seed(actor: &mut Actor) {
+    // Publish the payload through the reservation, then establish the same on-disk length
+    // invariant that production requires before a complete torrent can checkpoint or finish.
+    actor
+        .ctx
+        .storage
+        .write(PieceIndex(0), 0, &[bytes::Bytes::from_static(b"x")])
+        .expect("seed data");
+    actor
+        .ctx
+        .storage
+        .verify_file_lengths()
+        .expect("seed lengths");
     actor.set_state(TorrentState::Seeding);
     actor.picker.set_have(PieceIndex(0));
     actor.durable = true;
@@ -115,7 +127,9 @@ async fn select_file(
 ) {
     let (reply, mut applied) = oneshot::channel();
     actor.on_select(Change::One(0, priority), reply);
-    while actor.selecting() {
+    // Selection can finish its storage phase and immediately start VerifyLengths. Do not let
+    // the next candidate assertion race that verdict or the completion work it triggers.
+    while actor.selecting() || actor.lengths_pending {
         actor.on_io(next_disk_event(io).await);
     }
     applied
@@ -1038,13 +1052,16 @@ async fn a_partial_seed_can_go_quiet_with_a_saved_leaf_and_no_hash_job() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn pause_queue_hold_and_checking_keep_active_maintenance() {
+async fn standby_can_be_quiet_but_pause_and_checking_keep_active_maintenance() {
     let session = session().await;
     let dir = tempfile::tempdir().expect("save directory");
     let (mut actor, _, _, _) = actor(&session, dir.path());
     seed(&mut actor);
     actor.set_queued(true);
-    assert!(!actor.quiet_eligible());
+    assert!(
+        actor.quiet_eligible(),
+        "an idle standby seed needs no active polling"
+    );
     actor.set_queued(false);
     assert!(actor.quiet_eligible());
     actor.pause();

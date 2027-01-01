@@ -21,6 +21,8 @@ use nt_session::{
 const PIECE: usize = 32 * 1024;
 /// Pieces the partial seeder has (and so the leecher gets before it stalls).
 const CUT_PIECES: u32 = 24;
+/// Pieces touching d.bin, which has not been created at the first checkpoint.
+const UNCREATED_PIECES: u32 = 4;
 
 fn data(len: usize, seed: u64) -> Vec<u8> {
     let mut x = seed | 1;
@@ -389,7 +391,12 @@ impl Fixture {
                     .add_magnet(self.magnet(vec![addr]), self.save.path())
                     .unwrap(),
             };
-            wait_state(&h, 30, |s| s.pieces_have == CUT_PIECES).await;
+            wait_state(&h, 30, |s| {
+                s.pieces_have == CUT_PIECES
+                    && self.save.path().join("resume-test/a.bin").exists()
+                    && self.save.path().join("resume-test/b.bin").exists()
+            })
+            .await;
             let rec = wait_record(self.state.path(), self.ih(), CUT_PIECES).await;
             // Every piece the record names is really on disk.
             let all: Vec<u8> = self.files.iter().flat_map(|(_, d)| d.clone()).collect();
@@ -416,7 +423,9 @@ fn read_range(root: &Path, files: &[(&str, Vec<u8>)], start: usize, len: usize) 
         if b <= start || a >= start + len {
             continue;
         }
-        let got = std::fs::read(root.join("resume-test").join(name)).unwrap_or_default();
+        let got = std::fs::read(root.join("resume-test").join(name))
+            .or_else(|_| std::fs::read(root.join("resume-test").join(format!("{name}.part"))))
+            .unwrap();
         let from = start.saturating_sub(a);
         let to = (start + len - a).min(d.len());
         out.extend_from_slice(&got[from..to]);
@@ -474,8 +483,8 @@ fn killed_download_resumes_without_refetching_recorded_pieces() {
     let st = rt.block_on(second_run(&fx, |s| {
         assert_eq!(s.pieces_resumed, CUT_PIECES, "{s:?}");
         assert_eq!(s.pieces_have, CUT_PIECES, "{s:?}");
-        // Only pieces of files the first run never created are looked at again.
-        assert!(s.pieces_rechecked <= 6, "{s:?}");
+        // Only the absent d.bin is checked; the recorded partial payload is reused.
+        assert_eq!(s.pieces_rechecked, UNCREATED_PIECES, "{s:?}");
     }));
     let remaining = u64::from(total - CUT_PIECES) * PIECE as u64;
     assert!(
@@ -493,6 +502,7 @@ fn clean_shutdown_resumes_too() {
     let rt = runtime();
     let st = rt.block_on(second_run(&fx, |s| {
         assert_eq!(s.pieces_resumed, CUT_PIECES, "{s:?}");
+        assert_eq!(s.pieces_rechecked, UNCREATED_PIECES, "{s:?}");
     }));
     assert!(st.downloaded < u64::from(total_pieces(&fx)) * PIECE as u64);
     assert_same(fx.save.path(), &fx.files);
@@ -503,7 +513,7 @@ fn changed_file_is_rechecked_and_a_bad_recorded_piece_is_dropped() {
     let fx = Fixture::new();
     fx.first_run(Via::Torrent, Ending::Killed);
     // Flip a byte inside recorded piece 21 (c.bin) and make the file look modified.
-    let c = fx.save.path().join("resume-test").join("c.bin");
+    let c = fx.save.path().join("resume-test").join("c.bin.part");
     let mut bytes = std::fs::read(&c).unwrap();
     bytes[100_000] ^= 0xff;
     std::fs::write(&c, &bytes).unwrap();
@@ -551,7 +561,7 @@ fn resized_file_is_rechecked() {
         // the end), so the recheck finds them again.
         assert_eq!(s.pieces_have, CUT_PIECES, "{s:?}");
         assert!(s.pieces_rechecked >= 19, "{s:?}");
-        // Trusted: only the recorded pieces that do not touch a.bin (19..24).
+        // The unchanged c.bin.part retains its recorded pieces after the shared boundary.
         assert_eq!(s.pieces_resumed, CUT_PIECES - 19, "{s:?}");
     }));
 }

@@ -203,8 +203,17 @@ struct DetailPartsWire {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AddTorrentFileArgs {
+    /// Verify and seed existing files without modifying or downloading payload.
+    #[serde(default)]
+    pub seed_only: bool,
     /// Bencoded contents of a `.torrent` file.
     pub bytes: Vec<u8>,
+    /// Existing multi-file root name; leaves the original metainfo unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
+    /// Original torrent-relative paths mapped to local paths, excluding the multi-file root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_mappings: Vec<(String, String)>,
     /// Destination directory for the payload.
     pub save_path: PathBuf,
     /// Host-selected initial directory while the download is incomplete.

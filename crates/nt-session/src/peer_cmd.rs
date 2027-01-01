@@ -205,6 +205,7 @@ impl PeerTx {
             | PeerCmd::Choke(_)
             | PeerCmd::Retry
             | PeerCmd::StreamPoll
+            | PeerCmd::SuspendUploads(_)
             | PeerCmd::UploadOnly(_) => {
                 let kind = std::mem::discriminant(&cmd);
                 let before = g.queue.len();

@@ -4,6 +4,10 @@ use std::sync::Mutex;
 use super::completion::{DEVICE_LOST, inject_completion_fault};
 use super::*;
 
+mod startup;
+mod startup_executor;
+mod stats;
+
 #[derive(Clone, Copy)]
 enum Fault {
     Flush,
@@ -142,12 +146,191 @@ async fn seeded_checkpoint(
     for piece in 0..actor.ctx.num_pieces {
         actor.mark_checked_piece(piece);
     }
+    // A complete checkpoint fixture must satisfy the production length gate, not bypass it.
+    actor.ctx.storage.verify_file_lengths().unwrap();
+    actor.lengths_ok = true;
     actor.set_state(TorrentState::Seeding);
     actor.dispatch_checkpoint(now());
     let reply = io.recv().await.unwrap();
     assert!(matches!(reply, IoEvent::Checkpointed(Ok(()))));
     actor.on_io(reply);
     (actor, io)
+}
+
+#[tokio::test]
+async fn shutdown_reuses_saved_traffic_but_persists_new_counters_and_settings() {
+    for change in ["none", "upload", "download", "seed_time", "settings"] {
+        let (meta, data) = two_files();
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_payload(root.path(), &data);
+        let session = Session::new(config(state.path())).await.unwrap();
+        let (mut actor, mut io) = seeded_checkpoint(&session, root.path(), Arc::clone(&meta)).await;
+        actor.queue_stats.set_seeding(false);
+        actor.ctx.uploaded.store(1234, Ordering::Relaxed);
+        actor.ctx.downloaded.store(5678, Ordering::Relaxed);
+        actor.dispatch_checkpoint(now());
+        actor.on_io(io.recv().await.unwrap());
+        let before = record(state.path(), &meta).unwrap();
+        let inspected = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&inspected);
+        let ctx = Arc::get_mut(&mut actor.ctx).unwrap();
+        let stat = Arc::clone(&ctx.stat);
+        ctx.stat = Arc::new(move |file| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            stat(file)
+        });
+        match change {
+            "upload" => {
+                actor.ctx.uploaded.fetch_add(1, Ordering::Relaxed);
+            }
+            "download" => {
+                actor.ctx.downloaded.fetch_add(1, Ordering::Relaxed);
+            }
+            "settings" => {
+                actor.sequential = true;
+                actor.ckpt.dirty = true;
+            }
+            "seed_time" => {
+                actor.ckpt.base.seeding_secs += 1;
+                actor.ckpt.base.active_secs += 1;
+            }
+            _ => {}
+        }
+        actor.stop(&mut io).await.unwrap();
+        let after = record(state.path(), &meta).unwrap();
+        if change == "none" {
+            assert_eq!(after, before);
+            assert_eq!(inspected.load(Ordering::Relaxed), 0);
+        } else {
+            assert_eq!(inspected.load(Ordering::Relaxed) > 0, change == "settings");
+            assert_eq!(after.data.files, before.data.files);
+            assert_eq!(
+                after.data.stats.uploaded,
+                1234 + u64::from(change == "upload")
+            );
+            assert_eq!(
+                after.data.stats.downloaded,
+                5678 + u64::from(change == "download")
+            );
+            assert_eq!(after.data.sequential, change == "settings");
+            assert_eq!(
+                after.data.stats.seeding_secs,
+                before.data.stats.seeding_secs + u64::from(change == "seed_time")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn stats_only_shutdown_detects_a_lost_root_without_payload_inspection() {
+    let (_session, state, _root, mut actor, mut io) = with_checkpoint(Fault::Stat).await;
+    actor.queue_stats.set_seeding(false);
+    actor.ctx.uploaded.fetch_add(1, Ordering::Relaxed);
+    assert!(!actor.ckpt.dirty);
+    let meta = Arc::clone(actor.meta.as_ref().unwrap());
+    actor.stop(&mut io).await.unwrap();
+    assert!(actor.storage_lost.is_some());
+    assert!(record(state.path(), &meta).unwrap().data.needs_revalidation);
+}
+
+#[tokio::test]
+async fn stats_only_shutdown_reports_record_write_failure() {
+    let (meta, data) = two_files();
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = Session::new(config(state.path())).await.unwrap();
+    let (mut actor, mut io) = seeded_checkpoint(&session, root.path(), Arc::clone(&meta)).await;
+    let before = record(state.path(), &meta).unwrap();
+    actor.ctx.uploaded.fetch_add(1, Ordering::Relaxed);
+    let _blocker = block_checkpoint_write(state.path());
+    assert!(actor.stop(&mut io).await.is_err());
+    assert_eq!(record(state.path(), &meta), Some(before));
+}
+
+#[tokio::test]
+async fn unchanged_shutdown_still_flushes_and_detects_storage_loss() {
+    let (_session, state, _root, mut actor, mut io) = with_checkpoint(Fault::Flush).await;
+    actor.queue_stats.set_seeding(false);
+    actor.ckpt.recorded_stats = actor.record_stats();
+    actor.ckpt.dirty = false;
+    let meta = Arc::clone(actor.meta.as_ref().unwrap());
+    actor.stop(&mut io).await.unwrap();
+    assert!(actor.storage_lost.is_some());
+    assert!(record(state.path(), &meta).unwrap().data.needs_revalidation);
+}
+
+#[tokio::test]
+async fn shutdown_reports_final_record_write_failure_and_preserves_previous_record() {
+    let (meta, data) = two_files();
+    let state = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    write_payload(root.path(), &data);
+    let session = Session::new(config(state.path())).await.unwrap();
+    let (mut actor, mut io) = seeded_checkpoint(&session, root.path(), Arc::clone(&meta)).await;
+    let before = record(state.path(), &meta).unwrap();
+    let _blocker = block_checkpoint_write(state.path());
+    actor.ckpt.dirty = true;
+    assert!(actor.stop(&mut io).await.is_err());
+    assert!(actor.storage_lost.is_none());
+    assert_eq!(record(state.path(), &meta), Some(before));
+}
+
+#[tokio::test]
+async fn shutdown_timeout_distinguishes_queued_work_from_payload_inspection() {
+    use tracing::instrument::WithSubscriber;
+
+    for phase in ["queued", "payload_inspection"] {
+        let (meta, data) = two_files();
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        write_payload(root.path(), &data);
+        let session = Session::new(SessionConfig {
+            disk_threads: 1,
+            ..config(state.path())
+        })
+        .await
+        .unwrap();
+        let (mut actor, mut io) = seeded_checkpoint(&session, root.path(), meta).await;
+        actor.ckpt.dirty = true;
+        let (entered, release) = if phase == "payload_inspection" {
+            hold_first_stat(&mut actor)
+        } else {
+            let (started, entered) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel::<io::Result<()>>();
+            assert!(session.shared.disk.submit_maintenance(0, move || {
+                let _ = started.send(());
+                let _ = gate.recv_timeout(Duration::from_secs(10));
+            }));
+            (entered, release)
+        };
+        let log = Log::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
+        let mut stopping = Box::pin(actor.stop(&mut io).with_subscriber(subscriber));
+        tokio::select! {
+            _ = entered => {}
+            result = &mut stopping => panic!("shutdown finished before the gate: {result:?}"),
+        }
+        // Poll once even if the worker entered before shutdown was first polled.
+        tokio::select! {
+            biased;
+            result = &mut stopping => panic!("shutdown finished while gated: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::time::pause();
+        advance(Duration::from_secs(31)).await;
+        let result = stopping.await;
+        tokio::time::resume();
+        release.send(Ok(())).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let output = log.output();
+        assert!(output.contains("outcome=\"timed_out\""), "{output}");
+        assert!(output.contains(&format!("phase=\"{phase}\"")), "{output}");
+    }
 }
 
 fn inject_stat_fault(actor: &mut Actor, code: i32) {
@@ -313,8 +496,7 @@ async fn shutdown_payload_errors_keep_two_torrents_eligible_for_fast_resume() {
             inject_completion_fault(&mut b, BAD_HANDLE);
             b.ckpt.dirty = false;
             b.queue_stats.set_seeding(false);
-            let stats = b.stats_snapshot(now());
-            b.ckpt.checkpointed_secs = (stats.active_secs, stats.seeding_secs);
+            b.ckpt.recorded_stats = b.record_stats();
         }
 
         let (a_stopped, b_stopped) = tokio::join!(a.stop(&mut a_io), b.stop(&mut b_io));
@@ -516,6 +698,8 @@ async fn shutdown_observes_a_pending_deferred_move_invalidation() {
         actor.advance_move();
     }
 
+    // The durability deadline must follow the external disk worker's real clock.
+    tokio::time::resume();
     actor.stop(&mut io).await.unwrap();
 
     assert!(!actor.ckpt.in_flight);

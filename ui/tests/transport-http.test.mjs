@@ -30,6 +30,24 @@ function env(handler) {
   };
 }
 const ok = (url) => (url === '/api/v1/info' ? json(INFO) : json(null));
+
+test('seed-only uploads preserve the flag in raw and JSON transports', async () => {
+  const e = env(url => url === '/api/v1/info' ? json(INFO) : json({ id: '1' }));
+  const t = await createHttpTransport(e.deps);
+  const blob = new Blob(['abc']);
+  await t.uploadTorrent(blob, { seedOnly: true, paused: true });
+  assert.match(e.calls.at(-1).url, /seed_only=true/);
+  globalThis.FileReader = class {
+    async readAsDataURL(blob) {
+      this.result = `data:application/octet-stream;base64,${Buffer.from(await blob.arrayBuffer()).toString('base64')}`;
+      this.onload();
+    }
+  };
+  try {
+    await t.uploadTorrent(blob, { seedOnly: true, previewInfoHash: 'expected' });
+    assert.equal(JSON.parse(e.calls.at(-1).init.body).seedOnly, true);
+  } finally { delete globalThis.FileReader; }
+});
 const snap = (version, rows = {}) => ({ version, session: { download_rate: 0 }, torrents: rows });
 const row = (name) => ({ row: { id: 'a', name }, peers: {}, files: {} });
 
@@ -121,11 +139,11 @@ test('preview uploads the original blob and sends folder summaries and prioritie
     }
   };
   try {
-    assert.deepEqual(await transport.uploadTorrent(file, { savePath: '/downloads', paused: true, filePriorities: [['2', 'skip']] }), { id: '3' });
+    assert.deepEqual(await transport.uploadTorrent(file, { savePath: '/downloads', rootName: 'Existing folder', paused: true, filePriorities: [['2', 'skip']] }), { id: '3' });
     assert.equal(e.calls[2].url, '/api/v1/torrents');
     assert.equal(e.calls[2].init.headers['Content-Type'], 'application/json');
     assert.deepEqual(JSON.parse(e.calls[2].init.body), {
-      metainfo: 'YWJj', savePath: '/downloads', paused: true, filePriorities: [['2', 'skip']],
+      metainfo: 'YWJj', savePath: '/downloads', rootName: 'Existing folder', paused: true, filePriorities: [['2', 'skip']],
     });
     await transport.uploadTorrent(file, { savePath: '/downloads', filePriorities: [['2', 'skip']] });
     assert.deepEqual(JSON.parse(e.calls.at(-1).init.body), {
@@ -403,6 +421,8 @@ test('uploadTorrent posts the bytes with the query and headers', async () => {
   assert.equal(t.torrentUrl('7'), '/api/v1/torrents/7/torrent');
   await t.uploadTorrent(blob, { savePath: '/data/a b' });
   assert.equal(e.calls[2].url, '/api/v1/torrents?save_path=%2Fdata%2Fa+b');
+  await t.uploadTorrent(blob, { savePath: '/data/a b', rootName: 'Existing folder' });
+  assert.equal(e.calls[3].url, '/api/v1/torrents?save_path=%2Fdata%2Fa+b&root_name=Existing+folder');
 });
 
 test('uploadTorrent omits save_path in automatic mode and sends labels', async () => {

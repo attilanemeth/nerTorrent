@@ -132,6 +132,7 @@ impl Actor {
                 self.known.remove(&old);
             }
         }
+        self.publish_seed_demand();
     }
 
     /// Peer discovery that needs no tracker: the DHT and LSD (neither is used for private

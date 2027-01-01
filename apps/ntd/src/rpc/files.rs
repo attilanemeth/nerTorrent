@@ -10,9 +10,11 @@ use serde_json::{Map, Value};
 use super::arguments::invalid;
 
 // Bound both the engine samples held by one request and the JSON values they can produce.
-const MAX_FILE_ROWS: usize = 16_384;
 const MAX_FILE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const FILE_ROW_BYTES: usize = 160;
+// Clients such as transmission-remote-gtk request the whole library's file arrays.
+// Bound rows by the existing byte budget rather than a smaller, independent cap.
+const MAX_FILE_ROWS: usize = MAX_FILE_RESPONSE_BYTES / FILE_ROW_BYTES;
 const FILE_LIMIT: &str = "too many files requested";
 
 pub(super) struct ResponseBudget {
@@ -143,5 +145,44 @@ mod tests {
         assert_eq!(projection.max_bytes, FILE_ROW_BYTES + 24);
         assert_eq!(projection.path_byte_cost, 0);
         assert!(!projection.completed_bytes);
+    }
+
+    #[test]
+    fn response_budget_rejects_truncated_or_oversized_tables_without_partial_charges() {
+        let row = || FileTableRow {
+            path: "root/a".into(),
+            size: 1,
+            completed_bytes: 0,
+            priority: FilePriority::Normal,
+        };
+        let mut budget = ResponseBudget {
+            rows: 2,
+            bytes: FILE_ROW_BYTES,
+        };
+        for table in [
+            FileTable {
+                count: Some(2),
+                rows: vec![row()],
+                cost: FILE_ROW_BYTES,
+            },
+            FileTable {
+                count: Some(1),
+                rows: vec![row()],
+                cost: FILE_ROW_BYTES + 1,
+            },
+        ] {
+            assert_eq!(budget.charge(&table), Err(FILE_LIMIT.into()));
+            let remaining = budget.projection(true, true);
+            assert_eq!(remaining.max_rows, 2);
+            assert_eq!(remaining.max_bytes, FILE_ROW_BYTES);
+        }
+        budget
+            .charge(&FileTable {
+                count: Some(1),
+                rows: vec![row()],
+                cost: FILE_ROW_BYTES,
+            })
+            .unwrap();
+        assert_eq!(budget.projection(false, false).max_bytes, 0);
     }
 }

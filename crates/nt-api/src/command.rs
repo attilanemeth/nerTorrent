@@ -20,6 +20,36 @@ use crate::{FileIndex, PeerId, TorrentId, TrackerRevision};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
+    /// Add existing complete payload for read-only cross-seeding. Each torrent
+    /// verifies its own data. Missing or corrupt data stops with an error.
+    /// Output paths may overlap only with other seed-only entries.
+    /// Payload moves, deletion, and downloads are prohibited.
+    AddSeed {
+        /// Existing local multi-file root, independent of wire metadata.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_name: Option<String>,
+        /// Sanitized original torrent-relative paths mapped to existing local paths,
+        /// using the same longest-prefix rules as [`Command::AddTorrent`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path_mappings: Vec<(String, String)>,
+        /// Raw metainfo bytes or a local metainfo path.
+        source: MetainfoSource,
+        /// Directory containing the existing payload.
+        save_path: PathBuf,
+        /// Hold verification and network activity until requested.
+        #[serde(default)]
+        paused: bool,
+        /// Validated labels.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+    },
+    /// Permanently make a paused file torrent seed-only after complete verification
+    /// in this run, retaining its identity, counters, settings, and output claim.
+    /// Requires all files selected and settled storage. Re-add to regain write access.
+    SetSeedOnly {
+        /// Torrent to convert.
+        id: TorrentId,
+    },
     /// Adds a torrent from `.torrent` metainfo. Replies [`CommandOutcome::Added`] with the
     /// new id after validation and a durable library save. File checks and downloads
     /// start after the library is saved.
@@ -31,6 +61,17 @@ pub enum Command {
     AddTorrent {
         /// The metainfo, as raw bytes or as a path to a `.torrent` file.
         source: MetainfoSource,
+        /// Local directory name for an existing multi-file torrent. Changes only
+        /// the on-disk root, not the metainfo or info hash. Must be a single
+        /// portable path component. Single-file torrents are rejected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_name: Option<String>,
+        /// Parsed, sanitized original torrent-relative paths mapped to existing local
+        /// paths, using `/`.
+        /// Multi-file paths exclude the root. The longest original prefix wins;
+        /// mappings do not chain and never move or rename payload on import.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path_mappings: Vec<(String, String)>,
         /// Final payload directory.
         save_path: PathBuf,
         /// Initial payload directory, with a move to `save_path` once the selected

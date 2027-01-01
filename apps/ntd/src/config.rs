@@ -2,11 +2,12 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 
 use nt_engine::EngineSettings;
+use nt_storage::bound::SaveDirectory;
 use ntops::watch::{AfterAdd, MAX_FOLDERS, WatchFolder};
 use serde::Deserialize;
 
@@ -70,6 +71,7 @@ announce_to_all_tiers = true      # public torrents announce to every tracker ti
 announce_to_all_trackers = false  # one working tracker per selected tier for public torrents
 # Allow torrent URL downloads from private or local network addresses.
 metainfo_url_allow_local = false
+ownership_check_secs = 60          # active path/identity checks; 0 disables periodic checks
 "#;
 
 /// A configuration problem. The message says what to change.
@@ -474,18 +476,58 @@ impl Config {
         Ok(())
     }
 
-    /// Creates `download_dir` and `state_dir` if they are missing.
+    /// Creates `download_dir` and `state_dir` if they are missing, resolving trusted aliases
+    /// and syncing every newly created parent before returning.
     ///
     /// # Errors
-    /// A directory cannot be created.
+    /// A directory cannot be resolved, created, or synced.
     pub fn prepare(&self) -> Result<(), ConfigError> {
-        for dir in [&self.download_dir, &self.state_dir] {
-            std::fs::create_dir_all(dir).map_err(|e| {
-                ConfigError(format!("cannot create directory {}: {e}", dir.display()))
-            })?;
+        for (dir, field) in [
+            (&self.download_dir, "download_dir"),
+            (&self.state_dir, "state_dir"),
+        ] {
+            open_trusted_directory(dir, field)?;
         }
         Ok(())
     }
+}
+
+/// Opens a caller-trusted local directory through its resolved spelling. Resolving before the
+/// bound open accepts a symlinked final parent while retaining the created suffix for the
+/// parent-directory barriers.
+pub(crate) fn open_trusted_directory(
+    path: &Path,
+    field: &str,
+) -> Result<(PathBuf, SaveDirectory), ConfigError> {
+    open_trusted_directory_synced(path, field, SaveDirectory::sync_new_root_parents)
+}
+
+fn open_trusted_directory_synced(
+    path: &Path,
+    field: &str,
+    sync_parents: impl FnOnce(&SaveDirectory) -> io::Result<()>,
+) -> Result<(PathBuf, SaveDirectory), ConfigError> {
+    let absolute =
+        std::path::absolute(path.components().collect::<PathBuf>()).map_err(|error| {
+            ConfigError(format!(
+                "cannot resolve {field} {}: {error}",
+                path.display()
+            ))
+        })?;
+    let resolved = resolve_watch_path(&absolute, field)?;
+    let directory = SaveDirectory::open(&resolved).map_err(|error| {
+        ConfigError(format!(
+            "cannot open {field} {}: {error}",
+            resolved.display()
+        ))
+    })?;
+    sync_parents(&directory).map_err(|error| {
+        ConfigError(format!(
+            "cannot sync {field} {}: {error}",
+            resolved.display()
+        ))
+    })?;
+    Ok((resolved, directory))
 }
 
 fn require_absolute(path: &Path, field: &str) -> Result<(), ConfigError> {
@@ -901,6 +943,43 @@ mod tests {
         cfg.state_dir = dir.path().join("b/state");
         cfg.prepare().unwrap();
         assert!(cfg.download_dir.is_dir() && cfg.state_dir.is_dir());
+    }
+
+    #[test]
+    fn trusted_directory_creation_propagates_parent_sync_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing/child");
+        let mut calls = 0;
+        let result = open_trusted_directory_synced(&missing, "state_dir", |_| {
+            calls += 1;
+            Err(io::Error::other("injected parent sync failure"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .0
+                .contains("injected parent sync failure")
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_resolves_trusted_aliases_before_creating_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut cfg = parse("");
+        cfg.download_dir = alias.join("a/dl");
+        cfg.state_dir = alias.join("b/state");
+
+        cfg.prepare().unwrap();
+
+        assert!(real.join("a/dl").is_dir());
+        assert!(real.join("b/state").is_dir());
+        assert!(alias.symlink_metadata().unwrap().file_type().is_symlink());
     }
 
     #[test]

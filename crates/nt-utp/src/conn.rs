@@ -546,6 +546,14 @@ impl Connection {
             && self.events.closed.is_none()
     }
 
+    /// Whether a closed or reset connection still owes a final ACK or RESET.
+    ///
+    /// Polling that output can change reapability without another stream event.
+    /// A connection waiting only for its linger deadline needs timer service instead.
+    pub fn has_pending_terminal_output(&self) -> bool {
+        self.terminal() && (self.reset_pending || self.ack.is_ready())
+    }
+
     fn terminal(&self) -> bool {
         matches!(self.state, State::Closed | State::Reset)
     }

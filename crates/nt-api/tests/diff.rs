@@ -4,7 +4,7 @@ use nt_api::diff::{DiffError, RowChange, RowId, apply, diff};
 use nt_api::snapshot::{
     ContentRisk, FileRow, PeerEncryption, PeerFlags, PeerRow, PeerTransport, Progress,
     SessionMemoryStats, SessionPatch, SessionSnapshot, Snapshot, TorrentPatch, TorrentRow,
-    TorrentSnapshot, TorrentState, TrackerIssue,
+    TorrentSnapshot, TorrentState, TrackerIssue, VerificationState,
 };
 use nt_api::{FileIndex, PeerId, TorrentId};
 use proptest::prelude::*;
@@ -130,6 +130,48 @@ fn content_risk_defaults_and_round_trips_through_snapshot_patches() {
             next
         );
         previous = next;
+    }
+}
+
+#[test]
+fn verification_defaults_and_round_trips_through_paused_row_patches() {
+    let id = TorrentId(1);
+    let mut before = Snapshot {
+        torrents: BTreeMap::from([(id, torrent(id))]),
+        ..Snapshot::default()
+    };
+    before.torrents.get_mut(&id).unwrap().row.state = TorrentState::Paused;
+    let legacy = serde_json::to_value(&before).unwrap();
+    assert!(legacy["torrents"]["1"]["row"].get("verification").is_none());
+    assert_eq!(serde_json::from_value::<Snapshot>(legacy).unwrap(), before);
+    let old_patch: TorrentPatch = serde_json::from_value(json!({"name": "updated"})).unwrap();
+    assert_eq!(old_patch.verification, None);
+
+    for (phase, wire) in [
+        (VerificationState::Queued, "queued"),
+        (VerificationState::Checking, "checking"),
+        (VerificationState::Idle, "idle"),
+    ] {
+        let mut next = before.clone();
+        next.version += 1;
+        next.torrents.get_mut(&id).unwrap().row.verification = phase;
+        let snapshot = serde_json::to_value(&next).unwrap();
+        assert_eq!(serde_json::from_value::<Snapshot>(snapshot).unwrap(), next);
+        let patch = serde_json::to_value(diff(&before, &next).unwrap()).unwrap();
+        assert_eq!(
+            patch["torrents"]["1"]["changed"]["row"]["verification"],
+            wire
+        );
+        assert!(
+            patch["torrents"]["1"]["changed"]["row"]
+                .get("state")
+                .is_none()
+        );
+        assert_eq!(
+            apply(&before, &serde_json::from_value(patch).unwrap()).unwrap(),
+            next
+        );
+        before = next;
     }
 }
 

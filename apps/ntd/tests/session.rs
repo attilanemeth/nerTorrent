@@ -39,13 +39,16 @@ async fn rpc_applies_allowed_dirs_to_every_save_path() {
     let id = challenge.header("X-Transmission-Session-Id").unwrap();
     let headers = [("X-Transmission-Session-Id", id.to_owned())];
     let outside = d.download_dir.join("outside");
+    // A magnet is a valid (small) add source, so the download-dir is still
+    // resolved and validated even though no metainfo is present.
+    let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567";
     for (method, args, key) in [
         (
             "torrent-add",
-            json!({"download-dir": outside}),
+            json!({"download-dir": outside, "filename": magnet}),
             "download-dir",
         ),
-        ("torrent-add", json!({}), "download-dir"),
+        ("torrent-add", json!({"filename": magnet}), "download-dir"),
         (
             "torrent-set-location",
             json!({"location": outside, "move": true}),
@@ -223,6 +226,46 @@ async fn session_get_reports_free_space_for_the_default_download_dir() {
             .as_u64()
             .is_some_and(|n| n > 0)
     );
+    d.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_get_projects_fields_without_touching_the_engine() {
+    let d = start_in_process("").await;
+    let rpc = "/transmission/rpc";
+    let challenge = d.request("GET", rpc, &[], "").await;
+    let id = challenge.header("X-Transmission-Session-Id").unwrap();
+    let headers = [("X-Transmission-Session-Id", id.to_owned())];
+
+    // A non-network projection returns exactly the requested keys.
+    let body = json!({"method": "session-get", "arguments": {
+        "fields": ["version", "no-such-field"]
+    }})
+    .to_string();
+    let response = d.request("POST", rpc, &headers, &body).await;
+    assert_eq!(response.status, 200);
+    let reply = response.json();
+    assert_eq!(reply["result"], "success");
+    let args = reply["arguments"].as_object().unwrap();
+    assert_eq!(args.len(), 1);
+    assert!(args.contains_key("version"));
+
+    // Empty projection returns an empty object.
+    let body = json!({"method": "session-get", "arguments": {"fields": []}}).to_string();
+    let response = d.request("POST", rpc, &headers, &body).await;
+    assert_eq!(response.status, 200);
+    let reply = response.json();
+    assert_eq!(reply["result"], "success");
+    assert_eq!(reply["arguments"], json!({}));
+
+    // A network-status-backed field is still answered with its live value.
+    let body =
+        json!({"method": "session-get", "arguments": {"fields": ["dht-enabled"]}}).to_string();
+    let response = d.request("POST", rpc, &headers, &body).await;
+    assert_eq!(response.status, 200);
+    let reply = response.json();
+    assert_eq!(reply["result"], "success");
+    assert_eq!(reply["arguments"], json!({"dht-enabled": false}));
     d.shutdown().await;
 }
 

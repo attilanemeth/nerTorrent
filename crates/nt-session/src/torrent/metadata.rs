@@ -572,6 +572,7 @@ impl Actor {
             allowed_save_root: self.allowed_save_root.clone(),
             save_location: self.magnet_save_location.clone(),
             file_priorities: std::mem::take(&mut self.magnet_file_priorities),
+            output_mutations: self.output_mutations.clone(),
             ..AddTorrentOptions::default()
         };
         let select_only = std::mem::take(&mut self.magnet_select_only);
@@ -739,6 +740,7 @@ impl Actor {
         Arc::get_mut(&mut ctx).expect("new context").storage_check = storage_check;
         self.install_storage_context(ctx);
         self.picker = super::make_picker(&self.ctx);
+        self.publication = super::publication::Publication::new(self.ctx.storage.layout());
         self.reset_picker_modes();
         self.init_file_prio();
         for p in self.peers.values_mut() {

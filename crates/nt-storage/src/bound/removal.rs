@@ -6,8 +6,10 @@ use std::sync::PoisonError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::directory::Directory;
+use super::mutation::{mutation_guards, outcome_for_result};
 use super::{
-    BoundFileStorage, CreatedDirectory, FileIdentity, SaveDirectory, platform, reservation_changed,
+    BoundFileStorage, CreatedDirectory, FileIdentity, OutputMutationOutcome, SaveDirectory,
+    platform, reservation_changed,
 };
 use nt_metainfo::path::is_sanitized_component;
 
@@ -219,7 +221,7 @@ impl BoundFileStorage {
             .iter()
             .zip(&self.prepared.keys)
             .enumerate()
-            .filter_map(|(index, (file, key))| {
+            .filter_map(|(index, (_file, key))| {
                 let reservation = creation
                     .symlinks
                     .get(&index)
@@ -230,7 +232,7 @@ impl BoundFileStorage {
                             .and_then(super::OutputPathKey::file_identity)
                             .map(|id| (id, RemovalKind::File))
                     })?;
-                Some((file.path.as_path(), reservation))
+                Some((self.prepared.physical_path(index), reservation))
             })
             .collect()
     }
@@ -318,7 +320,13 @@ impl<'a> PayloadRemoval<'a> {
         self.root.check_payload_parent(&relative, parent)?;
         if Some(relative.as_path()) == path.parent() {
             if unlink {
-                platform::remove_payload(parent, name, expected, self.attempt)?;
+                let guards = mutation_guards(&[(self.root, Some(path))])?;
+                let (result, outcome) =
+                    match platform::remove_payload(parent, name, expected, self.attempt) {
+                        Ok(removed) => (Ok(removed), OutputMutationOutcome::Applied),
+                        Err(error) => (Err(error.error), error.outcome),
+                    };
+                guards.finish_result(outcome, result)?;
             } else if let Some(current) = platform::entry_evidence(parent, name)? {
                 expected
                     .ok_or_else(reservation_changed)?
@@ -334,7 +342,8 @@ impl<'a> PayloadRemoval<'a> {
             relative.pop();
             let parent = directories.last().unwrap_or(&self.root.handle);
             self.root.check_payload_parent(&relative, parent)?;
-            match prune(parent, name, id, created) {
+            let pruned = relative.join(name);
+            match prune(self.root, parent, name, id, created, &pruned) {
                 Ok(true) => {
                     self.changed.remove(&relative.join(name));
                     self.changed.insert(relative.clone());
@@ -379,10 +388,12 @@ impl<'a> PayloadRemoval<'a> {
 }
 
 fn prune(
+    root: &SaveDirectory,
     parent: &std::fs::File,
     name: &OsStr,
     id: [u64; 2],
     created: SystemTime,
+    path: &Path,
 ) -> io::Result<bool> {
     let child = match platform::open_dir(parent, name) {
         Ok(child) => child,
@@ -393,7 +404,13 @@ fn prune(
     if [dir.identity.volume, dir.identity.index] != id || dir.created != Some(created) {
         return Ok(false);
     }
-    match platform::remove_dir(parent, name) {
+    let guards = mutation_guards(&[(root, Some(path))])?;
+    let result = platform::remove_dir(parent, name);
+    let outcome = outcome_for_result(
+        &result,
+        &[io::ErrorKind::NotFound, io::ErrorKind::DirectoryNotEmpty],
+    );
+    match guards.finish_result(outcome, result) {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(false),
         result => missing_ok(result).map(|()| true),
     }

@@ -65,7 +65,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use nt_core::{Bitfield, Id20, PieceIndex};
 use nt_storage::Storage;
@@ -79,7 +79,7 @@ use tracing::{info, warn};
 use super::{Actor, IoEvent, make_ctx};
 use crate::guard::{GuardedStorage, OutputGuard};
 use crate::outputs::{OutputTable, shadow_owner};
-use crate::session::stat_fn;
+use crate::session::{stat_fn, with_output_table};
 use crate::stats::TorrentState;
 use crate::{SaveLocation, SaveVolume, save_volume};
 
@@ -154,9 +154,9 @@ impl std::fmt::Debug for Shadow {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
-        if let Ok(mut t) = self.outputs.lock() {
-            t.release(&self.owner);
-        }
+        with_output_table(&self.outputs, |table| {
+            table.release(&self.owner);
+        });
     }
 }
 
@@ -300,6 +300,12 @@ impl Actor {
         approval: Option<MoveApproval>,
         reply: Reply,
     ) {
+        if self.seed_only() {
+            let _ = reply.send(Err(MoveError::BadState(
+                "seed-only torrents cannot move shared payload",
+            )));
+            return;
+        }
         let (ready, recovery, pinned) = approval.map_or((None, None, None), |approval| {
             (Some(approval.ready), approval.recovery, approval.pinned)
         });
@@ -452,18 +458,25 @@ impl Actor {
             .is_some_and(RelocateRecovery::is_retry);
         let layout = self.ctx.storage.layout().clone();
         let io = self.ctx.io.clone();
+        let output_mutations = self.output_mutations.clone();
         tokio::task::spawn_blocking(move || {
             let prepared = (|| {
                 let allowed = allowed_save_root.as_deref();
                 let root = if let Some((volume, create_missing)) = &pinned {
-                    crate::resume::open_save_location(
+                    crate::resume::open_save_location_tracked(
                         &dir,
                         allowed,
                         Some(volume),
                         *create_missing && !retry,
+                        output_mutations.clone(),
                     )?
                 } else {
-                    SaveDirectory::open_within(&dir, allowed, !retry)?
+                    SaveDirectory::open_within_tracked(
+                        &dir,
+                        allowed,
+                        !retry,
+                        output_mutations.clone(),
+                    )?
                 };
                 let volume = save_volume(&root, &dir)?;
                 if pinned
@@ -474,7 +487,7 @@ impl Actor {
                         "a different volume is mounted at the target path",
                     ));
                 }
-                let prepared = layout.output_path_keys_in(&root)?;
+                let prepared = layout.output_path_keys_in_partial(&root)?;
                 Ok((root, prepared, volume))
             })();
             let _ = io.send(IoEvent::MovePrepared(Box::new(prepared)));
@@ -501,18 +514,13 @@ impl Actor {
             .bound
             .as_ref()
             .is_some_and(|b| b.storage.save_directory().same_directory(&root));
-        let reserved = {
-            let mut t = self
-                .shared
-                .outputs
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+        let reserved = self.shared.with_outputs(|table| {
             if same_root {
                 None
             } else {
-                Some(t.reserve(shadow_owner(owner), &keys))
+                Some(table.reserve(shadow_owner(owner), &keys))
             }
-        };
+        });
         match reserved {
             None => {
                 if self.defer_check_for_move {
@@ -814,17 +822,22 @@ impl Actor {
         let keys: Vec<_> = prepared.keys().cloned().collect();
         self.log_preallocation_fallback();
         let storage = self.shared.bound_storage(prepared, self.preallocation);
+        let mutation_guards = crate::session::guard_storage_roots(
+            &self.shared.outputs,
+            &[owner, shadow_owner(owner)],
+            &[bound.storage.as_ref(), storage.as_ref()],
+        );
         self.shared
-            .outputs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .promote(owner, &shadow_owner(owner), &keys);
+            .with_outputs(|table| table.promote(owner, &shadow_owner(owner), &keys));
         self.swap_storage(&bound, storage, dir);
+        crate::session::finish_storage_guards(mutation_guards);
         let (affected, missing) = self.move_piece_masks(verification);
         if let Some(job) = &mut self.mv {
             job.outcome = Some(outcome);
         }
         for piece in affected.iter_ones() {
+            self.publication
+                .verdict(self.ctx.storage.layout(), piece, false);
             self.picker.invalidate_piece(PieceIndex(piece));
             self.pieces.remove(&piece);
             self.leaves.remove(&piece);

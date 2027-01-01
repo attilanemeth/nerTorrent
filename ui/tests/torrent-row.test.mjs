@@ -3,6 +3,9 @@ import { test } from 'node:test';
 import { COLUMNS, PHONE_COLUMN_KEYS, defaultColumns, moveColumnBefore, resizeColumn, toggleColumn, visibleColumns } from '../torrent-columns.js';
 import { createRow, updateRow } from '../torrent-row.js';
 import { installSheetDom } from './fixtures/sheet-dom.js';
+import { canPause, canResume, presentationState } from '../util.js';
+import { NO_FILTER, applyFilter, stateCounts } from '../filter.js';
+import { applyChanges } from '../diff.js';
 
 installSheetDom();
 
@@ -146,4 +149,58 @@ test('warning and move note stay in the name cell across column and snapshot cha
   assert.equal(note.hidden, true);
   assert.ok(!classes(row).includes('has-move-note'));
   assert.equal(row['aria-description'], undefined);
+});
+
+test('verification patches update table status without changing paused action intent', () => {
+  const el = createRow(sample.id);
+  let snapshot = { version: '1', torrents: { 7: { row: { ...sample, state: 'paused', progress: 0 } } } };
+  const patch = (version, row) => {
+    snapshot = applyChanges(snapshot, { base_version: snapshot.version, version,
+      torrents: { 7: { changed: { row } } } });
+    const current = snapshot.torrents[7].row;
+    updateRow(el, current, COLUMNS, false);
+    return current;
+  };
+  for (const [version, verification, label] of [
+    ['2', 'queued', 'Queued for verification'], ['3', 'checking', 'Checking'], ['4', 'idle', 'Paused'],
+  ]) {
+    const row = patch(version, { verification });
+    assert.equal(cell(el, 'state').textContent, label);
+    assert.equal(canPause(row), false, 'checking must not turn a paused torrent into a Pause action');
+    assert.equal(canResume(row), true, 'Resume remains an explicit transfer opt-in');
+    assert.equal(row.state, 'paused');
+    if (verification !== 'idle') {
+      assert.equal(cell(el, 'eta').textContent, '—');
+      assert.equal(applyFilter([row], { ...NO_FILTER, state: 'checking' }).length, 1);
+      assert.equal(stateCounts([row], NO_FILTER).paused, 0);
+    } else {
+      assert.equal(applyFilter([row], { ...NO_FILTER, state: 'paused' }).length, 1);
+    }
+  }
+  const failed = patch('5', { verification: 'checking', state: 'error', error: 'Disk unavailable' });
+  assert.equal(cell(el, 'state').textContent, 'Error');
+  assert.equal(stateCounts([failed], NO_FILTER).checking, 0);
+  const moved = patch('6', { state: 'moving', error: null });
+  assert.equal(cell(el, 'state').textContent, 'Moving');
+  assert.equal(presentationState(moved), 'moving');
+});
+
+test('verification queue and active check are distinct at zero progress and fallback stays compatible', () => {
+  const el = createRow(sample.id);
+  const stateColumn = COLUMNS.find(({ key }) => key === 'state');
+  const queued = { ...sample, state: 'queued', verification: 'queued', progress: 0 };
+  const checking = { ...queued, verification: 'checking' };
+  for (const [row, label] of [
+    [queued, 'Queued for verification'], [checking, 'Checking'],
+    [{ ...sample, state: 'checking', progress: 0 }, 'Checking'],
+    [{ ...sample, state: 'queued', progress: 0 }, 'Queued'],
+    [{ ...sample, state: 'paused', progress: 0 }, 'Paused'],
+  ]) {
+    updateRow(el, row, COLUMNS, true);
+    assert.equal(cell(el, 'state').textContent, label);
+  }
+  assert.notEqual(stateColumn.get(queued), stateColumn.get(checking));
+  assert.equal(canPause(checking), true);
+  assert.equal(canResume(checking), false);
+  assert.equal(canResume({ ...checking, state: 'paused', awaiting_file_selection: true }), false);
 });

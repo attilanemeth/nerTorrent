@@ -46,6 +46,9 @@
           "seeds": 0,
           "peers_sending": 0,
           "peers_receiving": 0,
+          "webseeds_sending": 0,
+          "pieces_checked": 0,
+          "pieces_check_total": 0,
           "pieces_have": 0,
           "pieces_total": 0,
           "verified_bytes": 0,
@@ -66,7 +69,8 @@
           "error": null,
           "queue_position": null,
           "added_at": null,
-          "completed_at": null
+          "completed_at": null,
+          "activity_date": null
         },
         "peers": {
           "1": {
@@ -251,6 +255,9 @@
           "seeds": 0,
           "peers_sending": 0,
           "peers_receiving": 0,
+          "webseeds_sending": 0,
+          "pieces_checked": 0,
+          "pieces_check_total": 0,
           "pieces_have": 0,
           "pieces_total": 0,
           "verified_bytes": 0,
@@ -271,7 +278,8 @@
           "error": null,
           "queue_position": null,
           "added_at": null,
-          "completed_at": null
+          "completed_at": null,
+          "activity_date": null
         },
         "peers": {
           "1": {

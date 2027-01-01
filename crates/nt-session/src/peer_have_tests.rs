@@ -159,6 +159,99 @@ struct Fixture {
     task: tokio::task::JoinHandle<Result<(), Exit>>,
 }
 
+#[tokio::test]
+async fn standby_upload_gate_blocks_allowed_fast_and_discards_late_reads() {
+    let Setup { mut peer, .. } = Setup::new(true, None).await;
+    let block = BlockRef {
+        piece: PieceIndex(0),
+        offset: 0,
+        len: BLOCK_SIZE,
+    };
+    peer.have.set(0);
+    peer.allowed_out = vec![(0, true)];
+    peer.counters
+        .upload_suspended
+        .store(true, Ordering::Release);
+    peer.on_request(block);
+    assert!(peer.requests.is_empty());
+    assert_eq!(
+        decode(peer.wbuf.split().freeze()),
+        [Message::RejectRequest(block)]
+    );
+
+    peer.requests.push_back(block);
+    peer.in_flight.push((block, false));
+    peer.read_bytes_in_flight = BLOCK_SIZE as usize;
+    peer.suspend_uploads();
+    assert!(peer.requests.is_empty());
+    assert!(peer.in_flight[0].1);
+    peer.wbuf.clear();
+    peer.on_read_done(
+        &[block],
+        Ok(vec![Bytes::from(vec![7; BLOCK_SIZE as usize])]),
+    );
+    assert_eq!(peer.wbuf_payload, 0);
+    assert!(
+        peer.wbuf.is_empty(),
+        "a late read must not produce payload or a second rejection"
+    );
+
+    peer.counters
+        .upload_suspended
+        .store(false, Ordering::Release);
+    peer.on_request(block);
+    assert_eq!(peer.requests.front(), Some(&block));
+}
+
+#[tokio::test]
+async fn standby_ack_waits_for_buffered_payload_without_closing_the_peer() {
+    let Setup {
+        session,
+        mut peer,
+        incoming: _incoming,
+        mut writes,
+        mut events,
+        ..
+    } = Setup::new(true, None).await;
+    let counters = Arc::clone(&peer.counters);
+    for _ in 0..WRITE_CAPACITY {
+        peer.io.writes.try_send(Bytes::new()).unwrap();
+    }
+    encode_piece_header(PieceIndex(0), 0, 1, &mut peer.wbuf);
+    peer.wbuf.extend_from_slice(b"x");
+    peer.wbuf_payload = 1;
+    let (tx, rx) = peer_cmd::channel(&session.shared.memory);
+    let task = tokio::spawn(async move { peer.run(rx).await });
+    counters.upload_suspended.store(true, Ordering::Release);
+    assert!(tx.send(PeerCmd::SuspendUploads(7)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), events.recv())
+            .await
+            .is_err()
+    );
+    for _ in 0..WRITE_CAPACITY {
+        assert!(writes.recv().await.unwrap().is_empty());
+    }
+    let sent = decode(writes.recv().await.unwrap());
+    assert!(
+        sent.iter()
+            .any(|message| matches!(message, Message::Piece { .. }))
+    );
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(TorrentMsg::Peer(_, PeerEvent::UploadSuspended(7))) = events.recv().await {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("upload suspension acknowledged after the pending write");
+    assert!(!task.is_finished(), "standby must retain the connection");
+    assert_eq!(counters.upload_work.load(Ordering::Acquire), 0);
+    tx.send(PeerCmd::Close);
+    task.await.unwrap().unwrap();
+}
+
 impl Fixture {
     async fn new() -> Self {
         Self::start(true).await

@@ -10,6 +10,7 @@ use crate::{SaveLocation, SaveVolume, Session, SessionConfig, UtpPolicy};
 
 mod rebind;
 mod saved_privacy;
+mod seed_admission;
 mod tracker_registration;
 mod verify_write;
 
@@ -195,6 +196,7 @@ async fn assert_only_fresh_queue_grant_dials(
         Ctl::Queue {
             held: false,
             generation,
+            force: false,
         },
         reply,
     );
@@ -219,6 +221,7 @@ async fn assert_only_fresh_queue_grant_dials(
             Ctl::Queue {
                 held: false,
                 generation: actor.queue_generation,
+                force: false,
             },
             reply,
         ))
@@ -571,8 +574,10 @@ pub(super) fn actor_with_metainfo(
             initial_priorities: None,
             tracker_override: None,
             defer_check_for_move: false,
+            start_paused: false,
             allowed_save_root: None,
             binding: crate::session::SaveBinding::Ready(resume::save_volume(&root, dir).unwrap()),
+            output_mutations: None,
         },
         dir.to_path_buf(),
         tx,
@@ -629,6 +634,7 @@ async fn metadata_arriving_during_a_staged_move_binds_only_the_selected_root() {
                 defer_check_for_move: false,
                 tracker_override: None,
                 pending_added_at: None,
+                output_mutations: None,
             },
             origin.path().to_path_buf(),
             tx.clone(),
@@ -774,6 +780,7 @@ async fn same_root_magnet_move_does_not_allocate_on_the_replacement_volume() {
             defer_check_for_move: false,
             tracker_override: None,
             pending_added_at: None,
+            output_mutations: None,
         },
         save_path.clone(),
         tx.clone(),
@@ -1204,6 +1211,28 @@ async fn last_peer_disconnect_publishes_zero_rates_and_final_totals_before_the_t
 
     actor.publish_tick(now + Duration::from_secs(2));
     assert_eq!(rates(&stats), (0, 0));
+}
+
+#[tokio::test]
+async fn payload_activity_ignores_polling_and_counter_resets() {
+    let session = session().await;
+    let dir = tempfile::tempdir().expect("save directory");
+    let (mut actor, _, _, stats) = actor(&session, dir.path());
+    for (time, down, up, expected) in [
+        (100, 0, 0, None),
+        (101, 600, 0, Some(101)),
+        (102, 600, 0, Some(101)),
+        (103, 600, 300, Some(103)),
+        (104, 0, 0, Some(103)),
+        (105, 10, 0, Some(105)),
+        (106, 0, 1, Some(106)),
+        (107, u64::MAX, 1, Some(107)),
+        (108, u64::MAX, 2, Some(108)),
+    ] {
+        actor.note_activity(down, up, time);
+        actor.publish();
+        assert_eq!(stats.borrow().last_activity, expected, "sample at {time}");
+    }
 }
 
 #[tokio::test]
